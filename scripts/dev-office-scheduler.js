@@ -89,6 +89,39 @@ if (present.length) {
 (async () => {
   const { query } = require('../src/lib/db');
 
+  // ── WHAT CODE IS THIS PROCESS ACTUALLY RUNNING? ──────────────────────────
+  //
+  // Owner: *"Strengthen deployed-commit verification by comparing the running artifact's digest
+  // with the independently generated expected digest. An environment variable containing a commit
+  // SHA alone is not proof of deployed code identity."*
+  //
+  // So the process digests its own files at boot and prints both the digest and the SHA it was
+  // LABELLED with. The label comes from a variable somebody set by hand — these services deploy by
+  // upload, so the platform does not inject it — and the digest is computed from what is on disk.
+  // Comparing them is the operator's job, and now they are in the same line of the same log.
+  //
+  // Computed in-process rather than by a separate one-off job on purpose: a digest taken in another
+  // container proves the ARCHIVE was faithful, not that THIS process is running it.
+  {
+    const { execFileSync } = require('node:child_process');
+    let digest = '(not computed)';
+    try {
+      const out = execFileSync(process.execPath,
+        [require('node:path').join(__dirname, 'artifact-digest.js'), '--json'],
+        { encoding: 'utf8', timeout: 30000 });
+      const parsed = JSON.parse(out);
+      digest = `${parsed.digest} (${parsed.files} files)`;
+    } catch (e) {
+      // Not fatal: a scheduler that refuses to run because it could not hash itself would be an
+      // outage caused by its own evidence gathering.
+      digest = `(digest failed: ${String(e.message).slice(0, 80)})`;
+    }
+    console.log(`  --    labelled commit  ${process.env.RAILWAY_GIT_COMMIT_SHA || '(unset)'}`);
+    console.log(`  --    artifact digest  ${digest}`);
+    console.log('  --    the label is asserted by hand; the digest is measured from disk. Compare '
+      + 'the digest with one generated from that commit.');
+  }
+
   // ── 3. THE DATABASE, IDENTIFIED BY CONTENT ───────────────────────────────
   const DBID = require('./lib/db-identity');
   const verdict = await DBID.identifyDatabase(query);
@@ -158,12 +191,25 @@ if (present.length) {
   // docs/office/dev-scheduler-containment-2026-11-28.md — and a scheduler that quietly cleared its
   // own STOPs would make the whole control decorative. What it does is SAY which of its four crons
   // are halted, so "the office did nothing" is never a mystery.
+  // ── THE SAME QUESTION withAlerts ASKS, AND NOT A SIMILAR ONE ─────────────
+  //
+  // The first version asked `checkStopped({ workflow: wf }, { consequential: false })` and reported
+  // all four crons PERMITTED. Eight seconds later the running tick logged
+  // `[STOPPED_BY_POLICY] office-cycle-advance`, because `withAlerts` asks
+  // `checkStopped(scopesForCron(name), { consequential: true })` — the cron's full static scopes,
+  // as a consequential caller. A workflow stop does not halt a non-consequential read, so the
+  // posture report was truthful about a question nobody runs and wrong about the one that decides.
+  //
+  // It was caught only because the runtime contradicted it in the same log. A boot banner that
+  // confidently reports the opposite of what will happen is worse than no banner, so this now
+  // mirrors the real call exactly.
   const autonomy = require('../src/lib/autonomy');
   const { OFFICE_CRONS } = require('../src/lib/office/scheduler');
   for (const wf of OFFICE_CRONS) {
     let stopped = null;
     try {
-      stopped = await autonomy.checkStopped({ workflow: wf }, { consequential: false });
+      stopped = await autonomy.checkStopped(
+        autonomy.scopesForCron(wf), { consequential: true });
     } catch (e) {
       refuse(`the kill state for ${wf} is unreadable (${e.message}).`,
         'Refusing rather than starting a scheduler whose containment cannot be read.');
