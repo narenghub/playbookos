@@ -53,6 +53,15 @@ const TABLES = Object.freeze({
 // Each exemption carries the reason it is one. A list of bare paths becomes a place to add a file
 // rather than a decision somebody made.
 const EXEMPT = new Map([
+  ['scripts/check-dev-memory-isolation-db.js',
+    'the development memory-isolation check (owner directive 2026-11-28 §2). Its WRITES go through '
+    + 'office/memory.remember; the direct SQL is the MEASUREMENT, and it has to be direct for two '
+    + 'reasons. The cross-company assertions go in as RAW INSERTs because the claim is that '
+    + 'POSTGRES refuses them — agent_memory_supersedes_same_company is a composite foreign key, and '
+    + 'a write that went through the accessor would be testing the accessor instead of the '
+    + 'constraint. And it reads company_id back off a row to prove that a companyId in the INPUT '
+    + 'does not override the context, which the accessor cannot answer because the accessor is the '
+    + 'thing under test. Disposable cluster; every fixture created and removed by id.'],
   ['scripts/membership-proposal-is-readonly.test.js',
     'it names user_companies inside ASSERTIONS that the proposal must not write to it. Prose about '
     + 'SQL, not SQL — the scanner cannot tell them apart, and the alternative is a test that '

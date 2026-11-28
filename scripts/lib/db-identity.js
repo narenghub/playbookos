@@ -94,6 +94,23 @@ const M7_TABLES = [
   // narrow addition of a DECLARED set, not the accommodation of tables nobody can account for that
   // the refusal message warns against.
   'dev_operators', 'dev_operator_auth_events',
+  // Owner directive 2026-11-28 §2 (2026-11-28): organizational memory, migrated into the
+  // development database by `scripts/m7-dev-migrate.js`. Listed in the same change that added that
+  // step, for the reason the two entries above record: this check refuses a database whose tables
+  // this list does not cover.
+  //
+  // `agent_memory` is NOT a production business table and is not in PRODUCTION_TABLES: it holds no
+  // business records, it is declared by `src/lib/office/memory.js`, and every row carries a
+  // `company_id` that must reference an existing company. Production creates it too, through
+  // migrate-all — which is why its presence says nothing either way about whether a database is
+  // production, and why it belongs in the DECLARED set rather than the fingerprint set.
+  //
+  // IMPORTED rather than written here, for the two reasons this file already gives for the M7.6
+  // pilot tables below: a hand-written name drifts from the module that creates it, and
+  // `scripts/check-identity-accessor-discipline.js` reads this file as text and cannot tell a
+  // declared NAME from a query against that table — spelling it out earned a FAIL that was correct
+  // about the text and wrong about the intent.
+  ...require('../../src/lib/office/memory').MEMORY_TABLES,
 ];
 
 // ── THE M7.6 PILOT TABLES ───────────────────────────────────────────────────

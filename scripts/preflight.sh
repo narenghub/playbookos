@@ -535,6 +535,17 @@ pf_step "communication provenance holds for every message type" \
 # production's existing authorization is byte-for-byte what it was.
 pf_step "the development operator registry authenticates, and cannot be borrowed" \
   node scripts/check-dev-operator-registry-db.js
+# Owner directive 2026-11-28 §2. `agent_memory` is now in the DEVELOPMENT migration path so the
+# office can create organizational memory on one cycle and recall it on the next. The isolation it
+# rests on is enforced twice and only one half is JavaScript: every reader filters
+# `WHERE company_id = $1` with the company taken from a resolved context and never from an
+# argument, AND `agent_memory_supersedes_same_company` is a COMPOSITE foreign key, so Postgres
+# refuses a correction chain that crosses companies however the write arrives. The cross-company
+# sections go in as RAW INSERTs for that reason, each with a positive control — a constraint that
+# refuses everything would otherwise look like a constraint that refuses the right thing. Both
+# companies deliberately use the SAME subject, which is where a missing company filter would hide.
+pf_step "organizational memory is isolated per company, and Postgres enforces it" \
+  node scripts/check-dev-memory-isolation-db.js
 # E. The independent iMac monitor holds NO credential — no pg client, no transport, no DATABASE_URL
 # in executable code — because the owner forbade distributing DATABASE_URL to another machine and
 # the development database has no public address anyway. Asserted as a property of the file's SHAPE,

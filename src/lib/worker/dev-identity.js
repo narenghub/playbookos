@@ -65,6 +65,9 @@ function declaredModules() {
     require('./task-schema'),
     require('./audit'),
     require('./dev-operators-schema'),
+    // Organizational memory (owner directive 2026-11-28 §2). Exports DDL, so `agent_memory` is
+    // derived from the statement rather than hand-written.
+    require('../office/memory'),
   ];
 }
 

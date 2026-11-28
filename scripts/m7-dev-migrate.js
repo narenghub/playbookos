@@ -108,6 +108,18 @@ const STEPS = [
   // `createEnrollmentToken` engages the registry regime only where the table exists.
   ['dev-ops   (dev_operators, dev_operator_auth_events)',
     () => require('../src/lib/worker/dev-operators-schema').migrateDevOperators(query)],
+  // Owner directive 2026-11-28 §2: GO for a narrowly scoped development-only `agent_memory`
+  // migration, so Monday's cycle can create organizational memory that Tuesday's cycle recalls.
+  //
+  // DECLARED HERE AND NOWHERE ELSE in the development path. In production this table is created by
+  // `src/lib/migrate-all.js` as part of the full chain; adding it here does not change that, and it
+  // adds no production BUSINESS table — `agent_memory` is office infrastructure declared by an
+  // office module, the same kind of narrow declared addition `dev_operators` was.
+  //
+  // It depends on `companies`, which the office step above creates: `company_id` is NOT NULL
+  // REFERENCES companies(id), so the order matters and this must stay after office.
+  ['memory    (organizational memory)',
+    () => require('../src/lib/office/memory').migrateMemory(query)],
 ];
 
 /** Pulls table, index, constraint and trigger names out of a DDL array. */
@@ -231,6 +243,7 @@ async function rollback() {
     // records twice over: a schema added to the apply path and not to the verify path is applied
     // and never checked, and the omission is invisible because the run still says PASS.
     require('../src/lib/worker/dev-operators-schema'),
+    require('../src/lib/office/memory'),
   ];
   for (const m of sources) {
     const e = expectationsFrom(m.DDL);
