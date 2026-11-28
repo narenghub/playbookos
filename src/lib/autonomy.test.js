@@ -234,11 +234,35 @@ test('scope validation rejects unknown types and missing keys', () => {
 
 // ── THE CRON SCOPE MAP ───────────────────────────────────────────────────────
 
-test('every withAlerts(...) name in server.js is present in CRON_SCOPES', () => {
+// ── EVERY FILE THAT REGISTERS A CRON, NOT JUST THE ONE THAT USED TO ─────────
+//
+// These two tests read `server.js` as text, which was complete while `server.js` held every
+// registration. On 2026-11-28 the four autonomous-office crons moved to
+// `src/lib/office/scheduler.js`: the development scheduler needs those four without the other
+// forty-one, and `server.js` cannot boot against the isolated development database at all —
+// `src/lib/schema-ready.js` fails closed and requires 13 tables, of which that database has one.
+//
+// The staleness test below caught the move at once and correctly: from where it was looking, those
+// four `CRON_SCOPES` entries really did name crons that no longer existed. Its sibling above did
+// NOT catch it, and the asymmetry is worth naming — a scan for "registered but unmapped" stays
+// green when registrations DISAPPEAR, so only one of the two was ever going to notice. Both now
+// read every registrar.
+const REGISTRARS = ['server.js', path.join('src', 'lib', 'office', 'scheduler.js')];
+
+/** Every cron name registered through withAlerts(), across every file that registers one. */
+function registeredCronNames() {
+  const out = [];
+  for (const rel of REGISTRARS) {
+    const src = fs.readFileSync(path.join(__dirname, '..', '..', rel), 'utf8');
+    out.push(...[...src.matchAll(/withAlerts\(\s*'([^']+)'/g)].map((m) => m[1]));
+  }
+  return out;
+}
+
+test('every withAlerts(...) name is present in CRON_SCOPES', () => {
   // Without this, a company or agent stop would silently cover nothing for a newly added cron —
   // the switch would appear to work while a job carried on. A new cron fails preflight instead.
-  const src = fs.readFileSync(path.join(__dirname, '..', '..', 'server.js'), 'utf8');
-  const names = [...src.matchAll(/withAlerts\(\s*'([^']+)'/g)].map((m) => m[1]);
+  const names = registeredCronNames();
   assert.ok(names.length >= 37, `expected at least 37 cron names, found ${names.length}`);
   const missing = names.filter((n) => !Object.prototype.hasOwnProperty.call(CRON_SCOPES, n));
   assert.deepStrictEqual(missing, [],
@@ -246,10 +270,28 @@ test('every withAlerts(...) name in server.js is present in CRON_SCOPES', () => 
 });
 
 test('CRON_SCOPES has no entry for a cron that no longer exists', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', '..', 'server.js'), 'utf8');
-  const names = new Set([...src.matchAll(/withAlerts\(\s*'([^']+)'/g)].map((m) => m[1]));
+  const names = new Set(registeredCronNames());
   const stale = Object.keys(CRON_SCOPES).filter((k) => !names.has(k));
   assert.deepStrictEqual(stale, [], `stale CRON_SCOPES entries: ${stale.join(', ')}`);
+});
+
+test('the office crons live in the shared scheduler and not also in server.js', () => {
+  // The extraction's point, asserted rather than assumed. If one is moved back, the two files
+  // disagree about where the schedule lives: `registeredCronNames()` would still find it, so the
+  // tests above would stay green while the development scheduler silently stopped registering it.
+  const schedulerSrc = fs.readFileSync(
+    path.join(__dirname, 'office', 'scheduler.js'), 'utf8');
+  const serverSrc = fs.readFileSync(path.join(__dirname, '..', '..', 'server.js'), 'utf8');
+  const { OFFICE_CRONS } = require('./office/scheduler');
+  assert.strictEqual(OFFICE_CRONS.length, 4);
+  for (const name of OFFICE_CRONS) {
+    assert.match(schedulerSrc, new RegExp(`withAlerts\\(\\s*'${name}'`),
+      `${name} must be registered in src/lib/office/scheduler.js`);
+    assert.doesNotMatch(serverSrc, new RegExp(`withAlerts\\(\\s*'${name}'`),
+      `${name} is registered in server.js as well — one schedule, one definition`);
+    assert.ok(Object.prototype.hasOwnProperty.call(CRON_SCOPES, name),
+      `${name} must stay in CRON_SCOPES so it remains stoppable by name`);
+  }
 });
 
 test('scopesForCron always carries the workflow, and the mapped company/agent when known', () => {

@@ -49,15 +49,31 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const ROOT = path.join(__dirname, '..');
-const FILE = path.join(ROOT, 'server.js');
+
+// ── EVERY FILE THAT REGISTERS A CRON, NOT JUST THE ONE THAT USED TO ──────────
+//
+// This scanned `server.js` alone, which was right while `server.js` held every registration. On
+// 2026-11-28 the four autonomous-office crons moved to `src/lib/office/scheduler.js`, because the
+// development scheduler needs those four without the other forty-one and `server.js` cannot boot
+// against the isolated development database at all (`schema-ready` fails closed and requires 13
+// tables; that database has exactly one of them).
+//
+// A single-file scan would then have kept passing with nothing to say about the four that moved —
+// including `office-scheduled-initiation`, the one cron whose comment states a wall-clock hour AND
+// depends on a pinned timezone. A check that measures the wrong text and reports success is the
+// defect class this repo keeps paying for, so the file list grew with the move.
+//
+// The sweep below also refuses to pass if any OTHER file registers a cron and is not listed here,
+// so the next move cannot slip out of sight either.
+const FILES = ['server.js', 'src/lib/office/scheduler.js'];
 
 // A wall-clock hour: "6 PM", "8 AM", "9am", "10:30pm". Captures the claim, not the number.
 const LOCAL_HOUR = /\b\d{1,2}(?::\d{2})?\s*(?:am|pm|AM|PM)\b/;
 // An explicit UTC claim makes the comment honest about firing in UTC.
 const SAYS_UTC = /\bUTC\b/;
 
-const src = fs.readFileSync(FILE, 'utf8');
-const lines = src.split('\n');
+let lines = [];
+let currentFile = 'server.js';
 
 /** The line on which this cron.schedule(...) call closes, by paren balance. */
 function spanEnd(start) {
@@ -86,6 +102,27 @@ function commentAbove(i) {
 const violations = [];
 let scanned = 0; let pinned = 0; let exemptUtc = 0; let noClaim = 0;
 
+// ── NO UNLISTED FILE MAY REGISTER A CRON ────────────────────────────────────
+const UNLISTED = [];
+for (const rel of ['server.js', 'src/lib/office/scheduler.js', 'src/lib/jobs.js',
+  'src/api/routes.js', 'src/lib/agents/orchestrator.js']) {
+  const abs = path.join(ROOT, rel);
+  if (!fs.existsSync(abs)) continue;
+  if (FILES.includes(rel)) continue;
+  if (fs.readFileSync(abs, 'utf8').includes('cron.schedule(')) UNLISTED.push(rel);
+}
+if (UNLISTED.length) {
+  violations.push(`${UNLISTED.join(', ')} register cron(s) but are not in this scan's FILES list, `
+    + 'so their wall-clock claims are unchecked. Add them.');
+}
+
+for (const rel of FILES) {
+  lines = fs.readFileSync(path.join(ROOT, rel), 'utf8').split('\n');
+  currentFile = rel;
+  scanFile();
+}
+
+function scanFile() {
 for (let i = 0; i < lines.length; i++) {
   if (!lines[i].includes('cron.schedule(')) continue;
   const end = spanEnd(i);
@@ -104,14 +141,16 @@ for (let i = 0; i < lines.length; i++) {
   if (SAYS_UTC.test(comment)) { exemptUtc++; continue; }
 
   const claim = comment.match(LOCAL_HOUR)[0];
-  violations.push(`${wf} (server.js:${i + 1}) — its comment states "${claim}" but `
+  violations.push(`${wf} (${currentFile}:${i + 1}) — its comment states "${claim}" but `
     + `cron.schedule('${expr}', …) passes NO timezone, so it fires at ${expr.split(' ')[1]}:`
     + `${expr.split(' ')[0].padStart(2, '0')} in whatever timezone the container has. Pass CHICAGO. `
     + 'A fixed UTC hour cannot express a local one: the local fire time drifts an hour at each DST '
     + 'transition.');
 }
 
-console.log(`  ${scanned} cron(s): ${pinned} pinned to a timezone · ${exemptUtc} stating UTC `
+}
+
+console.log(`  ${scanned} cron(s) across ${FILES.length} file(s): ${pinned} pinned to a timezone · ${exemptUtc} stating UTC `
   + `explicitly · ${noClaim} with no wall-clock claim`);
 
 if (violations.length) {

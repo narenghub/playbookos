@@ -230,6 +230,58 @@ async function bootstrapObjectivesForInitiation(companyId = null, deps = {}) {
   return res.rows;
 }
 
+/**
+ * The companies that have an active objective — one row per company, lowest priority first.
+ *
+ * The monitoring sweep needs this for the same reason the initiator needs the function above: it
+ * runs ACROSS companies, before any context exists, so it cannot take a resolved context. And the
+ * company must come from the OBJECTIVE rather than from a list the caller keeps, which is the whole
+ * point — a monitor that chose its own companies would be the second answer to "which company is
+ * this for" that the kernel exists to prevent.
+ *
+ * This query lived inline in `server.js`, where the scope discipline does not reach. It moved here
+ * on 2026-11-28 when the office schedule was extracted to `src/lib/office/scheduler.js` for the
+ * development scheduler to share, and `check-office-scope-discipline.js` failed the moment it did —
+ * correctly, because the SQL had entered the tree where the rule applies. Adding the accessor was
+ * the fix; exempting a second module would have been the beginning of the end of the discipline.
+ *
+ * READ ONLY.
+ */
+async function bootstrapCompaniesWithActiveObjectives(deps = {}) {
+  const res = await q(deps)(
+    `SELECT DISTINCT ON (company_id) id, company_id
+       FROM objectives
+      WHERE status = 'active'
+      ORDER BY company_id, priority, id`
+  );
+  return res.rows;
+}
+
+/**
+ * A development-only audit: how many objectives are active, and which of them belong to a company
+ * that is NOT marked synthetic.
+ *
+ * `scripts/dev-office-scheduler.js` refuses to start if the second list is non-empty — the owner's
+ * condition is that the development office may only act on synthetic data, and the honest way to
+ * check that is to ask the database rather than to trust how a fixture was created.
+ *
+ * Here rather than in the entrypoint because `objectives` is a kernel table, and the discipline
+ * holds regardless of which caller is asking or how development-only it is.
+ *
+ * READ ONLY, and it decides nothing: the refusal belongs to the caller.
+ */
+async function bootstrapActiveObjectiveSyntheticAudit(deps = {}) {
+  const active = await q(deps)(
+    `SELECT COUNT(*)::int AS n FROM objectives WHERE status = 'active'`);
+  const nonSynthetic = await q(deps)(
+    `SELECT o.id, o.company_id, c.is_synthetic
+       FROM objectives o
+       LEFT JOIN companies c ON c.id = o.company_id
+      WHERE o.status = 'active' AND COALESCE(c.is_synthetic, FALSE) IS NOT TRUE
+      ORDER BY o.id`);
+  return { activeCount: active.rows[0].n, nonSynthetic: nonSynthetic.rows };
+}
+
 // ---------------------------------------------------------------------------------------------
 // K2 — CEO AUTHORITY. The one place a company is CHOSEN rather than derived.
 //
@@ -1888,6 +1940,7 @@ module.exports = {
   verifyReleasedApprovalForDigest, approvalsForReview, approvalForReview,
   bootstrapObjectiveForContext, bootstrapApprovalForExecution, bootstrapApprovalOwner,
   bootstrapObjectivesForInitiation,
+  bootstrapCompaniesWithActiveObjectives, bootstrapActiveObjectiveSyntheticAudit,
   rfqApprovalsForEligibility,
   createObjective, setObjectiveStatus,
   listObjectives, getObjective, listOpenExceptions, listPendingApprovals, spendToday, listOutcomes,
