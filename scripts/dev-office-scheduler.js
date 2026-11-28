@@ -145,6 +145,15 @@ if (present.length) {
     'worker_tasks', 'worker_results',            // cloud-worker execution
     'office_scheduler_heartbeats',               // liveness, which is how this process is observed
     'autonomy_stops',                            // containment
+    // Organizational memory (owner directive 2026-11-28 §2). Taken from the module's own export
+    // rather than spelled, so the two cannot disagree.
+    //
+    // Listed because leaving it out was a real gap in this guard: the cycle writes memory through
+    // office/memory.remember partway through a phase, so a missing table would have surfaced as a
+    // failure mid-cycle rather than as a named refusal at boot — which is precisely what this
+    // check exists to prevent, and what the directive means by identifying a schema
+    // incompatibility explicitly.
+    ...require('../src/lib/office/memory').MEMORY_TABLES,
   ];
   const have = new Set((await query(
     `SELECT tablename FROM pg_tables WHERE schemaname = current_schema()`))
