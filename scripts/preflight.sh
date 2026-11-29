@@ -546,6 +546,32 @@ pf_step "the development operator registry authenticates, and cannot be borrowed
 # companies deliberately use the SAME subject, which is where a missing company filter would hide.
 pf_step "organizational memory is isolated per company, and Postgres enforces it" \
   node scripts/check-dev-memory-isolation-db.js
+# Owner directive 2026-11-29, Decision 6: the ten safety tests proposed for the synthetic-validation
+# environment plus the nine the owner added. The gate it attacks requires SIX independent conditions
+# to agree — the pinned Railway project, the environment, the database service, the credential in
+# use, an environment nonce held both in the database and on the environment, and the complete
+# synthetic-data rules — so a marker row on its own authorizes nothing, and a byte-perfect copy of a
+# valid marker in a database reached by a different credential is refused. Production's containment
+# rows are probed FIRST and separately, from db-identity's own constant, so a restore can never be
+# reclassified; §1 asserts that a production-shaped database with those rows DELETED and the marker
+# copied is still caught, independently, by the real addresses and by the order history.
+#
+# §4 is the positive control the other eighteen sections rest on, and the reason this file can be
+# trusted: on its first run §4 FAILED while all eleven of §5's negative cases passed, which is
+# precisely what a gate that refuses everything looks like from the outside.
+#
+# §14 runs the real migration chain once and asserts the migrated-but-unsanitized database is
+# REFUSED — the chain inserts a named real employee, the real company, its revenue plan and its
+# milestones, from steps that are not called `seed`.
+pf_step "the synthetic-validation gate needs six independent facts, and a copied marker is not one" \
+  node scripts/check-synthetic-validation-identity-db.js
+# Decision 2: *"audit all seed operations before executing them."* RUN, not read — `initDB()` carries
+# DML that no step is named for, which is how the named employee and the revenue plan were found. It
+# asserts the seeded database is still DETECTABLE as business data, so if somebody later makes the
+# seeds synthetic this fails and the `seeds: false` decision is reconsidered deliberately rather
+# than quietly inherited.
+pf_step "the migration chain's seeds are audited by running them" \
+  node scripts/audit-synthetic-validation-seeds-db.js
 # E. The independent iMac monitor holds NO credential — no pg client, no transport, no DATABASE_URL
 # in executable code — because the owner forbade distributing DATABASE_URL to another machine and
 # the development database has no public address anyway. Asserted as a property of the file's SHAPE,
