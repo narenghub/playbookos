@@ -35,6 +35,19 @@ module.exports = Object.freeze({
   /** That environment's own Postgres service. Null until provisioned. */
   databaseServiceId: null,
 
+  // ── THE GATED DEVELOPMENT ENVIRONMENT, PINNED FOR CONTRAST ────────────────
+  //
+  // Read back from the API, not typed. These exist so provisioning can assert that the validation
+  // environment's database credential is a DIFFERENT one — if those two digests ever matched, the
+  // two environments would be one database wearing two names and every isolation claim in this
+  // exercise would be void. A comparison that is skipped is not a comparison that passed, so the
+  // ids are pinned rather than discovered.
+  //
+  // Note the name: this environment is called `production` and it is the DEVELOPMENT one. It is
+  // pinned here by id for that reason, and nothing anywhere reads the name to decide anything.
+  gatedEnvironment: '8853dbfa-8807-4d0a-88e2-c0d44b1f8daa',
+  gatedDatabaseServiceId: '704ceb93-e44e-4e01-93d5-631d26e929f3',
+
   /**
    * The Railway variable that carries the environment nonce. The NAME is pinned here; the VALUE is
    * never in this repository, is fetched from the API for the pinned environment id, and is

@@ -572,6 +572,27 @@ pf_step "the synthetic-validation gate needs six independent facts, and a copied
 # than quietly inherited.
 pf_step "the migration chain's seeds are audited by running them" \
   node scripts/audit-synthetic-validation-seeds-db.js
+# Owner directive 2026-11-29 (second): *"Do not execute the migration chain followed by sanitization
+# directly against the persistent Railway database. Use the verified clean schema and reviewed
+# configuration artifact prepared from disposable infrastructure."* That is the sharper call, and my
+# migrate-then-delete design was the weaker property: the real records would exist in persistent
+# storage briefly but really, as dead tuples until VACUUM, in the write-ahead log, and in any backup
+# that ran in between. So the chain runs on a cluster that is destroyed, and only the schema and a
+# reviewed configuration set cross over.
+#
+# This builds that artifact and proves it carries no data by APPLYING it to a second disposable
+# database and counting rows — not by grepping for INSERT, which reported two false positives from
+# `INSERT INTO` statements inside a plpgsql trigger body and would have blocked every artifact this
+# script can build.
+pf_step "the schema artifact carries schema and no data, measured by applying it" \
+  node scripts/sv-build-schema-artifact.js --out "${PF_TMP:-/tmp}/sv-artifact-preflight"
+# And the package the owner installs on the office iMac: no sudo, no npm install, no credential, one
+# LaunchAgent of its own, and an installer that waits for a real sample rather than reporting
+# launchctl's exit status — a load that "succeeded" and a process that is running are different
+# claims. verify.sh states in its own output what a gap-free window does NOT prove, so a reading of
+# it cannot be quoted as cycle evidence.
+pf_step "the iMac monitoring package is installable and holds no credential" \
+  node scripts/build-imac-monitor-package.js --out "${PF_TMP:-/tmp}/imac-pkg-preflight"
 # E. The independent iMac monitor holds NO credential — no pg client, no transport, no DATABASE_URL
 # in executable code — because the owner forbade distributing DATABASE_URL to another machine and
 # the development database has no public address anyway. Asserted as a property of the file's SHAPE,

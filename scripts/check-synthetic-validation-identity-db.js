@@ -32,6 +32,7 @@
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { EXIT_NOT_EXECUTED } = require('./lib/pg-cluster');
@@ -813,6 +814,178 @@ if (!CHILD) {
         bad('the gate did not follow the classification',
           `before=${before.verdict} during=${during.verdict} after=${after.verdict}`);
       }
+    }
+
+    // ══ 13b. THE ARTIFACT GATE ════════════════════════════════════════════════
+    head('13b. a schema artifact is accepted only if it is still the one that was verified');
+
+    {
+      const ART = require('./lib/sv-artifact');
+      const DECL = { declaredConfigurationTables: FIX.RETAINED_CONFIGURATION.map((c) => c.table) };
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sv-art-'));
+      const build = (over = {}) => {
+        const d = fs.mkdtempSync(path.join(tmp, 'a-'));
+        const schema = over.schema !== undefined ? over.schema : 'CREATE TABLE t (id TEXT);\n';
+        const config = over.config !== undefined ? over.config
+          : JSON.stringify({ integrations: [{ id: 'i-1', name: 'Something' }] });
+        fs.writeFileSync(path.join(d, 'schema.sql'), schema);
+        fs.writeFileSync(path.join(d, 'configuration.json'), config);
+        const m = {
+          builtAt: new Date().toISOString(), builtFromCommit: 'deadbee', tables: 1,
+          schemaSha256: ART.sha256(path.join(d, 'schema.sql')),
+          configurationSha256: ART.sha256(path.join(d, 'configuration.json')),
+          verified: true,
+          ...(over.manifest || {}),
+        };
+        fs.writeFileSync(path.join(d, 'MANIFEST.json'), JSON.stringify(m));
+        if (over.after) over.after(d);
+        return d;
+      };
+
+      // POSITIVE CONTROL FIRST. The nine refusals below mean nothing without it: a verifier that
+      // refuses everything passes every negative case and is useless — the same trap §4 caught for
+      // the identity gate on this file's first run.
+      const good = ART.verifyArtifact(build(), DECL);
+      if (good.ok) ok('CONTROL: a well-formed artifact is accepted');
+      else bad('the control artifact was refused, so every case below is meaningless', good.reason);
+
+      const cases = [
+        ['no directory at all', () => ART.verifyArtifact(null, DECL), /no artifact directory/],
+        ['a missing schema.sql',
+          () => ART.verifyArtifact(build({ after: (d) => fs.rmSync(path.join(d, 'schema.sql')) }), DECL),
+          /incomplete: schema\.sql is missing/],
+        ['a missing manifest',
+          () => ART.verifyArtifact(build({ after: (d) => fs.rmSync(path.join(d, 'MANIFEST.json')) }), DECL),
+          /incomplete: MANIFEST\.json is missing/],
+        ['an unparseable manifest',
+          () => ART.verifyArtifact(build({ after: (d) => fs.writeFileSync(path.join(d, 'MANIFEST.json'), '{nope') }), DECL),
+          /manifest could not be parsed/],
+        ['a manifest that says the build FAILED',
+          () => ART.verifyArtifact(build({ manifest: { verified: false } }), DECL),
+          /says it is NOT verified/],
+        ['a manifest with no digest',
+          () => ART.verifyArtifact(build({ manifest: { schemaSha256: null } }), DECL),
+          /records no schemaSha256/],
+        ['schema.sql edited after verification',
+          () => ART.verifyArtifact(build({ after: (d) => fs.appendFileSync(path.join(d, 'schema.sql'), 'DROP TABLE t;\n') }), DECL),
+          /schema\.sql does not match the digest/],
+        ['configuration.json edited after verification',
+          () => ART.verifyArtifact(build({ after: (d) => fs.appendFileSync(path.join(d, 'configuration.json'), ' ') }), DECL),
+          /configuration\.json does not match the digest/],
+        ['an undeclared configuration table',
+          () => ART.verifyArtifact(build({ config: JSON.stringify({ orders: [{ id: 'o-1' }] }) }), DECL),
+          /undeclared table\(s\): orders/],
+      ];
+      for (const [label, run, expect] of cases) {
+        const r = run();
+        if (!r.ok && expect.test(r.reason || '')) ok(`${label} is refused, and named`);
+        else bad(`${label} was not refused for the stated reason`, r.ok ? 'ACCEPTED' : r.reason);
+      }
+
+      // ── THE CASE THE OWNER NAMED ───────────────────────────────────────────
+      //
+      // Owner directive 2026-11-29 (third), point 2: *"A rewritten artifact and rewritten manifest
+      // must not be accepted merely because their digests agree."*
+      //
+      // I reported this hole in my own gate and the directive closed it. Here is the attack, twice:
+      // rewrite `schema.sql`, recompute its digest, write that into `MANIFEST.json`. The artifact is
+      // then perfectly self-consistent — and must still be refused, because a COMMITTED approval
+      // record holds the digests of the bytes somebody actually reviewed.
+      const rewrite = (d) => {
+        fs.writeFileSync(path.join(d, 'schema.sql'), 'CREATE TABLE u (id TEXT);\nDROP TABLE t;\n');
+        const m = JSON.parse(fs.readFileSync(path.join(d, 'MANIFEST.json'), 'utf8'));
+        m.schemaSha256 = ART.sha256(path.join(d, 'schema.sql'));
+        fs.writeFileSync(path.join(d, 'MANIFEST.json'), JSON.stringify(m));
+      };
+
+      // Without an approval record, self-consistency IS all there is — stated so the contrast is
+      // on the record rather than implied.
+      const selfOnly = build({ after: rewrite });
+      const c1 = ART.verifyArtifact(selfOnly, DECL);
+      if (c1.ok) {
+        note('a rewritten artifact with a rewritten manifest passes the manifest-only check — '
+          + 'which is why the manifest alone was never enough');
+      } else {
+        bad('the manifest-only check refused a self-consistent artifact', c1.reason);
+      }
+
+      // With one, it is refused. POSITIVE CONTROL FIRST: the artifact the record was written for
+      // is accepted, so the refusal below is the record disagreeing and not the check being broken.
+      const honest = build();
+      const record = {
+        schemaSha256: ART.sha256(path.join(honest, 'schema.sql')),
+        configurationSha256: ART.sha256(path.join(honest, 'configuration.json')),
+        builtFromCommit: 'deadbee',
+      };
+      const good2 = ART.verifyArtifact(honest,
+        { ...DECL, approval: record, requireApproval: true });
+      if (good2.ok) ok('CONTROL: the artifact the committed record approves is accepted');
+      else bad('the approved artifact was refused, so the refusal below proves nothing', good2.reason);
+
+      const tampered = build({ after: rewrite });
+      const c2 = ART.verifyArtifact(tampered,
+        { ...DECL, approval: record, requireApproval: true });
+      if (!c2.ok && /COMMITTED approval record/.test(c2.reason || '')) {
+        ok('a rewritten artifact with a rewritten manifest is REFUSED against the committed '
+          + 'approval record — self-consistency is not approval, and changing the record is a '
+          + 'commit rather than a file write');
+      } else {
+        bad('a self-consistent rewrite was accepted against the approval record',
+          c2.ok ? 'ACCEPTED' : c2.reason);
+      }
+
+      // And a missing record is a refusal, not a downgrade to the weaker check.
+      const noRec = ART.verifyArtifact(build(), { ...DECL, requireApproval: true });
+      if (!noRec.ok && /no approval record was supplied/.test(noRec.reason || '')) {
+        ok('a missing approval record refuses outright rather than falling back to the '
+          + 'manifest-only check');
+      } else {
+        bad('a missing approval record did not refuse', noRec.ok ? 'ACCEPTED' : noRec.reason);
+      }
+
+      // A record that approves a DIFFERENT commit than the artifact claims.
+      const wrongCommit = ART.verifyArtifact(honest,
+        { ...DECL, approval: { ...record, builtFromCommit: 'f00dfeed' }, requireApproval: true });
+      if (!wrongCommit.ok && /approves an artifact built from/.test(wrongCommit.reason || '')) {
+        ok('a record approving a different commit than the artifact claims is refused');
+      } else {
+        bad('a provenance mismatch was accepted', wrongCommit.ok ? 'ACCEPTED' : wrongCommit.reason);
+      }
+
+      // ── AND THE RECORD MUST NAME A COMMIT THAT EXISTS ─────────────────────
+      //
+      // `readApproval` is the other half of "reviewed source commit": a record naming a commit
+      // nobody has ever seen approves nothing. The git lookup is injected so this needs no
+      // repository of its own.
+      {
+        const fixtures = fs.mkdtempSync(path.join(tmp, 'g-'));
+        fs.mkdirSync(path.join(fixtures, 'docs/office'), { recursive: true });
+        const write = (obj) => fs.writeFileSync(
+          path.join(fixtures, ART.APPROVAL_PATH), JSON.stringify(obj));
+
+        write({ ...record });
+        const real = ART.readApproval(fixtures, { exec: () => '' });
+        if (real.ok) ok('CONTROL: a record whose commit resolves is accepted');
+        else bad('a resolvable commit was refused', real.reason);
+
+        const ghost = ART.readApproval(fixtures,
+          { exec: () => { throw new Error('fatal: Not a valid object name'); } });
+        if (!ghost.ok && /not a commit in this repository/.test(ghost.reason || '')) {
+          ok('a record naming a commit that is not in this repository is refused');
+        } else {
+          bad('a record naming a nonexistent commit was accepted', ghost.ok ? 'ACCEPTED' : ghost.reason);
+        }
+
+        fs.rmSync(path.join(fixtures, ART.APPROVAL_PATH));
+        const absent = ART.readApproval(fixtures, { exec: () => '' });
+        if (!absent.ok && /does not exist/.test(absent.reason || '')) {
+          ok('and an absent approval record is refused by name');
+        } else {
+          bad('an absent approval record was accepted');
+        }
+      }
+
+      fs.rmSync(tmp, { recursive: true, force: true });
     }
 
     // ══ 14. THE FULL CHAIN, ONCE ══════════════════════════════════════════════

@@ -1,0 +1,14 @@
+{
+ "approvedFor": "synthetic-validation environment provisioning",
+ "schemaSha256": "799d425d5a5ffb03dc5dd95dabfc959cbd4ab9861d0f7ff8494c188567b19503",
+ "configurationSha256": "4705feefb7745d5f1010ff75295e7a42a35523e3c9c079fe82759a353468777f",
+ "builtFromCommit": "66e6c3c5236d44278926be8dbb65d18f7796bc5f",
+ "tables": 174,
+ "configurationCounts": {
+  "integrations": 10,
+  "sitenex_packages": 3,
+  "source_connectors": 6,
+  "test_catalogue": 15
+ },
+ "note": "pg_dump 16.15 emits a random \\restrict nonce, so these digests pin ONE build rather than a reproducible recipe. Re-approving means rebuilding and committing new digests."
+}
