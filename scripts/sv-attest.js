@@ -46,6 +46,21 @@ const KEY = arg('key');
 // The owner's Keychain is the intended source. `--key` stays for a machine without one, and the
 // two are mutually exclusive so there is never a doubt about which key signed an attestation.
 const KEYCHAIN = argv.includes('--keychain');
+// ── REFUSE TO SIGN BEFORE THE RESTRICTED ROLE EXISTS ───────────────────────
+//
+// Owner, 2026-11-30: *"The final attestation must be signed AFTER the restricted playnexa_office
+// database credential is provisioned and must bind that actual credential digest… Do not assume
+// you can independently re-sign after changing the database credential."*
+//
+// The second sentence is the operative one: the signing key is the owner's, so an attestation
+// signed against the wrong credential cannot be quietly corrected — it needs another owner-side
+// session. So this flag makes the mistake impossible rather than documented. With it, signing
+// refuses while the consuming services still hold the Railway-issued superuser credential, which
+// is exactly the state that means the role has not been provisioned yet.
+//
+// That lets the final signing script be handed over before the role exists: run it too early and
+// it declines and says why, instead of binding a digest that is about to change.
+const REQUIRE_SEPARATE_ROLE = argv.includes('--require-separate-role');
 const TTL = Number(arg('ttl-hours', String(ATT.DEFAULT_TTL_HOURS)));
 // The services that verify an attestation instead of holding a token. The provisioner is not
 // listed: it is temporary and is being deleted.
@@ -182,6 +197,13 @@ function gql(query, variables) {
   note(`credential digest ${runtimeDigest.slice(0, 16)}… — the credential the consuming services `
     + 'hold (not printed)');
   if (runtimeDigest === SV.credentialDigest(issued)) {
+    if (REQUIRE_SEPARATE_ROLE) {
+      die('the consuming services still hold the Railway-issued superuser credential.',
+        'That means the restricted playnexa_office role has not been provisioned and bound yet, so '
+        + 'signing now would bind a digest that is about to change — and the signing key is '
+        + 'yours, so I could not re-sign it for you. Nothing was signed. Run this again once I '
+        + 'tell you the role is in place.');
+    }
     note('that is the same credential Railway issues for the pinned database service');
   } else {
     note('that is NOT the Railway-issued superuser credential — the services are on a separate '
