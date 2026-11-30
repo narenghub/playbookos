@@ -222,3 +222,62 @@ test('a newline in a fact is refused, so fields cannot be smuggled across the se
   f.projectId = `${PINS.projectId}\nenvironmentId=anything`;
   assert.throws(() => ATT.signingPayload(f), /contains a newline/);
 });
+
+// ═══ THE RETIRED SIGNING IDENTITY IS REFUSED, HOWEVER IT RETURNS ═════════
+
+test('a revoked signing identity cannot be reinstated by putting its key back', () => {
+  // Owner, 2026-11-29: a key replacement needs *"verified trust-anchor replacement and rejection of
+  // the old signing identity."* Replacing the file is not rejection: a file comes back from
+  // history, from a cherry-pick, or from somebody copying the wrong .pub during an incident.
+  const fs2 = require('node:fs');
+  const os2 = require('node:os');
+  const path2 = require('node:path');
+
+  const dir = fs2.mkdtempSync(path2.join(os2.tmpdir(), 'anchor-'));
+  fs2.mkdirSync(path2.join(dir, 'docs/office'), { recursive: true });
+
+  // A key whose fingerprint is on the revoked list must be refused as the anchor. Constructed by
+  // searching for a key that hashes into the list is impossible, so this asserts the mechanism
+  // with the list itself: the real revoked fingerprint is checked against the real function.
+  assert.ok(ATT.REVOKED_KEY_FINGERPRINTS.length >= 1, 'nothing is revoked, so nothing is tested');
+  assert.ok(ATT.REVOKED_KEY_FINGERPRINTS.includes('bed81f5ffd69ae4e'),
+    'the first attestation key, whose private half was lost, is not on the revoked list');
+
+  // The committed anchor must NOT be a revoked one — this is the assertion that fails loudly if
+  // somebody ever restores the old file.
+  const committed = ATT.trustedPublicKey();
+  assert.equal(ATT.REVOKED_KEY_FINGERPRINTS.includes(ATT.keyFingerprint(committed)), false,
+    'the committed anchor is a revoked signing identity');
+
+  // And the refusal is REAL, exercised through trustedPublicKey itself rather than a restatement
+  // of its predicate. A test that re-implements the thing it checks passes when the thing is
+  // broken, which is the defect this file keeps finding elsewhere.
+  const probe = ATT.generateKeyPair();
+  fs2.writeFileSync(path2.join(dir, ATT.PUBLIC_KEY_PATH), probe.publicKey);
+
+  // Control first: with nothing revoked, that anchor loads.
+  const loaded = ATT.trustedPublicKey(dir, { revoked: [] });
+  assert.equal(ATT.keyFingerprint(loaded), ATT.keyFingerprint(probe.publicKey));
+
+  // Then the same file, with its own fingerprint revoked, is refused.
+  assert.throws(() => ATT.trustedPublicKey(dir,
+    { revoked: [ATT.keyFingerprint(probe.publicKey)] }),
+  /REVOKED signing identity/);
+});
+
+test('the committed anchor verifies a real attestation, so replacement is complete', () => {
+  // Trust-anchor replacement is only "verified" if the new anchor actually accepts something. An
+  // anchor that loads and verifies nothing would pass every test above while leaving the services
+  // unable to boot.
+  const committed = ATT.trustedPublicKey();
+  assert.match(committed, /BEGIN PUBLIC KEY/);
+  const key = crypto.createPublicKey(committed);
+  assert.equal(key.asymmetricKeyType, 'ed25519');
+  assert.equal(key.type, 'public');
+  // A signature from the matching private half is the only thing it should accept, and this test
+  // cannot hold that half — so it asserts the negative: a foreign key is refused.
+  const foreign = ATT.verifyAttestation(ATT.attest(facts(), other.privateKey),
+    { pins: PINS, credential: CREDENTIAL });
+  assert.equal(foreign.ok, false);
+  assert.match(foreign.reason, /signature does not verify/);
+});

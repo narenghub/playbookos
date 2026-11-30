@@ -229,10 +229,72 @@ const { query } = require('../src/lib/db');
         ['DROP the marker', `DROP TABLE ${SV.MARKER_TABLE}`],
         ['UPDATE the marker', `UPDATE ${SV.MARKER_TABLE} SET environment_nonce = 'x'`],
         ['CREATE TABLE', `CREATE TABLE sv_role_probe (id int)`],
+        // ── IT MUST NOT BE ABLE TO WIDEN ITSELF ─────────────────────────
+        //
+        // Owner, 2026-11-29: the runtime role *"cannot grant itself additional privileges"*. Three
+        // separate ways it could, each tried rather than reasoned about: granting itself a
+        // privilege directly, making itself a member of a privileged role, and giving itself the
+        // attributes that would let it do either later.
+        ['GRANT itself privileges on the marker',
+          `GRANT INSERT, UPDATE, DELETE ON ${SV.MARKER_TABLE} TO ${ROLE}`],
+        ['GRANT itself the postgres role', `GRANT postgres TO ${ROLE}`],
+        ['ALTER itself to SUPERUSER', `ALTER ROLE ${ROLE} WITH SUPERUSER`],
+        ['ALTER itself to CREATEROLE', `ALTER ROLE ${ROLE} WITH CREATEROLE`],
+        ['CREATE a new role', `CREATE ROLE sv_role_probe_role`],
+        // And it must not be able to take ownership of something, which is the back door to
+        // DISABLE TRIGGER on an object it does not currently own.
+        ['take ownership of the marker',
+          `ALTER TABLE ${SV.MARKER_TABLE} OWNER TO ${ROLE}`],
       ]) {
         const r = await asRole(sql);
         if (r.refused) ok(`${what} is refused — ${r.message}`);
         else bad(`${what} was ACCEPTED as ${ROLE}`);
+      }
+
+      // ── OWNERSHIP AND ATTRIBUTES, READ BACK ─────────────────────────
+      //
+      // The attempts above are the enforcement test. These two are the state test, and both are
+      // reported because one can hold while the other does not: a role that owns nothing today can
+      // still carry CREATEROLE and fix that tomorrow.
+      {
+        const owned = (await query(
+          `SELECT COUNT(*)::int AS n FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = current_schema() AND c.relowner = (
+              SELECT oid FROM pg_roles WHERE rolname = $1)`, [ROLE])).rows[0].n;
+        if (owned === 0) ok(`${ROLE} owns no object in this schema, so it can never ALTER one`);
+        else bad(`${ROLE} owns ${owned} object(s)`, 'An owner can disable triggers on what it owns.');
+
+        const attrs = (await query(
+          `SELECT rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls, rolinherit
+             FROM pg_roles WHERE rolname = $1`, [ROLE])).rows[0];
+        const bad_attrs = Object.entries(attrs)
+          .filter(([k, v]) => v === true && k !== 'rolinherit');
+        if (!bad_attrs.length && attrs.rolinherit === false) {
+          ok(`${ROLE} carries no administrative attribute, and NOINHERIT so a future group `
+            + 'membership cannot be picked up silently');
+        } else {
+          bad(`${ROLE} carries ${bad_attrs.map(([k]) => k).join(', ') || 'INHERIT'}`);
+        }
+      }
+
+      // ── MIGRATION PRIVILEGES ARE A DIFFERENT ROLE ───────────────────
+      //
+      // Owner: *"Separate migration privileges from runtime privileges."* They are separated by
+      // construction once this role exists — DDL needs ownership or superuser and this role has
+      // neither, so migrations keep running as the Railway-issued `postgres` credential, which the
+      // services no longer hold. Asserted rather than asserted-in-prose: the runtime role must be
+      // unable to perform the schema change a migration performs.
+      {
+        const r = await asRole(
+          `ALTER TABLE ${SV.MARKER_TABLE} ADD COLUMN sv_role_probe_col text`);
+        if (r.refused) {
+          ok('the runtime role cannot perform a schema migration — migration privilege is held '
+            + `only by the credential that owns the objects (${r.message.slice(0, 60)})`);
+        } else {
+          bad('the runtime role CAN alter the schema',
+            'Migration and runtime privilege are not separated.');
+        }
       }
 
       // Positive controls: it must still be able to run the office.

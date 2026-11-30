@@ -77,6 +77,35 @@ const path = require('node:path');
 /** Where the trusted public key lives. Committed, so changing it is a reviewable commit. */
 const PUBLIC_KEY_PATH = 'docs/office/sv-attestation-key.pub';
 
+// ── SIGNING IDENTITIES THAT MAY NEVER BE TRUSTED AGAIN ─────────────────────
+//
+// Owner, 2026-11-29: a key replacement must come *"with verified trust-anchor replacement and
+// rejection of the old signing identity."*
+//
+// Replacing the committed file is most of that: the verifier reads one anchor and a different one
+// no longer matches. But "the old key is no longer the anchor" and "the old key is rejected" are
+// different statements, and only the second survives somebody restoring a file from history,
+// cherry-picking an old commit, or copying the wrong `.pub` back into place during an incident at
+// two in the morning.
+//
+// So the fingerprints of retired signing identities are listed here, and `trustedPublicKey`
+// refuses to load an anchor that matches one — whatever the file says. A revoked key cannot be
+// reinstated by editing a file; it takes editing this list, which is a different and more visible
+// act.
+//
+// `bed81f5ffd69ae4e` is the first attestation key. Its private half was generated inside an
+// execution container and lost when that container was replaced on 2026-11-30, so no attestation
+// can ever be signed with it again by anyone who should be signing one. A key whose private half
+// is in unknown hands — or in nobody's — is exactly what this list is for.
+const REVOKED_KEY_FINGERPRINTS = Object.freeze([
+  'bed81f5ffd69ae4e',
+]);
+
+/** sha256 of the PEM, abbreviated the way the keygen and this list write it. */
+function keyFingerprint(pem) {
+  return crypto.createHash('sha256').update(String(pem)).digest('hex').slice(0, 16);
+}
+
 /** The variable a service reads its attestation from. Not a secret; see the header. */
 const ATTESTATION_VARIABLE = 'PLAYNEXA_SV_ATTESTATION';
 
@@ -133,14 +162,24 @@ function attest(facts, privateKeyPem, { ttlHours = DEFAULT_TTL_HOURS, now = Date
 }
 
 /** The committed public key, read from disk. */
-function trustedPublicKey(gitRoot = path.join(__dirname, '..', '..')) {
+function trustedPublicKey(gitRoot = path.join(__dirname, '..', '..'),
+  { revoked = REVOKED_KEY_FINGERPRINTS } = {}) {
   const p = path.join(gitRoot, PUBLIC_KEY_PATH);
   if (!fs.existsSync(p)) {
     throw new Error(`the trusted attestation key is missing at ${PUBLIC_KEY_PATH}. Without it `
       + 'nothing can be verified, and treating that as "no attestation required" would be the '
       + 'bypass this design exists to remove');
   }
-  return fs.readFileSync(p, 'utf8');
+  const pem = fs.readFileSync(p, 'utf8');
+  const fp = keyFingerprint(pem);
+  if (revoked.includes(fp)) {
+    throw new Error(`the key committed at ${PUBLIC_KEY_PATH} is a REVOKED signing identity `
+      + `(sha256:${fp}…). It is refused however it got there — restoring a file from history or `
+      + 'copying the wrong .pub back during an incident must not reinstate a retired key. Generate '
+      + 'a new pair with scripts/sv-attestation-keygen.js, commit its public half, and write a '
+      + 'fresh attestation.');
+  }
+  return pem;
 }
 
 /**
@@ -267,5 +306,6 @@ function verifyAttestation(blob, {
 
 module.exports = {
   PUBLIC_KEY_PATH, ATTESTATION_VARIABLE, FACT_FIELDS, DEFAULT_TTL_HOURS,
+  REVOKED_KEY_FINGERPRINTS, keyFingerprint,
   signingPayload, generateKeyPair, attest, trustedPublicKey, verifyAttestation,
 };

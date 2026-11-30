@@ -67,6 +67,18 @@ const { spawnSync } = require('node:child_process');
 const argv = process.argv.slice(2);
 const arg = (n, d = null) => { const i = argv.indexOf(`--${n}`); return i >= 0 && argv[i + 1] ? argv[i + 1] : d; };
 const APPLY = argv.includes('--apply');
+// ── REPLACING AN IDENTITY, BECAUSE A GRANT IS IMMUTABLE ────────────────────
+//
+// Owner, 2026-11-29: *"The enrollment default correction alone does not change an existing
+// immutable grant. If necessary, securely replace the identity with a minimally privileged
+// synthetic-only identity and revoke the predecessor."*
+//
+// Correct, and I had left this as a note rather than a step. `worker_identities.capabilities` is
+// set at enrolment and nothing narrows it afterwards — by design, because a capability that can be
+// edited in place is a capability whose audit trail is a guess. So the only way to drop a grant is
+// a new identity plus revocation of the old one, and `--replace` does both in one operation so
+// there is no window in which two live identities can claim the same work.
+const REPLACE = argv.includes('--replace');
 
 const SERVICE_NAME = arg('service', 'sv-cloud-worker');
 const API = arg('api');
@@ -374,6 +386,46 @@ const digest = (v) => crypto.createHash('sha256').update(String(v)).digest('hex'
     ok(`cross-environment refusal holds — the gated development API refused this credential `
       + `(${cross.status}${cross.body && cross.body.code ? ` ${cross.body.code}` : ''}), while the `
       + 'same signed request authenticated against its own API moments ago');
+
+    // ── 8. REVOKE THE PREDECESSOR, AFTER THE SUCCESSOR IS PROVEN ─────────
+    //
+    // Order matters and this order is deliberate. The new identity has already authenticated
+    // against its own API and been refused by the other environment's, and its credential is
+    // already stored on the service. Revoking first would leave a window with no usable worker;
+    // revoking last leaves a window with two, which is why the predecessor's capabilities are
+    // reported before it goes — so what is being removed is on the record.
+    if (REPLACE) {
+      const IDENT = require('../src/lib/worker/identity');
+      const all = await IDENT.listWorkers({ includeRevoked: false });
+      const predecessors = all.filter((w) => String(w.id) !== String(WORKER_ID));
+      if (!predecessors.length) {
+        note('--replace was given and there is no other live identity to revoke');
+      }
+      for (const w of predecessors) {
+        const caps = Array.isArray(w.capabilities) ? w.capabilities : [];
+        note(`predecessor ${w.id} (${w.label || 'no label'}) held: `
+          + `${caps.length ? caps.join(', ') : '(none)'}`);
+        const r = await IDENT.revokeWorker(w.id, {
+          reason: `replaced by ${WORKER_ID}: minimally privileged synthetic-only identity`
+            + `${caps.length ? ` (predecessor held ${caps.join(', ')})` : ''}`,
+          actor: OPERATOR,
+        });
+        if (!r.ok) {
+          die(`the predecessor ${w.id} could not be revoked (${r.code}).`,
+            'Two live identities now exist and one of them holds a grant that was meant to go. '
+            + 'Revoke it by hand before the office runs.', 3);
+        }
+        ok(`predecessor ${w.id} REVOKED — its secret is destroyed and its leases released`);
+      }
+      // Measured, not assumed: the predecessor must no longer authenticate.
+      const after = await IDENT.listWorkers({ includeRevoked: false });
+      if (after.length !== 1 || String(after[0].id) !== String(WORKER_ID)) {
+        die(`${after.length} live identities remain after replacement.`,
+          `expected exactly ${WORKER_ID}; got ${after.map((w) => w.id).join(', ')}`, 3);
+      }
+      ok(`exactly one live worker identity remains, and it is ${WORKER_ID} with `
+        + `${CAPABILITIES ? CAPABILITIES : 'no'} capabilities`);
+    }
 
     console.log('');
     console.log(`  ENROLLED  ${SERVICE_NAME} → ${WORKER_ID}`);

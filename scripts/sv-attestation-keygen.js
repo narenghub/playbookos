@@ -89,12 +89,29 @@ const { publicKey, privateKey } = ATT.generateKeyPair();
 fs.mkdirSync(path.dirname(abs), { recursive: true });
 fs.writeFileSync(abs, privateKey, { mode: 0o600 });
 
+// ── REPORT THE MODE THAT WAS ACHIEVED, NOT THE ONE THAT WAS REQUESTED ──────
+//
+// `{ mode: 0o600 }` is a request. Some filesystems ignore it — measured on the container's own
+// outputs volume, where a 0600 write lands as 0644 and chmod has no effect. Printing "mode 0600"
+// there would be a false assurance about a signing key, which is the worst place for one, so the
+// mode is read back from the file and a surprise is called out.
+const mode = (() => {
+  try { return (fs.statSync(abs).mode & 0o777).toString(8).padStart(3, '0'); } catch { return '???'; }
+})();
+
 const fingerprint = crypto.createHash('sha256').update(publicKey).digest('hex').slice(0, 16);
 
 console.log('');
 console.log('  AN ATTESTATION KEY PAIR WAS GENERATED');
 console.log('');
-console.log(`    private key   ${abs}   (mode 0600, NOT printed)`);
+console.log(`    private key   ${abs}   (NOT printed)`);
+if (mode === '600') {
+  console.log('    permissions   600 — owner only, as intended');
+} else {
+  console.log(`    permissions   ${mode} — NOT 600. This filesystem ignored the request, so the`);
+  console.log('                  key is readable by anything that can read that directory. Move it');
+  console.log('                  to a filesystem that honours permissions if that matters here.');
+}
 console.log(`    public  key   fingerprint sha256:${fingerprint}…`);
 console.log('');
 console.log(`  Put the following in ${ATT.PUBLIC_KEY_PATH} and commit it:`);
