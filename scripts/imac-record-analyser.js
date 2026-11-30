@@ -132,6 +132,42 @@ if (REQUIRED.length) {
   } else {
     pass('no sample is counted while a required endpoint failed inside it');
   }
+
+  // ── AND AT LEAST ONE SAMPLE MUST ACTUALLY HAVE SUCCEEDED ─────────────────
+  //
+  // This is the assertion that was missing, and its absence made the instrument useless in the one
+  // case it exists for. Owner, 2026-11-29 §2: *"Require top-level sample success and successful
+  // readings from every required endpoint."* I implemented the second half — no sample may be
+  // COUNTED while a required reading failed — and never the first.
+  //
+  // Measured, with a wrong artifact pin against the live endpoint: `3 sample(s) · 0 successful`,
+  // every sample carrying ok=false with the reason spelled out, and the verdict
+  // "EVERY REQUESTED ASSERTION HOLDS", exit 0. A seventy-two hour run in which every single sample
+  // failed its identity check would have been reported as fully compliant. The sampler was right
+  // throughout; the thing that judges it was not.
+  if (!good.length) {
+    const why = samples.map((s) => (s.readings || [])
+      .filter((d) => d && d.ok !== true && d.reason).map((d) => `${d.role}: ${d.reason}`))
+      .flat();
+    fail('at least one sample succeeded',
+      `${samples.length} sample(s) recorded and NONE succeeded`
+      + `${why.length ? ` — ${[...new Set(why)].slice(0, 3).join(' · ')}` : ''}`);
+  } else {
+    pass('at least one sample succeeded', `${good.length} of ${samples.length}`);
+  }
+
+  // Every sample in the window must have succeeded, not merely one. A pin mismatch means the
+  // deployment being sampled is not the one under test, and for an acceptance window that is a
+  // failure rather than a blip — so the count is compared, and the first reason is named.
+  const bad = samples.filter((s) => !goodSample(s));
+  if (bad.length) {
+    const first = (bad[0].readings || []).find((d) => d && d.ok !== true);
+    fail('every sample succeeded',
+      `${bad.length} of ${samples.length} sample(s) failed — first at ${bad[0].ts}`
+      + `${first && first.reason ? `: ${first.role} ${first.reason}` : ''}`);
+  } else {
+    pass('every sample succeeded', `${good.length} of ${samples.length}`);
+  }
 }
 
 // ── 3. STALENESS. AN OLD FILE IS NOT A QUIET SUCCESS ───────────────────────

@@ -307,3 +307,66 @@ test('it never claims the office ran a cycle', () => {
   const { out } = run(healthyRun(3));
   assert.match(out, /API availability alone is not autonomous-office/);
 });
+
+// ── THE INSTRUMENT MUST FAIL WHEN NOTHING SUCCEEDED ───────────────────────
+//
+// Found by a negative control against the LIVE endpoint with a deliberately wrong artifact pin.
+// The sampler behaved perfectly: every sample `ok:false`, `identityDrift:true`, with the reason
+// spelled out. The analyser printed `3 sample(s) · 0 successful` and then
+// "EVERY REQUESTED ASSERTION HOLDS", exit 0.
+//
+// Owner, 2026-11-29 §2: *"Require top-level sample success and successful readings from every
+// required endpoint."* The second half was implemented — no sample may be COUNTED while a required
+// reading failed — and the first never was, so a seventy-two hour run in which every single sample
+// failed its identity check would have been reported as fully compliant. That is the exact failure
+// the monitoring package exists to make impossible, sitting inside the package.
+{
+  const drifted = (ts, reason) => JSON.stringify({
+    at: 'sample', ts, pid: 4242, ok: false,
+    readings: [{ role: 'synthetic-validation', origin: 'https://x.invalid', status: 200,
+      health: { status: 'ok' }, identityDrift: true, ok: false, reason }],
+  });
+  const clean = (ts) => JSON.stringify({
+    at: 'sample', ts, pid: 4242, ok: true,
+    readings: [{ role: 'synthetic-validation', origin: 'https://x.invalid', status: 200,
+      health: { status: 'ok' }, ok: true }],
+  });
+  const started = (ts) => JSON.stringify({
+    at: 'started', ts, pid: 4242, host: 'h',
+    endpoints: [{ role: 'synthetic-validation', origin: 'https://x.invalid' }],
+  });
+  const now = () => new Date().toISOString();
+
+  test('it FAILS when every sample failed its identity pin', () => {
+    const r = run([started(now()), drifted(now(), 'artifact abc where def was expected'),
+      drifted(now(), 'artifact abc where def was expected')],
+    ['--require-endpoint', 'synthetic-validation', '--max-sample-age-seconds', '600']);
+    assert.strictEqual(r.code, 1,
+      'zero successful samples must exit 1 — this is the defect that made the instrument report a '
+      + `total failure as full compliance. Output was:\n${r.out}`);
+    assert.match(r.out, /at least one sample succeeded/);
+    assert.match(r.out, /NONE succeeded/);
+    // The reason must travel into the verdict: "nothing succeeded" without saying why sends the
+    // reader back to the raw records at the moment they most need the summary.
+    assert.match(r.out, /artifact abc where def was expected/);
+  });
+
+  test('it FAILS when only SOME samples failed, and names the first', () => {
+    const r = run([started(now()), clean(now()), drifted(now(), 'commit aaa where bbb was expected')],
+      ['--require-endpoint', 'synthetic-validation', '--max-sample-age-seconds', '600']);
+    assert.strictEqual(r.code, 1,
+      `a pin mismatch inside the window is a failure, not a blip. Output was:\n${r.out}`);
+    assert.match(r.out, /every sample succeeded/);
+    assert.match(r.out, /commit aaa where bbb was expected/);
+  });
+
+  // CONTROL: the same assertions must PASS on records that are genuinely clean, or the two above
+  // would be satisfied by an analyser that simply fails everything.
+  test('CONTROL: clean records still pass both new assertions', () => {
+    const r = run([started(now()), clean(now()), clean(now())],
+      ['--require-endpoint', 'synthetic-validation', '--max-sample-age-seconds', '600']);
+    assert.strictEqual(r.code, 0, r.out.slice(0, 600));
+    assert.match(r.out, /ok {4}at least one sample succeeded/);
+    assert.match(r.out, /ok {4}every sample succeeded/);
+  });
+}
