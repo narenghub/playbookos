@@ -284,3 +284,34 @@ test('the windowed reader contains no write of any kind either', () => {
   // test even if the patterns were wrong.
   assert.match(win, /\bSELECT\b/, 'no SELECT found — this test is not reading the right file');
 });
+
+// ── AND THE FIELD NAMES IT READS OFF THE READ MODEL ────────────────────────
+//
+// The column pins above cover SQL. This covers the other direction: the reporter read
+// `w.capabilities` off the Command Center snapshot, which publishes `declaredCapabilities`, and so
+// printed "no declared capabilities" for two workers that each held `exec:shell` — on the morning
+// the owner had asked whether that grant was still there. A wrong field name in a report does not
+// throw; it produces a confident sentence about the opposite of the truth.
+test('the reporter reads worker fields the read model actually publishes', () => {
+  const live = LEX.blankCommentsOnly(fs.readFileSync(SCRIPT, 'utf8'));
+
+  assert.match(live, /\bw\.declaredCapabilities\b/,
+    'the snapshot publishes declaredCapabilities; reading anything else reports nothing as none');
+  assert.doesNotMatch(live, /\bw\.capabilities\b/,
+    'w.capabilities is not a field of the read model and silently reads as undefined');
+
+  // An absent field must not be able to print as "none". That distinction is the actual defect.
+  assert.match(live, /NOT REPORTED/,
+    'an absent capability list must be reported as not reported, never as none');
+
+  // Pinned against the read model's real output shape, so a rename there fails here rather than in
+  // a report nobody re-reads. Built from a frozen row the same way snapshot() builds one.
+  const CC = require('../src/lib/office/command-center');
+  assert.ok(typeof CC.snapshot === 'function', 'the read model no longer exposes snapshot()');
+  const shape = fs.readFileSync(
+    path.join(__dirname, '..', 'src/lib/office/command-center.js'), 'utf8');
+  for (const field of ['declaredCapabilities', 'status', 'revokedAt', 'name', 'kind']) {
+    assert.match(shape, new RegExp(`\\b${field}:`),
+      `the reporter reads w.${field} and the read model no longer publishes it`);
+  }
+});

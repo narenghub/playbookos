@@ -217,10 +217,26 @@ async function section(name, fn, unreadable) {
   head('worker availability and recovery');
   if (snap && snap.workers) {
     for (const w of snap.workers) {
-      line(w.label || w.id, `${w.status}${w.kind ? ` (${w.kind})` : ''}`
-        + `${Array.isArray(w.capabilities) && w.capabilities.length
-          ? ` caps: ${w.capabilities.map((c) => (c.capability ? c.capability : c)).join(', ')}`
-          : ' — no declared capabilities, which is what cloud-eligible work needs'}`);
+      // ── THE FIELD IS declaredCapabilities, AND READING THE WRONG ONE ────
+      //    PRINTED A FALSEHOOD ABOUT THE THING UNDER REVIEW
+      //
+      // This read `w.capabilities`, which the read model does not publish — it publishes
+      // `declaredCapabilities`. So the expression fell to its else branch and this report stated
+      // "no declared capabilities" for two workers that each held `exec:shell`, on the morning the
+      // owner had asked specifically whether that grant was still there.
+      //
+      // An absent field and an empty list are therefore kept apart, permanently. "None" is a claim
+      // about the worker; "not reported" is a claim about this reader, and the whole cost of that
+      // line was printing the first when the second was true.
+      const caps = w.declaredCapabilities;
+      const capText = !Array.isArray(caps)
+        ? ' — capabilities NOT REPORTED by the read model (this is a gap in the reader, not a '
+          + 'statement that the worker has none)'
+        : (caps.length
+          ? ` caps: ${caps.map((c) => (c && c.capability ? c.capability : c)).join(', ')}`
+          : ' — no declared capabilities, which is what cloud-eligible work needs');
+      line(w.name || w.id, `${w.status}${w.kind ? ` (${w.kind})` : ''}${capText}`
+        + `${w.revokedAt ? `  REVOKED ${w.revokedAt}` : ''}`);
     }
   } else line('workers', 'UNREADABLE');
   if (!workerTasks) line('worker_tasks', 'UNREADABLE');
