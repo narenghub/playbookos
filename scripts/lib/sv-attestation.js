@@ -304,8 +304,70 @@ function verifyAttestation(blob, {
   };
 }
 
+// ── WHERE THE SIGNING KEY LIVES: THE OWNER'S KEYCHAIN, NOT A FILE ──────────
+//
+// Owner, 2026-11-30: *"I do not approve permanently storing the Railway token, transfer private key
+// or attestation signing private key in an outputs directory where restrictive filesystem
+// permissions cannot be enforced. Use an approved secure credential store, preferably the
+// owner-controlled Mac Keychain or equivalent protected storage."*
+//
+// That is the right call and it corrects a decision of mine. I had put a signing key on a volume
+// measured to ignore `chmod`, where a `0600` write lands `0644`. The first signing key died with an
+// ephemeral container; the second sat readable in a directory. Neither belongs to this session.
+//
+// So the key lives in the macOS Keychain under this service name, and these helpers read it there.
+// The Keychain is the owner's, protected by the OS, and the private half never becomes a file this
+// or any other process can copy. On a machine without `security` these refuse rather than falling
+// back to a file, because a silent fallback would reintroduce exactly what was removed.
+const KEYCHAIN_SERVICE = 'playnexa-sv-attestation';
+const KEYCHAIN_ACCOUNT = 'playnexa';
+
+/** @returns {boolean} is the macOS Keychain usable here? */
+function keychainAvailable({ exec = null } = {}) {
+  const run = exec || ((args) => require('node:child_process')
+    .execFileSync('/usr/bin/security', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }));
+  if (process.platform !== 'darwin' && !exec) return false;
+  try { run(['-h']); return true; } catch { return false; }
+}
+
+/**
+ * Store the signing key in the Keychain. The PEM is passed on stdin-equivalent (`-w` with the
+ * value) and never written to a file by this process.
+ */
+function keychainStore(privateKeyPem, { exec = null, update = false } = {}) {
+  const run = exec || ((args) => require('node:child_process')
+    .execFileSync('/usr/bin/security', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }));
+  const args = ['add-generic-password', '-a', KEYCHAIN_ACCOUNT, '-s', KEYCHAIN_SERVICE,
+    '-D', 'PlayNexa synthetic-validation attestation signing key',
+    '-w', String(privateKeyPem)];
+  if (update) args.push('-U');
+  run(args);
+  return { service: KEYCHAIN_SERVICE, account: KEYCHAIN_ACCOUNT };
+}
+
+/** @returns {string} the signing key PEM from the Keychain, or throws with why not. */
+function keychainRead({ exec = null } = {}) {
+  const run = exec || ((args) => require('node:child_process')
+    .execFileSync('/usr/bin/security', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }));
+  let out;
+  try {
+    out = run(['find-generic-password', '-a', KEYCHAIN_ACCOUNT, '-s', KEYCHAIN_SERVICE, '-w']);
+  } catch (e) {
+    throw new Error(`the attestation signing key is not in the Keychain under service `
+      + `"${KEYCHAIN_SERVICE}" (${String(e.message).slice(0, 100)}). Generate it with `
+      + 'scripts/sv-attestation-keygen.js --keychain. This does NOT fall back to a file: a silent '
+      + 'fallback would reintroduce the unprotected key this store exists to replace.');
+  }
+  const pem = String(out).trim();
+  if (!/BEGIN PRIVATE KEY/.test(pem)) {
+    throw new Error('the Keychain item does not contain a PKCS#8 private key');
+  }
+  return pem;
+}
+
 module.exports = {
   PUBLIC_KEY_PATH, ATTESTATION_VARIABLE, FACT_FIELDS, DEFAULT_TTL_HOURS,
   REVOKED_KEY_FINGERPRINTS, keyFingerprint,
+  KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, keychainAvailable, keychainStore, keychainRead,
   signingPayload, generateKeyPair, attest, trustedPublicKey, verifyAttestation,
 };

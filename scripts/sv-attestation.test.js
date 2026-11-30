@@ -281,3 +281,74 @@ test('the committed anchor verifies a real attestation, so replacement is comple
   assert.equal(foreign.ok, false);
   assert.match(foreign.reason, /signature does not verify/);
 });
+
+// ═══ THE SIGNING KEY LIVES IN THE OWNER'S KEYCHAIN ═══════════════════════
+//
+// Owner, 2026-11-30: the signing key must be in *"an approved secure credential store, preferably
+// the owner-controlled Mac Keychain"* and not on a volume where permissions cannot be enforced.
+// The `security` binary is injected here, so these run on any platform while still driving the
+// real code path.
+
+test('keychainStore passes the PEM to security and never writes a file', () => {
+  const calls = [];
+  const pair = ATT.generateKeyPair();
+  const out = ATT.keychainStore(pair.privateKey, { exec: (args) => { calls.push(args); return ''; } });
+  assert.equal(out.service, ATT.KEYCHAIN_SERVICE);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], 'add-generic-password');
+  assert.ok(calls[0].includes('-s') && calls[0].includes(ATT.KEYCHAIN_SERVICE));
+  // The key is handed to `security` and to nothing else.
+  assert.ok(calls[0].includes(pair.privateKey));
+});
+
+test('--force maps to -U so an existing item is replaced rather than duplicated', () => {
+  const calls = [];
+  ATT.keychainStore('x', { update: true, exec: (args) => { calls.push(args); return ''; } });
+  assert.ok(calls[0].includes('-U'));
+  const plain = [];
+  ATT.keychainStore('x', { exec: (args) => { plain.push(args); return ''; } });
+  assert.equal(plain[0].includes('-U'), false);
+});
+
+test('CONTROL: a key stored in the Keychain round-trips and signs a verifiable attestation', () => {
+  // The whole point: a key the owner holds, never a file, still produces an attestation the
+  // services accept. Modelled with an injected store so the mechanism is exercised end to end.
+  const pair = ATT.generateKeyPair();
+  let vault = null;
+  const exec = (args) => {
+    if (args[0] === 'add-generic-password') { vault = args[args.indexOf('-w') + 1]; return ''; }
+    if (args[0] === 'find-generic-password') { return `${vault}\n`; }
+    return '';
+  };
+  ATT.keychainStore(pair.privateKey, { exec });
+  const read = ATT.keychainRead({ exec });
+  assert.equal(read.trim(), pair.privateKey.trim());
+
+  const a = ATT.attest(facts(), read);
+  const v = ATT.verifyAttestation(a, { publicKeyPem: pair.publicKey, pins: PINS, credential: CREDENTIAL });
+  assert.equal(v.ok, true, v.reason);
+});
+
+test('a missing Keychain item refuses and does NOT fall back to a file', () => {
+  // A silent fallback would put the signing key back on an unprotected disk, which is the thing
+  // being removed. The refusal has to say so, because the next person will be tempted.
+  assert.throws(() => ATT.keychainRead({
+    exec: () => { throw new Error('SecKeychainSearchCopyNext: The specified item could not be found'); },
+  }), /not in the Keychain/);
+  try {
+    ATT.keychainRead({ exec: () => { throw new Error('nope'); } });
+  } catch (e) {
+    assert.match(e.message, /does NOT fall back to a file/);
+    assert.match(e.message, /sv-attestation-keygen\.js --keychain/);
+  }
+});
+
+test('a Keychain item that is not a private key is refused', () => {
+  assert.throws(() => ATT.keychainRead({ exec: () => 'hunter2\n' }),
+    /does not contain a PKCS#8 private key/);
+});
+
+test('keychainAvailable is false where security is absent, without throwing', () => {
+  assert.equal(ATT.keychainAvailable({ exec: () => { throw new Error('ENOENT'); } }), false);
+  assert.equal(ATT.keychainAvailable({ exec: () => '' }), true);
+});

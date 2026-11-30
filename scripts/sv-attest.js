@@ -43,6 +43,9 @@ const argv = process.argv.slice(2);
 const arg = (n, d = null) => { const i = argv.indexOf(`--${n}`); return i >= 0 && argv[i + 1] ? argv[i + 1] : d; };
 const WRITE = argv.includes('--write');
 const KEY = arg('key');
+// The owner's Keychain is the intended source. `--key` stays for a machine without one, and the
+// two are mutually exclusive so there is never a doubt about which key signed an attestation.
+const KEYCHAIN = argv.includes('--keychain');
 const TTL = Number(arg('ttl-hours', String(ATT.DEFAULT_TTL_HOURS)));
 // The services that verify an attestation instead of holding a token. The provisioner is not
 // listed: it is temporary and is being deleted.
@@ -57,8 +60,14 @@ const ok = (m) => console.log(`  ok    ${m}`);
 const note = (m) => console.log(`  --    ${m}`);
 
 if (!process.env.RAILWAY_TOKEN) die('RAILWAY_TOKEN is not set. This is the step that needs it.');
-if (!KEY) die('--key <path to the attestation private key> is required');
-if (!fs.existsSync(KEY)) die(`no key at ${KEY}`);
+if (KEYCHAIN && KEY) {
+  die('give either --keychain or --key, not both.',
+    'Which key signed an attestation must never be ambiguous.');
+}
+if (!KEYCHAIN && !KEY) {
+  die('give --keychain (preferred) or --key <path to the attestation private key>');
+}
+if (KEY && !fs.existsSync(KEY)) die(`no key at ${KEY}`);
 if (PINS.projectId === PINS.refuseProjectId) die('the pinned project IS the production project.');
 if (!Number.isFinite(TTL) || TTL <= 0 || TTL > 24 * 60) {
   die(`--ttl-hours ${TTL} is outside the permitted range (1 to 1440). An attestation states what `
@@ -181,7 +190,18 @@ function gql(query, variables) {
   note(`environment nonce  ${String(nonce).slice(0, 16)}…`);
 
   // ── 2. SIGN ────────────────────────────────────────────────────────────
-  const attestation = ATT.attest(facts, fs.readFileSync(KEY, 'utf8'), { ttlHours: TTL });
+  // Read at the moment of signing and held only for this call: the PEM is never written anywhere
+  // by this process, and with --keychain it never existed as a file at all.
+  let signingKey;
+  if (KEYCHAIN) {
+    try { signingKey = ATT.keychainRead(); } catch (e) { die(String(e.message).slice(0, 300)); }
+    note(`signing key read from the macOS Keychain (service "${ATT.KEYCHAIN_SERVICE}")`);
+  } else {
+    signingKey = fs.readFileSync(KEY, 'utf8');
+    note(`signing key read from ${KEY} — prefer --keychain, which keeps it out of the filesystem`);
+  }
+  const attestation = ATT.attest(facts, signingKey, { ttlHours: TTL });
+  signingKey = null;
   ok(`signed, valid until ${attestation.facts.expiresAt}`);
 
   // ── 3. VERIFY WHAT WAS JUST PRODUCED, AGAINST THE COMMITTED KEY ────────

@@ -50,6 +50,17 @@ const argv = process.argv.slice(2);
 const arg = (n, d = null) => { const i = argv.indexOf(`--${n}`); return i >= 0 && argv[i + 1] ? argv[i + 1] : d; };
 const OUT = arg('out');
 const FORCE = argv.includes('--force');
+// ── THE OWNER'S KEYCHAIN, NOT A FILE ───────────────────────────────────────
+//
+// `--keychain` is now the intended path: the private half goes into the macOS Keychain and never
+// becomes a file. `--out` remains for a machine without a Keychain, and the permissions it reports
+// are measured rather than assumed — see below.
+//
+// `--write-anchor` writes the PUBLIC half straight into docs/office/sv-attestation-key.pub, so one
+// operator session can generate the key, install the trust anchor and sign an attestation without
+// a round trip through me for each step.
+const KEYCHAIN = argv.includes('--keychain');
+const WRITE_ANCHOR = argv.includes('--write-anchor');
 
 const die = (msg, extra) => {
   process.stderr.write(`REFUSED  ${msg}\n`);
@@ -57,12 +68,20 @@ const die = (msg, extra) => {
   process.exit(2);
 };
 
-if (!OUT) {
-  die('--out <path for the private key> is required',
-    'It is written with mode 0600 and never printed. Choose a path on a disk that persists.');
+if (!OUT && !KEYCHAIN) {
+  die('give --keychain (preferred) or --out <path for the private key>',
+    'With --keychain the private half goes into the macOS Keychain and never becomes a file. '
+    + 'With --out it is written to that path and never printed.');
 }
-const abs = path.resolve(OUT.replace(/^~(?=$|\/)/, process.env.HOME || '~'));
-if (fs.existsSync(abs) && !FORCE) {
+if (KEYCHAIN && !ATT.keychainAvailable()) {
+  die('--keychain was given and the macOS Keychain is not available here.',
+    'Run this on the owner\'s Mac. This deliberately does not fall back to a file: a silent '
+    + 'fallback would put a signing key back on an unprotected disk.');
+}
+const abs = OUT
+  ? path.resolve(OUT.replace(/^~(?=$|\/)/, process.env.HOME || '~'))
+  : null;
+if (abs && fs.existsSync(abs) && !FORCE) {
   die(`${abs} already exists.`,
     'Refusing to overwrite a signing key: if it is the live one, overwriting it means every '
     + 'service refuses to boot once the current attestation expires. Pass --force only if you '
@@ -86,8 +105,18 @@ const { publicKey, privateKey } = ATT.generateKeyPair();
   }
 }
 
-fs.mkdirSync(path.dirname(abs), { recursive: true });
-fs.writeFileSync(abs, privateKey, { mode: 0o600 });
+let keychain = null;
+if (KEYCHAIN) {
+  try {
+    keychain = ATT.keychainStore(privateKey, { update: FORCE });
+  } catch (e) {
+    die(`the Keychain refused the key: ${String(e.message).slice(0, 160)}`,
+      'If an item already exists under that service, pass --force to replace it.');
+  }
+} else {
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  fs.writeFileSync(abs, privateKey, { mode: 0o600 });
+}
 
 // ── REPORT THE MODE THAT WAS ACHIEVED, NOT THE ONE THAT WAS REQUESTED ──────
 //
@@ -95,31 +124,55 @@ fs.writeFileSync(abs, privateKey, { mode: 0o600 });
 // outputs volume, where a 0600 write lands as 0644 and chmod has no effect. Printing "mode 0600"
 // there would be a false assurance about a signing key, which is the worst place for one, so the
 // mode is read back from the file and a surprise is called out.
-const mode = (() => {
+const mode = abs ? (() => {
   try { return (fs.statSync(abs).mode & 0o777).toString(8).padStart(3, '0'); } catch { return '???'; }
-})();
+})() : null;
 
 const fingerprint = crypto.createHash('sha256').update(publicKey).digest('hex').slice(0, 16);
 
 console.log('');
 console.log('  AN ATTESTATION KEY PAIR WAS GENERATED');
 console.log('');
-console.log(`    private key   ${abs}   (NOT printed)`);
-if (mode === '600') {
-  console.log('    permissions   600 — owner only, as intended');
+if (keychain) {
+  console.log(`    private key   macOS Keychain, service "${keychain.service}", account `
+    + `"${keychain.account}" (NOT printed, never written to a file)`);
 } else {
-  console.log(`    permissions   ${mode} — NOT 600. This filesystem ignored the request, so the`);
-  console.log('                  key is readable by anything that can read that directory. Move it');
-  console.log('                  to a filesystem that honours permissions if that matters here.');
+  console.log(`    private key   ${abs}   (NOT printed)`);
+  if (mode === '600') {
+    console.log('    permissions   600 — owner only, as intended');
+  } else {
+    console.log(`    permissions   ${mode} — NOT 600. This filesystem ignored the request, so the`);
+    console.log('                  key is readable by anything that can read that directory. Move it');
+    console.log('                  to a filesystem that honours permissions if that matters here.');
+  }
 }
 console.log(`    public  key   fingerprint sha256:${fingerprint}…`);
 console.log('');
-console.log(`  Put the following in ${ATT.PUBLIC_KEY_PATH} and commit it:`);
+if (WRITE_ANCHOR) {
+  // Written here so one operator session can install the anchor and sign against it, rather than
+  // waiting on somebody else to commit a file first.
+  const anchorPath = path.join(__dirname, '..', ATT.PUBLIC_KEY_PATH);
+  fs.mkdirSync(path.dirname(anchorPath), { recursive: true });
+  fs.writeFileSync(anchorPath, publicKey);
+  console.log(`    trust anchor  written to ${ATT.PUBLIC_KEY_PATH} — commit this file`);
+  // And prove it loads, so a mistake surfaces now rather than at a service boot.
+  try {
+    const loaded = ATT.trustedPublicKey();
+    if (ATT.keyFingerprint(loaded) !== fingerprint) die('the anchor just written does not read back');
+    console.log('    anchor loads  yes, and it is not a revoked signing identity');
+  } catch (e) {
+    die(`the anchor was written and will not load: ${String(e.message).slice(0, 200)}`);
+  }
+} else {
+  console.log(`  Put the following in ${ATT.PUBLIC_KEY_PATH} and commit it:`);
+  console.log('');
+  process.stdout.write(publicKey.endsWith('\n') ? publicKey : `${publicKey}\n`);
+}
 console.log('');
-process.stdout.write(publicKey.endsWith('\n') ? publicKey : `${publicKey}\n`);
-console.log('  Then:');
+console.log('  Then, in the same session:');
 console.log('');
-console.log(`    RAILWAY_TOKEN=<project token> node scripts/sv-attest.js --key ${abs} --write`);
+console.log(`    RAILWAY_TOKEN=<project token> node scripts/sv-attest.js `
+  + `${keychain ? '--keychain' : `--key ${abs}`} --write`);
 console.log('');
 console.log('  and redeploy the consuming services. The boot banner must show the attestation');
 console.log('  line and eleven agreeing conditions. Keep the private key backed up: a signing key');
