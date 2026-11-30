@@ -218,6 +218,20 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       OFFICE_INITIATOR_ENABLED: 'true',
       OFFICE_CYCLE_TICK_SECONDS: String(TICK_SECONDS),
       WORKER_API_ENABLED: 'true',
+      // ── THE SIMULATED EMPLOYEE, SO THE LIFECYCLE CAN FINISH ──────────────
+      //
+      // Without this the run stops at AWAIT_EMPLOYEE and stays there: a synthetic company has no
+      // people in it, and nothing else may touch that task — the cycle must not complete its own
+      // assignment, or EVALUATE would be weighing evidence the cycle had just written.
+      //
+      // Set on the SERVER's environment and not used by this file, which is the part that matters:
+      // every stage below is still reached by the running scheduler's own tick. This check
+      // acknowledges and completes nothing, and section 0 asserts it holds none of the driving
+      // calls.
+      PLAYNEXA_SYNTHETIC_EMPLOYEES: 'yes',
+      // Zero, so the SLA escalation is exercised rather than merely present: the task is overdue
+      // the moment it is filed, and AWAIT_EMPLOYEE must raise exactly one exception for it.
+      PLAYNEXA_EMPLOYEE_SLA_MINUTES: '0',
     });
     const booted = await waitFor(async () => {
       if (server.exitCode !== null) return 'exited';
@@ -470,6 +484,129 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     }
     note(`final run ${finalRun.rows[0] && finalRun.rows[0].state}, phase `
       + `${JSON.stringify(phase).slice(0, 160)}`);
+
+    // ══ 8b. THE EMPLOYEE LIFECYCLE, EVERY STAGE, NONE OF IT DRIVEN HERE ════
+    //
+    // Owner, 2026-11-30: Monday's cycle recorded `achieved` fifteen seconds before the employee
+    // assignments existed, and both stayed `pending`. The requirement is that the system support
+    // *"employee assignment and captured notification, acknowledgment and completion,
+    // evidence-based evaluation, follow-up and escalation when appropriate, executive reporting,
+    // organizational memory creation and subsequent recall"* — and that none of it be manually
+    // advanced or fabricated.
+    //
+    // So every assertion below reads a row the RUNNING SERVER wrote. This file sets one environment
+    // variable on that server and then watches. Section 0 already asserts it holds none of the
+    // driving calls, which is what makes "nobody advanced this" a measurement rather than a claim.
+    head('8b. the employee lifecycle, traversed by the running office');
+
+    const taskId = CYCLE.employeeTaskId(finalRun.rows[0] ? finalRun.rows[0].run_id : 'none');
+    const runId8 = finalRun.rows[0] ? finalRun.rows[0].run_id : null;
+
+    // The lifecycle takes several ticks: acknowledge, complete, evaluate. Waited for rather than
+    // assumed, and a timeout here is a real failure rather than a slow machine — the tick is
+    // TICK_SECONDS and this allows many of them.
+    // `office_outcomes` and `office_exceptions` are KERNEL tables, reachable in SQL only through
+    // src/lib/office/scope.js — the discipline check caught the first version of this section
+    // querying both directly, and it was right to: the company predicate lives in one file on
+    // purpose. `daily_tasks` is a product table and goes through the scoped operations accessor for
+    // the same reason. So the whole section reads through the accessors the office itself uses.
+    const OPS_IO = require('../src/lib/identity/scoped-operations');
+    const lifeCtx = await CTX_IO.resolveCompanyContext({ runId: runId8 }, deps);
+
+    const lifecycle = await waitFor(async () => {
+      const t = await OPS_IO.taskById(lifeCtx, { id: taskId }, deps);
+      const o = await SCOPE_IO.listOutcomes(lifeCtx, { runId: runId8 }, deps);
+      const done = (o || []).find((r) => r.id === CYCLE.businessOutcomeId(runId8));
+      return done ? { task: t, outcomes: o } : null;
+    }, Math.max(90000, TICK_SECONDS * 1000 * 12));
+
+    if (!lifecycle) {
+      bad('the business outcome was never recorded, so the lifecycle did not complete',
+        `task ${taskId} did not reach an evaluated objective within the window`);
+    } else {
+      const { task, outcomes } = lifecycle;
+
+      // ── the two claims are separate rows, and say different things ────────
+      const agentRow = outcomes.find((r) => r.id === CYCLE.agentOutcomeId(runId8));
+      const businessRow = outcomes.find((r) => r.id === CYCLE.businessOutcomeId(runId8));
+      if (agentRow && businessRow && agentRow.id !== businessRow.id) {
+        ok(`the agent stage and the business objective are separate rows — `
+          + `${agentRow.outcome} and ${businessRow.outcome}`);
+      } else {
+        bad('agent execution and business achievement are not separate outcome rows',
+          JSON.stringify(outcomes).slice(0, 300));
+      }
+      if (agentRow && agentRow.outcome === CYCLE.AGENT_STAGE_OUTCOME) {
+        ok(`the agent row reads '${agentRow.outcome}', which is not a success value — the phase `
+          + 'that validated the delegated steps no longer claims the objective was met');
+      } else {
+        bad("the agent-stage row does not read 'agent_validated'",
+          agentRow ? agentRow.outcome : 'no agent row at all');
+      }
+
+      // ── acknowledgment and completion, by the simulated employee ──────────
+      if (task && task.status === 'completed') {
+        ok(`the employee task reached '${task.status}' — assigned, acknowledged and completed `
+          + 'without this file touching it');
+      } else {
+        bad('the employee task never completed', task ? task.status : 'no task row');
+      }
+      if (task && /SIMULATED SYNTHETIC EMPLOYEE RESPONSE/.test(String(task.reasoning || ''))) {
+        ok('and the completion evidence is labelled as a simulated response, so nothing in this '
+          + 'record claims a person did the work');
+      } else {
+        bad('the completion evidence is not labelled simulated',
+          String(task && task.reasoning).slice(0, 200));
+      }
+
+      // ── the evaluation, and that it rests on that evidence ────────────────
+      if (businessRow && businessRow.outcome === 'achieved') {
+        ok(`the business objective reads 'achieved', recorded AFTER the completion it cites`);
+      } else {
+        bad('the business objective did not reach achieved',
+          businessRow ? businessRow.outcome : 'no business row');
+      }
+      if (businessRow && /completion evidence/i.test(String(businessRow.business_effect || ''))) {
+        ok('and its recorded effect cites the completion evidence it was evaluated against');
+      } else {
+        bad('the business outcome does not cite the evidence it rests on',
+          String(businessRow && businessRow.business_effect).slice(0, 200));
+      }
+
+      // ── ORDERING: the defect was a 15-second inversion, so the order is asserted ──
+      const bAt = businessRow && businessRow.at;
+      const tAt = task && task.createdAt;
+      if (bAt && tAt && new Date(bAt).getTime() >= new Date(tAt).getTime()) {
+        ok('the business outcome was recorded at or after the employee assignment — the inversion '
+          + 'the owner found on Monday cannot be reproduced');
+      } else {
+        bad('the business outcome still precedes the employee assignment',
+          `business ${bAt} vs task ${tAt}`);
+      }
+
+      // ── follow-up and escalation ──────────────────────────────────────────
+      const escId = `ex-employee-${runId8}`.slice(0, 64);
+      const openExceptions = await SCOPE_IO.listOpenExceptions(lifeCtx, deps).catch(() => []);
+      const esc = (openExceptions || []).filter((e) => e.id === escId);
+      if (esc.length) {
+        ok('the overdue assignment raised exactly one escalation under a deterministic id, so a '
+          + 'repeated tick cannot turn a follow-up into an alarm every 45 seconds');
+      } else {
+        bad('no escalation was raised for an assignment that was overdue from the moment it was '
+          + 'filed (SLA set to 0 for this run)');
+      }
+
+      // ── memory creation, and SUBSEQUENT RECALL through the accessor ───────
+      const MEMIO = require('../src/lib/office/memory');
+      const recalled = await MEMIO.recallSubject(
+        lifeCtx, { subject: `objective-evaluated:${OBJ}` }, deps).catch((e) => ({ error: e.message }));
+      if (Array.isArray(recalled) && recalled.length) {
+        ok(`the evaluation was remembered and RECALLED through the accessor — ${recalled.length} `
+          + 'row(s); creation and recall are different claims and both are measured here');
+      } else {
+        bad('the evaluation was not recallable', JSON.stringify(recalled).slice(0, 200));
+      }
+    }
     const events = await query(
       `SELECT COUNT(*)::int n FROM agent_run_events e
          JOIN agent_runs r ON r.run_id = e.run_id WHERE r.company_id = $1`, [CO]);

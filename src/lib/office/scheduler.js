@@ -242,6 +242,39 @@ function registerOfficeSchedule({
             advanced++;
             log(`[CRON] cycle ${run.run_id} ${a.phase} → ${a.next}`
               + `${a.ok ? '' : ` (not ok: ${JSON.stringify(a.refusal || a.reason || a.outcomeError)})`}`);
+
+            // ── THE SIMULATED EMPLOYEE, CALLED FROM HERE AND NOT FROM THE CYCLE ──
+            //
+            // A synthetic company has no people in it, so without something answering, the
+            // lifecycle stops at AWAIT_EMPLOYEE for ever and the stages the owner asked to see —
+            // acknowledgment, completion, evidence-based evaluation — are never reached.
+            //
+            // It is called by the SCHEDULER rather than by the cycle, and that placement is the
+            // whole point. If `cycle.js` completed its own employee tasks, the phase that weighs
+            // the completion evidence would be weighing evidence it had just written, and the
+            // lifecycle claim would be unfalsifiable. Here the simulator is what it says it is: an
+            // outside actor taking its turn on the same tick as everything else.
+            //
+            // It refuses unless the company is marked synthetic IN THE DATABASE, so this call is
+            // inert in a real company whatever the environment says. See synthetic-employee.js.
+            if (a.phase === CYCLE.PHASE.AWAIT_EMPLOYEE || a.next === CYCLE.PHASE.AWAIT_EMPLOYEE) {
+              try {
+                const SIM = require('./synthetic-employee');
+                const CTX = require('./context');
+                const sctx = await CTX.resolveObjectiveContext({ objectiveId: run.objective_id });
+                const s = await SIM.respond(sctx, { taskId: CYCLE.employeeTaskId(run.run_id) }, {});
+                if (s.ok) {
+                  log(`[CRON] cycle ${run.run_id} simulated employee ${s.stage}`);
+                } else {
+                  // Reported, never swallowed: a refusal here is why a demonstration would stall,
+                  // and a silent one looks exactly like a patient wait.
+                  log(`[CRON] cycle ${run.run_id} simulated employee declined: `
+                    + `${s.refused} — ${s.detail}`);
+                }
+              } catch (e) {
+                warn(`[CRON] cycle ${run.run_id} simulated employee errored: ${e.message}`);
+              }
+            }
           } catch (e) {
             // One objective's failure must not stop the sweep; they are independent.
             warn(`[CRON] cycle ${run.run_id} failed to advance: ${e.message}`);

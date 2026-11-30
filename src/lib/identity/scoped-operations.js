@@ -189,15 +189,63 @@ async function assignTask(ctx, { id, userId, title, description = null, taskDate
 }
 
 /** Mark an assigned task complete. Company-scoped, so one company cannot close another's work. */
-async function completeTask(ctx, { id }, deps = {}) {
+async function completeTask(ctx, { id, note = null }, deps = {}) {
   const companyId = companyOf(ctx);
+  // ── THE NOTE IS THE COMPLETION EVIDENCE ───────────────────────────────────
+  //
+  // EVALUATE decides the business outcome from this row, and `status = 'completed'` on its own says
+  // only that something set a column. `reasoning` carries what the employee said they did, which is
+  // what makes that evaluation evidence-based rather than a second reading of the same flag.
+  // COALESCE, so a completion that supplies no note does not erase the assignment's own reasoning.
   const r = await q(deps)(
-    `UPDATE daily_tasks SET status = 'completed'
+    `UPDATE daily_tasks
+        SET status = 'completed',
+            reasoning = COALESCE($3, reasoning)
       WHERE company_id = $1 AND id = $2 AND status <> 'completed'
-      RETURNING id, status`,
-    [companyId, id],
+      RETURNING id, status, reasoning`,
+    [companyId, id, note],
   );
   return r.rows[0] || null;
+}
+
+/**
+ * Acknowledge a task: the employee has picked it up and has not finished it.
+ *
+ * ── WHY THIS EXISTS AT ALL ─────────────────────────────────────────────────
+ *
+ * `daily_tasks.status` has allowed exactly `pending`, `in_progress` and `completed` since it was
+ * created, and nothing ever wrote the middle one. The lifecycle therefore could not tell "nobody
+ * has looked at this" from "somebody is working on it", and the owner's required stages name
+ * acknowledgment and completion as separate things — because they are.
+ *
+ * It refuses to move a COMPLETED task back: un-completing work through the acknowledgment path
+ * would let the evidence EVALUATE has already weighed be withdrawn afterwards.
+ */
+async function acknowledgeTask(ctx, { id, note = null }, deps = {}) {
+  const companyId = companyOf(ctx);
+  const r = await q(deps)(
+    `UPDATE daily_tasks
+        SET status = 'in_progress',
+            reasoning = COALESCE($3, reasoning)
+      WHERE company_id = $1 AND id = $2 AND status = 'pending'
+      RETURNING id, status, reasoning`,
+    [companyId, id, note],
+  );
+  return r.rows[0] || null;
+}
+
+/** One task of this company, by id. The cycle needs exactly this and nothing wider. */
+async function taskById(ctx, { id }, deps = {}) {
+  const companyId = companyOf(ctx);
+  const r = await q(deps)(
+    `SELECT id, user_id, task_date, task_title, task_description, status, priority, created_at,
+            reasoning
+       FROM daily_tasks
+      WHERE company_id = $1 AND id = $2`,
+    [companyId, id],
+  );
+  const t = r.rows[0];
+  return t ? Object.freeze({ ...shapeTask(t), reasoning: t.reasoning || null }) : null;
 }
 
 function shapeTask(t) {
@@ -322,6 +370,8 @@ module.exports = {
   tasksFor,
   assignTask,
   completeTask,
+  acknowledgeTask,
+  taskById,
   scoresFor,
   milestonesFor,
   revenueFor,

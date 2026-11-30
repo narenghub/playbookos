@@ -97,8 +97,16 @@ const PUBLIC_KEY_PATH = 'docs/office/sv-attestation-key.pub';
 // execution container and lost when that container was replaced on 2026-11-30, so no attestation
 // can ever be signed with it again by anyone who should be signing one. A key whose private half
 // is in unknown hands — or in nobody's — is exactly what this list is for.
+//
+// `1cbffca8774d0790` is its replacement, generated in the same container and destroyed hours later
+// when the owner disapproved keeping a signing key on a volume that ignores `chmod`. Nothing can
+// sign for it either, and it never signed anything that was deployed — it is listed because the
+// alternative is a public key sitting in git history with no recorded status, which is precisely
+// what somebody restores during an incident on the reasonable assumption that a committed anchor
+// was once valid.
 const REVOKED_KEY_FINGERPRINTS = Object.freeze([
   'bed81f5ffd69ae4e',
+  '1cbffca8774d0790',
 ]);
 
 /** sha256 of the PEM, abbreviated the way the keygen and this list write it. */

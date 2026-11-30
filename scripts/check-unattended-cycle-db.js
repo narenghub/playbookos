@@ -273,11 +273,27 @@ const tick = (args = [], extraEnv = {}) =>
       ok('a later tick validated the result INDEPENDENTLY of the handler that produced it');
     } else bad('no validate phase ran', JSON.stringify(t4.lines.filter((l) => l.at === 'advanced')));
 
+    // ── THE AGENT STAGE, WHICH IS NOT THE BUSINESS OBJECTIVE ─────────────
+    //
+    // This used to require exactly one outcome row reading `achieved`, and it passed for weeks —
+    // because VALIDATE wrote `achieved` here, before the employee had been asked to do anything.
+    // Owner, 2026-11-30: *"Do not mark an employee-dependent objective achieved without the
+    // required completion evidence."* The row this phase writes is now the AGENT stage, and this
+    // assertion is what stops the old conflation being reinstated as a convenience.
     const outcomes = (await query(
-      `SELECT outcome, business_effect, effect_ref FROM office_outcomes WHERE run_id = $1`, [RUN])).rows;
-    if (outcomes.length === 1 && outcomes[0].outcome === 'achieved') {
-      ok('and recorded a durable outcome of `achieved`');
-    } else bad('the outcome was not recorded as achieved', outcomes);
+      `SELECT id, outcome, business_effect, effect_ref FROM office_outcomes WHERE run_id = $1`,
+      [RUN])).rows;
+    const CYC = require('../src/lib/office/cycle');
+    if (outcomes.length === 1 && outcomes[0].outcome === CYC.AGENT_STAGE_OUTCOME
+        && outcomes[0].id === CYC.agentOutcomeId(RUN)) {
+      ok(`and recorded the AGENT-stage outcome \`${CYC.AGENT_STAGE_OUTCOME}\` — validated `
+        + 'execution, and explicitly not a claim that the objective was met');
+    } else bad('the agent-stage outcome was not recorded as expected', outcomes);
+    if (!outcomes.some((o) => o.outcome === 'achieved')) {
+      ok('and NOTHING reads `achieved` at this point, because no employee has been asked yet');
+    } else {
+      bad('an objective was marked achieved before any employee work existed', outcomes);
+    }
 
     // ══ 5. REPORT: EMPLOYEE WORK, BRIEFING, MEMORY ═══════════════════════
     head('5. the final phase coordinates, briefs, and writes memory');
@@ -285,7 +301,13 @@ const tick = (args = [], extraEnv = {}) =>
     const t5 = await tick(['--company', CO]);
     if (t5.lines.some((l) => l.at === 'advanced' && l.phase === 'report')) {
       ok('the REPORT phase ran');
-    } else bad('no report phase', JSON.stringify(t5.lines.filter((l) => l.at === 'advanced')));
+    } else {
+      // Every line, not only the `advanced` ones. Filtering to `advanced` and then printing the
+      // empty result said the phase was not report and hid WHY — which was a line sitting right
+      // next to the ones thrown away. A failure message that drops its own evidence costs a whole
+      // run to recover.
+      bad('no report phase', JSON.stringify(t5.lines).slice(0, 700));
+    }
 
     const mem = (await query(
       `SELECT subject FROM agent_memory WHERE company_id = $1 AND source_run_id = $2`,

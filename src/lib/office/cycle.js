@@ -55,6 +55,19 @@ const PHASE = Object.freeze({
   COLLECT: 'collect',
   VALIDATE: 'validate',
   REPORT: 'report',
+  // ── THE TWO PHASES THE LIFECYCLE WAS MISSING ──────────────────────────────
+  //
+  // REPORT assigned the employee task and ENDED the run in the same tick, so the cycle's last act
+  // was to create a piece of work that nothing would ever look at again. Monday's capture is the
+  // evidence: both assignments still `pending`, and the objective recording `achieved` fifteen
+  // seconds BEFORE they existed.
+  //
+  // AWAIT_EMPLOYEE is where the run now sits while that task is open — acknowledged or not — and
+  // where an overdue one is escalated. EVALUATE is where the completion EVIDENCE is read and the
+  // business outcome is finally recorded. Both are derived from durable rows like every other
+  // phase, so a process killed between them reaches the same conclusion on the next tick.
+  AWAIT_EMPLOYEE: 'await_employee',
+  EVALUATE: 'evaluate',
   DONE: 'done',
   REFUSED: 'refused',
   // B3.18: the run's own state could not be read. Distinct from DONE and from PLAN, because
@@ -123,6 +136,34 @@ const ledgerFor = (deps) => (deps && deps.runLedger)
 function employeeTaskId(runId) {
   return `task-cycle-${runId}`.slice(0, 64);
 }
+
+// ── TWO OUTCOME ROWS, BECAUSE THERE ARE TWO CLAIMS ─────────────────────────
+//
+// There used to be one, written in VALIDATE as `out-cycle-<runId>` with `achieved`, and it was
+// doing double duty: the agent's delegated steps validating, and the business objective being met.
+// Those are different claims about different parties, and when the second one is false the first
+// one is still true — which is how `achieved` came to be recorded fifteen seconds before the
+// employee had been asked to do anything.
+//
+// So VALIDATE writes the AGENT row and EVALUATE writes the BUSINESS row, under distinct ids. The
+// business id keeps the original `out-cycle-` spelling, because it is the one every existing
+// reader and idempotency check already means by "the outcome of this cycle".
+const agentOutcomeId = (runId) => `out-agent-${runId}`.slice(0, 64);
+const businessOutcomeId = (runId) => `out-cycle-${runId}`.slice(0, 64);
+
+/** The agent-stage verdict is not a business outcome, and nothing may count it as one. */
+const AGENT_STAGE_OUTCOME = 'agent_validated';
+const isAgentStage = (o) => o && (o.outcome === AGENT_STAGE_OUTCOME || o.id === agentOutcomeId(o.run_id));
+/** Business outcome rows only — what "did this objective complete" must be read from. */
+const businessOutcomes = (rows) => (rows || []).filter((o) => !isAgentStage(o));
+
+// ── HOW LONG AN EMPLOYEE TASK MAY SIT BEFORE SOMEBODY IS TOLD ──────────────
+//
+// An unbounded wait on a human is the same defect as an unbounded wait on a worker: the run stays
+// live, every monitor stays green, and nothing says the objective has stalled. This is the point at
+// which AWAIT_EMPLOYEE opens ONE escalation — not a reminder loop, and not a reason to advance the
+// task, which only the employee may do.
+const EMPLOYEE_SLA_MINUTES = Number(process.env.PLAYNEXA_EMPLOYEE_SLA_MINUTES || 120);
 
 /**
  * The plan id for a run — derived, so a repeated or concurrent PLAN phase collides with the
@@ -398,7 +439,74 @@ async function phaseOf(ctx, runId, deps = {}) {
   if (!outcomes.length) {
     return out(PHASE.VALIDATE, { planId: plan.id, results: results.map((r) => r.status) });
   }
-  return out(PHASE.REPORT, { planId: plan.id, outcomes: outcomes.length });
+
+  // ── PAST VALIDATE, THE EMPLOYEE TASK IS WHAT DECIDES THE PHASE ────────────
+  //
+  // The old last line was `return out(PHASE.REPORT, …)` as soon as ANY outcome row existed, and
+  // REPORT then ended the run. So the employee task was created by the final tick of the cycle and
+  // the state machine had no state in which it was waiting for anything — which is why Monday's two
+  // assignments sat `pending` with the objective already recorded as achieved.
+  //
+  // The business outcome row is now the terminal marker, and the employee task is the thing in
+  // between. Derived in this order, from rows only:
+  //
+  //   no business outcome, no employee task     → REPORT          (assign, notify, remember)
+  //   employee task open (pending/in_progress)  → AWAIT_EMPLOYEE  (wait; escalate if overdue)
+  //   employee task completed, no business row  → EVALUATE        (read the evidence, decide)
+  //   business outcome row exists               → DONE
+  //
+  // A run with NOBODY to assign to never gets a task row, and REPORT finishes it directly — a
+  // company with no employees is a measured zero, not a stalled objective.
+  const business = businessOutcomes(outcomes);
+  if (business.length) {
+    return out(PHASE.DONE, { planId: plan.id, businessOutcome: business[0].outcome });
+  }
+
+  // Through the company-scoped accessor, not a query of my own: `daily_tasks` carries a company_id
+  // and an unscoped read here would be one company's phase decided by another company's row.
+  //
+  // ── A MISSING TABLE AND A FAILED READ ARE DIFFERENT THINGS ────────────────
+  //
+  // `daily_tasks` belongs to the product schema, and several checks run the office against a
+  // disposable cluster holding only the office tables. There the employee lifecycle does not exist
+  // at all — not "has no rows" but has nowhere to put them — and a run in such a database genuinely
+  // has no employee-dependent work. Postgres says exactly that, with 42P01.
+  //
+  // Every OTHER failure returns UNKNOWN, because a connection blip read as "no employee task" would
+  // let REPORT finish a run whose assignment is open and waiting: the precise defect this phase
+  // exists to prevent, reintroduced by a convenient catch. Same distinction `runState` above is
+  // careful about, for the same reason.
+  const OPS0 = deps.scopedOperations || require('../identity/scoped-operations');
+  let task = null;
+  let employeeLifecycleUnavailable = false;
+  try {
+    task = await OPS0.taskById(ctx, { id: employeeTaskId(runId) }, deps);
+  } catch (e) {
+    if (e && e.code === '42P01') employeeLifecycleUnavailable = true;
+    else {
+      return { phase: PHASE.UNKNOWN,
+        evidence: { employeeTaskUnreadable: e.message, runAgeMinutes } };
+    }
+  }
+
+  if (employeeLifecycleUnavailable) {
+    // REPORT will attempt the assignment, the scoped writer will refuse against the same absent
+    // table, and that refusal is recorded as a report failure — so the run ends PARTIAL rather than
+    // claiming an objective it could not carry. Stated in the evidence so a reader is not left
+    // wondering why a cycle in this database never waited for anybody.
+    return out(PHASE.REPORT,
+      { planId: plan.id, outcomes: outcomes.length, employeeLifecycleUnavailable: true });
+  }
+
+  if (!task) {
+    return out(PHASE.REPORT, { planId: plan.id, outcomes: outcomes.length, employeeTask: null });
+  }
+  if (task.status !== 'completed') {
+    return out(PHASE.AWAIT_EMPLOYEE,
+      { planId: plan.id, employeeTask: task.id, employeeTaskStatus: task.status });
+  }
+  return out(PHASE.EVALUATE,
+    { planId: plan.id, employeeTask: task.id, employeeTaskStatus: task.status });
 }
 
 /**
@@ -753,17 +861,28 @@ async function advanceCycle({ runId, objectiveId = null, ctx = null,
           + 'than committing a validated failure that nothing escalated';
       } else {
         try {
+          // ── THIS ROW IS ABOUT THE AGENT, AND SAYS SO ──────────────────
+          //
+          // It used to be `out-cycle-<runId>` with `achieved`, and that one word was the defect
+          // the owner found: what this phase actually knows is that the delegated steps validated
+          // against the plan. Whether the OBJECTIVE was met depends on an employee who has not
+          // been asked yet, and is decided in EVALUATE against their completion evidence.
+          //
+          // `agent_validated` is not a success value and no reader may count it as one.
           outcomeRow = await scope.recordOutcome(resolved, {
-            id: `out-cycle-${runId}`.slice(0, 64),
+            id: agentOutcomeId(runId),
             runId,
-            outcome: allGood ? 'achieved' : 'partial',
-            businessEffect: `independent validation of ${verdicts.length} delegated step(s): `
-              + `${verdicts.filter((v) => v.independentlyValidated).length} confirmed against the plan`,
+            outcome: allGood ? AGENT_STAGE_OUTCOME : 'partial',
+            businessEffect: `AGENT STAGE ONLY — independent validation of ${verdicts.length} `
+              + `delegated step(s): ${verdicts.filter((v) => v.independentlyValidated).length} `
+              + 'confirmed against the plan. The business objective is not decided here: it '
+              + 'depends on the employee assignment REPORT files next, and is recorded in '
+              + 'EVALUATE against that completion evidence.',
           }, deps);
         } catch (e) {
           // 23505 means this run's outcome is already recorded — a repeated tick, which is correct
           // and not a failure. Anything else is reported, never swallowed.
-          if (e && e.code === '23505') outcomeRow = { id: `out-cycle-${runId}`, duplicate: true };
+          if (e && e.code === '23505') outcomeRow = { id: agentOutcomeId(runId), duplicate: true };
           else outcomeError = e.message;
         }
       }
@@ -951,7 +1070,9 @@ async function advanceCycle({ runId, objectiveId = null, ctx = null,
       // the run is what a dashboard shows. Recorded as a report failure so the state is derived
       // from it, but NOT escalated again — VALIDATE already opened `ex-cycle-<runId>` for exactly
       // this, and a second exception for one problem is how an alarm becomes noise.
-      const unachieved = (outcomes || []).filter((o) => o.outcome && o.outcome !== 'achieved');
+      // Business rows only. The agent-stage row is `agent_validated` by design, and counting it
+      // here would make every healthy cycle report its own success as a failure.
+      const unachieved = businessOutcomes(outcomes).filter((o) => o.outcome && o.outcome !== 'achieved');
       if (unachieved.length) {
         reportFailures.push(`${unachieved.length} outcome(s) are not 'achieved' `
           + `(${unachieved.map((o) => o.outcome).join(', ')}), so this objective did not complete`);
@@ -972,24 +1093,190 @@ async function advanceCycle({ runId, objectiveId = null, ctx = null,
         } catch (e) { if (!e || e.code !== '23505') reportEscalationError = e.message; }
       }
 
+      // ── WHETHER REPORT MAY END THE RUN AT ALL ────────────────────────
+      //
+      // It always did, which is the structural half of the defect. If this phase filed work for an
+      // employee, the objective is OPEN, and finishing here is what turned a pending assignment
+      // into a completed cycle. The run now stays live and the next tick derives AWAIT_EMPLOYEE
+      // from the task row.
+      //
+      // REPORT still finishes when there is no employee-dependent work — no members to assign to,
+      // or an assignment that was refused. A refused assignment is already a report failure above,
+      // so the run ends PARTIAL rather than sitting for ever waiting on a task that was never
+      // created: an indefinite wait on something that does not exist is the loop this design
+      // forbids, not a lifecycle.
+      const employeeWorkOpen = !!(assignment && assignment.ok !== false);
+
       const LEDGER = ledgerFor(deps);
       let terminal = null; let terminalError = null;
+      if (!employeeWorkOpen) {
+        try {
+          const f = await LEDGER.finish(runId, reportFailures.length
+            ? { error: reportFailures.join(' · ') }
+            : {});
+          terminal = f && f.state ? f.state : null;
+          if (f && f.ok === false) terminalError = f.error || 'the terminal transition did not persist';
+        } catch (e) { terminalError = e.message; }
+      }
+
+      return { ok: (remembered.length > 0 || skippedMemories.length > 0)
+          && reportFailures.length === 0 && !terminalError,
+        phase: PHASE.REPORT,
+        next: employeeWorkOpen ? PHASE.AWAIT_EMPLOYEE : PHASE.DONE,
+        revalidated: true,
+        briefing, assignment, remembered, skippedMemories, memoryErrors,
+        reportFailures, persistenceFailures,
+        // What the employee was told, captured rather than sent. The owner's standing rule is that
+        // the office composes communications and transmits none, so the assignment row IS the
+        // notification: it is what the employee reads in My Tasks, and `notification` records that
+        // it was delivered by being written, with no transport involved.
+        employeeWorkOpen,
+        notification: employeeWorkOpen
+          ? { channel: 'daily_tasks', taskId: employeeTaskId(runId),
+            capturedAt: new Date().toISOString(), transmitted: false }
+          : null,
+        escalated: persistenceFailures.length > 0 && !reportEscalationError,
+        reportEscalationError,
+        terminal, terminalError, evidence };
+    }
+
+    // ── AWAIT_EMPLOYEE: the objective is open, and somebody owes it work ──
+    //
+    // The cycle does nothing to the task here. Acknowledgment and completion are the EMPLOYEE's
+    // acts; a phase that advanced the task would be manufacturing the completion evidence the next
+    // phase is supposed to weigh, which is the owner's explicit prohibition and would also make
+    // the whole lifecycle unfalsifiable.
+    //
+    // What it does do is refuse to wait silently. Past the SLA it opens ONE escalation, under a
+    // deterministic id so a repeated tick collides with the primary key instead of filing a second
+    // one — an alarm raised every forty-five seconds is how an alarm becomes noise.
+    case PHASE.AWAIT_EMPLOYEE: {
+      const OPS1 = deps.scopedOperations || require('../identity/scoped-operations');
+      const taskId = employeeTaskId(runId);
+      const task = await OPS1.taskById(resolved, { id: taskId }, deps);
+      if (!task) {
+        // The row was there when the phase was derived and is gone now. Not something to paper
+        // over with a re-assignment: that would file work a second time for a cycle whose first
+        // assignment somebody deleted.
+        return { ok: false, phase: PHASE.AWAIT_EMPLOYEE, next: PHASE.AWAIT_EMPLOYEE,
+          reason: `the employee task ${taskId} no longer exists, so this objective cannot be `
+            + 'evaluated and must not be re-assigned', evidence };
+      }
+
+      const ageMinutes = task.createdAt
+        ? (Date.now() - new Date(task.createdAt).getTime()) / 60000 : 0;
+      const overdue = ageMinutes > EMPLOYEE_SLA_MINUTES;
+
+      let escalationError = null; let escalated = false;
+      if (overdue) {
+        try {
+          await scope.openException(resolved, {
+            id: `ex-employee-${runId}`.slice(0, 64), runId, source: 'office/cycle:await_employee',
+            reason: `employee task ${taskId} has been ${task.status} for `
+              + `${Math.round(ageMinutes)} minute(s), past the ${EMPLOYEE_SLA_MINUTES}-minute `
+              + 'SLA. The objective is open and waiting on a person.',
+            severity: 'medium', slaHours: 24,
+          }, deps);
+          escalated = true;
+        } catch (e) {
+          if (e && e.code === '23505') escalated = true;      // already raised, which is correct
+          else escalationError = e.message;
+        }
+      }
+
+      return {
+        // Waiting is not a failure, and reporting it as one would make every open objective look
+        // broken. `ok` says the phase did its job; `waitingOn` says what the objective needs.
+        ok: !escalationError,
+        phase: PHASE.AWAIT_EMPLOYEE,
+        next: task.status === 'completed' ? PHASE.EVALUATE : PHASE.AWAIT_EMPLOYEE,
+        waitingOn: { taskId, userId: task.userId, status: task.status,
+          ageMinutes: Math.round(ageMinutes), slaMinutes: EMPLOYEE_SLA_MINUTES },
+        acknowledged: task.status === 'in_progress' || task.status === 'completed',
+        overdue, escalated, escalationError, evidence,
+      };
+    }
+
+    // ── EVALUATE: the business outcome, against the completion evidence ───
+    //
+    // This is the phase whose absence let `achieved` be written about an objective nobody had
+    // worked on. It reads the task's own terminal state and decides the objective from THAT, then
+    // records the business outcome, writes the evaluation into memory so the next cycle can recall
+    // it, and ends the run.
+    case PHASE.EVALUATE: {
+      const MEM = deps.memory || require('./memory');
+      const OPS2 = deps.scopedOperations || require('../identity/scoped-operations');
+      const taskId = employeeTaskId(runId);
+      const task = await OPS2.taskById(resolved, { id: taskId }, deps);
+
+      // ── THE EVIDENCE TEST, AND IT IS A TEST ──────────────────────────
+      //
+      // `achieved` requires the task to be `completed`. Anything else — missing, pending, still
+      // in_progress — is `partial`, with the reason recorded. There is deliberately no branch in
+      // which an absent or unfinished task yields `achieved`, because that branch is the whole
+      // defect: the previous code reached `achieved` without consulting this row at all.
+      const completed = !!(task && task.status === 'completed');
+      const reason = !task
+        ? `the employee task ${taskId} does not exist, so there is no completion evidence`
+        : (completed
+          ? `employee ${task.userId} completed ${taskId}`
+          : `employee task ${taskId} is ${task.status}, not completed`);
+
+      let outcomeRow = null; let outcomeError = null;
       try {
-        const f = await LEDGER.finish(runId, reportFailures.length
-          ? { error: reportFailures.join(' · ') }
-          : {});
+        outcomeRow = await scope.recordOutcome(resolved, {
+          id: businessOutcomeId(runId),
+          runId,
+          outcome: completed ? 'achieved' : 'partial',
+          businessEffect: `BUSINESS OBJECTIVE — evaluated against employee completion evidence: `
+            + `${reason}.`,
+        }, deps);
+      } catch (e) {
+        if (e && e.code === '23505') outcomeRow = { id: businessOutcomeId(runId), duplicate: true };
+        else outcomeError = e.message;
+      }
+
+      // ── THE EVALUATION, REMEMBERED SO IT CAN BE RECALLED ─────────────
+      //
+      // Written under its own subject rather than the step-completion prefix, so recall can ask
+      // "how did the last objective actually turn out" without that answer being mixed into the
+      // planner's step-continuity reads.
+      let evaluationMemory = null; let memoryError = null;
+      try {
+        evaluationMemory = await MEM.remember(resolved, {
+          subject: `objective-evaluated:${resolved.objectiveId}`,
+          body: `run ${runId}: ${completed ? 'achieved' : 'partial'} — ${reason}`,
+          kind: 'outcome', author: `agent:${agent}`, sourceRunId: runId,
+        }, deps);
+      } catch (e) { memoryError = e.message; }
+
+      // An unevaluated objective must not end SUCCEEDED, for the same reason a failed memory write
+      // must not: the derived terminal state is what a dashboard shows.
+      const failures = [];
+      if (outcomeError) failures.push(`the business outcome was not recorded: ${outcomeError}`);
+      if (memoryError) failures.push(`the evaluation was not remembered: ${memoryError}`);
+      if (!completed) failures.push(reason);
+
+      const LEDGER2 = ledgerFor(deps);
+      let terminal = null; let terminalError = null;
+      try {
+        const f = await LEDGER2.finish(runId,
+          failures.length ? { error: failures.join(' · ') } : {});
         terminal = f && f.state ? f.state : null;
         if (f && f.ok === false) terminalError = f.error || 'the terminal transition did not persist';
       } catch (e) { terminalError = e.message; }
 
-      return { ok: (remembered.length > 0 || skippedMemories.length > 0)
-          && reportFailures.length === 0 && !terminalError,
-        phase: PHASE.REPORT, next: PHASE.DONE, revalidated: true,
-        briefing, assignment, remembered, skippedMemories, memoryErrors,
-        reportFailures, persistenceFailures,
-        escalated: persistenceFailures.length > 0 && !reportEscalationError,
-        reportEscalationError,
-        terminal, terminalError, evidence };
+      return {
+        ok: completed && !outcomeError && !memoryError && !terminalError,
+        phase: PHASE.EVALUATE, next: PHASE.DONE,
+        completionEvidence: task
+          ? { taskId, userId: task.userId, status: task.status, reasoning: task.reasoning || null }
+          : null,
+        businessOutcome: outcomeRow ? (completed ? 'achieved' : 'partial') : null,
+        outcome: outcomeRow, outcomeError,
+        evaluationMemory: evaluationMemory ? evaluationMemory.id : null, memoryError,
+        failures, terminal, terminalError, evidence,
+      };
     }
 
     // ── REFUSED: a refusal is an ANSWER, so the run must END ────────────
@@ -1038,6 +1325,11 @@ async function advanceCycle({ runId, objectiveId = null, ctx = null,
 
 module.exports = {
   advanceCycle, phaseOf, PHASE, WORKFLOW, MEMORY_SUBJECT_PREFIX, PHASE_GRACE_MINUTES,
+  // The lifecycle vocabulary, exported so checks and readers use the same words this file does
+  // rather than re-deriving which outcome row means which claim — that re-derivation is how the
+  // agent stage came to be read as business achievement in the first place.
+  AGENT_STAGE_OUTCOME, agentOutcomeId, businessOutcomeId, businessOutcomes,
+  employeeTaskId, EMPLOYEE_SLA_MINUTES,
   // Exported so the criterion can be tested directly. It is the line that decides whether this
   // cycle may claim to have validated a result independently, and for as long as it was
   // `anything.includes('')` that claim was false — a property worth a test of its own rather than

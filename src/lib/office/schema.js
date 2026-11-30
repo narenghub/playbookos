@@ -788,6 +788,36 @@ const DDL = [
    )`,
   `CREATE INDEX IF NOT EXISTS idx_office_outcomes_company_at ON office_outcomes (company_id, at DESC)`,
 
+  // ── THE AGENT'S WORK AND THE BUSINESS OBJECTIVE ARE DIFFERENT CLAIMS ──────
+  //
+  // Owner, 2026-11-30: *"outcome=achieved was recorded 15 seconds before the employee assignments
+  // were created. Both assignments remain pending… distinguish agent execution success from
+  // employee completion and final business objective achievement. Do not mark an
+  // employee-dependent objective achieved without the required completion evidence."*
+  //
+  // Measured in Monday's capture, and exactly right. The cycle wrote ONE outcome row, in VALIDATE,
+  // the moment the delegated steps validated, and put `achieved` in it — then REPORT assigned the
+  // employee task and ended the run. So `achieved` meant "the agent's steps checked out", while
+  // every reader of this table takes it to mean the objective was met, and the one party the
+  // objective actually depended on had not been asked yet.
+  //
+  // The vocabulary could not express the true state, so the code wrote the nearest false one.
+  // `agent_validated` is the missing word: the delegated execution was independently validated and
+  // the business objective is still open. It is deliberately NOT a success value — `achieved` stays
+  // reserved for an objective that has the completion evidence behind it.
+  `ALTER TABLE office_outcomes DROP CONSTRAINT IF EXISTS office_outcomes_outcome_check`,
+  `ALTER TABLE office_outcomes ADD CONSTRAINT office_outcomes_outcome_check
+     CHECK (outcome IN ('agent_validated','achieved','partial','no_effect','refused','failed'))`,
+  //
+  // PLACED AFTER THE CREATE TABLE ABOVE, DELIBERATELY. The first version of this sat ~480 lines
+  // earlier, next to the office_approvals constraint it was modelled on — which is BEFORE
+  // office_outcomes exists. On a database that already had the table it was harmless; on an empty
+  // one the ALTER failed, and because this array is applied as one block, Postgres aborted
+  // everything after it. `user_companies does not exist` in an unrelated check was the symptom.
+  // src/lib/db.js carries the same warning about the same mistake, forty lines of comment long. I
+  // read it, then made it anyway, in the file next door.
+
+
   // ── B4.5: DEDUPLICATED OPERATIONAL ALERTS ─────────────────────────────────
   //
   // Owner's Priority 3 of 2026-11-25: *"implement deduplicated monitoring with NO external

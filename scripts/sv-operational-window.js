@@ -115,14 +115,40 @@ const head = (t) => { console.log(''); console.log(`  ── ${t} ──`); cons
   const unreadable = [];
   const windows = {};
   const absent = [];
+  // Tables that EXIST and that this reader cannot time-box. Kept apart from `absent` because
+  // conflating them printed a fact about the reader as a fact about the database.
+  const notWindowable = [];
 
   for (const [table, timeCandidates, idCols, printLimit] of SUBJECTS) {
     const have = cols.get(table);
     if (!have) { absent.push(`${table} (no such table)`); continue; }
 
+    // ── A TABLE THAT EXISTS IS NEVER "ABSENT" ───────────────────────────────
+    //
+    // Owner, 2026-11-30: *"Correct the evidence reporter so that an existing table with an
+    // unsupported timestamp column is not reported as an absent table."*
+    //
+    // Right, and the distinction is the whole value of the report. `worker_results`,
+    // `office_monitor_alerts` and `agent_messages` all appeared under "not present in this
+    // database" in Monday's capture. All three exist. What they lacked was a column from my
+    // candidate list to window on — a fact about this reader, printed as a fact about the database,
+    // directly under a heading that said the opposite of the truth.
+    //
+    // Two separate findings now: NOT WINDOWABLE (the table is there and this reader cannot time-box
+    // it, so its row count is still reported) and ABSENT (no such table at all).
     const timeCol = timeCandidates.find((c) => have.has(c));
     if (!timeCol) {
-      absent.push(`${table} (none of ${timeCandidates.join('/')} exists to window on)`);
+      let total = null; let countError = null;
+      try {
+        total = (await query(`SELECT COUNT(*)::int AS n FROM "${table}"`)).rows[0].n;
+      } catch (e) { countError = String(e.message).slice(0, 120); }
+      notWindowable.push({
+        table,
+        tried: timeCandidates,
+        columns: [...have.keys()].slice(0, 24),
+        total,
+        countError,
+      });
       continue;
     }
 
@@ -155,7 +181,7 @@ const head = (t) => { console.log(''); console.log(`  ── ${t} ──`); cons
   }
 
   if (AS_JSON) {
-    process.stdout.write(`${JSON.stringify({ since: SINCE, windows, absent, unreadable }, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify({ since: SINCE, windows, notWindowable, absent, unreadable }, null, 2)}\n`);
     process.exit(unreadable.length ? 1 : 0);
   }
 
@@ -189,11 +215,25 @@ const head = (t) => { console.log(''); console.log(`  ── ${t} ──`); cons
     if (w.total > cap) line('…', `${w.total - cap} further row(s) in the window, not printed`);
   }
 
+  if (notWindowable.length) {
+    head('present, but this reader cannot window them');
+    for (const nw of notWindowable) {
+      line(nw.table, nw.countError
+        ? `EXISTS — ${nw.total === null ? 'row count unreadable' : nw.total} (${nw.countError})`
+        : `EXISTS — ${nw.total} row(s) in total, not time-boxed`);
+      console.log(`      tried: ${nw.tried.join(', ')}`);
+      console.log(`      has:   ${nw.columns.join(', ')}`);
+    }
+    console.log('      These tables are PRESENT. What is missing is a timestamp column this reader');
+    console.log('      knows how to compare, which is a gap in the reader and not in the database.');
+    console.log('      Monday\'s capture filed all of these under "not present", which was false.');
+  }
+
   if (absent.length) {
     head('not present in this database');
     for (const a of absent) line('absent', a);
-    console.log('      Absent is a fact about this database, not a failure of the read. The office');
-    console.log('      schema and the product schema are not the same set of tables.');
+    console.log('      Genuinely no such table. Absent is a fact about this database, not a failure');
+    console.log('      of the read: the office schema and the product schema are not the same set.');
   }
 
   // ── THE QUESTION THE OWNER ACTUALLY ASKED ───────────────────────────────
@@ -241,7 +281,12 @@ const head = (t) => { console.log(''); console.log(`  ── ${t} ──`); cons
     for (const u of unreadable) console.log(`    ${u.table} — ${u.error}`);
     process.exit(1);
   }
-  console.log('  EVERY TABLE PRESENT IN THIS DATABASE WAS READ.');
+  if (notWindowable.length) {
+    console.log(`  EVERY TABLE THIS READER CAN WINDOW WAS READ. ${notWindowable.length} present `
+      + 'table(s) could not be time-boxed and are listed above with their real columns.');
+  } else {
+    console.log('  EVERY TABLE PRESENT IN THIS DATABASE WAS READ.');
+  }
   process.exit(0);
 })().catch((e) => {
   process.stderr.write(`FAILED  ${String(e.message).slice(0, 300)}\n`);

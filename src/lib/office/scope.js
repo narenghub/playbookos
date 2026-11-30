@@ -1798,8 +1798,12 @@ async function liveRunProgress(ctx, { limit = 20 } = {}, deps = {}) {
  */
 async function companyAuthorization(ctx, deps = {}) {
   assertContext(ctx);
+  // `is_synthetic` comes back with the authorization because the synthetic-employee responder's
+  // containment depends on it, and a responder that read it through a second query could be
+  // pointed at a different row than the one authorizing the work. It is a DATABASE fact about the
+  // company, not configuration, which is what makes it usable as containment at all.
   const res = await q(deps)(
-    `SELECT id, status FROM companies WHERE id = $1`, [ctx.companyId]);
+    `SELECT id, status, is_synthetic FROM companies WHERE id = $1`, [ctx.companyId]);
   return res.rows[0] || null;
 }
 
