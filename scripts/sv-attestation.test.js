@@ -352,3 +352,70 @@ test('keychainAvailable is false where security is absent, without throwing', ()
   assert.equal(ATT.keychainAvailable({ exec: () => { throw new Error('ENOENT'); } }), false);
   assert.equal(ATT.keychainAvailable({ exec: () => '' }), true);
 });
+
+// ═══ THE SIGNING KEY MUST NOT ESCAPE, AND THIS DRIVES THE REAL SCRIPT ════
+//
+// Owner, 2026-11-30: *"Verify that the owner-controlled Keychain signing implementation does not
+// expose the private key."* Asserting it about the library is not enough — the key is handled by
+// `sv-attest.js`, which prints a report, and a report is exactly where a secret leaks. So this runs
+// the SHIPPED script as a child process with `security` and the network replaced, and searches its
+// entire output for the key.
+
+test('sv-attest never emits the signing key, on success or on failure', () => {
+  const fs2 = require('node:fs');
+  const os2 = require('node:os');
+  const path2 = require('node:path');
+  const { spawnSync } = require('node:child_process');
+
+  const pair = ATT.generateKeyPair();
+  const dir = fs2.mkdtempSync(path2.join(os2.tmpdir(), 'attest-leak-'));
+
+  // A fake `security` that answers find-generic-password with the key, and a fake Railway that
+  // answers with facts. Both injected by preloading over the module/binary the script uses.
+  const preload = path2.join(dir, 'preload.js');
+  fs2.writeFileSync(preload, `
+'use strict';
+const cp = require('node:child_process');
+const realExec = cp.execFileSync;
+cp.execFileSync = (file, args, opts) => {
+  if (String(file).endsWith('security')) {
+    if (args[0] === 'find-generic-password') return ${JSON.stringify(JSON.stringify(pair.privateKey))};
+    return '';
+  }
+  return realExec(file, args, opts);
+};
+// Railway: refuse, so the script takes its failure path too. A leak in an error message counts.
+globalThis.fetch = async () => { throw new Error('no network in this test'); };
+`);
+
+  const r = spawnSync(process.execPath,
+    ['-r', preload, path2.join(__dirname, 'sv-attest.js'), '--keychain', '--write'],
+    { encoding: 'utf8', timeout: 60000, env: { ...process.env, RAILWAY_TOKEN: 'rlwy_fake_for_test' } });
+
+  const all = `${r.stdout || ''}${r.stderr || ''}`;
+  assert.ok(all.length > 0, 'the script produced no output at all, so this test proves nothing');
+
+  // The whole PEM, and every individual base64 line of it. A key split across lines is still a key.
+  assert.equal(all.includes(pair.privateKey.trim()), false, 'the script printed the signing key');
+  for (const line of pair.privateKey.split('\n')) {
+    const body = line.trim();
+    if (body.length < 20 || body.startsWith('-----')) continue;
+    assert.equal(all.includes(body), false, `the script printed a line of the signing key: ${body.slice(0, 12)}…`);
+  }
+  // And it must not have leaked the Railway token either.
+  assert.equal(all.includes('rlwy_fake_for_test'), false, 'the script printed the Railway token');
+});
+
+test('the library itself writes the key to no file and no stream', () => {
+  // Belt and braces around the script test: the functions that touch the key are inspected for a
+  // write of any kind. Comments are blanked first so the header's discussion cannot satisfy it.
+  const fs2 = require('node:fs');
+  const path2 = require('node:path');
+  const LEX = require('./js-lex.js');
+  const src = LEX.blankCommentsOnly(
+    fs2.readFileSync(path2.join(__dirname, 'lib', 'sv-attestation.js'), 'utf8'));
+  for (const re of [/writeFileSync/, /appendFileSync/, /createWriteStream/,
+    /console\.log\([^)]*privateKey/, /process\.stdout\.write\([^)]*privateKey/]) {
+    assert.doesNotMatch(src, re, `sv-attestation.js contains ${re}`);
+  }
+});
