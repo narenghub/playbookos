@@ -159,8 +159,59 @@ function verifyArtifact(dir, {
  * A record naming a commit nobody has ever seen approves nothing, so `git cat-file -e` is the
  * second half of "reviewed source commit". `gitRoot` is injectable so the tests can point it at a
  * fixture without needing a repository.
+ *
+ * ── WHERE THIS CHECK CAN AND CANNOT MEAN ANYTHING ───────────────────────────
+ *
+ * It fired for real on 2026-11-30, refusing a provisioning run inside Railway with *"the approval
+ * record names commit 66e6c3c5236d, which is not a commit in this repository"*. The refusal was
+ * correct and it exposed a gap in my reasoning rather than a tampered artifact: the deployment is
+ * an uploaded TARBALL WITH NO `.git`, so there was no history to look in.
+ *
+ * The deeper point is that inside that container the approval record is not anchored at all. It is
+ * one more uploaded file, editable by whoever assembled the upload, exactly like the artifact and
+ * its manifest. "Committed" is a property of a repository, and there is no repository there.
+ *
+ * So the anchoring has to happen BEFORE the upload, where the repository exists — and it does:
+ * `scripts/sv-verify-upload.js` runs this with the commit check enforced, against the real tree,
+ * and refuses to stage an upload that fails. What the deployed run can still do honestly is
+ * re-compute the DIGESTS against the record it carries, which catches an artifact that drifted
+ * from its record in transit.
+ *
+ * `allowUnverifiedCommit` permits exactly that case, and only that case: NO REPOSITORY PRESENT. A
+ * repository that exists and does not contain the commit is still a refusal — that is the forged
+ * record this check was written for, and it must not become reachable by deleting `.git`. The
+ * caller is told which happened through `commitVerified`, and sv-provision.js prints it, because a
+ * check that silently downgrades is worse than one that is absent.
+ *
+ * ── AND THE FLAG ALONE IS STILL NOT ENOUGH ─────────────────────────────────
+ *
+ * Owner, 2026-11-29 (point 2): *"The allowUnverifiedCommit option must not become a production or
+ * synthetic-validation runtime bypass. Where Git history is unavailable in the deployed artifact,
+ * require independently trusted build provenance."*
+ *
+ * That is correct, and the version before this one did not meet it. Everything the deployed run
+ * could check lived INSIDE the upload — the artifact, its manifest, the approval record — so all of
+ * it moves together when the upload is reassembled. The only thing a rewritten tarball cannot
+ * rewrite is state held by the PLATFORM, outside the tarball: a service's environment variables are
+ * set with the project token and arrive from Railway, not from the archive.
+ *
+ * So `attestation` is now REQUIRED whenever the commit cannot be verified. It carries two facts
+ * from outside the tree:
+ *
+ *   • `artifact` — the digest the deployer recorded for the tree it uploaded. The caller passes the
+ *     digest this process MEASURED of its own files; the two must agree. A rewritten tree changes
+ *     the measurement and not the variable, so a mismatch is the tamper signal.
+ *   • `commit` — the commit the deployer labelled the service with. It must equal the one the
+ *     approval record names, which is how the record's provenance survives the loss of history.
+ *
+ * Absent or unevaluable attestation is a REFUSAL, not a downgrade: an attestation that is skipped
+ * when it is missing is the same defect as a monitor pin that passes when its field is absent, and
+ * this repository has now shipped that mistake twice. `requireAttestation: false` exists only for
+ * the pre-upload path, where the real commit check is enforced instead and is strictly stronger.
  */
-function readApproval(gitRoot, { exec = null } = {}) {
+function readApproval(gitRoot, {
+  exec = null, allowUnverifiedCommit = false, attestation = null, requireAttestation = true,
+} = {}) {
   const p = path.join(gitRoot, APPROVAL_PATH);
   if (!fs.existsSync(p)) {
     return { ok: false, reason: `${APPROVAL_PATH} does not exist`, approval: null };
@@ -173,15 +224,71 @@ function readApproval(gitRoot, { exec = null } = {}) {
   }
   const run = exec || ((args) => require('node:child_process')
     .execFileSync('git', args, { cwd: gitRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }));
+
+  // Is there a repository here at all? Asked BEFORE the lookup, so the two failures can never be
+  // confused: "no history to look in" and "looked, and the commit is not there" are different
+  // facts, and only the first may ever be tolerated.
+  const hasRepo = fs.existsSync(path.join(gitRoot, '.git'));
+
   try {
     run(['cat-file', '-e', `${approval.builtFromCommit}^{commit}`]);
   } catch {
-    return { ok: false, approval,
+    if (!hasRepo) {
+      if (!allowUnverifiedCommit) {
+        return { ok: false, approval, commitVerified: false,
+          reason: `there is no git repository at ${gitRoot}, so the commit the approval record `
+            + 'names cannot be checked. Run this where the repository is, or pass '
+            + 'allowUnverifiedCommit for a deployed context that is anchored before upload.' };
+      }
+      // ── OUT-OF-TREE PROVENANCE, OR NOTHING ──────────────────────────────
+      if (requireAttestation) {
+        const a = attestation || {};
+        const want = String(a.expectedArtifact || '').trim();
+        const measured = String(a.measuredArtifact || '').trim();
+        const label = String(a.commit || '').trim();
+        const named = String(approval.builtFromCommit || '').trim();
+
+        if (!want || !measured || !label) {
+          return { ok: false, approval, commitVerified: false,
+            reason: 'this tree carries no git history, so the approval record is not anchored by '
+              + 'anything inside it. Independently trusted provenance is required and was not '
+              + `supplied: ${[!want && 'the expected artifact digest', !measured && 'a measured '
+                + 'artifact digest', !label && 'the deployed commit label'].filter(Boolean).join(', ')}`
+              + ' is missing. These come from the service\'s environment, which the upload cannot '
+              + 'rewrite — an absent attestation is a refusal, never a downgrade.' };
+        }
+        if (want !== measured) {
+          return { ok: false, approval, commitVerified: false,
+            reason: `the artifact digest this process measured of its own files `
+              + `(${measured.slice(0, 16)}…) is not the digest recorded for the uploaded tree `
+              + `(${want.slice(0, 16)}…). The tree and the platform's record of it disagree, which `
+              + 'is what a rewritten upload looks like.' };
+        }
+        if (label !== named && label.slice(0, 7) !== named.slice(0, 7)) {
+          return { ok: false, approval, commitVerified: false,
+            reason: `the approval record names commit ${named.slice(0, 12)} and this service is `
+              + `labelled ${label.slice(0, 12)}. Without history to check against, the label is the `
+              + 'only external witness to which commit was approved, and it does not agree.' };
+        }
+        return { ok: true, reason: null, approval, commitVerified: false, attested: true,
+          note: 'the commit was not verified against history — this tree carries none — but the '
+            + 'measured artifact digest matches the digest recorded for the upload, and the '
+            + 'deployed commit label matches the one the approval record names. Both of those come '
+            + 'from the service environment, which the upload cannot rewrite.' };
+      }
+      return { ok: true, reason: null, approval, commitVerified: false, attested: false,
+        note: 'the commit named by the approval record was NOT verified: this tree carries no git '
+          + 'history. The digests below still bind these bytes to that record; the record itself '
+          + 'was anchored to the repository before this upload was staged.' };
+    }
+    // A repository IS present and the commit is not in it. This is the forged-record case, and
+    // `allowUnverifiedCommit` deliberately does not reach it.
+    return { ok: false, approval, commitVerified: false,
       reason: `the approval record names commit ${String(approval.builtFromCommit).slice(0, 12)}, `
         + 'which is not a commit in this repository. A record naming a commit nobody has seen '
         + 'approves nothing.' };
   }
-  return { ok: true, reason: null, approval };
+  return { ok: true, reason: null, approval, commitVerified: true };
 }
 
 module.exports = { FILES, APPROVAL_PATH, verifyArtifact, readApproval, sha256 };

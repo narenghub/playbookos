@@ -420,13 +420,20 @@ async function assertSyntheticValidationDatabase(query, opts = {}) {
 // The second sentence is satisfied by construction and not by a list: `db-identity.js` is
 // UNMODIFIED, `assertDevelopmentDatabase` still returns true only for `development`, and no
 // existing caller requires this file. The list below is what may call the gate above.
-// Every entry here EXISTS. The restricted scheduler for this environment is not listed, and will
-// be added by the commit that writes it — a declared authorization for a file that does not yet
-// exist is a pre-authorization, and a list running ahead of the code is a pattern this repository
-// has been bitten by more than once.
+// Every entry here EXISTS, and each was added by the commit that wrote the file — never ahead of
+// it. A declared authorization for a file that does not yet exist is a pre-authorization, and a
+// list running ahead of the code is a pattern this repository has been bitten by more than once.
+// `check-sv-entrypoints.js` asserts the correspondence in both directions.
 const AUTHORIZED_ENTRYPOINTS = Object.freeze([
   'scripts/sv-provision.js',
   'scripts/sv-inventory.js',
+  'scripts/sv-office-scheduler.js',
+  // The worker API is shared between the two environments: without PLAYNEXA_SV_CONFIRM it takes
+  // the unchanged development path, and with it, it proves this environment the six-way way.
+  'scripts/dev-worker-api-server.js',
+  // Minting a credential that can execute tasks, against a database that has not proved what it
+  // is, is exactly what this gate exists to prevent — so the enrolment wrapper asks it first.
+  'scripts/sv-enroll-cloud-worker.js',
   'scripts/check-synthetic-validation-identity-db.js',
 ]);
 

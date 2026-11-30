@@ -74,12 +74,8 @@ if (!process.env.DATABASE_URL) refuse('DATABASE_URL is not set.');
 // cheaper line: a credential that is not in the environment cannot be spent by a bug in a path
 // nobody reviewed. Refusing at boot also means the posture is a fact about the service rather than
 // a claim in a document.
-const FORBIDDEN_CREDENTIALS = [
-  'ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'RESEND_API_KEY',
-  'TWILIO_ACCOUNT_SID', 'TWILIO_AUTH_TOKEN', 'APOLLO_API_KEY',
-  'LINKEDIN_ACCESS_TOKEN', 'GOOGLE_REFRESH_TOKEN', 'STRIPE_SECRET_KEY',
-];
-const present = FORBIDDEN_CREDENTIALS.filter((k) => String(process.env[k] || '').trim() !== '');
+const GUARD = require('./lib/office-boot-guard');
+const present = GUARD.providerCredentialsPresent();
 if (present.length) {
   refuse(`${present.length} provider credential(s) are set on this service: ${present.join(', ')}.`,
     'A development scheduler must not be able to make a real provider call, send a real message or '
@@ -102,25 +98,7 @@ if (present.length) {
   //
   // Computed in-process rather than by a separate one-off job on purpose: a digest taken in another
   // container proves the ARCHIVE was faithful, not that THIS process is running it.
-  {
-    const { execFileSync } = require('node:child_process');
-    let digest = '(not computed)';
-    try {
-      const out = execFileSync(process.execPath,
-        [require('node:path').join(__dirname, 'artifact-digest.js'), '--json'],
-        { encoding: 'utf8', timeout: 30000 });
-      const parsed = JSON.parse(out);
-      digest = `${parsed.digest} (${parsed.files} files)`;
-    } catch (e) {
-      // Not fatal: a scheduler that refuses to run because it could not hash itself would be an
-      // outage caused by its own evidence gathering.
-      digest = `(digest failed: ${String(e.message).slice(0, 80)})`;
-    }
-    console.log(`  --    labelled commit  ${process.env.RAILWAY_GIT_COMMIT_SHA || '(unset)'}`);
-    console.log(`  --    artifact digest  ${digest}`);
-    console.log('  --    the label is asserted by hand; the digest is measured from disk. Compare '
-      + 'the digest with one generated from that commit.');
-  }
+  GUARD.reportArtifactDigest();
 
   // ── 3. THE DATABASE, IDENTIFIED BY CONTENT ───────────────────────────────
   const DBID = require('./lib/db-identity');
@@ -138,40 +116,18 @@ if (present.length) {
   // name theirs. A missing table is reported BY NAME — the owner's requirement is to "identify any
   // remaining schema incompatibility explicitly", and a boot that half-works and fails six phases
   // later is the opposite of that.
-  const REQUIRED = [
-    ...require('../src/lib/office/schema').KERNEL_TABLES,
-    'agent_runs', 'agent_run_events',            // runs, and the durable event trail
-    'companies',                                 // the isolation boundary
-    'worker_tasks', 'worker_results',            // cloud-worker execution
-    'office_scheduler_heartbeats',               // liveness, which is how this process is observed
-    'autonomy_stops',                            // containment
-    // Organizational memory (owner directive 2026-11-28 §2). Taken from the module's own export
-    // rather than spelled, so the two cannot disagree.
-    //
-    // Listed because leaving it out was a real gap in this guard: the cycle writes memory through
-    // office/memory.remember partway through a phase, so a missing table would have surfaced as a
-    // failure mid-cycle rather than as a named refusal at boot — which is precisely what this
-    // check exists to prevent, and what the directive means by identifying a schema
-    // incompatibility explicitly.
-    ...require('../src/lib/office/memory').MEMORY_TABLES,
-  ];
-  const have = new Set((await query(
-    `SELECT tablename FROM pg_tables WHERE schemaname = current_schema()`))
-    .rows.map((r) => String(r.tablename).toLowerCase()));
-  const missing = [...new Set(REQUIRED)].filter((t) => !have.has(t));
+  const missing = await GUARD.missingTables(query);
   if (missing.length) {
     refuse(`${missing.length} table(s) the office cycle needs are absent: ${missing.join(', ')}.`,
       'Run scripts/m7-dev-migrate.js against this database first.');
   }
-  ok(`all ${new Set(REQUIRED).size} tables the cycle needs are present`);
+  ok(`all ${GUARD.requiredTables().length} tables the cycle needs are present`);
 
   // Memory and reporting are MODULES rather than tables of their own; asserting they load here
   // means a missing dependency is a refusal at boot instead of a failure mid-phase.
-  for (const m of ['./memory', './decomposition', './delegation', './cycle', './monitor',
-    './initiator', './recovery', './command-center', './execute']) {
-    try { require(`../src/lib/office/${m.slice(2)}`); } catch (e) {
-      refuse(`src/lib/office/${m.slice(2)} does not load: ${e.message}`);
-    }
+  {
+    const bad = GUARD.moduleThatDoesNotLoad();
+    if (bad) refuse(bad);
   }
   ok('every office module the cycle uses loads');
 
@@ -212,25 +168,7 @@ if (present.length) {
   // It was caught only because the runtime contradicted it in the same log. A boot banner that
   // confidently reports the opposite of what will happen is worse than no banner, so this now
   // mirrors the real call exactly.
-  const autonomy = require('../src/lib/autonomy');
-  const { OFFICE_CRONS } = require('../src/lib/office/scheduler');
-  for (const wf of OFFICE_CRONS) {
-    let stopped = null;
-    try {
-      stopped = await autonomy.checkStopped(
-        autonomy.scopesForCron(wf), { consequential: true });
-    } catch (e) {
-      refuse(`the kill state for ${wf} is unreadable (${e.message}).`,
-        'Refusing rather than starting a scheduler whose containment cannot be read.');
-    }
-    if (stopped) note(`${wf} is STOPPED by ${stopped.scope_type}`
-      + `${stopped.scope_key ? `:${stopped.scope_key}` : ''} — it will fire and do nothing`);
-    else ok(`${wf} is permitted`);
-  }
-
-  const totalStops = (await query(
-    `SELECT COUNT(*)::int n FROM autonomy_stops WHERE scope_type = 'workflow'`)).rows[0].n;
-  note(`${totalStops} workflow stop(s) in this database — unrelated crons stay halted`);
+  await GUARD.reportContainment(query, { ok, note, refuse });
 
   // ── 7. THE SCHEDULE. ONE CALL, SHARED WITH server.js ────────────────────
   const { registerOfficeSchedule } = require('../src/lib/office/scheduler');

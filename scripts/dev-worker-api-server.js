@@ -121,8 +121,23 @@ app.disable('x-powered-by');
 // re-serialised by express would hash differently.
 app.use(express.json({ limit: '1mb', verify: (req, res, buf) => { req.rawBody = buf; } }));
 
-// Reports the commit so wait-for-deploy.sh works against this service too, and names itself a dev
-// API so nothing mistakes it for production in a screenshot or a log.
+// ── WHAT /health HAS TO CARRY, AND WHY ────────────────────────────────────
+//
+// Owner correction 2026-11-29, point 4: the independent monitor must *"verify expected environment
+// identity, production=false, database connectivity and deployed artifact identity."* A monitor can
+// only check what the endpoint publishes, so all four are published here.
+//
+// `commit` is a LABEL — asserted by whoever deployed. Owner, 2026-11-25: *"An environment variable
+// containing a commit SHA alone is not proof of deployed code identity."* So `artifact` sits beside
+// it: a digest measured from this container's own files at boot, by this process. The monitor pins
+// the digest; the label is for a human comparing the two. A service uploaded rather than
+// git-deployed has no RAILWAY_GIT_COMMIT_SHA at all, which is why PLAYNEXA_COMMIT is read as well —
+// and why reporting the label alone would have been worthless on exactly this service.
+//
+// `environment` is the PINNED id this process proved itself against, never a name: the name
+// `production` is used by this very environment and decides nothing anywhere in this system.
+const BOOT = { artifact: null, environment: null };
+
 app.get('/health', async (req, res) => {
   let db = 'unknown';
   try { await query('SELECT 1'); db = 'connected'; } catch (e) { db = 'error'; }
@@ -131,7 +146,9 @@ app.get('/health', async (req, res) => {
     service: 'm7-dev-worker-api',
     production: false,
     db,
-    commit: process.env.RAILWAY_GIT_COMMIT_SHA || null,
+    commit: process.env.RAILWAY_GIT_COMMIT_SHA || process.env.PLAYNEXA_COMMIT || null,
+    artifact: BOOT.artifact,
+    environment: BOOT.environment,
     worker_api: 'enabled',
   });
 });
@@ -161,11 +178,100 @@ const IDENTITY = require('./lib/db-identity');
 const port = Number(process.env.PORT) || 3100;
 let server = null;
 
+// ── TWO WAYS A DATABASE MAY PROVE IT IS NOT PRODUCTION ─────────────────────
+//
+// The gated development database holds nothing but the M7 subsystem's own tables, so
+// `assertDevelopmentDatabase` can identify it. The synthetic-validation database holds the full
+// production SCHEMA with synthetic rows in it, and that same detector correctly calls it
+// `production_fingerprint` — populated `users` and `companies` are precisely its fingerprint.
+//
+// Weakening the detector to let the second one through was never an option: it is the one check
+// that catches a development database restored from a production dump. So that environment proves
+// itself the other way, through the six-way synthetic-validation gate.
+//
+// WITHOUT `PLAYNEXA_SV_CONFIRM=yes` THIS FILE BEHAVES EXACTLY AS BEFORE. The gated service does not
+// set it, takes the original branch, and none of its refusals change. The alternative is opt-in by
+// an explicit marker, the same shape as every other switch in this file.
+async function identifyTarget() {
+  const log = (m) => console.log(`[m7-dev-worker-api]${m ? ` ${m}` : ''}`);
+  if (String(process.env.PLAYNEXA_SV_CONFIRM) !== 'yes') {
+    return IDENTITY.assertDevelopmentDatabase(query, { log });
+  }
+
+  const PINS = require('./lib/sv-pins');
+  const SV = require('./lib/sv-identity');
+  if (!process.env.RAILWAY_TOKEN) {
+    log('  REFUSED — PLAYNEXA_SV_CONFIRM is set but RAILWAY_TOKEN is not. Five of the six identity '
+      + 'conditions are Railway facts for the pinned ids, and not evaluated is a refusal.');
+    return { ok: false, verdict: 'refused' };
+  }
+  const https = require('node:https');
+  const infra = await new Promise((resolve, reject) => {
+    const body = JSON.stringify({
+      query: `query($p:String!,$e:String!,$s:String!){ variables(projectId:$p, environmentId:$e, serviceId:$s) }`,
+      variables: { p: PINS.projectId, e: PINS.environmentId, s: PINS.databaseServiceId },
+    });
+    const req = https.request({
+      hostname: 'backboard.railway.com', path: '/graphql/v2', method: 'POST',
+      headers: { 'Project-Access-Token': process.env.RAILWAY_TOKEN,
+        'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
+      timeout: 30000,
+    }, (res) => {
+      let out = '';
+      res.on('data', (c) => { out += c; });
+      res.on('end', () => {
+        let parsed;
+        try { parsed = JSON.parse(out); } catch { return reject(new Error(out.slice(0, 160))); }
+        if (parsed.errors) return reject(new Error(parsed.errors.map((e) => e.message).join('; ')));
+        const v = parsed.data.variables || {};
+        const url = v.DATABASE_URL || v.DATABASE_PRIVATE_URL || null;
+        return resolve({
+          projectId: PINS.projectId,
+          environmentId: PINS.environmentId,
+          databaseServiceId: PINS.databaseServiceId,
+          databaseUrlDigest: url ? SV.credentialDigest(url) : null,
+          environmentNonce: v[PINS.nonceVariable] || null,
+        });
+      });
+    });
+    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.end(body);
+  });
+
+  return SV.assertSyntheticValidationDatabase(query, {
+    entrypoint: 'scripts/dev-worker-api-server.js',
+    pins: PINS, infra, credential: process.env.DATABASE_URL, log,
+  });
+}
+
+/**
+ * Measure this container's own files. In-process on purpose: a digest taken anywhere else proves
+ * the archive was faithful, not that THIS process is running it. Never fatal — an API that refused
+ * to serve because it could not hash itself would be an outage caused by its own evidence
+ * gathering, and `artifact: null` is a visible, honest absence that a pinned monitor rejects.
+ */
+function measureArtifact() {
+  const { execFileSync } = require('node:child_process');
+  const path = require('node:path');
+  try {
+    const out = execFileSync(process.execPath,
+      [path.join(__dirname, 'artifact-digest.js'), '--json'], { encoding: 'utf8', timeout: 60000 });
+    return JSON.parse(out).digest || null;
+  } catch (e) {
+    console.error(`[m7-dev-worker-api] artifact digest not measured: ${String(e.message).slice(0, 120)}`);
+    return null;
+  }
+}
+
 (async () => {
-  const identified = await IDENTITY.assertDevelopmentDatabase(query,
-    { log: (m) => console.log(`[m7-dev-worker-api]${m ? ` ${m}` : ''}`) });
+  BOOT.artifact = measureArtifact();
+  if (String(process.env.PLAYNEXA_SV_CONFIRM) === 'yes') {
+    BOOT.environment = require('./lib/sv-pins').environmentId;
+  }
+  const identified = await identifyTarget();
   if (!identified.ok) {
-    console.error(`REFUSED: the database was not identified as development `
+    console.error(`REFUSED: the database was not identified as an approved target `
       + `(${identified.verdict}). Nothing is served.`);
     await pool.end().catch(() => {});
     process.exit(2);
@@ -181,6 +287,8 @@ function start() {
 server = app.listen(port, () => {
   console.log(`[m7-dev-worker-api] listening on ${port}`);
   console.log(`[m7-dev-worker-api] database host: ${dbHost}`);
+  console.log(`[m7-dev-worker-api] labelled commit: ${process.env.RAILWAY_GIT_COMMIT_SHA || process.env.PLAYNEXA_COMMIT || '(unset)'}`);
+  console.log(`[m7-dev-worker-api] artifact digest (measured here): ${BOOT.artifact || '(not measured)'}`);
   console.log('[m7-dev-worker-api] crons registered: 0 (server.js is not loaded by this process)');
   console.log('[m7-dev-worker-api] provider clients constructed: 0');
   console.log('[m7-dev-worker-api] routes: GET /health, POST /api/worker/{enroll,claim,heartbeat,result}, GET /api/worker/lease/:runId');

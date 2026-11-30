@@ -49,6 +49,10 @@ const ENTRY = 'scripts/sv-provision.js';
 const argv = process.argv.slice(2);
 const arg = (n, d = null) => { const i = argv.indexOf(`--${n}`); return i >= 0 && argv[i + 1] ? argv[i + 1] : d; };
 const APPLY = argv.includes('--apply');
+// --reset drops the public schema before applying. It is guarded by the marker-ROW check above:
+// an environment that was ever provisioned refuses before this flag is consulted, so it can only
+// ever discard the debris of a run that failed partway.
+const RESET = argv.includes('--reset');
 const ARTIFACT = arg('artifact');
 
 let failed = 0;
@@ -114,17 +118,21 @@ function gql(query, variables) {
   });
 }
 
-const variablesFor = async (environmentId, serviceId) => {
+// `projectId` is a parameter, not PINS.projectId: the gated database now lives in a DIFFERENT
+// PROJECT, and a lookup hard-wired to this project's id would have asked the wrong one and reported
+// "no database URL" — which reads as "the comparison could not be made" and is one short step from
+// "the comparison passed".
+const variablesFor = async (projectId, environmentId, serviceId) => {
   const r = await gql(
     `query($p:String!,$e:String!,$s:String!){ variables(projectId:$p, environmentId:$e, serviceId:$s) }`,
-    { p: PINS.projectId, e: environmentId, s: serviceId });
+    { p: projectId, e: environmentId, s: serviceId });
   if (r.errors) throw new Error(r.errors.map((e) => e.message).join('; ').slice(0, 200));
   return r.data.variables || {};
 };
 
 /** The five infrastructure facts, by PINNED id. No environment name is read for any purpose. */
 async function fetchInfra() {
-  const v = await variablesFor(PINS.environmentId, PINS.databaseServiceId);
+  const v = await variablesFor(PINS.projectId, PINS.environmentId, PINS.databaseServiceId);
   const url = v.DATABASE_URL || v.DATABASE_PRIVATE_URL || null;
   return {
     projectId: PINS.projectId,
@@ -168,15 +176,48 @@ async function fetchInfra() {
   if (baseline.verdict === IDENT.VERDICT.CANNOT_TELL) {
     die(2, `the database could not be inspected: ${baseline.detail}`);
   }
+  // ── THE MARKER ROW, NOT THE MARKER TABLE ─────────────────────────────────
+  //
+  // This asked whether the marker TABLE existed, and that was wrong from the moment the artifact
+  // started carrying the marker's DDL — which it does by design, so the persistent database gets
+  // the table and its immutability trigger without running a migration here. The table therefore
+  // exists the instant the schema is applied, and a run that got as far as step 2 and then failed
+  // left every later attempt refusing "this database already carries a marker" when it carried no
+  // marker at all. The check named a thing that was present and meant a thing that was not.
+  //
+  // What makes a database already-provisioned is a marker ROW. Asked with to_regclass first, so a
+  // database without the table answers "no row" rather than raising.
+  let markerRows = 0;
   if (baseline.tables.includes(SV.MARKER_TABLE)) {
-    die(2, 'this database already carries a synthetic-validation marker, which is immutable by '
+    markerRows = (await query(
+      `SELECT COUNT(*)::int AS n FROM ${SV.MARKER_TABLE}`)).rows[0].n;
+  }
+  if (markerRows) {
+    die(2, 'this database already carries a synthetic-validation marker ROW, which is immutable by '
       + 'database trigger. Re-provisioning starts from a NEW database, not an overwrite. Use '
       + 'scripts/sv-inventory.js to see what is in this one.');
   }
-  if (baseline.tables.length) {
-    die(2, `the database already holds ${baseline.tables.length} table(s) and no marker `
-      + `(${baseline.verdict}). The artifact applies to an EMPTY database only — a half-built one `
-      + 'is the state this refuses to guess about.');
+  if (baseline.tables.length && !RESET) {
+    die(2, `the database already holds ${baseline.tables.length} table(s) and no marker row `
+      + `(${baseline.verdict}). The artifact applies to an EMPTY database — a half-built one is `
+      + 'the state this refuses to guess about. If this is the debris of a provisioning run that '
+      + 'failed partway, --reset drops the public schema and starts over; it refuses outright if a '
+      + 'marker row exists, so it can never discard a provisioned environment.');
+  }
+  if (baseline.tables.length && RESET) {
+    // Guarded by the marker-row check above, which has already refused if this environment was
+    // ever provisioned. What is dropped here is the debris of a failed run and nothing else.
+    note(`--reset: dropping ${baseline.tables.length} table(s) left by a previous attempt`);
+    if (!APPLY) {
+      note('(plan only — nothing is dropped without --apply)');
+    } else {
+      await query('DROP SCHEMA public CASCADE');
+      await query('CREATE SCHEMA public');
+      const left = (await query(
+        `SELECT COUNT(*)::int AS n FROM pg_tables WHERE schemaname = current_schema()`)).rows[0].n;
+      if (left) bad(`${left} table(s) survived the reset`);
+      else ok('the schema is empty again');
+    }
   }
   ok('the database is empty — nothing has been created here yet');
 
@@ -191,10 +232,54 @@ async function fetchInfra() {
   // The committed approval record FIRST, because without it the artifact's own manifest is the only
   // witness to its own contents — which is the hole the owner named: a rewritten artifact and a
   // rewritten manifest agree with each other whoever wrote them.
-  const appr = ART.readApproval(ROOT);
+  // `allowUnverifiedCommit`: this script runs INSIDE the synthetic-validation project, as an
+  // uploaded tarball with no `.git`. There is no history here to check a commit against — and more
+  // to the point, there is no repository here, so the approval record travelling with the upload is
+  // not independently anchored either way. `scripts/sv-verify-upload.js` does that anchoring before
+  // the upload is staged, where the repository is real and the commit check is enforced.
+  //
+  // What this run can still do honestly is re-compute the DIGESTS against the record it carries,
+  // which catches an artifact that drifted from its record in transit. Whether the commit was
+  // verified is printed either way, because a check that silently downgrades is worse than one that
+  // is absent. A repository that EXISTS and lacks the commit is still refused.
+  // ── THE ATTESTATION, WHICH COMES FROM OUTSIDE THE UPLOAD ────────────────
+  //
+  // Owner point 2, 2026-11-29: *"Where Git history is unavailable in the deployed artifact, require
+  // independently trusted build provenance."* Everything else this run can read came in the same
+  // tarball and moves with it. These two facts do not: they are service variables, set with the
+  // project token, delivered by Railway. The digest is MEASURED here, in this process, over this
+  // container's files — a digest computed anywhere else would prove the archive was faithful rather
+  // than that this code is running.
+  const measuredArtifact = (() => {
+    try {
+      const out = require('node:child_process').execFileSync(process.execPath,
+        [path.join(__dirname, 'artifact-digest.js'), '--json'], { encoding: 'utf8', timeout: 60000 });
+      return JSON.parse(out).digest || '';
+    } catch (e) {
+      // Not fatal HERE: readApproval refuses on an empty measurement, and it says why better than
+      // a second message would. What must not happen is proceeding as if it were verified.
+      note(`the artifact digest could not be measured: ${String(e.message).slice(0, 100)}`);
+      return '';
+    }
+  })();
+  const appr = ART.readApproval(ROOT, {
+    allowUnverifiedCommit: true,
+    attestation: {
+      measuredArtifact,
+      expectedArtifact: process.env.PLAYNEXA_EXPECTED_ARTIFACT || '',
+      commit: process.env.RAILWAY_GIT_COMMIT_SHA || process.env.PLAYNEXA_COMMIT || '',
+    },
+  });
   if (!appr.ok) die(2, appr.reason);
-  ok(`the committed approval record approves an artifact built from `
-    + `${String(appr.approval.builtFromCommit).slice(0, 7)}, and that commit is in this history`);
+  if (appr.commitVerified) {
+    ok(`the committed approval record approves an artifact built from `
+      + `${String(appr.approval.builtFromCommit).slice(0, 7)}, and that commit is in this history`);
+  } else {
+    ok(`the approval record names commit ${String(appr.approval.builtFromCommit).slice(0, 7)} and `
+      + 'this run has no history to check it against — so it is attested instead, from outside the '
+      + `upload: measured artifact ${measuredArtifact.slice(0, 16)}… equals the digest recorded for `
+      + 'this deployment, and the deployed commit label agrees with the record');
+  }
 
   const v = ART.verifyArtifact(ARTIFACT, {
     declaredConfigurationTables: FIX.RETAINED_CONFIGURATION.map((c) => c.table),
@@ -252,12 +337,35 @@ async function fetchInfra() {
   for (const [table, rows] of Object.entries(configuration)) {
     if (!rows.length) continue;
     const cols = Object.keys(rows[0]);
+
+    // ── JSON COLUMNS HAVE TO BE SERIALISED BACK BY HAND ────────────────────
+    //
+    // `pg` PARSES json and jsonb on the way out, so what the artifact holds for such a column is a
+    // JavaScript value, not text. On the way back in, an object is serialised to JSON — but an
+    // ARRAY is serialised as a Postgres array literal, `{a,b}`, which is not valid JSON and raises
+    // `invalid input syntax for type json`. That is what stopped the first apply, two tables in.
+    //
+    // The column's declared type is read from the catalogue rather than guessed from the value,
+    // because the value cannot tell them apart: a JS array is a legitimate shape for both a json
+    // column and a text[] column, and serialising a text[] as JSON would be the same bug mirrored.
+    const jsonCols = new Set((await query(
+      `SELECT column_name FROM information_schema.columns
+        WHERE table_schema = current_schema() AND table_name = $1
+          AND data_type IN ('json','jsonb')`, [table])).rows.map((r) => r.column_name));
+    if (jsonCols.size) note(`${table}: ${jsonCols.size} json column(s) re-serialised explicitly`);
+
+    const encode = (col, value) => {
+      if (value === null || value === undefined) return null;
+      if (!jsonCols.has(col)) return value;
+      return typeof value === 'string' ? value : JSON.stringify(value);
+    };
+
     for (const row of rows) {
       const ph = cols.map((_, i) => `$${i + 1}`).join(',');
       await query(
         `INSERT INTO "${table}" (${cols.map((c) => `"${c}"`).join(',')}) VALUES (${ph})
            ON CONFLICT DO NOTHING`,
-        cols.map((c) => row[c]));
+        cols.map((c) => encode(c, row[c])));
       configRows += 1;
     }
     note(`${table}: ${rows.length} row(s)`);
@@ -322,8 +430,8 @@ async function fetchInfra() {
   // API for its own pinned ids — if this ever matched, the two environments would be one database
   // wearing two names, and every isolation claim in this exercise would be void.
   try {
-    const gatedDb = PINS.gatedEnvironment && PINS.gatedDatabaseServiceId
-      ? await variablesFor(PINS.gatedEnvironment, PINS.gatedDatabaseServiceId)
+    const gatedDb = PINS.gatedProjectId && PINS.gatedEnvironment && PINS.gatedDatabaseServiceId
+      ? await variablesFor(PINS.gatedProjectId, PINS.gatedEnvironment, PINS.gatedDatabaseServiceId)
       : null;
     if (!gatedDb) {
       note('the gated environment\'s ids are not pinned, so the comparison was not made — which '

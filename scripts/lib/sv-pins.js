@@ -26,25 +26,50 @@
 'use strict';
 
 module.exports = Object.freeze({
-  /** playnexa-m7-dev. Verified; the development-scoped token administers this and nothing else. */
-  projectId: 'a3d1f2d7-cf15-4feb-a079-e1539eaad77f',
+  // ── A SEPARATE PROJECT, NOT AN ENVIRONMENT INSIDE THE DEVELOPMENT ONE ─────
+  //
+  // Decision 1 of 2026-11-29 put this inside `playnexa-m7-dev` as a second environment. That turned
+  // out to be unavailable: the owner's Railway dashboard offers no way to add an environment to
+  // that project — the New Token environment dropdown lists only one, and so does the API, across
+  // three reads eight seconds apart.
+  //
+  // So it is a project of its own. The cost is identical and no plan change was needed, because
+  // NOTHING HERE READS AN ENVIRONMENT NAME. The gate pins a project id, an environment id, a
+  // database-service id, a credential digest and a nonce, all by id — which is why a constraint
+  // that would otherwise have forced a redesign cost three lines in this file instead.
+  //
+  // Isolation is STRONGER this way, and measured rather than assumed. A project token cannot cross
+  // projects in either direction (verified: the development token created this project and then
+  // could neither read it nor add a service to it). Railway's private DNS is project-scoped, so
+  // `postgres.railway.internal` here and `postgres-pq2k.railway.internal` in the development
+  // project cannot resolve one another at all.
+  //
+  // Read back from the API after provisioning, never typed from a screenshot.
+  /** playnexa-synthetic-validation. */
+  projectId: 'cc23c4f0-df20-4383-8d70-c434248b1a84',
 
-  /** The `synthetic-validation` environment. Null until it is provisioned and its id read back. */
-  environmentId: null,
+  /**
+   * Its only environment. Railway named it `production`, and it is the SYNTHETIC-VALIDATION one.
+   * That is survivable for exactly the reason stated above: the name decides nothing, anywhere.
+   */
+  environmentId: 'dfb4c5a7-d7c3-41fb-a30a-6972c9d42fd7',
 
-  /** That environment's own Postgres service. Null until provisioned. */
-  databaseServiceId: null,
+  /** That environment's own Postgres service. Credential digest begins 113a0e0e21e9cb26. */
+  databaseServiceId: 'f1de107a-e58c-4813-bb05-627a46d1471a',
 
-  // ── THE GATED DEVELOPMENT ENVIRONMENT, PINNED FOR CONTRAST ────────────────
+  // ── THE GATED DEVELOPMENT PROJECT, PINNED FOR CONTRAST ────────────────────
   //
   // Read back from the API, not typed. These exist so provisioning can assert that the validation
-  // environment's database credential is a DIFFERENT one — if those two digests ever matched, the
-  // two environments would be one database wearing two names and every isolation claim in this
-  // exercise would be void. A comparison that is skipped is not a comparison that passed, so the
-  // ids are pinned rather than discovered.
+  // database's credential is a DIFFERENT one — if those two digests ever matched, the two would be
+  // one database wearing two names and every isolation claim in this exercise would be void. A
+  // comparison that is skipped is not a comparison that passed, so the ids are pinned rather than
+  // discovered at the moment of asking.
   //
-  // Note the name: this environment is called `production` and it is the DEVELOPMENT one. It is
-  // pinned here by id for that reason, and nothing anywhere reads the name to decide anything.
+  // Measured 2026-11-29: gated `2786a6517ba35e4a`, synthetic-validation `113a0e0e21e9cb26`.
+  //
+  // Note the name here too: the gated environment is called `production` and it is the DEVELOPMENT
+  // one. Pinned by id for that reason.
+  gatedProjectId: 'a3d1f2d7-cf15-4feb-a079-e1539eaad77f',
   gatedEnvironment: '8853dbfa-8807-4d0a-88e2-c0d44b1f8daa',
   gatedDatabaseServiceId: '704ceb93-e44e-4e01-93d5-631d26e929f3',
 

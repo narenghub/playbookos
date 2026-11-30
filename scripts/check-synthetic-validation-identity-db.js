@@ -957,9 +957,22 @@ if (!CHILD) {
       // `readApproval` is the other half of "reviewed source commit": a record naming a commit
       // nobody has ever seen approves nothing. The git lookup is injected so this needs no
       // repository of its own.
+      //
+      // ── WHY THE FIXTURE CARRIES A `.git` DIRECTORY ───────────────────────
+      //
+      // `readApproval` separates two refusals that must never be confused: "there is no history to
+      // look in" (tolerable only for a deployed tree anchored before upload) and "I looked, and
+      // that commit is not there" (the forged-record case, which nothing may tolerate). It tells
+      // them apart by whether `.git` is present, NOT by the lookup's error — because an injected
+      // exec that throws for everything throws for the repository probe too.
+      //
+      // This case asserts the SECOND refusal, so the fixture must look like a repository. Without
+      // the directory below the throwing exec landed in the first branch, and the check reported
+      // the forged-record boundary broken when the boundary was intact and the fixture was wrong.
       {
         const fixtures = fs.mkdtempSync(path.join(tmp, 'g-'));
         fs.mkdirSync(path.join(fixtures, 'docs/office'), { recursive: true });
+        fs.mkdirSync(path.join(fixtures, '.git'), { recursive: true });
         const write = (obj) => fs.writeFileSync(
           path.join(fixtures, ART.APPROVAL_PATH), JSON.stringify(obj));
 
@@ -974,6 +987,106 @@ if (!CHILD) {
           ok('a record naming a commit that is not in this repository is refused');
         } else {
           bad('a record naming a nonexistent commit was accepted', ghost.ok ? 'ACCEPTED' : ghost.reason);
+        }
+
+        // ── THE DEPLOYED CASE, BOTH WAYS ─────────────────────────────────
+        //
+        // An uploaded tree carries no git history, which is why `sv-provision.js` passes
+        // `allowUnverifiedCommit` — and why that flag has to be the ONLY thing that reaches this
+        // branch. Asserted in both directions, because a flag that is accepted everywhere and a
+        // flag that is accepted nowhere both look like "it works" from one side.
+        {
+          const noRepo = fs.mkdtempSync(path.join(tmp, 'n-'));
+          fs.mkdirSync(path.join(noRepo, 'docs/office'), { recursive: true });
+          fs.writeFileSync(path.join(noRepo, ART.APPROVAL_PATH), JSON.stringify(record));
+          const thrower = () => { throw new Error('fatal: not a git repository'); };
+
+          const strict = ART.readApproval(noRepo, { exec: thrower });
+          if (!strict.ok && /no git repository/.test(strict.reason || '')) {
+            ok('a tree with no git history is refused by default, and says so by name');
+          } else {
+            bad('a tree with no git history was accepted without the flag',
+              strict.ok ? 'ACCEPTED' : strict.reason);
+          }
+
+          // ── THE FLAG ALONE MUST NOT BE A BYPASS ────────────────────────
+          //
+          // Owner point 2, 2026-11-29: *"The allowUnverifiedCommit option must not become a
+          // production or synthetic-validation runtime bypass. Where Git history is unavailable in
+          // the deployed artifact, require independently trusted build provenance."*
+          //
+          // The provenance is two service variables — outside the upload, so a rewritten tarball
+          // cannot rewrite them. Every way of failing to supply them is asserted, because an
+          // attestation that is skipped when absent is not an attestation, and this repository has
+          // shipped that exact defect twice: a monitor pin that passed on a missing field, and this
+          // flag standing in for a check nobody could perform.
+          const bare = ART.readApproval(noRepo, { exec: thrower, allowUnverifiedCommit: true });
+          if (!bare.ok && /trusted provenance is required/.test(bare.reason || '')) {
+            ok('allowUnverifiedCommit WITHOUT out-of-tree provenance is refused — the flag is not '
+              + 'a bypass on its own');
+          } else {
+            bad('allowUnverifiedCommit was accepted with no attestation at all',
+              bare.ok ? 'ACCEPTED' : bare.reason);
+          }
+
+          const attest = {
+            measuredArtifact: 'a'.repeat(64),
+            expectedArtifact: 'a'.repeat(64),
+            commit: record.builtFromCommit,
+          };
+
+          const drifted = ART.readApproval(noRepo, { exec: thrower, allowUnverifiedCommit: true,
+            attestation: { ...attest, measuredArtifact: 'b'.repeat(64) } });
+          if (!drifted.ok && /is not the digest recorded/.test(drifted.reason || '')) {
+            ok('a measured digest that disagrees with the platform\'s record is refused — this is '
+              + 'the rewritten-upload case, and the tree cannot change the record');
+          } else {
+            bad('a rewritten tree was accepted', drifted.ok ? 'ACCEPTED' : drifted.reason);
+          }
+
+          const mislabelled = ART.readApproval(noRepo, { exec: thrower, allowUnverifiedCommit: true,
+            attestation: { ...attest, commit: 'f'.repeat(40) } });
+          if (!mislabelled.ok && /is labelled/.test(mislabelled.reason || '')) {
+            ok('a deployed commit label that disagrees with the approval record is refused');
+          } else {
+            bad('a mislabelled deployment was accepted',
+              mislabelled.ok ? 'ACCEPTED' : mislabelled.reason);
+          }
+
+          const deployed = ART.readApproval(noRepo,
+            { exec: thrower, allowUnverifiedCommit: true, attestation: attest });
+          if (deployed.ok && deployed.commitVerified === false && deployed.attested === true) {
+            ok('CONTROL: the deployed path is accepted when the out-of-tree attestation agrees, and '
+              + 'reports commitVerified=false with attested=true rather than claiming a '
+              + 'verification it did not do');
+          } else {
+            bad('the attested deployed path was refused',
+              deployed.reason || `commitVerified=${deployed.commitVerified} attested=${deployed.attested}`);
+          }
+
+          // The one place the attestation may be waived is the PRE-UPLOAD path, where the real
+          // commit check is enforced instead and is strictly stronger. Asserted so that waiver
+          // cannot quietly widen.
+          const waived = ART.readApproval(noRepo,
+            { exec: thrower, allowUnverifiedCommit: true, requireAttestation: false });
+          if (waived.ok && waived.attested === false) {
+            ok('requireAttestation:false still reports attested=false, so a waived check can never '
+              + 'be read as a passed one');
+          } else {
+            bad('the waiver misreports its own strength', JSON.stringify(waived).slice(0, 160));
+          }
+
+          // And the flag must NOT rescue the forged-record case: repository present, commit absent.
+          fs.mkdirSync(path.join(noRepo, '.git'), { recursive: true });
+          const forgedWithFlag = ART.readApproval(noRepo,
+            { exec: thrower, allowUnverifiedCommit: true });
+          if (!forgedWithFlag.ok && /not a commit in this repository/.test(forgedWithFlag.reason || '')) {
+            ok('allowUnverifiedCommit does not rescue a record naming a commit the repository '
+              + 'does not have — the flag tolerates absent history, never a forged record');
+          } else {
+            bad('allowUnverifiedCommit accepted a forged record',
+              forgedWithFlag.ok ? 'ACCEPTED' : forgedWithFlag.reason);
+          }
         }
 
         fs.rmSync(path.join(fixtures, ART.APPROVAL_PATH));

@@ -132,19 +132,31 @@ const durationHours = Number(arg('duration-hours', '72'));
 const outPath = arg('out', path.join(
   process.env.HOME || '.', 'playnexa-monitor', 'continuity.jsonl'));
 
-// Expected deployed commit per role, and its LIMIT recorded alongside it: a commit reported by a
-// health endpoint is what the service says about itself. The owner's standing rule is that a
-// variable holding a SHA is not proof of deployed code identity — the artifact digest is, and that
-// is verified from inside the deployment elsewhere. This catches DRIFT, which is worth catching.
-const expectCommit = {};
-for (const spec of args('expect-commit')) {
-  const eq = spec.indexOf('=');
-  if (eq < 1) refuse(`--expect-commit must be role=sha — got ${spec}`);
-  expectCommit[spec.slice(0, eq)] = spec.slice(eq + 1);
-}
-for (const role of Object.keys(expectCommit)) {
-  if (!roles.has(role)) refuse(`--expect-commit names role "${role}", which has no --endpoint`);
-}
+// ── THE THREE IDENTITY PINS ────────────────────────────────────────────────
+//
+// A commit reported by a health endpoint is what the service SAYS about itself, and the owner's
+// standing rule is that a variable holding a SHA is not proof of deployed code identity. So the
+// digest the serving process measures of its own files is pinned too, and it is the load-bearing
+// one: it is a measurement rather than an assertion. The environment id is pinned because an
+// endpoint answering correctly from the wrong environment is the failure no uptime check can see.
+//
+// All three are OPTIONAL and all three, once given, must be EVALUABLE — an absent field fails. See
+// the `pin` helper for why that distinction is not pedantry.
+const pinMap = (flag, what) => {
+  const out = {};
+  for (const spec of args(flag)) {
+    const eq = spec.indexOf('=');
+    if (eq < 1) refuse(`--${flag} must be role=${what} — got ${spec}`);
+    out[spec.slice(0, eq)] = spec.slice(eq + 1);
+  }
+  for (const role of Object.keys(out)) {
+    if (!roles.has(role)) refuse(`--${flag} names role "${role}", which has no --endpoint`);
+  }
+  return out;
+};
+const expectCommit = pinMap('expect-commit', 'sha');
+const expectArtifact = pinMap('expect-artifact', 'digest');
+const expectEnvironment = pinMap('expect-environment', 'id');
 
 for (const e of endpoints) {
   // `startsWith` rather than a regex, deliberately. A regex written /^https:\/\// contains the
@@ -236,6 +248,8 @@ append({
   host: require('node:os').hostname(),
   endpoints: endpoints.map((e) => ({ role: e.role, origin: e.origin })),
   expectCommit,
+  expectArtifact,
+  expectEnvironment,
   intervalSeconds,
   durationHours,
   // The measurement the previous version could not make: null on a first run, and on every restart
@@ -328,6 +342,10 @@ async function read(e) {
       service: body.service ?? null,
       worker_api: body.worker_api ?? null,
       commit: body.commit ?? null,
+      // The digest the serving process measured of its OWN files, and the environment id it proved
+      // itself against. Recorded even when absent, because absent is the finding.
+      artifact: body.artifact ?? null,
+      environment: body.environment ?? null,
     } : null;
 
     // ── CORRECTION 3: IDENTITY, NOT JUST REACHABILITY ───────────────────────
@@ -349,11 +367,38 @@ async function read(e) {
       const present = body && Object.prototype.hasOwnProperty.call(body, 'production');
       fails.push(`production ${present ? String(body.production) : 'absent'}`);
     }
-    const want = expectCommit[e.role];
-    if (want && body && body.commit && body.commit.slice(0, 7) !== want.slice(0, 7)) {
-      fails.push(`commit ${String(body.commit).slice(0, 7)} where ${want.slice(0, 7)} was expected`);
-      r.commitDrift = true;
-    }
+    // ── A PIN THAT PASSES WHEN THE FIELD IS ABSENT IS NOT A PIN ──────────
+    //
+    // This read `want && body && body.commit && …`, so an endpoint reporting `commit: null`
+    // satisfied the pin by omission. That is not hypothetical: the synthetic-validation API is
+    // deployed by upload rather than from git, so `RAILWAY_GIT_COMMIT_SHA` was unset and `/health`
+    // answered `commit: null` — the pin would have reported a match against nothing for 72 hours.
+    //
+    // So an expectation that cannot be evaluated is a FAILURE. Three identities are pinned, each
+    // the same way: the labelled commit, the artifact digest the process measured of its own files,
+    // and the environment id it proved itself against. The digest is the load-bearing one — the
+    // owner's standing point that a SHA in a variable is not proof of deployed code identity — and
+    // the commit label is kept because an operator comparing the two is how a mislabel is caught.
+    const pin = (field, expected, show, compare) => {
+      if (!expected) return;
+      const cut = (s) => String(s).slice(0, show);
+      const actual = body ? body[field] : undefined;
+      if (actual === null || actual === undefined || actual === '') {
+        fails.push(`${field} absent where ${cut(expected)} was expected`);
+        r.identityDrift = true;
+        return;
+      }
+      if (!compare(String(actual), String(expected))) {
+        fails.push(`${field} ${cut(actual)} where ${cut(expected)} was expected`);
+        r.identityDrift = true;
+        if (field === 'commit') r.commitDrift = true;
+      }
+    };
+    // A commit is compared and shown at 7 characters, which is how everything else in this
+    // repository refers to one. A digest and an environment id are compared whole.
+    pin('commit', expectCommit[e.role], 7, (a, b) => a.slice(0, 7) === b.slice(0, 7));
+    pin('artifact', expectArtifact[e.role], 16, (a, b) => a === b);
+    pin('environment', expectEnvironment[e.role], 36, (a, b) => a === b);
     r.ok = fails.length === 0;
     if (!r.ok) r.reason = fails.join('; ');
   } catch (err) {

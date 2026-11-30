@@ -148,3 +148,48 @@ test('CONTROL: the expected commit matching is a successful sample', () => {
   assert.equal(s.ok, true, `expected ok, got: ${s.readings[0] && s.readings[0].reason}`);
   assert.notEqual(s.readings[0].commitDrift, true);
 });
+
+// ── A PIN THAT PASSES WHEN THE FIELD IS ABSENT IS NOT A PIN ────────────────
+//
+// This is not a hypothetical. The synthetic-validation API is deployed by UPLOAD rather than from
+// git, so `RAILWAY_GIT_COMMIT_SHA` was unset and `/health` answered `commit: null`. The previous
+// condition read `want && body && body.commit && …`, so a 72-hour run would have reported the pin
+// satisfied every minute while comparing against nothing — a monitor confirming an identity it
+// never read.
+test('an expected commit that the endpoint does not report is a FAILURE, not a pass', () => {
+  const noCommit = { status: 200,
+    body: { status: 'ok', db: 'connected', production: false, service: 'sv-worker-api', commit: null } };
+  const s = firstSample(runWith(noCommit, ['--expect-commit', 'sv=abc1234']));
+  assert.equal(s.ok, false, 'an unevaluable pin was treated as satisfied');
+  assert.match(s.readings[0].reason, /commit absent where abc1234 was expected/);
+  assert.equal(s.readings[0].identityDrift, true);
+});
+
+test('the same holds for the artifact digest, which is the load-bearing identity', () => {
+  // Owner, 2026-11-25: *"An environment variable containing a commit SHA alone is not proof of
+  // deployed code identity."* The digest is measured by the serving process over its own files, so
+  // it is the pin that cannot be satisfied by a mislabelled deploy — and a missing one is a
+  // finding, not a formality.
+  const s = firstSample(runWith(healthy, ['--expect-artifact', 'sv=deadbeefdeadbeef']));
+  assert.equal(s.ok, false);
+  assert.match(s.readings[0].reason, /artifact absent where deadbeefdeadbee/);
+
+  const withDigest = { status: 200,
+    body: { ...healthy.body, artifact: 'deadbeefdeadbeef', environment: 'env-1' } };
+  const good = firstSample(runWith(withDigest,
+    ['--expect-artifact', 'sv=deadbeefdeadbeef', '--expect-environment', 'sv=env-1']));
+  assert.equal(good.ok, true,
+    `CONTROL failed: ${good.readings[0] && good.readings[0].reason}`);
+
+  const wrongEnv = firstSample(runWith(withDigest,
+    ['--expect-artifact', 'sv=deadbeefdeadbeef', '--expect-environment', 'sv=env-2']));
+  assert.equal(wrongEnv.ok, false, 'an endpoint in the wrong environment was accepted');
+  assert.match(wrongEnv.readings[0].reason, /environment env-1 where env-2 was expected/);
+});
+
+test('--expect-artifact for a role with no --endpoint is refused at startup', () => {
+  // The same refusal --expect-commit has. A pin naming a role that is not being sampled is a pin
+  // that silently measures nothing, which is the defect this whole group is about.
+  assert.throws(() => runWith(healthy, ['--expect-artifact', 'gated=abc']),
+    /which has no --endpoint|Command failed/);
+});

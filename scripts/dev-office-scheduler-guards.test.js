@@ -112,11 +112,29 @@ test('an empty credential variable is not treated as set', () => {
   assert.match(control.out, /provider credential\(s\) are set on this service/);
 });
 
-test('the credential list in the test matches the one in the script', () => {
+test('the credential list in the test matches the one the script actually checks', () => {
   // Otherwise this file could pass while the script checked a shorter list — the test and the thing
   // it tests agreeing by coincidence rather than by construction.
+  //
+  // ── WHY THIS NOW READS A MODULE AND NOT THE SCRIPT'S TEXT ────────────────
+  //
+  // It used to regex `FORBIDDEN_CREDENTIALS = [...]` out of the scheduler. When the list moved into
+  // `scripts/lib/office-boot-guard.js` — shared with the synthetic-validation scheduler so the two
+  // cannot drift — that regex matched nothing and produced `[]`. It FAILED, which is the right
+  // direction for a drift check to fail, and it named the real change.
+  //
+  // So it reads the list from the module that owns it, and then asserts the scheduler gets its list
+  // from THAT module rather than declaring one of its own. Both halves are needed: the first keeps
+  // this file honest about the contents, and the second is what stops a scheduler from quietly
+  // checking a shorter list while this test reads the long one and passes.
+  const GUARD = require('./lib/office-boot-guard');
+  assert.deepStrictEqual(GUARD.FORBIDDEN_CREDENTIALS.slice().sort(), CREDENTIALS.slice().sort());
+
   const src = require('node:fs').readFileSync(SCRIPT, 'utf8');
-  const block = (src.match(/FORBIDDEN_CREDENTIALS = \[([\s\S]*?)\]/) || [])[1] || '';
-  const inScript = [...block.matchAll(/'([A-Z0-9_]+)'/g)].map((m) => m[1]);
-  assert.deepStrictEqual(inScript.slice().sort(), CREDENTIALS.slice().sort());
+  const code = require('./js-lex.js').blankCommentsOnly(src);
+  assert.match(code, /require\((['"])\.\/lib\/office-boot-guard\1\)/,
+    'the scheduler no longer sources its credential list from the shared guard');
+  assert.doesNotMatch(code, /FORBIDDEN_CREDENTIALS\s*=/,
+    'the scheduler declares its own credential list again — a second copy is correct on the day it '
+    + 'is written and silently short a week later');
 });

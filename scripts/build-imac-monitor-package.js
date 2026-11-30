@@ -54,6 +54,15 @@ const GATED_API = arg('gated-api', 'https://m7-dev-worker-api-production.up.rail
 const SV_API = arg('sv-api', null);
 const GATED_COMMIT = arg('gated-commit', null);
 const SV_COMMIT = arg('sv-commit', null);
+// The digest each service measures of its own files, and the environment id it proved itself
+// against. Pinned separately from the commit because a commit label is an assertion and a digest is
+// a measurement — and because an endpoint answering correctly from the WRONG environment is the
+// failure no uptime check can see. Each is optional; once given, the sampler fails a sample whose
+// endpoint does not report it, rather than treating an absent field as agreement.
+const GATED_ARTIFACT = arg('gated-artifact', null);
+const SV_ARTIFACT = arg('sv-artifact', null);
+const GATED_ENVIRONMENT = arg('gated-environment', null);
+const SV_ENVIRONMENT = arg('sv-environment', null);
 const LABEL = 'ai.playnexa.imac-continuity-monitor';
 
 let fail = 0;
@@ -66,8 +75,10 @@ const head = (m) => console.log(`\n  ── ${m} ──\n`);
 // comment-stripping scanners in this repo treat that as a comment start — the sampler's own header
 // records that hazard truncating a line and swallowing a refusal forty lines further down.
 const ENDPOINTS = [
-  { role: 'gated', url: GATED_API, commit: GATED_COMMIT },
-  ...(SV_API ? [{ role: 'synthetic-validation', url: SV_API, commit: SV_COMMIT }] : []),
+  { role: 'gated', url: GATED_API, commit: GATED_COMMIT,
+    artifact: GATED_ARTIFACT, environment: GATED_ENVIRONMENT },
+  ...(SV_API ? [{ role: 'synthetic-validation', url: SV_API, commit: SV_COMMIT,
+    artifact: SV_ARTIFACT, environment: SV_ENVIRONMENT }] : []),
 ];
 for (const e of ENDPOINTS) {
   if (!String(e.url).startsWith('https://')) {
@@ -83,8 +94,13 @@ for (const e of ENDPOINTS) {
 
 const endpointArgs = ENDPOINTS
   .map((e) => `    <string>--endpoint</string><string>${e.role}=${e.url}</string>`).join('\n');
-const commitArgs = ENDPOINTS.filter((e) => e.commit)
-  .map((e) => `    <string>--expect-commit</string><string>${e.role}=${e.commit}</string>`).join('\n');
+const pinArgs = (flag, field) => ENDPOINTS.filter((e) => e[field])
+  .map((e) => `    <string>--${flag}</string><string>${e.role}=${e[field]}</string>`).join('\n');
+const commitArgs = [
+  pinArgs('expect-commit', 'commit'),
+  pinArgs('expect-artifact', 'artifact'),
+  pinArgs('expect-environment', 'environment'),
+].filter(Boolean).join('\n');
 
 console.log('\n  BUILDING THE INDEPENDENT iMac MONITORING PACKAGE\n');
 for (const e of ENDPOINTS) note(`${e.role.padEnd(22)} ${e.url}${e.commit ? `  @ ${e.commit.slice(0, 7)}` : ''}`);
