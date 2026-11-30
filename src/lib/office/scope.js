@@ -302,7 +302,7 @@ async function bootstrapActiveObjectiveSyntheticAudit(deps = {}) {
  */
 async function bootstrapActiveObjectivesForContextResolution(deps = {}) {
   const res = await q(deps)(
-    `SELECT o.id, o.company_id, c.name AS company_name, c.is_synthetic
+    `SELECT o.id, o.company_id, c.display_name AS company_name, c.is_synthetic
        FROM objectives o
        JOIN companies c ON c.id = o.company_id
       WHERE o.status = 'active'
@@ -1990,6 +1990,10 @@ module.exports = {
   bootstrapObjectiveForContext, bootstrapApprovalForExecution, bootstrapApprovalOwner,
   bootstrapObjectivesForInitiation,
   bootstrapCompaniesWithActiveObjectives, bootstrapActiveObjectiveSyntheticAudit,
+  // Read-only operational evidence. Both were written and left out of this list, so the first live
+  // capture reported six sections unreadable on `is not a function`. Exported with a test below
+  // that calls them through the module's public surface rather than its internals.
+  bootstrapActiveObjectivesForContextResolution, alertCountsForContext,
   rfqApprovalsForEligibility,
   createObjective, setObjectiveStatus,
   listObjectives, getObjective, listOpenExceptions, listPendingApprovals, spendToday, listOutcomes,

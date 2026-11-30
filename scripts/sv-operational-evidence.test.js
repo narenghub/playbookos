@@ -165,3 +165,92 @@ test('it resolves a company context instead of fabricating one', () => {
   assert.doesNotMatch(code, /companyId:\s*['"]/,
     'a literal companyId means the reporter chose a company rather than reading one');
 });
+
+// ── EVERY MODULE MEMBER IT CALLS MUST BE ON THE MODULE'S PUBLIC SURFACE ────
+//
+// The first live capture reported six sections unreadable on
+// `SCOPE.bootstrapActiveObjectivesForContextResolution is not a function`. The function existed and
+// was correct; it had simply never been added to `module.exports`, and a function defined but not
+// exported looks identical to a function that is missing — at run time, against production, which
+// is the one place this reporter runs.
+//
+// The earlier tests pin table and column names against the schema. This pins the same thing one
+// layer up: it reads the calls out of the reporter's own source and requires each to be a callable
+// property of the required module. It is the test that would have made that run unnecessary.
+test('every office module member the reporter calls is exported and callable', () => {
+  const live = LEX.blankCommentsOnly(fs.readFileSync(SCRIPT, 'utf8'));
+
+  const MODULES = {
+    SCOPE: require('../src/lib/office/scope'),
+    CC: require('../src/lib/office/command-center'),
+    CTX: require('../src/lib/office/context'),
+    MEM: require('../src/lib/office/memory'),
+  };
+
+  let checked = 0;
+  for (const [alias, mod] of Object.entries(MODULES)) {
+    // Two sets, because `MEM.MEMORY_TABLES` is a legitimate data export, and requiring every
+    // referenced member to be a function would make this test wrong rather than strict. What the
+    // reporter invokes must be callable; what it merely reads must simply exist.
+    const invoked = new Set();
+    const read = new Set();
+    for (const m of live.matchAll(new RegExp(`\\b${alias}\\.([A-Za-z_$][\\w$]*)(\\s*\\()?`, 'g'))) {
+      (m[2] ? invoked : read).add(m[1]);
+    }
+    for (const name of new Set([...invoked, ...read])) {
+      assert.ok(Object.prototype.hasOwnProperty.call(mod, name),
+        `the reporter uses ${alias}.${name} and that module does not export it. `
+        + 'A function defined but left out of module.exports fails only at run time.');
+      if (invoked.has(name)) {
+        assert.strictEqual(typeof mod[name], 'function',
+          `${alias}.${name} is exported as ${typeof mod[name]}, and the reporter calls it`);
+      }
+      checked += 1;
+    }
+  }
+
+  // A positive control on the test itself: a run that matched nothing would pass silently, and this
+  // whole test would then be an assertion about an empty set.
+  assert.ok(checked >= 4,
+    `only ${checked} member call(s) were found in the reporter — the extraction is not working`);
+});
+
+// ── AND THE COLUMNS OF THE QUERY THAT MAKES THE WHOLE REPORT POSSIBLE ──────
+//
+// The export fix above got the reporter one step further and straight into the same defect one
+// layer down: `bootstrapActiveObjectivesForContextResolution` selected `c.name`, and `companies`
+// has `display_name`. Six sections depend on that one query, so a single invented column name made
+// the report useless twice in a row — two production runs to find two spelling mistakes.
+//
+// The test above pins the reporter's own SQL. This pins the SQL it DEPENDS on, which is where the
+// cost actually was. `is_synthetic` is added by a migration rather than the CREATE TABLE, so both
+// sources are searched; pinning against the CREATE TABLE alone would reject a column that exists.
+test('the bootstrap query this report depends on uses columns that exist', () => {
+  const SCOPE_SRC = LEX.blankCommentsOnly(
+    fs.readFileSync(path.join(__dirname, '..', 'src/lib/office/scope.js'), 'utf8'));
+
+  const i = SCOPE_SRC.indexOf('async function bootstrapActiveObjectivesForContextResolution');
+  assert.ok(i >= 0, 'the bootstrap query is gone — this test is now pinning nothing');
+  const body = SCOPE_SRC.slice(i, i + 900);
+
+  const sources = [
+    fs.readFileSync(path.join(__dirname, '..', 'src/lib/office/schema.js'), 'utf8'),
+    fs.readFileSync(path.join(__dirname, '..', 'src/lib/worker/synthetic-isolation.js'), 'utf8'),
+  ].join('\n');
+
+  // Every `c.<column>` and `o.<column>` the query selects or filters on must appear in a schema
+  // source. Aliases introduced by the query itself (AS company_name) are not columns.
+  const referenced = new Set();
+  for (const m of body.matchAll(/\b[co]\.([a-z_]+)\b/g)) referenced.add(m[1]);
+  assert.ok(referenced.size >= 4,
+    `only ${referenced.size} column reference(s) extracted — the extraction is not working`);
+
+  for (const col of referenced) {
+    assert.match(sources, new RegExp(`\\b${col}\\b`),
+      `the bootstrap query reads ${col} and no schema source defines it`);
+  }
+
+  // The specific name that cost the second run.
+  assert.doesNotMatch(body, /\bc\.name\b/,
+    'companies has display_name, not name — this is the column that failed in production');
+});
