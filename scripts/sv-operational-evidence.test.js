@@ -254,3 +254,33 @@ test('the bootstrap query this report depends on uses columns that exist', () =>
   assert.doesNotMatch(body, /\bc\.name\b/,
     'companies has display_name, not name — this is the column that failed in production');
 });
+
+// ── THE WINDOWED READER IS HELD TO THE SAME NO-WRITE PROPERTY ──────────────
+//
+// `sv-operational-window.js` reads `agent_memory` directly, past its accessor, and is exempted in
+// `check-identity-accessor-discipline.js` for the reason every other exemption there carries: the
+// accessor's live predicate is written to hide rows a reader should not see, and the claim being
+// made is about how many rows EXIST in a time window. The reader also holds no company context and
+// could not resolve one without choosing a company, which is the isolation boundary itself.
+//
+// An exemption is how an architectural rule becomes decoration, so the property it rests on is
+// enforced here rather than asserted in a comment next to the exemption. If this reader ever grows
+// a write, this test fails and the exemption stops being true at the same moment.
+test('the windowed reader contains no write of any kind either', () => {
+  const WIN = path.join(__dirname, 'sv-operational-window.js');
+  const win = LEX.blankCommentsOnly(fs.readFileSync(WIN, 'utf8'));
+  for (const re of [/\bINSERT\s+INTO\b/i, /\bUPDATE\s+\w+\s+SET\b/i, /\bDELETE\s+FROM\b/i,
+    /\bDROP\s+/i, /\bALTER\s+TABLE\b/i, /\bCREATE\s+TABLE\b/i, /\bTRUNCATE\b/i,
+    /\bGRANT\b/i, /\bREVOKE\b/i]) {
+    assert.doesNotMatch(win, re, `the windowed reader contains ${re}`);
+  }
+
+  // And it must not be able to pick a company, which is the other half of why reading past the
+  // accessor is acceptable here: it reports platform-wide counts and never one company's view.
+  assert.doesNotMatch(win, /resolveObjectiveContext|companyId:\s*['"]/,
+    'the windowed reader must not resolve or choose a company context');
+
+  // A positive control on the regexes themselves: a reader that matched nothing would pass this
+  // test even if the patterns were wrong.
+  assert.match(win, /\bSELECT\b/, 'no SELECT found — this test is not reading the right file');
+});

@@ -53,6 +53,17 @@ const TABLES = Object.freeze({
 // Each exemption carries the reason it is one. A list of bare paths becomes a place to add a file
 // rather than a decision somebody made.
 const EXEMPT = new Map([
+  ['scripts/sv-operational-window.js',
+    'the read-only operating-window reader. It COUNTS agent_memory rows written inside a time '
+    + "window, which is the one form that question takes: the accessor's live predicate is several "
+    + 'conditions long and written to hide rows a reader should not see — superseded, expired — and '
+    + '"how many rows were written between 06:00 and now" is a claim about rows that EXIST, not '
+    + 'about what one company may see. It also holds no company context and must not resolve one, '
+    + 'because choosing a company IS the isolation boundary, and this reader reports platform-wide '
+    + 'counts as commissioning evidence. It writes nothing: sv-operational-evidence.test.js asserts '
+    + 'the absence of every write form against its source AND that it cannot resolve a context, so '
+    + 'this exemption stops being true the moment the reader grows a write — rather than staying a '
+    + 'justification that used to be accurate.'],
   ['scripts/check-dev-memory-isolation-db.js',
     'the development memory-isolation check (owner directive 2026-11-28 §2). Its WRITES go through '
     + 'office/memory.remember; the direct SQL is the MEASUREMENT, and it has to be direct for two '
