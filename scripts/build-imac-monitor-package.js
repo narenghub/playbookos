@@ -152,9 +152,75 @@ for (const [re, what] of [
   [/body\.production !== false/, 'requires production to be present and false'],
   [/expectCommit/, 'compares the deployed commit against an expected value'],
   [/pid: process\.pid/, 'stamps every record with its pid'],
+  [/writeFailuresBefore/, 'records, in the file, how many samples it failed to write — so lost '
+    + 'writes are visible to whoever reads the evidence and not only in a stderr log'],
+  [/clearTimeout\(timer\)/, 'clears its request timeout'],
 ]) {
   if (re.test(stripped)) ok(`and it ${what}`);
   else bad(`the shipped sampler does NOT do this: ${what}`);
+}
+// The timeout must cover the BODY, not just the headers. `fetch` resolves on headers, so a timer
+// cleared in a finally around the fetch call alone leaves body consumption unbounded — and on a
+// KeepAlive LaunchAgent that is a monitor hung for ever, indistinguishable from a healthy quiet
+// one. Asserted structurally: the clear must come after the body read, not before it.
+{
+  const bodyAt = stripped.indexOf('await res.json()');
+  const clearAt = stripped.lastIndexOf('clearTimeout(timer)');
+  if (bodyAt > 0 && clearAt > bodyAt) {
+    ok('and its request timeout stays armed through body consumption, not only through the headers');
+  } else {
+    bad('the shipped sampler clears its timeout before reading the response body',
+      `json() at ${bodyAt}, clearTimeout at ${clearAt}`);
+  }
+}
+// Whole-value comparison. Truncating both sides to 7 characters made two different commits
+// sharing a prefix compare equal.
+if (/pin\('commit',[^)]*\(a, b\) => a === b\)/.test(stripped)) {
+  ok('and it compares complete commit SHAs rather than 7-character abbreviations');
+} else {
+  bad('the shipped sampler does not compare complete commit SHAs');
+}
+
+// ── 1b. THE ANALYSER, WHICH REPLACED grep ──────────────────────────────────
+//
+// Owner acceptance review, §2: the package's own verification matched substrings, accepted a
+// sample with a failed reading inside it, compared pids as text, accepted recovery on a new
+// process alone, and inferred its window from whatever the file spanned. All of that moved into
+// one Node program with assertions that have names, and the shell scripts call it.
+const analyserSrc = path.join(ROOT, 'scripts/imac-record-analyser.js');
+const analyser = fs.readFileSync(analyserSrc, 'utf8');
+fs.writeFileSync(path.join(OUT, 'imac-record-analyser.js'), analyser);
+const analyserSha = crypto.createHash('sha256').update(analyser).digest('hex');
+// Every endpoint in this package is REQUIRED of every sample. A sample that reached one API and
+// not the other is not a sample, and the roles are baked in here so no operator has to remember
+// to pass them.
+// ONE backslash at the end of each line. `\\\\` in this template emits `\\`, which bash reads as a
+// literal backslash ARGUMENT rather than a line continuation — syntactically valid, so `bash -n`
+// accepts it, and the failure would have appeared for the first time during installation on the
+// iMac. `analyser-invocation.test.js` now runs the generated command against fixture records,
+// because the only reliable check on a generated shell command is executing it.
+const REQUIRE_ENDPOINT_FLAGS = ENDPOINTS
+  .map((e) => `    --require-endpoint ${e.role} \\\n`).join('');
+ok(`analyser copied, ${analyser.split('\n').length} lines, sha256 `
+  + `${crypto.createHash('sha256').update(analyser).digest('hex').slice(0, 16)}…`);
+{
+  const a = analyser.replace(/\/\/[^\n]*/g, '');
+  for (const [re, what] of [
+    [/JSON\.parse\(l\)/, 'parses each record as JSON instead of matching substrings'],
+    [/s\.ok !== true/, 'requires the sample\'s own top-level ok'],
+    [/d\.ok !== true/, 'requires every required endpoint\'s reading to have succeeded'],
+    [/Number\(s\.pid\) === wantPid/, 'compares pids as numbers, so 4242 does not satisfy 424'],
+    [/window-start/, 'takes the acceptance window as an argument rather than inferring it'],
+    [/has elapsed/, 'refuses a window that has not finished'],
+    [/writeFailuresBefore/, 'treats samples that could not be written as a finding'],
+    [/dated in the future/, 'detects clock anomalies'],
+    [/newest sample is fresh/, 'detects a stale records file'],
+  ]) {
+    if (re.test(a)) ok(`and it ${what}`);
+    else bad(`the shipped analyser does NOT do this: ${what}`);
+  }
+  if (/require\(['"](?!node:)/.test(a)) bad('the analyser requires a non-builtin module');
+  else ok('and it requires only node builtins');
 }
 
 // ── 2. install.sh ──────────────────────────────────────────────────────────
@@ -202,16 +268,30 @@ if [ "\$MAJOR" -lt 18 ]; then
 fi
 
 echo
-echo "== 3. install the sampler =="
+echo "== 3. install the sampler and the analyser =="
 mkdir -p "\$DEST"
 cp "\$HERE/imac-continuity-sampler.js" "\$DEST/imac-continuity-sampler.js"
+cp "\$HERE/imac-record-analyser.js" "\$DEST/imac-record-analyser.js"
 GOT="\$(shasum -a 256 "\$DEST/imac-continuity-sampler.js" | cut -d' ' -f1)"
-echo "   sha256   \$GOT"
-echo "   expected ${samplerSha}"
+echo "   sampler  sha256   \$GOT"
+echo "            expected ${samplerSha}"
 if [ "\$GOT" != "${samplerSha}" ]; then
   echo "   FAILED: the copied sampler does not match the package's digest." >&2
   exit 1
 fi
+GOTA="\$(shasum -a 256 "\$DEST/imac-record-analyser.js" | cut -d' ' -f1)"
+echo "   analyser sha256   \$GOTA"
+echo "            expected ${analyserSha}"
+if [ "\$GOTA" != "${analyserSha}" ]; then
+  echo "   FAILED: the copied analyser does not match the package's digest." >&2
+  exit 1
+fi
+
+# The instant before anything is launched, in UTC. Every "fresh" assertion below is relative to
+# THIS, not to the file's contents — which is how an old successful line from a dead process stops
+# counting as evidence that the process launchd just started is working.
+T0="\$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+echo "   t0       \$T0"
 
 # ── THE PRE-EXISTING STATE, RECORDED BEFORE ANYTHING IS LAUNCHED ─────────────
 # Point 4: "Require a fresh successful sample from the newly launched process before reporting
@@ -265,43 +345,50 @@ echo "   loaded"
 
 echo
 echo "== 6. a FRESH successful sample from the process just launched =="
-# Three conditions, all required: a line that did not exist before, of kind "sample", with ok true,
-# carrying the pid of the process launchd started. A load that "succeeded" and a process that is
-# sampling the right thing are different claims, and the pid is what tells them apart.
+# ── WHY THIS IS A PROGRAM AND NOT A grep ─────────────────────────────────────
+#
+# This step used to pick the last line matching '"at":"sample"' and '"ok":true', then check the pid
+# with a shell \`case\` glob: *"\\"pid\\":\$PID"*. Three things wrong with that, all found in the
+# owner's acceptance review:
+#
+#   • '"ok":true' matches the substring ANYWHERE on the line, so a sample whose top-level ok was
+#     true while a required endpoint failed inside it counted as success;
+#   • the pid glob is a substring test, so pid 4242 satisfied a check for pid 424;
+#   • nothing required the sample to be NEWER than the load — an old line from a dead process
+#     passed on any re-install.
+#
+# The analyser asks those as named assertions, with numeric pid equality and an explicit
+# --fresh-after. Its exit status is the verdict.
 PID="\$(launchctl list | awk -v l="\$LABEL" '\$3==l {print \$1}')"
 echo "   launchd reports pid: \${PID:-none}"
-FRESH=""
+if [ -z "\${PID:-}" ]; then
+  echo "   launchd did not report a pid for \$LABEL — the agent did not start." >&2
+  tail -20 "\$DEST/monitor.err.log" 2>/dev/null || true
+  exit 1
+fi
+
+OK=0
 for i in \$(seq 1 30); do
-  if [ -f "\$REC" ]; then
-    NOW_LINES="\$(wc -l < "\$REC" | tr -d ' ')"
-    if [ "\$NOW_LINES" -gt "\$BEFORE_LINES" ]; then
-      FRESH="\$(tail -n "\$((NOW_LINES - BEFORE_LINES))" "\$REC" \\
-        | /usr/bin/grep '"at":"sample"' | /usr/bin/grep '"ok":true' | tail -1 || true)"
-      if [ -n "\$FRESH" ] && [ -n "\${PID:-}" ]; then
-        case "\$FRESH" in
-          *"\\"pid\\":\$PID"*) : ;;
-          *) FRESH="" ;;       # a successful sample, but not from the process we just started
-        esac
-      fi
-      [ -n "\$FRESH" ] && break
-    fi
+  if /usr/bin/env node "\$DEST/imac-record-analyser.js" --records "\$REC" \\
+       --require-pid "\$PID" --fresh-after "\$T0" \\
+${REQUIRE_ENDPOINT_FLAGS}       --max-sample-age-seconds 240 >/dev/null 2>&1; then
+    OK=1; break
   fi
   sleep 3
 done
 
-if [ -n "\$FRESH" ]; then
-  echo "   fresh successful sample from pid \${PID:-?}:"
-  echo "   \$FRESH"
-  echo
+if [ "\$OK" = "1" ]; then
+  /usr/bin/env node "\$DEST/imac-record-analyser.js" --records "\$REC" \\
+    --require-pid "\$PID" --fresh-after "\$T0" \\
+${REQUIRE_ENDPOINT_FLAGS}    --max-sample-age-seconds 240
   echo "INSTALLED. Now run ./verify.sh, and ./recover.sh to prove it comes back after being killed."
 else
-  echo "   NO FRESH SUCCESSFUL SAMPLE after 90s." >&2
+  echo "   NO FRESH SUCCESSFUL SAMPLE from pid \$PID after 90s." >&2
   echo "   The LaunchAgent loaded, but the process it started has not recorded a successful" >&2
-  echo "   reading of every endpoint. That is a failure, not a slow start." >&2
-  if [ -f "\$REC" ] && [ "\$(wc -l < "\$REC" | tr -d ' ')" -gt "\$BEFORE_LINES" ]; then
-    echo "   new lines it DID write:" >&2
-    tail -n "\$(( \$(wc -l < "\$REC" | tr -d ' ') - BEFORE_LINES ))" "\$REC" | tail -3 >&2
-  fi
+  echo "   reading of every required endpoint. That is a failure, not a slow start." >&2
+  /usr/bin/env node "\$DEST/imac-record-analyser.js" --records "\$REC" \\
+    --require-pid "\$PID" --fresh-after "\$T0" \\
+${REQUIRE_ENDPOINT_FLAGS}    --max-sample-age-seconds 240 >&2 || true
   echo "   stderr log:" >&2
   tail -20 "\$DEST/monitor.err.log" 2>/dev/null || echo "   (no stderr log)" >&2
   exit 1
@@ -312,11 +399,15 @@ fs.writeFileSync(path.join(OUT, 'install.sh'), install, { mode: 0o755 });
 const installCode = install.replace(/#[^\n]*/g, '');
 if (/sudo/.test(installCode)) bad('install.sh uses sudo, which the owner\'s conditions rule out');
 else ok('written, and it uses no sudo');
-if (/BEFORE_LINES/.test(installCode) && /"at":"sample"/.test(installCode)
-    && /"ok":true/.test(installCode) && /pid/.test(installCode)) {
-  ok('it requires a FRESH successful sample from the pid launchd just started — not merely a '
-    + 'non-empty records file, which is already true on any re-install and would have reported '
-    + 'success from a line an earlier, possibly dead, process wrote');
+// The old form of this assertion looked for `BEFORE_LINES`, `"at":"sample"` and `"ok":true` in the
+// script — the markers of the grep-based check. Those are gone, and their absence is the
+// IMPROVEMENT, so the assertion now names what replaced them: a numeric pid, a declared instant,
+// and the analyser's exit status as the verdict.
+if (/--require-pid "\$PID"/.test(installCode) && /--fresh-after "\$T0"/.test(installCode)
+    && /T0="\$\(date -u/.test(installCode) && /imac-record-analyser\.js/.test(installCode)) {
+  ok('it requires a FRESH successful sample from the pid launchd just started, judged by the '
+    + 'analyser — not a non-empty records file, which is already true on any re-install, and not a '
+    + 'substring pid match, which pid 4242 satisfies for pid 424');
 } else {
   bad('install.sh does not require a fresh successful sample from the new process');
 }
@@ -352,18 +443,22 @@ else
 fi
 
 echo
-echo "== the records =="
+echo "== the records, read as records =="
+# ── THE COUNTS USED TO BE grep COUNTS ────────────────────────────────────────
+#
+# \`grep -c '"ok":false'\` counts LINES CONTAINING A SUBSTRING. A sample whose own ok was true while
+# a reading inside it failed matched it; so would any field that happened to spell it. The analyser
+# parses each line and asks assertions that have names. Its exit status is the verdict, and this
+# script passes it through — but changes nothing, whatever it says.
 if [ -s "\$REC" ]; then
-  echo "   lines        : \$(wc -l < "\$REC" | tr -d ' ')"
-  echo "   samples      : \$(/usr/bin/grep -c '"at":"sample"' "\$REC" || echo 0)"
-  echo "   failed       : \$(/usr/bin/grep '"at":"sample"' "\$REC" | /usr/bin/grep -c '"ok":false' || echo 0)"
-  echo "   process runs : \$(/usr/bin/grep -c '"at":"started"' "\$REC" || echo 0)"
-  echo "   gap records  : \$(/usr/bin/grep -c '"at":"gap_detected"' "\$REC" || echo 0)"
+  /usr/bin/env node "\$DEST/imac-record-analyser.js" --records "\$REC" \\
+${REQUIRE_ENDPOINT_FLAGS}    --max-sample-age-seconds 240 \\
+    \${ACCEPT_WINDOW_START:+--window-start "\$ACCEPT_WINDOW_START"} \\
+    \${ACCEPT_WINDOW_HOURS:+--window-hours "\$ACCEPT_WINDOW_HOURS"}
+  ANALYSIS=\$?
+  echo
   echo "   first        : \$(head -1 "\$REC")"
   echo "   last         : \$(tail -1 "\$REC")"
-  echo
-  echo "   largest interval actually achieved, in seconds (within a process):"
-  /usr/bin/awk -F'"sinceLastMs":' 'NF>1{split(\$2,a,","); if (a[1]+0 > m) m=a[1]+0} END{printf "      %.1f\\n", m/1000}' "\$REC"
   echo "   largest gap ACROSS a restart, in seconds:"
   # The measurement a running process cannot make about itself, and the one the first version of
   # this monitor could not make at all: it reset its clock on every launch, so a process that died
@@ -374,6 +469,24 @@ if [ -s "\$REC" ]; then
   /usr/bin/grep '"at":"gap_detected"' "\$REC" | tail -5 || echo "      (none)"
 else
   echo "   NO RECORDS at \$REC"
+  ANALYSIS=2
+fi
+
+# ── THE 72-HOUR WINDOW IS DECLARED, NEVER INFERRED ──────────────────────────
+#
+#   ACCEPT_WINDOW_START=2026-12-01T12:00:00Z ACCEPT_WINDOW_HOURS=72 ./verify.sh
+#
+# Without those variables this is a status report. With them it is an acceptance decision, and the
+# analyser refuses a window that has not finished and one whose successful samples do not cover it
+# end to end. Inferring the window from whatever the file spans would let a monitor restarted at
+# hour 70 present two hours as the demonstration.
+if [ -n "\${ACCEPT_WINDOW_START:-}" ]; then
+  echo
+  if [ "\$ANALYSIS" = "0" ]; then
+    echo "WINDOW ACCEPTED for the declared \${ACCEPT_WINDOW_HOURS:-72}h from \$ACCEPT_WINDOW_START"
+  else
+    echo "WINDOW NOT ACCEPTED — see the findings above (analyser exit \$ANALYSIS)" >&2
+  fi
 fi
 
 echo
@@ -437,7 +550,10 @@ if [ -z "\${PID_BEFORE:-}" ] || [ "\$PID_BEFORE" = "-" ]; then
   exit 1
 fi
 
-echo "killing pid \$PID_BEFORE ..."
+# The moment of the kill, in UTC. Every assertion about the recovered process is relative to this,
+# so a successful sample the OLD process wrote before dying can never satisfy it.
+T_KILL="\$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+echo "killing pid \$PID_BEFORE at \$T_KILL ..."
 kill "\$PID_BEFORE" 2>/dev/null || true
 
 PID_AFTER=""
@@ -455,30 +571,43 @@ if [ -z "\${PID_AFTER:-}" ] || [ "\$PID_AFTER" = "-" ] || [ "\$PID_AFTER" = "\$P
   exit 1
 fi
 
-# A new pid is not enough: the new process must have RECORDED its start, with the gap it measured
-# across the restart. That is the evidence, and it is what the first version of the sampler could
-# not produce.
-NEW_START=""
-for i in \$(seq 1 20); do
-  NEW_START="\$(/usr/bin/grep '"at":"started"' "\$REC" | tail -1)"
-  case "\$NEW_START" in
-    *"\\"pid\\":\$PID_AFTER"*) break ;;
-    *) NEW_START=""; sleep 3 ;;
-  esac
+# ── A NEW PROCESS IS NOT RECOVERY ───────────────────────────────────────────
+#
+# This used to accept a new pid plus a \`"at":"started"\` line matched with a shell glob. Neither is
+# monitoring. A process can launch, record its start, fail every reading and sit there — and the
+# glob \`*"\\"pid\\":\$PID_AFTER"*\` is a substring test, so pid 424 was satisfied by pid 4242.
+#
+# Recovery means: a SUCCESSFUL SAMPLE, of every required endpoint, dated after the kill, carrying
+# the new pid as a NUMBER. The analyser asks exactly that.
+echo
+echo "waiting for a fresh successful sample from pid \$PID_AFTER ..."
+RECOVERED=0
+for i in \$(seq 1 25); do
+  if /usr/bin/env node "\$DEST/imac-record-analyser.js" --records "\$REC" \\
+       --require-pid "\$PID_AFTER" --fresh-after "\$T_KILL" \\
+${REQUIRE_ENDPOINT_FLAGS}       --max-sample-age-seconds 240 >/dev/null 2>&1; then
+    RECOVERED=1; break
+  fi
+  sleep 3
 done
 
-if [ -z "\$NEW_START" ]; then
-  echo "FAILED: a new process is running but recorded no start line for pid \$PID_AFTER." >&2
+if [ "\$RECOVERED" != "1" ]; then
+  echo "FAILED: a new process is running but has not produced a successful sample of every" >&2
+  echo "        required endpoint since the kill at \$T_KILL. A restart is not recovery." >&2
+  /usr/bin/env node "\$DEST/imac-record-analyser.js" --records "\$REC" \\
+    --require-pid "\$PID_AFTER" --fresh-after "\$T_KILL" \\
+${REQUIRE_ENDPOINT_FLAGS}    --max-sample-age-seconds 240 >&2 || true
   exit 1
 fi
 
+/usr/bin/env node "\$DEST/imac-record-analyser.js" --records "\$REC" \\
+  --require-pid "\$PID_AFTER" --fresh-after "\$T_KILL" \\
+${REQUIRE_ENDPOINT_FLAGS}  --max-sample-age-seconds 240
+
+NEW_START="\$(/usr/bin/grep '"at":"started"' "\$REC" | tail -1)"
 echo
 echo "the restart, as the records have it:"
 echo "\$NEW_START"
-echo
-echo "\$NEW_START" | /usr/bin/grep -q '"restart":true' \\
-  && echo "ok: it recognised itself as a restart" \\
-  || echo "NOTE: restart flag not set — only expected on a first-ever run"
 echo "\$NEW_START" | /usr/bin/grep -q '"gapAcrossRestartMs":[0-9]' \\
   && echo "ok: it measured the gap across the restart from the persisted records" \\
   || { echo "FAILED: no gap was measured across the restart." >&2; exit 1; }
@@ -506,6 +635,21 @@ if (/gapAcrossRestartMs/.test(recoverCode) && /LINES_AFTER" -gt "\$LINES_BEFORE/
     + 'and nothing truncated — a new pid alone would only prove launchd restarted something');
 } else {
   bad('recover.sh accepts a new pid without evidence in the records');
+}
+// And the thing the review found missing: a restart is not recovery. The analyser must be asked
+// for a fresh SUCCESSFUL sample from the new pid, dated after the kill.
+if (/--require-pid "\$PID_AFTER"/.test(recoverCode) && /--fresh-after "\$T_KILL"/.test(recoverCode)) {
+  ok('and recovery is accepted only on a fresh SUCCESSFUL sample from the new pid, dated after '
+    + 'the kill — not on a new process and a start record, which a process that fails every '
+    + 'reading also produces');
+} else {
+  bad('recover.sh accepts recovery without a fresh successful sample from the new process');
+}
+for (const [script, code, name] of [[install, install, 'install.sh'], [recover, recover, 'recover.sh'],
+  [verify, verify, 'verify.sh']]) {
+  if (/imac-record-analyser\.js/.test(code)) ok(`${name} verifies through the analyser, not grep`);
+  else bad(`${name} still decides from substring counts`);
+  void script;
 }
 if (/truncat/.test(recover) && !/>\s*"\$REC"/.test(recoverCode)) {
   ok('and it never truncates the evidence it is verifying');
@@ -542,9 +686,36 @@ const readme = `# Independent continuity monitoring — office iMac
 Run these **on the office iMac**, as the logged-in user. No sudo.
 
     ./install.sh     # installs and requires a fresh successful sample before claiming success
-    ./verify.sh      # read-only: loaded? how many samples? largest gap? any errors?
-    ./recover.sh     # kills it and proves launchd brings it back, with the gap in the records
+    ./verify.sh      # read-only: parses the records and reports every assertion by name
+    ./recover.sh     # kills it and requires a fresh SUCCESSFUL sample from the new process
     ./uninstall.sh   # only if you want it gone; keeps the records
+
+## Accepting a 72-hour window
+
+The window is **declared**, never inferred from whatever the records happen to span. Without these
+variables \`verify.sh\` is a status report; with them it is an acceptance decision:
+
+    ACCEPT_WINDOW_START=2026-12-01T12:00:00Z ACCEPT_WINDOW_HOURS=72 ./verify.sh
+
+It refuses a window that has not finished, and one whose successful samples do not cover it end to
+end — including the stretch before the first record and after the last. A monitor restarted at hour
+70 of a demonstration has a records file spanning two hours, and inferring the window from the file
+would present those two hours as the demonstration.
+
+## How it decides, and why not with grep
+
+\`imac-record-analyser.js\` parses each line as JSON and reports assertions that have names. The
+earlier version of this package counted substrings — \`grep -c '"ok":false'\` — which matches that
+text anywhere on a line, so a sample whose own \`ok\` was true while a required endpoint failed
+inside it counted as a success. It also compared process ids as text, so pid 4242 satisfied a check
+for pid 424. Every assertion the analyser makes has a positive control beside it in
+\`imac-record-analyser.test.js\`, because a checker that refuses everything passes every negative
+test.
+
+What it checks: every record parses; every required endpoint answered in every counted sample; the
+newest sample is fresh; the clock is coherent (no backwards timestamps, nothing dated in the
+future, and the sampler's own interval measurement agrees with its timestamps); every sample taken
+was recorded; and, when a window is declared, that the window elapsed and is covered.
 
 ## What it monitors
 
@@ -670,11 +841,18 @@ if (SV_API ? readme.includes(SV_API) : /monitors the gated development environme
 // ── 7. MANIFEST ───────────────────────────────────────────────────────────
 head('7. the manifest');
 
-const files = ['imac-continuity-sampler.js', 'install.sh', 'verify.sh', 'recover.sh',
-  'uninstall.sh', 'README.md'];
+// Derived from what is actually in the output directory rather than hand-listed. The analyser was
+// added to the package and NOT to this list, so the manifest recorded digests for six files while
+// seven shipped — and an independent verification of "all package files" would have verified
+// everything except the program that makes the acceptance decision.
+const files = fs.readdirSync(OUT).filter((f) => f !== 'MANIFEST.json').sort();
 const digests = {};
 for (const f of files) {
   digests[f] = crypto.createHash('sha256').update(fs.readFileSync(path.join(OUT, f))).digest('hex');
+}
+for (const required of ['imac-continuity-sampler.js', 'imac-record-analyser.js', 'install.sh',
+  'verify.sh', 'recover.sh', 'uninstall.sh', 'README.md']) {
+  if (!files.includes(required)) bad(`${required} was not written into the package`);
 }
 let commit = 'unknown';
 try {
@@ -684,8 +862,26 @@ const manifest = {
   builtAt: new Date().toISOString(),
   builtFromCommit: commit,
   label: LABEL,
-  endpoints: ENDPOINTS.map((e) => ({ role: e.role, url: e.url, expectCommit: e.commit || null })),
+  // All three pins per endpoint, so what the package verifies is machine-readable rather than
+  // buried in a plist. The owner's review asked for exactly this: *"Verify the manifest includes
+  // all three SV identity pins."*
+  endpoints: ENDPOINTS.map((e) => ({
+    role: e.role,
+    url: e.url,
+    expectCommit: e.commit || null,
+    expectArtifact: e.artifact || null,
+    expectEnvironment: e.environment || null,
+  })),
   monitorsSyntheticValidation: Boolean(SV_API),
+  // An acceptance window is DECLARED at verification time, never inferred from the records. Stated
+  // here so nobody reads a records file spanning two hours as a 72-hour demonstration.
+  acceptanceWindow: {
+    declaredAtVerificationTime: true,
+    inferredFromRecords: false,
+    howToDeclare: 'ACCEPT_WINDOW_START=<iso> ACCEPT_WINDOW_HOURS=72 ./verify.sh',
+  },
+  verifiesByParsingRecords: true,
+  requiresFreshSampleFromExactPid: true,
   requiresSudo: false,
   requiresNpmInstall: false,
   holdsCredential: false,
@@ -700,6 +896,34 @@ fs.writeFileSync(path.join(OUT, 'MANIFEST.json'), `${JSON.stringify(manifest, nu
 ok(`${files.length} files, digests recorded, built from commit ${commit.slice(0, 7)}`);
 note('the manifest records survivesLogout: false and survivesRebootWithoutLogin: false, so the '
   + 'limitation is machine-readable and not only prose');
+
+// ── THE MANIFEST MUST CARRY EVERY PIN THE PACKAGE WAS BUILT WITH ───────────
+//
+// Read back from the written file rather than from the object in memory: the thing that ships is
+// the file, and asserting the object would be asserting my own variable.
+{
+  const written = JSON.parse(fs.readFileSync(path.join(OUT, 'MANIFEST.json'), 'utf8'));
+  const sv = (written.endpoints || []).find((e) => e.role === 'synthetic-validation');
+  if (!SV_API) {
+    note('no synthetic-validation endpoint in this package, so there are no SV pins to record');
+  } else if (!sv) {
+    bad('the manifest has no synthetic-validation endpoint although one was given');
+  } else {
+    const missing = ['expectCommit', 'expectArtifact', 'expectEnvironment'].filter((k) => !sv[k]);
+    if (missing.length) {
+      bad(`the manifest is missing ${missing.length} SV identity pin(s): ${missing.join(', ')}`,
+        'a package whose manifest does not record what it pins cannot be audited after the fact');
+    } else {
+      ok('the manifest records all three synthetic-validation identity pins — commit, measured '
+        + 'artifact digest and environment id');
+    }
+    // And they must be the values passed in, not placeholders.
+    for (const [k, want] of [['expectCommit', SV_COMMIT], ['expectArtifact', SV_ARTIFACT],
+      ['expectEnvironment', SV_ENVIRONMENT]]) {
+      if (want && sv[k] !== want) bad(`the manifest's ${k} is not the value given on the command line`);
+    }
+  }
+}
 
 // ── 8. SHELL SYNTAX ───────────────────────────────────────────────────────
 head('8. the scripts parse');

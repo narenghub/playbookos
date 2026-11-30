@@ -200,11 +200,46 @@ async function identifyTarget() {
 
   const PINS = require('./lib/sv-pins');
   const SV = require('./lib/sv-identity');
+  const ATT = require('./lib/sv-attestation');
+
+  // ── THE NARROWER BOUNDARY ──────────────────────────────────────────────
+  //
+  // Owner, 2026-11-29: the project token in this API is *"an outstanding security concern"*, and
+  // *"removing it from process.env alone is not sufficient"*. It is not: the credential is still
+  // delivered to the container and readable by anything that runs before the delete.
+  //
+  // So the five Railway facts can arrive as a SIGNED ATTESTATION instead, verified against a public
+  // key committed to this repository. This process then holds no credential that can create a
+  // service, read a variable or delete anything — while every condition the gate checks still has
+  // to agree, because the gate is unchanged and receives the same `infra` shape.
+  //
+  // Two of the five are not taken on trust even then: the attested credential digest must equal
+  // the digest of the DATABASE_URL this process is using, and the attested nonce must equal the
+  // one in the marker row of the database it is connected to. Those are live and local.
+  const attestation = String(process.env[ATT.ATTESTATION_VARIABLE] || '').trim();
+  if (attestation) {
+    const v = ATT.verifyAttestation(attestation,
+      { pins: PINS, credential: process.env.DATABASE_URL });
+    if (!v.ok) {
+      log(`  REFUSED — the infrastructure attestation was not accepted: ${v.reason}`);
+      return { ok: false, verdict: 'refused' };
+    }
+    log(`  ok    the five Railway facts come from a signed attestation issued ${v.attestedAt}, `
+      + `valid until ${v.expiresAt}; this process holds no project token`);
+    return SV.assertSyntheticValidationDatabase(query, {
+      entrypoint: 'scripts/dev-worker-api-server.js',
+      pins: PINS, infra: v.infra, credential: process.env.DATABASE_URL, log,
+    });
+  }
+
   if (!process.env.RAILWAY_TOKEN) {
-    log('  REFUSED — PLAYNEXA_SV_CONFIRM is set but RAILWAY_TOKEN is not. Five of the six identity '
-      + 'conditions are Railway facts for the pinned ids, and not evaluated is a refusal.');
+    log(`  REFUSED — PLAYNEXA_SV_CONFIRM is set but neither ${ATT.ATTESTATION_VARIABLE} nor `
+      + 'RAILWAY_TOKEN is. Five of the six identity conditions are Railway facts for the pinned '
+      + 'ids, and not evaluated is a refusal.');
     return { ok: false, verdict: 'refused' };
   }
+  log('  --    no attestation present — falling back to a project token, which this process then '
+    + 'holds for its whole life. Prefer scripts/sv-attest.js --write.');
   const https = require('node:https');
   const infra = await new Promise((resolve, reject) => {
     const body = JSON.stringify({

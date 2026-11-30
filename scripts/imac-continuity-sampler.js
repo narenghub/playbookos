@@ -197,13 +197,32 @@ fs.mkdirSync(path.dirname(outPath), { recursive: true });
 
 // Append-only, flushed per sample. A crash loses at most the reading in flight, and the gap it
 // leaves is visible in the timestamps on either side of it. The file IS the evidence.
+// ── A FAILED WRITE HAS TO BE VISIBLE IN THE FILE, NOT ONLY ON STDERR ───────
+//
+// This reported a failed append to stderr and carried on, which is the right thing to DO and left
+// the evidence in the wrong place: whoever accepts a 72-hour window reads the records file, and a
+// missing line there is indistinguishable from a sample that never happened. The stderr log is a
+// separate file nobody is required to read.
+//
+// So failures are counted, and the next line that DOES get written carries the count. A reader of
+// the records can then tell "nothing happened for nine minutes" from "nine samples happened and
+// could not be recorded" — which are opposite conclusions about the same silence.
+let writeFailures = 0;
+let writeFailureDetail = null;
 const append = (obj) => {
+  const payload = writeFailures
+    ? { ...obj, writeFailuresBefore: writeFailures, writeFailureDetail }
+    : obj;
   try {
-    fs.appendFileSync(outPath, `${JSON.stringify(obj)}\n`);
+    fs.appendFileSync(outPath, `${JSON.stringify(payload)}\n`);
+    writeFailures = 0;
+    writeFailureDetail = null;
   } catch (e) {
     // A monitor that exits because it could not write its own log is a monitor that creates the
     // outage it exists to detect. Report to stderr (launchd captures it) and keep sampling.
-    process.stderr.write(`sample_not_written ${String(e.message).slice(0, 160)}\n`);
+    writeFailures += 1;
+    writeFailureDetail = String(e.message).slice(0, 160);
+    process.stderr.write(`sample_not_written ${writeFailureDetail}\n`);
   }
 };
 
@@ -295,10 +314,21 @@ async function read(e) {
   const t0 = Date.now();
   const r = { role: e.role, origin: e.origin };
   try {
+    // ── THE TIMEOUT MUST OUTLIVE THE HEADERS ─────────────────────────────
+    //
+    // It used to be cleared in a `finally` around the `fetch` call alone, which looks careful and
+    // is not: `fetch` resolves when the RESPONSE HEADERS arrive, and the body is read further down.
+    // A server that sent `200` and then stalled mid-body left this sampler waiting with no timer at
+    // all — for ever, on a LaunchAgent with KeepAlive, which means a monitor that is running,
+    // reporting nothing, and indistinguishable from a healthy quiet one.
+    //
+    // So the timer now covers the whole exchange including body consumption, and is cleared in the
+    // outer `finally` below. 15s for headers plus body, not 15s for headers and unbounded after.
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), 15000);
-    let res;
     try {
+    let res;
+    {
       // ── CORRECTION 2: REDIRECTS ARE NOT FOLLOWED ─────────────────────────
       //
       // `fetch` follows up to twenty redirects by default. A 301 on the approved host to anywhere
@@ -306,8 +336,6 @@ async function read(e) {
       // APPROVED HOST — a monitor reporting on a destination nobody approved. `manual` makes the
       // 3xx visible instead, and it is treated as a failure below.
       res = await fetch(e.health, { signal: ctl.signal, redirect: 'manual' });
-    } finally {
-      clearTimeout(timer);
     }
     r.status = res.status;
     r.latencyMs = Date.now() - t0;
@@ -389,18 +417,32 @@ async function read(e) {
         return;
       }
       if (!compare(String(actual), String(expected))) {
-        fails.push(`${field} ${cut(actual)} where ${cut(expected)} was expected`);
+        // If the abbreviations are identical the abbreviation is useless here — which is the exact
+        // case this comparison was changed to catch. Show both in full rather than printing
+        // "commit abc1234 where abc1234 was expected" at the one moment it matters.
+        const same = cut(actual) === cut(expected);
+        fails.push(same
+          ? `${field} ${actual} where ${expected} was expected (they share a ${show}-character prefix)`
+          : `${field} ${cut(actual)} where ${cut(expected)} was expected`);
         r.identityDrift = true;
         if (field === 'commit') r.commitDrift = true;
       }
     };
-    // A commit is compared and shown at 7 characters, which is how everything else in this
-    // repository refers to one. A digest and an environment id are compared whole.
-    pin('commit', expectCommit[e.role], 7, (a, b) => a.slice(0, 7) === b.slice(0, 7));
+    // ── COMPARED WHOLE, SHOWN SHORT ──────────────────────────────────────
+    //
+    // The commit comparison used to truncate BOTH sides to 7 characters, so two different commits
+    // sharing a 7-hex prefix compared equal. Git itself abbreviates to 7 for display and resolves
+    // on the full object id, and the reason is the same: 7 hex is 268 million values, which is a
+    // fine label and a poor identity. Every pin now compares the complete value. What is SHOWN is
+    // still short, because a 64-character digest in a failure message helps nobody.
+    pin('commit', expectCommit[e.role], 7, (a, b) => a === b);
     pin('artifact', expectArtifact[e.role], 16, (a, b) => a === b);
     pin('environment', expectEnvironment[e.role], 36, (a, b) => a === b);
     r.ok = fails.length === 0;
     if (!r.ok) r.reason = fails.join('; ');
+    } finally {
+      clearTimeout(timer);
+    }
   } catch (err) {
     r.ok = false;
     r.latencyMs = Date.now() - t0;

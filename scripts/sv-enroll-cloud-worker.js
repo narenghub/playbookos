@@ -71,7 +71,26 @@ const APPLY = argv.includes('--apply');
 const SERVICE_NAME = arg('service', 'sv-cloud-worker');
 const API = arg('api');
 const OPERATOR = arg('operator');
-const CAPABILITIES = arg('capabilities', 'exec:shell');
+// ── THE DEFAULT IS NONE, AND THAT IS NOT AN OVERSIGHT ──────────────────────
+//
+// It used to default to `exec:shell`. Owner, 2026-11-29: *"Review the cloud worker's exec:shell
+// capability. Demonstrate that arbitrary shell execution is unavailable and that the granted
+// capability is necessary."*
+//
+// Both halves came back badly. `exec:shell` is not a capability this system recognises: the only
+// two are `exec:hardware` and `exec:gui`, and cloud-eligible work demands neither. Measured,
+// `claimableTypesFor([])` and `claimableTypesFor(['exec:shell'])` are the same eight types — so
+// the grant conferred nothing and was not necessary. I invented the name in this script's own
+// default.
+//
+// Conferring nothing is not the same as harmless. It sat on the identity row as a grant whose NAME
+// asserts arbitrary shell execution, and if somebody later adds a handler that runs a shell and
+// guards it with that string, the grant is already there. Meanwhile the executor cannot run a
+// shell at all: its dispatch table is a frozen map of statically required handlers, with no
+// dynamic require, no eval, no Function constructor and no shell — see executor.js's header.
+//
+// So the default is none, and an unrecognised name is refused rather than recorded.
+const CAPABILITIES = arg('capabilities', '');
 
 const die = (msg, extra, code = 2) => {
   process.stderr.write(`REFUSED  ${msg}\n`);
@@ -101,6 +120,39 @@ if (!API || !OPERATOR) {
   die('usage: --service <name> --api <https url> --operator <email> [--apply]');
 }
 if (PINS.projectId === PINS.refuseProjectId) die('the pinned project IS the production project.');
+
+// ── A CAPABILITY NAME NOTHING CHECKS IS WORSE THAN NO CAPABILITY ───────────
+//
+// The recognised set comes from the task-type registry, not from a list here, so the two cannot
+// drift. `exec:hardware` and `exec:gui` are additionally refused outright further down: the cloud
+// pilot must have neither.
+{
+  const TYPES = require('../src/lib/worker/task-types');
+  const recognised = new Set(Object.values(TYPES.EXECUTION_CAPABILITY).filter(Boolean));
+  const asked = CAPABILITIES.split(',').map((s) => s.trim()).filter(Boolean);
+  const unknown = asked.filter((c) => !recognised.has(c));
+  if (unknown.length) {
+    die(`${unknown.join(', ')} is not a capability this system recognises.`,
+      `The recognised capabilities are ${[...recognised].sort().join(', ')}, and cloud-eligible `
+      + 'work demands none of them. A grant nothing checks confers nothing today and authorises '
+      + 'whatever somebody later guards with that name — which is how "exec:shell" came to sit on '
+      + 'a worker identity whose executor cannot run a shell.');
+  }
+  // The cloud pilot must have neither of the two real capabilities. `enroll-worker-no-transcript`
+  // refuses them too, but it is reached after a Railway round trip, and a refusal that arrives
+  // after the privileged work has started is a worse refusal than one that arrives before it.
+  for (const c of asked) {
+    if (c === 'exec:hardware' || c === 'exec:gui') {
+      die(`refusing to grant ${c} to the cloud worker.`,
+        'The owner\'s §3 forbids granting either to the cloud pilot, and exec:gui is blocked for '
+        + 'every identity until B4.4c is implemented and verified.');
+    }
+  }
+  if (!asked.length) {
+    note('no capabilities requested — cloud-eligible work demands none, and this worker will be '
+      + `able to claim exactly: ${TYPES.claimableTypesFor([]).join(', ')}`);
+  }
+}
 
 function gql(query, variables) {
   return new Promise((resolve, reject) => {

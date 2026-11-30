@@ -144,9 +144,23 @@ test('a commit other than the expected one is refused as drift', () => {
 });
 
 test('CONTROL: the expected commit matching is a successful sample', () => {
-  const s = firstSample(runWith(healthy, ['--expect-commit', 'sv=abc1234']));
+  // The WHOLE value. An abbreviated expectation no longer matches, deliberately — see below.
+  const s = firstSample(runWith(healthy, ['--expect-commit', 'sv=abc1234567890']));
   assert.equal(s.ok, true, `expected ok, got: ${s.readings[0] && s.readings[0].reason}`);
   assert.notEqual(s.readings[0].commitDrift, true);
+});
+
+test('a commit sharing only the first 7 characters is refused', () => {
+  // Both sides used to be truncated to 7 before comparing, so these compared EQUAL. Git
+  // abbreviates to 7 for display and resolves on the full object id for exactly this reason: 7 hex
+  // is a fine label and a poor identity. This test is the defect, written down.
+  const s = firstSample(runWith(healthy, ['--expect-commit', 'sv=abc1234ffffff']));
+  assert.equal(s.ok, false, 'a 7-character prefix match was accepted as the same commit');
+  assert.equal(s.readings[0].commitDrift, true);
+  // And the message must not be "commit abc1234 where abc1234 was expected", which is what an
+  // abbreviated display says at the one moment the abbreviation is the problem.
+  assert.match(s.readings[0].reason,
+    /commit abc1234567890 where abc1234ffffff was expected \(they share a 7-character prefix\)/);
 });
 
 // ── A PIN THAT PASSES WHEN THE FIELD IS ABSENT IS NOT A PIN ────────────────

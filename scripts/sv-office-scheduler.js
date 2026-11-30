@@ -82,10 +82,27 @@ if (String(process.env.M7_DEV_API) === 'yes') {
     + 'impossible to stop without stopping the other.');
 }
 if (!process.env.DATABASE_URL) refuse('DATABASE_URL is not set.');
-if (!process.env.RAILWAY_TOKEN) {
-  refuse('RAILWAY_TOKEN is not set.',
-    'Five of the six identity conditions are Railway facts fetched for the PINNED ids. Without '
-    + 'them this process would be trusting the database\'s own marker, which authorises nothing.');
+// ── FIVE RAILWAY FACTS, AND TWO WAYS TO ESTABLISH THEM ─────────────────────
+//
+// Owner, 2026-11-29: *"The Railway project token in the API and scheduler is an outstanding
+// security concern… Design and test a narrower infrastructure-verification boundary that preserves
+// all positive identity conditions without exposing project-administration credentials to ordinary
+// execution. Do not weaken identity checks to remove the token."*
+//
+// So: a signed attestation is PREFERRED, and a project token is accepted only as the fallback it
+// used to be. Either establishes the same five facts and feeds the same unchanged gate. What
+// differs is what this process holds while it runs crons: a public statement it can verify, or a
+// credential that can create and delete services.
+//
+// Neither present is a refusal. Five of the six conditions would otherwise go unevaluated, and
+// this process would be trusting the database's own marker — which authorises nothing.
+const ATT = require('./lib/sv-attestation');
+const HAS_ATTESTATION = String(process.env[ATT.ATTESTATION_VARIABLE] || '').trim() !== '';
+if (!HAS_ATTESTATION && !process.env.RAILWAY_TOKEN) {
+  refuse(`neither ${ATT.ATTESTATION_VARIABLE} nor RAILWAY_TOKEN is set.`,
+    'Five of the six identity conditions are Railway facts. Without either an attestation to '
+    + 'verify or a token to fetch them with, this process would be trusting the database\'s own '
+    + 'marker, which authorises nothing. Run scripts/sv-attest.js --write.');
 }
 if (PINS.projectId === PINS.refuseProjectId) {
   refuse('the pinned project IS the production project.');
@@ -148,12 +165,33 @@ function fetchInfra() {
   GUARD.reportArtifactDigest();
 
   // ── 3. THE DATABASE, IDENTIFIED SIX WAYS ─────────────────────────────────
+  //
+  // The attestation path first. It needs no project token, and the two conditions it does not take
+  // on trust are the two that matter most: the attested credential digest must equal the digest of
+  // the DATABASE_URL this process is actually using (checked inside verifyAttestation), and the
+  // attested nonce must equal the one in the marker row of the database it is connected to
+  // (checked by the gate below, unchanged).
   let infra;
-  try {
-    infra = await fetchInfra();
-  } catch (e) {
-    refuse(`the pinned environment's Railway facts could not be read: ${e.message}`,
-      'Not fetched is a refusal, not permission: five of the six conditions would go unevaluated.');
+  if (HAS_ATTESTATION) {
+    const v = ATT.verifyAttestation(process.env[ATT.ATTESTATION_VARIABLE],
+      { pins: PINS, credential: process.env.DATABASE_URL });
+    if (!v.ok) {
+      refuse(`the infrastructure attestation was not accepted: ${v.reason}`,
+        'An attestation that does not verify is not weaker evidence; it is none.');
+    }
+    infra = v.infra;
+    ok(`the five Railway facts come from a signed attestation issued ${v.attestedAt}, valid until `
+      + `${v.expiresAt} — verified against the committed public key, and this process holds no `
+      + 'project token');
+  } else {
+    note('no attestation present — falling back to a project token, which this process then holds '
+      + 'for its whole life. Prefer scripts/sv-attest.js --write.');
+    try {
+      infra = await fetchInfra();
+    } catch (e) {
+      refuse(`the pinned environment's Railway facts could not be read: ${e.message}`,
+        'Not fetched is a refusal, not permission: five of the six conditions would go unevaluated.');
+    }
   }
 
   const id = await SV.assertSyntheticValidationDatabase(query, {
