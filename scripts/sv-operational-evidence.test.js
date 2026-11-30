@@ -99,3 +99,69 @@ test('it covers every area the owner named', () => {
     assert.ok(src.includes(area), `no section for ${area}`);
   }
 });
+
+test('every column and table it names exists in the schema sources', () => {
+  // ── WHY THIS TEST EXISTS ─────────────────────────────────────────────────
+  //
+  // The first live run reported six of nine sections UNREADABLE: `agent_runs.status`,
+  // `agent_runs.id`, `worker_tasks.status`, `office_alerts` and `agent_runs.cost_cents` do not
+  // exist. Runs have `state` and `run_id`, worker tasks have `state`, the alert table is
+  // `office_monitor_alerts`, and there is no cost column at all. I wrote the queries from memory
+  // rather than from the schema, which is the same defect as writing a measurement from memory.
+  //
+  // The section guard caught it, which is the guard working — but it caught it on a live run
+  // against the standing environment, minutes and one deploy after the mistake. Here it is free.
+  const read = (f) => fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
+  const schema = [
+    'src/lib/runs.js',
+    'src/lib/worker/task-schema.js',
+    'src/lib/office/schema.js',
+    'src/lib/office/memory.js',
+    // daily_tasks is created in db.js, inside a multi-statement block rather than beside the
+    // office tables. Listed rather than narrowing the assertion: the point is that every name the
+    // reporter uses is grounded in a source somewhere.
+    'src/lib/db.js',
+  ].map(read).join('\n');
+
+  for (const table of ['agent_runs', 'worker_tasks', 'office_monitor_alerts',
+    'office_scheduler_heartbeats', 'daily_tasks', 'objectives', 'companies']) {
+    assert.match(schema, new RegExp(`CREATE TABLE IF NOT EXISTS ${table}\\b`),
+      `${table} is queried by the reporter and is created by no schema source read here`);
+  }
+
+  // Columns are checked PER TABLE, because a column name present on some OTHER table is exactly
+  // the mistake being guarded against.
+  const tableBody = (name) => {
+    const i = schema.indexOf(`CREATE TABLE IF NOT EXISTS ${name} (`);
+    assert.ok(i >= 0, `no definition for ${name}`);
+    return schema.slice(i, i + 2000);
+  };
+  for (const [table, columns] of [
+    ['agent_runs', ['run_id', 'workflow', 'state', 'started_at']],
+    ['worker_tasks', ['state']],
+    ['office_monitor_alerts', ['severity', 'resolved_at']],
+    ['office_scheduler_heartbeats', ['name', 'at', 'detail']],
+  ]) {
+    const body = tableBody(table);
+    for (const col of columns) {
+      assert.match(body, new RegExp(`\\b${col}\\b`),
+        `${table}.${col} is used by the reporter and is not in its definition`);
+    }
+  }
+
+  // And the names that do NOT exist must not come back.
+  const live = LEX.blankCommentsOnly(fs.readFileSync(SCRIPT, 'utf8'));
+  for (const wrong of ['office_alerts', 'cost_cents']) {
+    assert.doesNotMatch(live, new RegExp(`\\b${wrong}\\b`),
+      `${wrong} does not exist and is referenced again`);
+  }
+});
+
+test('it resolves a company context instead of fabricating one', () => {
+  // The read model refuses a context the caller assembled, deliberately: choosing the company IS
+  // crossing the isolation boundary. The reporter must resolve one from stored state.
+  assert.match(code, /resolveObjectiveContext/);
+  assert.doesNotMatch(code, /contextForTests__TEST_ONLY/);
+  assert.doesNotMatch(code, /companyId:\s*['"]/,
+    'a literal companyId means the reporter chose a company rather than reading one');
+});

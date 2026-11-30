@@ -282,6 +282,55 @@ async function bootstrapActiveObjectiveSyntheticAudit(deps = {}) {
   return { activeCount: active.rows[0].n, nonSynthetic: nonSynthetic.rows };
 }
 
+/**
+ * Every active objective, with its company, for the single purpose of RESOLVING a context from one.
+ *
+ * ── WHY THIS IS HERE AND NOT AT THE CALL SITE ───────────────────────────────
+ *
+ * `scripts/sv-operational-evidence.js` needs one resolvable objective per company so it can call
+ * `resolveObjectiveContext` and then render the per-company read model. It first asked `objectives`
+ * directly, and `check-kernel-scope.js` refused the commit — correctly. Company scoping lives in
+ * one file because a predicate written at the call site is a predicate somebody can forget.
+ *
+ * This is a BOOTSTRAP read, in the same sense as `bootstrapActiveObjectiveSyntheticAudit` above: it
+ * runs before any context exists, because its output is what makes a context obtainable. It cannot
+ * be context-scoped without a circularity. What keeps it honest is that it returns IDENTIFIERS and
+ * nothing else — no objective text, no plan, no result — so it cannot become a way to read one
+ * company's work while holding another company's context.
+ *
+ * READ ONLY, and it decides nothing.
+ */
+async function bootstrapActiveObjectivesForContextResolution(deps = {}) {
+  const res = await q(deps)(
+    `SELECT o.id, o.company_id, c.name AS company_name, c.is_synthetic
+       FROM objectives o
+       JOIN companies c ON c.id = o.company_id
+      WHERE o.status = 'active'
+      ORDER BY o.company_id, o.id`);
+  return res.rows;
+}
+
+/**
+ * Alert counts by severity, for ONE company, derived from a resolved context.
+ *
+ * The evidence reporter asked `office_monitor_alerts` directly and was refused by the kernel-scope
+ * check. The table carries a `company_id`, so an unscoped aggregate silently mixes the two
+ * synthetic companies — which in a two-company office is the isolation boundary quietly crossed by
+ * a summary nobody reads carefully.
+ */
+async function alertCountsForContext(ctx, deps = {}) {
+  assertContext(ctx);
+  const res = await q(deps)(
+    `SELECT severity,
+            COUNT(*)::int AS n,
+            SUM(CASE WHEN resolved_at IS NULL THEN 1 ELSE 0 END)::int AS open
+       FROM office_monitor_alerts
+      WHERE company_id = $1
+      GROUP BY severity
+      ORDER BY severity`, [ctx.companyId]);
+  return res.rows;
+}
+
 // ---------------------------------------------------------------------------------------------
 // K2 — CEO AUTHORITY. The one place a company is CHOSEN rather than derived.
 //

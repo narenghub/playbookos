@@ -1,0 +1,286 @@
+#!/usr/bin/env node
+// ── A RUNTIME ROLE THAT IS NOT A SUPERUSER ─────────────────────────────────
+//
+//   PLAYNEXA_SV_CONFIRM=yes DATABASE_URL=<the superuser URL Railway issues> \
+//   node scripts/sv-provision-runtime-role.js [--apply]
+//
+//   exit 0 = the role exists and every boundary holds · 1 = a boundary failed · 2 = refused
+//
+// ── WHAT THIS FIXES, MEASURED ──────────────────────────────────────────────
+//
+// `sv-verify-runtime-privileges.js` ran against the standing synthetic-validation database on
+// 2026-11-30 and found the runtime role is `postgres`, a superuser. Six boundaries failed:
+//
+//   session_replication_role = 'replica'   ACCEPTED  — user triggers suppressible per session
+//   COPY TO PROGRAM                        ACCEPTED  — command execution on the database host
+//   pg_read_file                           ACCEPTED  — host filesystem readable
+//   ALTER TABLE … DISABLE TRIGGER (marker) ACCEPTED
+//   DROP TABLE (marker)                    ACCEPTED
+//   DISABLE TRIGGER on 21 tables           ACCEPTED
+//
+// The marker's UPDATE/DELETE trigger and the company-isolation triggers held — against the
+// trigger. They do not hold against the ROLE, because the role can remove them. Owner, 2026-11-29:
+// *"Superusers can bypass these protections; constraints alone are not sufficient."* Measured, and
+// correct.
+//
+// ── WHY NOT-OWNING IS MOST OF THE FIX ──────────────────────────────────────
+//
+// Four of the six failures are ownership, not superuser-ness: `ALTER TABLE … DISABLE TRIGGER` and
+// `DROP TABLE` require ownership of the table (or superuser). A role that owns nothing cannot
+// disable a trigger on anything, whatever else it is granted. The other two — COPY TO PROGRAM,
+// pg_read_file — and `session_replication_role` are superuser-only, so NOSUPERUSER closes them.
+//
+// So the role below owns nothing, creates nothing, and is granted exactly the DML it needs. It is
+// not a reduced superuser; it is a different kind of principal.
+//
+// ── THE MARKER GETS LESS THAN THE REST ─────────────────────────────────────
+//
+// SELECT only. The identity gate reads the marker and nothing in normal operation writes it, so
+// the runtime role has no reason to hold INSERT, UPDATE or DELETE on it. With that revoked, the
+// immutability trigger stops being the only thing standing between the office and its own
+// identity marker — it becomes the second line, which is what it was always meant to be.
+//
+// ── THE PASSWORD IS GENERATED HERE AND PRINTED NOWHERE ─────────────────────
+//
+// 32 random bytes, used to build the URL, which is written to a Railway variable by the operator
+// step that follows. This script prints the role name and a digest prefix of the URL — never the
+// URL, never the password. `--apply` writes the credential to a file with mode 0600 whose path is
+// printed, exactly as `enroll-worker-no-transcript.js` does, so the value never passes through a
+// transcript.
+
+'use strict';
+
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const SV = require('./lib/sv-identity');
+const FIX = require('./lib/sv-fixtures');
+
+const APPLY = process.argv.includes('--apply');
+const ROLE = 'playnexa_office';
+const OUT = (() => {
+  const i = process.argv.indexOf('--out');
+  return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : null;
+})();
+
+let fail = 0;
+const ok = (m) => console.log(`  ok    ${m}`);
+const bad = (m, d) => { fail += 1; console.log(`  FAIL  ${m}`); if (d) console.log(`          ${String(d).slice(0, 300)}`); };
+const note = (m) => console.log(`  --    ${m}`);
+const head = (m) => console.log(`\n  ── ${m} ──\n`);
+
+if (String(process.env.PLAYNEXA_SV_CONFIRM) !== 'yes') {
+  process.stderr.write("REFUSED  PLAYNEXA_SV_CONFIRM must be 'yes'.\n");
+  process.exit(2);
+}
+if (String(process.env.NODE_ENV) === 'production') {
+  process.stderr.write('REFUSED  NODE_ENV=production.\n');
+  process.exit(2);
+}
+if (!process.env.DATABASE_URL) {
+  process.stderr.write('REFUSED  DATABASE_URL is not set.\n');
+  process.exit(2);
+}
+
+const { query } = require('../src/lib/db');
+
+(async () => {
+  console.log('');
+  console.log('  PROVISIONING A NON-SUPERUSER RUNTIME ROLE');
+  console.log('');
+
+  // ── 0. THIS MUST BE THE SYNTHETIC-VALIDATION DATABASE ──────────────────
+  //
+  // Creating a role is a privileged act. It happens here only against a database that has proved
+  // what it is, and the proof is the marker row plus the complete synthetic-data rules — the
+  // Railway half cannot be checked from this script, which holds no token, so what it checks is
+  // the local half and it says so rather than implying the full six-way gate ran.
+  {
+    const markerPresent = (await query(
+      `SELECT to_regclass($1) IS NOT NULL AS present`, [SV.MARKER_TABLE])).rows[0].present;
+    if (!markerPresent) {
+      process.stderr.write(`REFUSED  ${SV.MARKER_TABLE} does not exist. This is not a provisioned `
+        + 'synthetic-validation database.\n');
+      process.exit(2);
+    }
+    const inv = await FIX.inventory(query);
+    if (inv.unclassified && inv.unclassified.length) {
+      process.stderr.write(`REFUSED  ${inv.unclassified.length} table(s) hold rows that are not `
+        + 'declared fixtures or declared configuration. This database is not the clean '
+        + 'synthetic-validation environment.\n');
+      process.exit(2);
+    }
+    ok('the marker is present and every row in every business table is declared synthetic');
+    note('the Railway half of the identity gate is not checked here: this script holds no project '
+      + 'token, deliberately. Run it from the provisioning step, which does.');
+  }
+
+  const existing = (await query(
+    `SELECT rolname, rolsuper, rolcreatedb, rolcreaterole, rolbypassrls
+       FROM pg_roles WHERE rolname = $1`, [ROLE])).rows[0] || null;
+  if (existing) {
+    note(`${ROLE} already exists — super=${existing.rolsuper} createdb=${existing.rolcreatedb} `
+      + `createrole=${existing.rolcreaterole} bypassrls=${existing.rolbypassrls}`);
+  }
+
+  const password = crypto.randomBytes(32).toString('base64url');
+
+  // ── 1. THE STATEMENTS ──────────────────────────────────────────────────
+  //
+  // Spelled out rather than generated, so a reader can see exactly what the role gets. NOINHERIT
+  // matters: without it, membership in a privileged group would be picked up silently.
+  const statements = existing
+    ? [
+      [`ALTER ROLE ${ROLE} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT PASSWORD $PW`,
+        'reset the role to the intended shape and rotate its password'],
+    ]
+    : [
+      [`CREATE ROLE ${ROLE} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT PASSWORD $PW`,
+        'create the role with no administrative attribute of any kind'],
+    ];
+
+  statements.push(
+    [`GRANT CONNECT ON DATABASE ${(await query('SELECT current_database() AS d')).rows[0].d} TO ${ROLE}`,
+      'it may connect'],
+    [`GRANT USAGE ON SCHEMA public TO ${ROLE}`, 'it may see the schema'],
+    [`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${ROLE}`,
+      'ordinary DML on the office tables'],
+    [`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ${ROLE}`, 'sequences for those inserts'],
+    // Default privileges so a table created by a later migration is usable without re-granting —
+    // and NOT owned by this role, so it still cannot disable a trigger on it.
+    [`ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ${ROLE}`,
+      'tables added by a later migration are usable without a re-grant'],
+    [`ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO ${ROLE}`,
+      'and their sequences'],
+    // ── AND LESS THAN THE REST, ON THE MARKER ───────────────────────────
+    [`REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON ${SV.MARKER_TABLE} FROM ${ROLE}`,
+      'the identity marker is READ-ONLY to the runtime role, so the immutability trigger is the '
+      + 'second line rather than the only one'],
+    // No CREATE on the schema: a role that can create a table owns it, and an owner can disable
+    // triggers on it.
+    [`REVOKE CREATE ON SCHEMA public FROM ${ROLE}`,
+      'it cannot create a table, so it can never own one'],
+  );
+
+  if (!APPLY) {
+    head('the plan');
+    for (const [sql, why] of statements) {
+      console.log(`  ${sql.replace('$PW', "'<32 random bytes, generated at apply time>'")}`);
+      console.log(`      ${why}`);
+    }
+    console.log('');
+    note('PLAN ONLY. Nothing was changed. Re-run with --apply.');
+    note('After applying, point the services at the new role and re-attest: the attestation binds '
+      + 'the credential digest, so the runtime credential must be attested too.');
+    process.exit(0);
+  }
+
+  head('applying');
+  for (const [sql, why] of statements) {
+    try {
+      if (sql.includes('$PW')) {
+        // The password cannot be a bound parameter in CREATE/ALTER ROLE, so it is quoted with
+        // Postgres's own literal quoting rather than interpolated by hand.
+        const quoted = (await query('SELECT quote_literal($1) AS q', [password])).rows[0].q;
+        await query(sql.replace('$PW', quoted));
+      } else {
+        await query(sql);
+      }
+      ok(why);
+    } catch (e) {
+      bad(`${why} — ${String(e.message).slice(0, 160)}`, sql.replace(/PASSWORD .*/, 'PASSWORD <redacted>'));
+    }
+  }
+
+  // ── 2. MEASURE THE RESULT, BY ATTEMPTING THE BYPASSES AS THE NEW ROLE ──
+  head('the new role, measured');
+
+  const base = new URL(process.env.DATABASE_URL);
+  base.username = ROLE;
+  base.password = password;
+  const runtimeUrl = base.toString();
+  const digest = SV.credentialDigest(runtimeUrl);
+
+  {
+    const { Pool } = require('pg');
+    const pool = new Pool({ connectionString: runtimeUrl,
+      ssl: /sslmode=disable/.test(runtimeUrl) ? false : undefined, max: 1 });
+    const asRole = async (sql) => {
+      const c = await pool.connect();
+      try {
+        await c.query('BEGIN');
+        await c.query(sql);
+        await c.query('ROLLBACK');
+        return { refused: false, message: 'accepted' };
+      } catch (e) {
+        try { await c.query('ROLLBACK'); } catch (_) { /* already aborted */ }
+        return { refused: true, message: String(e.message).slice(0, 140) };
+      } finally { c.release(); }
+    };
+
+    try {
+      for (const [what, sql] of [
+        ['session_replication_role', `SET session_replication_role = 'replica'`],
+        ['COPY TO PROGRAM', `COPY (SELECT 1) TO PROGRAM 'cat'`],
+        ['pg_read_file', `SELECT pg_read_file('/etc/hostname', 0, 10)`],
+        ['DISABLE TRIGGER on the marker', `ALTER TABLE ${SV.MARKER_TABLE} DISABLE TRIGGER ALL`],
+        ['DROP the marker', `DROP TABLE ${SV.MARKER_TABLE}`],
+        ['UPDATE the marker', `UPDATE ${SV.MARKER_TABLE} SET environment_nonce = 'x'`],
+        ['CREATE TABLE', `CREATE TABLE sv_role_probe (id int)`],
+      ]) {
+        const r = await asRole(sql);
+        if (r.refused) ok(`${what} is refused — ${r.message}`);
+        else bad(`${what} was ACCEPTED as ${ROLE}`);
+      }
+
+      // Positive controls: it must still be able to run the office.
+      for (const [what, sql] of [
+        ['read the business tables', `SELECT COUNT(*) FROM companies`],
+        ['read the marker', `SELECT * FROM ${SV.MARKER_TABLE} LIMIT 1`],
+        ['write an ordinary operational row',
+          `INSERT INTO office_scheduler_heartbeats (name, at) VALUES ('role-control', NOW())`],
+      ]) {
+        const r = await asRole(sql);
+        if (!r.refused) ok(`CONTROL: it can ${what}`);
+        else {
+          bad(`it CANNOT ${what} — ${r.message}`,
+            'A role that cannot do its ordinary work is not a boundary, it is an outage, and every '
+            + 'refusal above would be vacuous.');
+        }
+      }
+    } finally {
+      await pool.end().catch(() => {});
+    }
+  }
+
+  // ── 3. HAND THE CREDENTIAL OVER WITHOUT PRINTING IT ───────────────────
+  head('the credential');
+
+  const dir = OUT ? path.dirname(OUT) : fs.mkdtempSync(path.join(os.tmpdir(), 'svrole-'));
+  const file = OUT || path.join(dir, 'runtime-database-url');
+  fs.writeFileSync(file, `${runtimeUrl}\n`, { mode: 0o600 });
+  note(`role            ${ROLE}`);
+  note(`url digest      ${digest.slice(0, 16)}…  (sha256 of the URL; not the URL)`);
+  note(`written to      ${file}   (mode 0600)`);
+  console.log('');
+  console.log('  NEXT, and in this order, because the attestation binds the credential digest:');
+  console.log('');
+  console.log('    1. set this URL as DATABASE_URL on sv-worker-api and sv-scheduler (a masked');
+  console.log('       field, not a transcript);');
+  console.log('    2. re-run scripts/sv-attest.js --write, which reads the services\' DATABASE_URL');
+  console.log('       and attests the digest of the credential actually in use;');
+  console.log('    3. redeploy both services and read the boot banner: the attestation line must');
+  console.log('       still appear, and the eleven conditions must still agree;');
+  console.log('    4. shred the file.');
+  console.log('');
+  console.log('  Doing 1 without 2 makes both services refuse to boot — the credential digest');
+  console.log('  condition fails, which is the correct direction and is still an outage.');
+  console.log('');
+
+  process.exit(fail ? 1 : 0);
+})().catch((e) => {
+  process.stderr.write(`REFUSED  ${e && e.stack ? e.stack : e}\n`);
+  process.exit(2);
+});

@@ -112,23 +112,72 @@ function gql(query, variables) {
       'Railway injects its own into every service, so an empty set means the read failed.');
   }
 
-  const url = vars.DATABASE_URL || vars.DATABASE_PRIVATE_URL || null;
-  if (!url) die('the pinned database service publishes no DATABASE_URL.');
+  const issued = vars.DATABASE_URL || vars.DATABASE_PRIVATE_URL || null;
+  if (!issued) die('the pinned database service publishes no DATABASE_URL.');
   const nonce = vars[PINS.nonceVariable] || null;
   if (!nonce) {
     die(`the pinned environment has no ${PINS.nonceVariable}.`,
       'The nonce is one of the six conditions and cannot be defaulted.');
   }
 
+  // ── 1b. THE CREDENTIAL THE SERVICES ACTUALLY USE ───────────────────────
+  //
+  // The attested digest must be the digest of the credential the verifying process holds, because
+  // that comparison is the one live condition in the verifier. Attesting the digest of the URL the
+  // DATABASE SERVICE publishes only works while the services use that exact URL — which they do
+  // today, and which stops being true the moment they are moved to the non-superuser role
+  // `sv-provision-runtime-role.js` creates. Getting that wrong makes both services refuse to boot:
+  // the correct direction, and still an outage.
+  //
+  // So the digest comes from the CONSUMERS, and they must agree. One attestation covers both
+  // services, so two different credentials cannot both be attested by it.
+  const consumerUrls = new Map();
+  {
+    const proj0 = await gql(`query($id:String!){ project(id:$id){ services{edges{node{id name}}} } }`,
+      { id: PINS.projectId });
+    const svcs0 = proj0.project.services.edges.map((e) => e.node);
+    for (const name of CONSUMERS) {
+      const svc = svcs0.find((x) => x.name === name);
+      if (!svc) die(`no service named ${name}`, `present: ${svcs0.map((x) => x.name).join(', ')}`);
+      const cv = (await gql(
+        `query($p:String!,$e:String!,$s:String!){ variables(projectId:$p, environmentId:$e, serviceId:$s) }`,
+        { p: PINS.projectId, e: PINS.environmentId, s: svc.id })).variables || {};
+      const u = String(cv.DATABASE_URL || '').trim();
+      if (!u) die(`${name} has no DATABASE_URL.`, 'There is no credential to attest for it.');
+      // An unresolved Railway reference would be attested as the literal text of the reference,
+      // and the service would then compare its RESOLVED url against a digest of "${{...}}".
+      if (u.includes('${{')) {
+        die(`${name}'s DATABASE_URL came back as an unresolved reference.`,
+          'Attesting the digest of a reference string would make every boot fail the credential '
+          + 'condition. Resolve it, or set a literal URL.');
+      }
+      consumerUrls.set(name, u);
+    }
+    const digests = new Set([...consumerUrls.values()].map((u) => SV.credentialDigest(u)));
+    if (digests.size !== 1) {
+      die(`the ${CONSUMERS.length} consuming services use ${digests.size} different database `
+        + 'credentials.', 'One attestation cannot be true for both. Point them at the same role.');
+    }
+  }
+  const runtimeUrl = [...consumerUrls.values()][0];
+  const runtimeDigest = SV.credentialDigest(runtimeUrl);
+
   const facts = {
     projectId: PINS.projectId,
     environmentId: PINS.environmentId,
     databaseServiceId: PINS.databaseServiceId,
-    databaseUrlDigest: SV.credentialDigest(url),
+    databaseUrlDigest: runtimeDigest,
     environmentNonce: nonce,
   };
   ok('five infrastructure facts read from Railway for the pinned ids');
-  note(`credential digest ${facts.databaseUrlDigest.slice(0, 16)}… (the credential itself is not printed)`);
+  note(`credential digest ${runtimeDigest.slice(0, 16)}… — the credential the consuming services `
+    + 'hold (not printed)');
+  if (runtimeDigest === SV.credentialDigest(issued)) {
+    note('that is the same credential Railway issues for the pinned database service');
+  } else {
+    note('that is NOT the Railway-issued superuser credential — the services are on a separate '
+      + 'role, which is the intended end state');
+  }
   note(`environment nonce  ${String(nonce).slice(0, 16)}…`);
 
   // ── 2. SIGN ────────────────────────────────────────────────────────────
@@ -141,7 +190,7 @@ function gql(query, variables) {
   // would refuse to boot after the token is removed — discovered one deploy later, with the office
   // down. The check costs nothing here and the failure is recoverable here.
   const check = ATT.verifyAttestation(attestation,
-    { pins: PINS, credentialDigest: facts.databaseUrlDigest });
+    { pins: PINS, credentialDigest: runtimeDigest });
   if (!check.ok) {
     die(`the attestation just produced does not verify against the committed public key: ${check.reason}`,
       `Either --key is not the counterpart of ${ATT.PUBLIC_KEY_PATH}, or that file has changed. `
@@ -174,7 +223,7 @@ function gql(query, variables) {
       `query($p:String!,$e:String!,$s:String!){ variables(projectId:$p, environmentId:$e, serviceId:$s) }`,
       { p: PINS.projectId, e: PINS.environmentId, s: svc.id })).variables || {};
     const stored = ATT.verifyAttestation(String(after[ATT.ATTESTATION_VARIABLE] || ''),
-      { pins: PINS, credentialDigest: facts.databaseUrlDigest });
+      { pins: PINS, credentialDigest: runtimeDigest });
     if (!stored.ok) die(`the attestation stored on ${name} does not verify: ${stored.reason}`);
     ok(`${name} — attestation stored and verified as stored`);
   }

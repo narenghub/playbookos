@@ -72,9 +72,41 @@ async function section(name, fn, unreadable) {
   const unreadable = [];
   const CC = require('../src/lib/office/command-center');
 
-  // ── THE READ MODEL THE PAGE RENDERS ─────────────────────────────────────
-  const snap = await section('command-center snapshot',
-    () => CC.snapshot({ query }, { limitHistory: 20 }), unreadable);
+  // ── THE READ MODEL THE PAGE RENDERS, PER COMPANY ────────────────────────
+  //
+  // `snapshot` needs a RESOLVED company context, and the first live run of this file passed it
+  // `{ query }` — so its work, objectives, history and alerts sections all refused with *"company
+  // context was not produced by src/lib/office/context.js"*. That refusal is the design working:
+  // a context assembled by the caller lets the caller choose the company, which IS the isolation
+  // boundary. A frozen object with a companyId would not have been a context, and nor would a copy
+  // of a real one.
+  //
+  // So the context is RESOLVED from a stored objective — the company is read from stored state
+  // rather than chosen here. One snapshot per synthetic company, which is also the only honest way
+  // to render a two-company office: a single snapshot would have to pick one and would silently
+  // hide the other.
+  const CTX = require('../src/lib/office/context');
+  // Through the scoped accessor, not inline SQL. `objectives` is a kernel table and
+  // `check-kernel-scope.js` refuses a direct read from anywhere but src/lib/office/scope.js —
+  // company scoping lives in one file because a predicate written at the call site is a predicate
+  // somebody can forget. It refused this file's first version, which is the check working.
+  const SCOPE = require('../src/lib/office/scope');
+  const objectives = await section('objectives to resolve a context from',
+    () => SCOPE.bootstrapActiveObjectivesForContextResolution(), unreadable);
+
+  const snapshots = [];
+  for (const o of objectives || []) {
+    if (snapshots.some((s) => s.companyId === o.company_id)) continue;
+    const ctx = await section(`context for ${o.company_id}`,
+      () => CTX.resolveObjectiveContext({ objectiveId: o.id }), unreadable);
+    if (!ctx) continue;
+    const snap1 = await section(`snapshot for ${o.company_id}`,
+      () => CC.snapshot(ctx, { limitHistory: 20 }), unreadable);
+    if (snap1) snapshots.push({ companyId: o.company_id, company: o.name, snap: snap1 });
+  }
+  // Workers are an environment-wide fact rather than a per-company one, so the first snapshot
+  // carries them; if there were none, that is reported rather than passed over.
+  const snap = snapshots.length ? snapshots[0].snap : null;
 
   // ── SCHEDULER HEALTH: THE HEARTBEAT, WHICH IS WRITTEN BY THE TICK ───────
   const beats = await section('scheduler heartbeats', async () => (await query(
@@ -82,12 +114,22 @@ async function section(name, fn, unreadable) {
        FROM office_scheduler_heartbeats ORDER BY at DESC LIMIT 10`)).rows, unreadable);
 
   // ── RUNS: ACTIVE, AND HOW THE RECENT ONES ENDED ─────────────────────────
+  // ── THE COLUMN NAMES COME FROM THE SCHEMA, NOT FROM MEMORY ────────────
+  //
+  // The first version asked for `agent_runs.status`, `agent_runs.id`, `worker_tasks.status`,
+  // `office_alerts` and `agent_runs.cost_cents`. Not one exists: runs have `state` and `run_id`,
+  // worker tasks have `state`, the alert table is `office_monitor_alerts`, and there is no cost
+  // column at all. Six of nine sections reported UNREADABLE on the first live run — the section
+  // guard working, over a reporter written from memory instead of from `src/lib/runs.js`,
+  // `src/lib/worker/task-schema.js` and `src/lib/office/schema.js`. Guessing a schema is the same
+  // defect as guessing a measurement, and `sv-operational-evidence.test.js` now pins every name.
   const runs = await section('agent runs', async () => (await query(
-    `SELECT status, COUNT(*)::int AS n FROM agent_runs GROUP BY status ORDER BY 2 DESC`)).rows, unreadable);
+    `SELECT state, COUNT(*)::int AS n FROM agent_runs GROUP BY state ORDER BY 2 DESC`)).rows, unreadable);
   const activeRuns = await section('active runs', async () => (await query(
-    `SELECT id, workflow, status, started_at,
+    `SELECT run_id, workflow, state, started_at,
             EXTRACT(EPOCH FROM (NOW() - started_at))::int AS age_seconds
-       FROM agent_runs WHERE status IN ('running','pending') ORDER BY started_at DESC LIMIT 10`)).rows, unreadable);
+       FROM agent_runs WHERE state NOT IN ('SUCCEEDED','FAILED','ABANDONED','CANCELLED')
+       ORDER BY started_at DESC LIMIT 10`)).rows, unreadable);
 
   // ── EMPLOYEE LIFECYCLE: ASSIGNMENT THROUGH ACKNOWLEDGMENT ───────────────
   const tasks = await section('employee task lifecycle', async () => (await query(
@@ -95,16 +137,24 @@ async function section(name, fn, unreadable) {
 
   // ── WORKER AVAILABILITY AND RECOVERY ────────────────────────────────────
   const workerTasks = await section('worker tasks', async () => (await query(
-    `SELECT status, COUNT(*)::int AS n FROM worker_tasks GROUP BY status ORDER BY 2 DESC`)).rows, unreadable);
+    `SELECT state, COUNT(*)::int AS n FROM worker_tasks GROUP BY state ORDER BY 2 DESC`)).rows, unreadable);
   const recovery = await section('recovery', async () => (await query(
-    `SELECT COUNT(*)::int AS abandoned FROM worker_tasks
-      WHERE status = 'abandoned' OR status = 'needs_resolution'`)).rows[0], unreadable);
+    `SELECT COUNT(*)::int AS needs_resolution FROM worker_tasks
+      WHERE state = 'NEEDS_RESOLUTION'`)).rows[0], unreadable);
 
   // ── ALERTS ──────────────────────────────────────────────────────────────
-  const alerts = await section('alerts', async () => (await query(
-    `SELECT severity, COUNT(*)::int AS n,
-            SUM(CASE WHEN resolved_at IS NULL THEN 1 ELSE 0 END)::int AS open
-       FROM office_alerts GROUP BY severity ORDER BY 1`)).rows, unreadable);
+  // Per company, through the scoped accessor. An unscoped aggregate over office_monitor_alerts
+  // silently mixes the two synthetic companies, which in a two-company office is the isolation
+  // boundary crossed by a summary nobody reads carefully.
+  const alerts = [];
+  for (const { companyId, company } of snapshots) {
+    const rows = await section(`alerts for ${companyId}`, async () => {
+      const ctx = await CTX.resolveObjectiveContext({
+        objectiveId: (objectives || []).find((o) => o.company_id === companyId).id });
+      return SCOPE.alertCountsForContext(ctx);
+    }, unreadable);
+    for (const r of rows || []) alerts.push({ ...r, company: company || companyId });
+  }
 
   // ── ORGANIZATIONAL MEMORY ───────────────────────────────────────────────
   const memory = await section('organizational memory', async () => {
@@ -122,12 +172,14 @@ async function section(name, fn, unreadable) {
   // Railway bills actual usage and a project token is refused the query that reads the workspace
   // limit, so this reports the rows the office writes about its own cost exposure and says plainly
   // that it is not the bill. `scripts/railway-dev-usage-report.js` is the measurement.
+  // There is no cost column on a run. What the database can say is how many runs exist, which
+  // bounds nothing by itself — so it is labelled as what it is, and the measurement stays with
+  // the Railway usage report.
   const cost = await section('cost exposure', async () => (await query(
-    `SELECT COUNT(*)::int AS rows_recorded FROM agent_runs WHERE cost_cents IS NOT NULL`)).rows[0],
-  unreadable);
+    `SELECT COUNT(*)::int AS runs_total FROM agent_runs`)).rows[0], unreadable);
 
   if (AS_JSON) {
-    process.stdout.write(`${JSON.stringify({ snapshot: snap, beats, runs, activeRuns, tasks,
+    process.stdout.write(`${JSON.stringify({ snapshots, beats, runs, activeRuns, tasks,
       workerTasks, recovery, alerts, memory, cost, unreadable }, null, 2)}\n`);
     process.exit(unreadable.length ? 1 : 0);
   }
@@ -152,9 +204,9 @@ async function section(name, fn, unreadable) {
   head('runs');
   if (!runs) line('run states', 'UNREADABLE');
   else if (!runs.length) line('run states', 'no runs at all');
-  else for (const r of runs) line(r.status, r.n);
+  else for (const r of runs) line(r.state, r.n);
   if (activeRuns && activeRuns.length) {
-    for (const r of activeRuns) line(`active ${r.workflow}`, `${r.status}, ${r.age_seconds}s old`);
+    for (const r of activeRuns) line(`active ${r.workflow || '(no workflow)'}`, `${r.state}, ${r.age_seconds}s old`);
   } else if (activeRuns) line('active runs', 'none');
 
   head('employee lifecycle');
@@ -173,29 +225,40 @@ async function section(name, fn, unreadable) {
   } else line('workers', 'UNREADABLE');
   if (!workerTasks) line('worker_tasks', 'UNREADABLE');
   else if (!workerTasks.length) line('worker_tasks', 'none queued');
-  else for (const t of workerTasks) line(`worker task ${t.status}`, t.n);
-  if (recovery) line('abandoned / unresolved', recovery.abandoned);
+  else for (const t of workerTasks) line(`worker task ${t.state}`, t.n);
+  if (recovery) line('needing resolution', recovery.needs_resolution);
 
   head('alerts');
-  if (!alerts) line('alerts', 'UNREADABLE');
-  else if (!alerts.length) {
+  if (!alerts.length) {
     line('alerts', 'none filed');
     console.log('      The monitor writes alerts and sends nothing. None filed is not the same as');
     console.log('      nothing being wrong — it is the monitor finding nothing to file.');
-  } else for (const a of alerts) line(a.severity, `${a.n} (${a.open} open)`);
+  } else for (const a of alerts) line(`${a.company} ${a.severity}`, `${a.n} (${a.open} open)`);
 
   head('organizational memory');
   if (!memory) line('memory', 'UNREADABLE');
   else for (const m of memory) line(m.table, `${m.rows} row(s)`);
 
   head('cost');
-  line('runs with a cost recorded', cost ? cost.rows_recorded : 'UNREADABLE');
+  line('runs recorded', cost ? cost.runs_total : 'UNREADABLE');
   console.log('      This is what the office recorded about itself. It is NOT the bill: Railway');
   console.log('      bills actual usage, and scripts/railway-dev-usage-report.js is the measurement.');
 
   if (snap && Array.isArray(snap.unreadable) && snap.unreadable.length) {
     head('sections the read model itself could not read');
     for (const u of snap.unreadable) line(u.section, u.error);
+  }
+
+  if (snapshots.length) {
+    head('per-company read model (the same one the page renders)');
+    for (const { companyId, company, snap: cs } of snapshots) {
+      line(company || companyId, `${(cs.work && cs.work.length) || 0} work item(s), `
+        + `${(cs.objectives && cs.objectives.length) || 0} objective(s), `
+        + `${(cs.alerts && cs.alerts.length) || 0} alert(s)`);
+    }
+  } else {
+    head('per-company read model');
+    line('snapshots', 'none — no active objective yielded a resolvable context');
   }
 
   console.log('');
