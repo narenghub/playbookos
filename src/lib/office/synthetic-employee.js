@@ -70,14 +70,23 @@ async function respond(ctx, { taskId = null } = {}, deps = {}) {
   if (!company) {
     return { ok: false, refused: 'no_company', detail: 'this context names no readable company' };
   }
-  if (company.is_synthetic !== true) {
-    return { ok: false, refused: 'not_synthetic',
-      detail: `company ${company.id} is not marked synthetic in the database, so no simulated `
-        + 'employee response may be written for it. This refusal is the containment: the '
-        + 'environment switch does not override it.' };
-  }
   if (company.status && company.status !== 'active') {
-    return { ok: false, refused: 'company_inactive', detail: `company ${company.id} is ${company.status}` };
+    return { ok: false, refused: 'company_inactive',
+      detail: `company ${company.id} is ${company.status}` };
+  }
+
+  // Three outcomes, not two. `null` means this database has no `is_synthetic` column at all and
+  // therefore cannot say — which is a refusal, not a pass: a database that cannot distinguish a
+  // synthetic company from a real one is the last place to start writing simulated employee work.
+  const synthetic = await scope.companyIsSynthetic(ctx, deps);
+  if (synthetic !== true) {
+    return { ok: false, refused: 'not_synthetic',
+      detail: synthetic === null
+        ? `this database cannot say whether company ${company.id} is synthetic (no is_synthetic `
+          + 'column), so no simulated employee response may be written for it'
+        : `company ${company.id} is not marked synthetic in the database, so no simulated employee `
+          + 'response may be written for it. This refusal is the containment: the environment '
+          + 'switch does not override it.' };
   }
 
   if (!taskId) {

@@ -141,7 +141,10 @@ test('the simulator refuses a company that is not marked synthetic in the databa
   const ctx = { companyId: 'real-co', objectiveId: 'obj-1' };
   const deps = {
     env: { PLAYNEXA_SYNTHETIC_EMPLOYEES: 'yes' },
-    scope: { companyAuthorization: async () => ({ id: 'real-co', status: 'active', is_synthetic: false }) },
+    scope: {
+      companyAuthorization: async () => ({ id: 'real-co', status: 'active' }),
+      companyIsSynthetic: async () => false,
+    },
     scopedOperations: {
       taskById: async () => { throw new Error('must not be reached'); },
       acknowledgeTask: async () => { throw new Error('must not be reached'); },
@@ -157,29 +160,50 @@ test('the simulator refuses a company that is not marked synthetic in the databa
 
 test('the environment switch alone does not enable it, and is not sufficient containment', async () => {
   // Switch OFF, company synthetic: still refuses. So the switch is a real gate.
-  const synthetic = async () => ({ id: 'sv-co', status: 'active', is_synthetic: true });
+  const syntheticScope = {
+    companyAuthorization: async () => ({ id: 'sv-co', status: 'active' }),
+    companyIsSynthetic: async () => true,
+  };
   const off = await SIM.respond({ companyId: 'sv-co', objectiveId: 'o' }, { taskId: 't' }, {
-    env: {}, scope: { companyAuthorization: synthetic }, scopedOperations: {},
+    env: {}, scope: syntheticScope, scopedOperations: {},
   });
   assert.strictEqual(off.refused, 'not_enabled');
 
   // Switch ON, company NOT synthetic: still refuses, which is the direction that matters.
-  const notSynthetic = async () => ({ id: 'real', status: 'active', is_synthetic: null });
   const on = await SIM.respond({ companyId: 'real', objectiveId: 'o' }, { taskId: 't' }, {
     env: { PLAYNEXA_SYNTHETIC_EMPLOYEES: 'yes' },
-    scope: { companyAuthorization: notSynthetic }, scopedOperations: {},
+    scope: {
+      companyAuthorization: async () => ({ id: 'real', status: 'active' }),
+      companyIsSynthetic: async () => false,
+    },
+    scopedOperations: {},
   });
-  assert.strictEqual(on.refused, 'not_synthetic',
-    'is_synthetic must be strictly true — null is not synthetic');
+  assert.strictEqual(on.refused, 'not_synthetic');
+
+  // And a database that CANNOT TELL is also a refusal, which is the third outcome that a boolean
+  // could not express: null must never read as a pass.
+  const cannotTell = await SIM.respond({ companyId: 'unknown', objectiveId: 'o' }, { taskId: 't' }, {
+    env: { PLAYNEXA_SYNTHETIC_EMPLOYEES: 'yes' },
+    scope: {
+      companyAuthorization: async () => ({ id: 'unknown', status: 'active' }),
+      companyIsSynthetic: async () => null,
+    },
+    scopedOperations: {},
+  });
+  assert.strictEqual(cannotTell.refused, 'not_synthetic');
+  assert.match(cannotTell.detail, /cannot say/,
+    'a database that cannot tell must say so, not imply the company is real');
 });
 
 test('it advances one stage per call, and labels every response simulated', async () => {
-  const synthetic = async () => ({ id: 'sv-co', status: 'active', is_synthetic: true });
   let status = 'pending';
   let note = null;
   const deps = {
     env: { PLAYNEXA_SYNTHETIC_EMPLOYEES: 'yes' },
-    scope: { companyAuthorization: synthetic },
+    scope: {
+      companyAuthorization: async () => ({ id: 'sv-co', status: 'active' }),
+      companyIsSynthetic: async () => true,
+    },
     scopedOperations: {
       taskById: async () => ({ id: 't', userId: 'sv-emp-1', title: 'Review', status }),
       acknowledgeTask: async (c, { note: n }) => { note = n; status = 'in_progress'; return { id: 't', status }; },

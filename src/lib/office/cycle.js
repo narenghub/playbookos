@@ -1070,8 +1070,22 @@ async function advanceCycle({ runId, objectiveId = null, ctx = null,
       // the run is what a dashboard shows. Recorded as a report failure so the state is derived
       // from it, but NOT escalated again — VALIDATE already opened `ex-cycle-<runId>` for exactly
       // this, and a second exception for one problem is how an alarm becomes noise.
-      // Business rows only. The agent-stage row is `agent_validated` by design, and counting it
-      // here would make every healthy cycle report its own success as a failure.
+      // ── TWO CLAIMS, SO TWO TESTS, AND NEITHER MAY BE DROPPED ─────────
+      //
+      // The first version of this filtered to business rows and compared them against `achieved`,
+      // which was right about the business objective and silently WRONG about the agent stage: a
+      // run whose result failed validation carries `partial` on the AGENT row, that row was
+      // excluded as "not a business outcome", nothing was left to object to, and the run ended
+      // SUCCEEDED. B3.18's second negative path, reintroduced by my own separation —
+      // check-negative-paths-db.js caught it as "a partial objective completed as a success".
+      //
+      // So the agent row is required to BE `agent_validated`, and the business rows are required to
+      // be `achieved`. Separating the claims means testing both of them, not choosing one.
+      const agentRow = (outcomes || []).find((o) => o.id === agentOutcomeId(runId));
+      if (agentRow && agentRow.outcome !== AGENT_STAGE_OUTCOME) {
+        reportFailures.push(`the agent stage did not validate (${agentRow.outcome}), so the `
+          + 'delegated execution this objective depends on did not complete');
+      }
       const unachieved = businessOutcomes(outcomes).filter((o) => o.outcome && o.outcome !== 'achieved');
       if (unachieved.length) {
         reportFailures.push(`${unachieved.length} outcome(s) are not 'achieved' `
@@ -1080,7 +1094,12 @@ async function advanceCycle({ runId, objectiveId = null, ctx = null,
 
       // The escalation is for PERSISTENCE failures only — the ones nothing else has recorded. The
       // unachieved-outcome entry above is excluded on purpose: VALIDATE already escalated it.
-      const persistenceFailures = reportFailures.filter((f) => !/outcome\(s\) are not/.test(f));
+      // The agent-stage entry is excluded for the same reason as the unachieved-outcome one:
+      // VALIDATE already opened `ex-cycle-<runId>` for exactly that fault. Both are still report
+      // failures — they make the terminal state PARTIAL — but neither earns a second exception,
+      // and check-negative-paths-db.js asserts that no second one appears.
+      const persistenceFailures = reportFailures.filter(
+        (f) => !/outcome\(s\) are not/.test(f) && !/the agent stage did not validate/.test(f));
       let reportEscalationError = null;
       if (persistenceFailures.length) {
         try {

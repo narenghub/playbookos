@@ -167,6 +167,19 @@ function taskIdFor(runId) {
                  VALUES ($1,$1,$1,'active')`, [CO]);
     made.companies.push(CO);
 
+    // ── DECLARED SYNTHETIC, BECAUSE THAT IS WHAT IT IS ─────────────────────
+    //
+    // This fixture company has never had people in it, and the lifecycle now waits for an employee
+    // between REPORT and the terminal state. The declared simulator is what answers, and it refuses
+    // any company not marked synthetic IN THE DATABASE — so without this line the run would sit in
+    // AWAIT_EMPLOYEE and the terminal-state assertion below would fail. That refusal is the
+    // containment working, not an obstacle: the right response is to declare the fixture honestly,
+    // not to loosen the gate.
+    await require('../src/lib/worker/synthetic-isolation')
+      .installSyntheticIsolation(query);
+    await require('../src/lib/worker/synthetic-isolation')
+      .setCompanySynthetic(CO, true, { query });
+
     const OBJ = uid('obj');
     await query(`INSERT INTO objectives
                    (id, company_id, objective, priority, autonomy_tier, approval_policy, status,
@@ -204,6 +217,12 @@ function taskIdFor(runId) {
       OFFICE_INITIATOR_ENABLED: 'true',
       OFFICE_CYCLE_TICK_SECONDS: String(TICK_SECONDS),
       WORKER_API_ENABLED: 'true',
+      // The lifecycle now waits for an employee between REPORT and the terminal state, and a
+      // synthetic company has nobody in it. Without the declared simulator this run would sit in
+      // AWAIT_EMPLOYEE for ever — and the terminal-state assertion below, which exists precisely
+      // to catch an indefinite loop, would be right to fail. Set on the SERVER's environment: this
+      // file still touches nothing.
+      PLAYNEXA_SYNTHETIC_EMPLOYEES: 'yes',
     });
     const baseUrl = `http://127.0.0.1:${port}`;
 
@@ -313,19 +332,49 @@ function taskIdFor(runId) {
     if (result && result.status === 'SUCCEEDED') ok('the worker executed it and submitted a result');
     else bad('the delegated work did not complete', result);
 
-    const outcome = await waitFor('outcome', async () => (await query(
-      `SELECT outcome FROM office_outcomes WHERE run_id = $1`, [RUN])).rows[0],
+    // ── THE AGENT STAGE FIRST, AND IT IS NOT 'achieved' ──────────────────
+    //
+    // This waited for `achieved` and passed the moment VALIDATE wrote it — which was before the
+    // employee had been asked to do anything. Owner, 2026-11-30. The validating tick now records
+    // the AGENT stage, and `achieved` must not appear until the objective has been evaluated
+    // against completion evidence, several ticks later.
+    const CYCR = require('../src/lib/office/cycle');
+    const outcome = await waitFor('agent outcome', async () => (await query(
+      `SELECT id, outcome FROM office_outcomes WHERE run_id = $1 AND outcome = $2`,
+      [RUN, CYCR.AGENT_STAGE_OUTCOME])).rows[0],
     TICK_SECONDS * 4000);
-    if (outcome && outcome.outcome === 'achieved') {
-      ok('a later tick validated the result independently and recorded `achieved`');
-    } else bad('no outcome was recorded', outcome);
+    if (outcome && outcome.id === CYCR.agentOutcomeId(RUN)) {
+      ok('a later tick validated the result independently and recorded the AGENT stage — not a '
+        + 'claim that the objective was met');
+    } else bad('the agent-stage outcome was not recorded', outcome);
+
+    // And the business outcome, which only an evaluated completion may produce.
+    const business = await waitFor('business outcome', async () => (await query(
+      `SELECT id, outcome FROM office_outcomes WHERE id = $1`,
+      [CYCR.businessOutcomeId(RUN)])).rows[0],
+    TICK_SECONDS * 8000);
+    if (business && business.outcome === 'achieved') {
+      ok('and a LATER tick recorded the business objective as achieved, after the simulated '
+        + 'employee completed the assignment — two separate rows for two separate claims');
+    } else {
+      bad('the business objective was never evaluated', business
+        || 'no business outcome row within the window');
+    }
 
     const mem = await waitFor('memory', async () => {
       const r = await query(`SELECT subject FROM agent_memory WHERE source_run_id = $1`, [RUN]);
       return r.rows.length ? r.rows : null;
     }, TICK_SECONDS * 4000);
-    if (mem && mem.every((m) => m.subject.startsWith('plan-step-completed:'))) {
-      ok(`${mem.length} memory row(s) written in the vocabulary the planner reads back`);
+    // The planner-readable step memories are what continuity depends on, and there is now also an
+    // `objective-evaluated:` row written by EVALUATE — deliberately under its own subject, so that
+    // "how did the last objective turn out" does not get mixed into the planner's step-continuity
+    // reads. So this requires the step subjects to be PRESENT rather than requiring every subject
+    // to be one: `every()` here would make a correctly-added evaluation memory look like a defect.
+    const stepMem = (mem || []).filter((m) => m.subject.startsWith('plan-step-completed:'));
+    if (stepMem.length) {
+      ok(`${stepMem.length} memory row(s) written in the vocabulary the planner reads back`
+        + `${mem.length > stepMem.length
+          ? `, plus ${mem.length - stepMem.length} evaluation row(s) under their own subject` : ''}`);
     } else bad('the REPORT phase did not write planner-readable memory', mem);
 
     // THE ASSERTION THAT FOUND THE LOOP. This was a `note` in the first version — "the run had
@@ -351,12 +400,27 @@ function taskIdFor(runId) {
       [RUN, RUN, taskIdFor(RUN)])).rows[0];
     // `tasks === 1`, not `<= 1`: an assertion a zero satisfies measures nothing, and that is the
     // form in which this one hid a product defect for two commits.
-    if (effects.outcomes === 1 && effects.tasks === 1 && effects.memories <= 2) {
-      ok(`REPORT's effects landed ONCE each (${effects.memories} memory, ${effects.outcomes} `
-        + `outcome, ${effects.tasks} employee task) — the task is the scheduler assigning real `
-        + `work to a real member, not an absence read as a pass`);
+    // TWO outcome rows now, and that is the fix rather than a duplicate: one for the agent stage
+    // and one for the business objective. Counted BY ID so this still fails if a phase repeated
+    // its effect — `outcomes === 2` alone would pass on two copies of the same claim, which is
+    // exactly the duplication this assertion exists to catch.
+    const byId = (await query(
+      `SELECT id, outcome FROM office_outcomes WHERE run_id = $1::uuid ORDER BY id`,
+      [RUN])).rows;
+    const CYCD = require('../src/lib/office/cycle');
+    const distinct = new Set(byId.map((r) => r.id));
+    const expected = new Set([CYCD.agentOutcomeId(RUN), CYCD.businessOutcomeId(RUN)]);
+    const idsExact = distinct.size === byId.length
+      && distinct.size === expected.size
+      && [...expected].every((id) => distinct.has(id));
+    if (idsExact && effects.tasks === 1 && effects.memories <= 3) {
+      ok(`every phase's effects landed ONCE each (${effects.memories} memory, `
+        + `${byId.length} outcome rows — ${byId.map((r) => r.outcome).join(' then ')} — and `
+        + `${effects.tasks} employee task). The task is the scheduler assigning real work to a `
+        + 'real member, not an absence read as a pass');
     } else {
-      bad('a repeated phase duplicated its effects, or an effect never landed', effects);
+      bad('a repeated phase duplicated its effects, or an effect never landed',
+        JSON.stringify({ effects, outcomeRows: byId }));
     }
 
     // ── 4. SUCCESSIVE TICKS, NOT ONE ───────────────────────────────────────

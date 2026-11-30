@@ -286,7 +286,16 @@ watchdog.unref?.();
       const reported = await CYCLE.advanceCycle({ runId }, deps);    // REPORT
       const state = await runStateOf(runId);
       const reportEx = await exceptionsFor(runId, 'ex-report-');
-      if (state !== 'SUCCEEDED' && reported.reportFailures.some((f) => /not 'achieved'/.test(f))) {
+      // ── WHY IT SAYS SO, IN THE VOCABULARY IT NOW HAS ────────────────────
+      //
+      // The run must not succeed AND must state the reason. Since the agent stage and the business
+      // objective became separate claims, an invalid worker result lands as `partial` on the AGENT
+      // row — so the reason reads "the agent stage did not validate" rather than "outcome(s) are
+      // not 'achieved'". Both are accepted, and the test stays specific: a bare `reportFailures
+      // .length` would pass on any failure at all, including one unrelated to this fault.
+      const saysWhy = reported.reportFailures.some(
+        (f) => /not 'achieved'/.test(f) || /the agent stage did not validate/.test(f));
+      if (state !== 'SUCCEEDED' && saysWhy) {
         ok(`the run ended ${state}, not SUCCEEDED, and says why — this is the defect the section `
           + 'found: `finish({})` derives the state from EVENTS, and an outcome row is not an event');
       } else bad('a partial objective completed as a success', { state, reported });

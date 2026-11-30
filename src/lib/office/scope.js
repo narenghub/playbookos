@@ -1798,13 +1798,39 @@ async function liveRunProgress(ctx, { limit = 20 } = {}, deps = {}) {
  */
 async function companyAuthorization(ctx, deps = {}) {
   assertContext(ctx);
-  // `is_synthetic` comes back with the authorization because the synthetic-employee responder's
-  // containment depends on it, and a responder that read it through a second query could be
-  // pointed at a different row than the one authorizing the work. It is a DATABASE fact about the
-  // company, not configuration, which is what makes it usable as containment at all.
   const res = await q(deps)(
-    `SELECT id, status, is_synthetic FROM companies WHERE id = $1`, [ctx.companyId]);
+    `SELECT id, status FROM companies WHERE id = $1`, [ctx.companyId]);
   return res.rows[0] || null;
+}
+
+/**
+ * Is this company marked synthetic IN THE DATABASE? true, false, or null for "cannot tell".
+ *
+ * ── WHY THIS IS NOT PART OF companyAuthorization ───────────────────────────
+ *
+ * It was, for about twenty minutes, and that was a mistake with a wide blast radius. `is_synthetic`
+ * is added to `companies` by a development-only migration, so it does not exist in every database
+ * the office runs against — and putting the column in the authorization query meant AUTHORIZATION
+ * would throw `column "is_synthetic" does not exist` anywhere that migration had not run.
+ * `companyAuthorization` is what B3.18 revalidates on every phase boundary; breaking it to carry a
+ * containment flag for a simulator would trade the authorization path for a convenience.
+ *
+ * So this is its own read, and a missing column is reported as `null` rather than as an error:
+ * "this database cannot say whether the company is synthetic" is a real and distinct answer, and
+ * the one caller treats it as a refusal. 42703 is `undefined_column`; nothing else is caught,
+ * because a connection failure must not read as "not synthetic" any more than as "synthetic".
+ */
+async function companyIsSynthetic(ctx, deps = {}) {
+  assertContext(ctx);
+  try {
+    const res = await q(deps)(
+      `SELECT is_synthetic FROM companies WHERE id = $1`, [ctx.companyId]);
+    if (!res.rows.length) return null;
+    return res.rows[0].is_synthetic === true;
+  } catch (e) {
+    if (e && e.code === '42703') return null;
+    throw e;
+  }
 }
 
 /**
@@ -2007,7 +2033,7 @@ module.exports = {
   planForRun, briefingCounts,
   recordDelegation, delegationDepth, delegationsFrom, runState,
   // B3.18 — authorization revalidated at every phase boundary, not only at initiation.
-  companyAuthorization, objectiveAuthorization,
+  companyAuthorization, objectiveAuthorization, companyIsSynthetic,
   // B2.9 — the durable execution history, for the Command Center.
   recentRuns,
   liveRunProgress,
