@@ -419,3 +419,49 @@ test('the library itself writes the key to no file and no stream', () => {
     assert.doesNotMatch(src, re, `sv-attestation.js contains ${re}`);
   }
 });
+
+// ── THE PENDING CREDENTIAL TAKES PRECEDENCE, AND IS NOT A SECOND CHANCE ────
+//
+// The cutover has an ordering problem with no good answer in the obvious direction: the attestation
+// must bind the restricted role's credential, the signing key is the owner's, and setting
+// `DATABASE_URL` to the new role makes Railway redeploy both services at once — where they check
+// the attestation they already hold, find it binds the old digest, and refuse to boot. The office
+// is then down until the owner signs, which on a key only they hold is not a window I can bound.
+//
+// `PLAYNEXA_PENDING_DATABASE_URL` resolves it: nothing reads it at boot, so staging it is harmless;
+// the attestation is signed against it; and the cutover swaps it into `DATABASE_URL` in the same
+// deploy the stored attestation already covers.
+//
+// Asserted against the source, because exercising it needs a Railway project token and these tests
+// hold none — deliberately. What is being pinned is the precedence and the reason for it, which is
+// the part that would be quietly reversed by someone tidying the variable lookup.
+test('sv-attest.js attests the pending credential in preference to the live one', () => {
+  const fs3 = require('node:fs');
+  const path3 = require('node:path');
+  const LEX3 = require('./js-lex.js');
+  const src = LEX3.blankCommentsOnly(
+    fs3.readFileSync(path3.join(__dirname, 'sv-attest.js'), 'utf8'));
+
+  assert.match(src, /PLAYNEXA_PENDING_DATABASE_URL/,
+    'the pending credential variable is not read at all');
+
+  // The precedence must be pending-first. `DATABASE_URL || PENDING` would compile, run, and sign
+  // the credential that is about to be replaced — a statement with a known expiry.
+  assert.match(src, /pending\s*\|\|\s*String\(cv\.DATABASE_URL/,
+    'the pending credential must take precedence over the live one; the reverse would attest a '
+    + 'digest the cutover is about to invalidate');
+
+  // And it must still refuse an unresolved Railway reference, whichever variable supplied it:
+  // attesting the literal text "${{Postgres.DATABASE_URL}}" makes every later boot fail the
+  // credential condition, and the failure appears at a deploy rather than here.
+  assert.match(src, /includes\('\$\{\{'\)/,
+    'the unresolved-reference refusal is gone');
+
+  // The boot-time check reads the process's own DATABASE_URL, so a service must never be asked to
+  // verify against the pending variable — that would make the staged value live without a cutover.
+  const boot = LEX3.blankCommentsOnly(
+    fs3.readFileSync(path3.join(__dirname, 'lib', 'sv-attestation.js'), 'utf8'));
+  assert.doesNotMatch(boot, /PLAYNEXA_PENDING_DATABASE_URL/,
+    'the verifier must not know about the pending credential: if a boot accepted it, staging one '
+    + 'would silently become a cutover');
+});

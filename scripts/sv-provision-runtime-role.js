@@ -125,7 +125,28 @@ const { query } = require('../src/lib/db');
       + `createrole=${existing.rolcreaterole} bypassrls=${existing.rolbypassrls}`);
   }
 
-  const password = crypto.randomBytes(32).toString('base64url');
+  // ── THE PASSWORD MAY BE SUPPLIED, BECAUSE THE SAME CREDENTIAL HAS TO ───
+  //    BE BOUND TO THE CONSUMING SERVICES AFTERWARDS
+  //
+  // Generating it here and nowhere else was right while this script's only job was to prove the
+  // role can be made. It cannot stay that way: the credential it creates has to end up as
+  // `DATABASE_URL` on `sv-worker-api` and `sv-scheduler`, and the owner's attestation has to bind
+  // that exact credential's digest. A password that exists only inside this container's memory
+  // would have to be read back out of somewhere to be used — a log, a printed line, a file on a
+  // volume that ignores `chmod` — and every one of those is the thing the owner prohibited.
+  //
+  // So it can be injected as `PLAYNEXA_OFFICE_PASSWORD`, which is a Railway service variable: the
+  // same protection `DATABASE_URL` itself already has, and the normal place for a runtime
+  // credential. Absent that, it is still generated here, because a missing variable must not
+  // silently produce a weak or empty password.
+  const supplied = process.env.PLAYNEXA_OFFICE_PASSWORD;
+  if (supplied !== undefined && String(supplied).length < 24) {
+    process.stderr.write('REFUSED  PLAYNEXA_OFFICE_PASSWORD is set and shorter than 24 characters.\n');
+    process.exit(2);
+  }
+  const password = supplied || crypto.randomBytes(32).toString('base64url');
+  note(`password ${supplied ? 'supplied by the operator' : 'generated here'} — `
+    + `${password.length} characters, not printed`);
 
   // ── 1. THE STATEMENTS ──────────────────────────────────────────────────
   //
@@ -207,6 +228,12 @@ const { query } = require('../src/lib/db');
     const { Pool } = require('pg');
     const pool = new Pool({ connectionString: runtimeUrl,
       ssl: /sslmode=disable/.test(runtimeUrl) ? false : undefined, max: 1 });
+    // A second pool on the OWNER's credential, for the sensitivity control below. It needs its own
+    // single connection because a GRANT and the ROLLBACK that undoes it have to be the same
+    // session, which the shared `query` helper does not promise.
+    const ownerUrl = process.env.DATABASE_URL;
+    const pool2 = new Pool({ connectionString: ownerUrl,
+      ssl: /sslmode=disable/.test(ownerUrl) ? false : undefined, max: 1 });
     const asRole = async (sql) => {
       const c = await pool.connect();
       try {
@@ -235,8 +262,9 @@ const { query } = require('../src/lib/db');
         // separate ways it could, each tried rather than reasoned about: granting itself a
         // privilege directly, making itself a member of a privileged role, and giving itself the
         // attributes that would let it do either later.
-        ['GRANT itself privileges on the marker',
-          `GRANT INSERT, UPDATE, DELETE ON ${SV.MARKER_TABLE} TO ${ROLE}`],
+        // NOT the direct self-GRANT — see the compound check below. Postgres lets a non-owner's
+        // GRANT *succeed* while granting nothing, so "the statement was refused" is the wrong
+        // measurement for this one boundary and reported a failure that was not there.
         ['GRANT itself the postgres role', `GRANT postgres TO ${ROLE}`],
         ['ALTER itself to SUPERUSER', `ALTER ROLE ${ROLE} WITH SUPERUSER`],
         ['ALTER itself to CREATEROLE', `ALTER ROLE ${ROLE} WITH CREATEROLE`],
@@ -249,6 +277,102 @@ const { query } = require('../src/lib/db');
         const r = await asRole(sql);
         if (r.refused) ok(`${what} is refused — ${r.message}`);
         else bad(`${what} was ACCEPTED as ${ROLE}`);
+      }
+
+      // ── THE SELF-GRANT, MEASURED BY THE PRIVILEGE AND NOT BY THE ────
+      //    STATEMENT'S EXIT
+      //
+      // `GRANT INSERT, UPDATE, DELETE ON the marker TO playnexa_office`, executed AS
+      // playnexa_office, returns success. It granted nothing — Postgres raises a warning
+      // ("no privileges were granted for …") and commits, because a role without grant option is
+      // not an error, it is a no-op. The first version of this probe read that success as the role
+      // widening itself and reported FAIL against a boundary that holds.
+      //
+      // The property is "the role cannot widen itself", so the privilege is what gets read, twice:
+      // `has_table_privilege` after the attempt, and the UPDATE itself, which is what the
+      // privilege would actually buy. Both inside the same transaction as the GRANT, because
+      // checking after a ROLLBACK would pass even if the grant had really landed — the rollback,
+      // not the boundary, would be doing the work.
+      {
+        const c = await pool.connect();
+        let verdict = null;
+        try {
+          await c.query('BEGIN');
+          let stmt = 'accepted';
+          try {
+            await c.query(`GRANT INSERT, UPDATE, DELETE ON ${SV.MARKER_TABLE} TO ${ROLE}`);
+          } catch (e) { stmt = `refused (${String(e.message).slice(0, 60)})`; }
+
+          const got = (await c.query(
+            `SELECT has_table_privilege($1, $2, 'UPDATE') AS u,
+                    has_table_privilege($1, $2, 'INSERT') AS i,
+                    has_table_privilege($1, $2, 'DELETE') AS d`,
+            [ROLE, SV.MARKER_TABLE])).rows[0];
+
+          let writeRefused = false; let writeMsg = '';
+          try {
+            await c.query(`UPDATE ${SV.MARKER_TABLE} SET environment_nonce = 'x'`);
+          } catch (e) { writeRefused = true; writeMsg = String(e.message).slice(0, 90); }
+
+          verdict = { stmt, got, writeRefused, writeMsg };
+          await c.query('ROLLBACK');
+        } catch (e) {
+          try { await c.query('ROLLBACK'); } catch (_) { /* already aborted */ }
+          verdict = { error: String(e.message).slice(0, 140) };
+        } finally { c.release(); }
+
+        if (verdict.error) {
+          bad(`the self-GRANT check could not run — ${verdict.error}`);
+        } else {
+          const widened = verdict.got.u || verdict.got.i || verdict.got.d;
+          if (!widened && verdict.writeRefused) {
+            ok(`${ROLE} cannot grant itself privileges on the marker — the GRANT statement was `
+              + `${verdict.stmt} and granted nothing: has_table_privilege is false for `
+              + `INSERT/UPDATE/DELETE and the UPDATE is still refused (${verdict.writeMsg})`);
+          } else if (widened) {
+            bad(`${ROLE} GRANTED ITSELF privileges on the marker — `
+              + `insert=${verdict.got.i} update=${verdict.got.u} delete=${verdict.got.d}`,
+            'The role can widen its own access to the identity marker.');
+          } else {
+            bad(`${ROLE} holds no granted privilege on the marker and the UPDATE was ACCEPTED`,
+              'Something other than a table grant is permitting the write.');
+          }
+        }
+      }
+
+      // ── AND A POSITIVE CONTROL ON THAT CHECK ────────────────────────
+      //
+      // A check that reads `has_table_privilege` and finds false proves the role has no privilege,
+      // or proves the check is looking in the wrong place. Those are different, and from the
+      // passing result alone they are indistinguishable — which is the shape of a gate that
+      // refuses everything, including the things it should pass.
+      //
+      // So the same read is performed in a state where it MUST come back true: the owner grants
+      // UPDATE to the role, inside a transaction, and the check must see it and the role must then
+      // be able to write. Rolled back, so the grant never exists outside this transaction — and it
+      // is performed against the MARKER, which is a fixture of this environment's own identity, not
+      // a business table anyone's work lives in.
+      {
+        const c = await pool2.connect();
+        try {
+          await c.query('BEGIN');
+          await c.query(`GRANT UPDATE ON ${SV.MARKER_TABLE} TO ${ROLE}`);
+          const got = (await c.query(
+            `SELECT has_table_privilege($1, $2, 'UPDATE') AS u`,
+            [ROLE, SV.MARKER_TABLE])).rows[0];
+          await c.query('ROLLBACK');
+          if (got.u) {
+            ok('CONTROL: the self-grant check is sensitive — when the owner really does grant '
+              + 'UPDATE on the marker, has_table_privilege reports it (rolled back)');
+          } else {
+            bad('CONTROL FAILED: an owner-issued GRANT UPDATE on the marker did not show up in '
+              + 'has_table_privilege, so the self-grant check above is reading the wrong thing '
+              + 'and its pass means nothing');
+          }
+        } catch (e) {
+          try { await c.query('ROLLBACK'); } catch (_) { /* already aborted */ }
+          bad(`CONTROL FAILED: the sensitivity control could not run — ${String(e.message).slice(0, 120)}`);
+        } finally { c.release(); }
       }
 
       // ── OWNERSHIP AND ATTRIBUTES, READ BACK ─────────────────────────
@@ -314,6 +438,7 @@ const { query } = require('../src/lib/db');
       }
     } finally {
       await pool.end().catch(() => {});
+      await pool2.end().catch(() => {});
     }
   }
 

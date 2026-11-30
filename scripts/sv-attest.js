@@ -166,7 +166,27 @@ function gql(query, variables) {
       const cv = (await gql(
         `query($p:String!,$e:String!,$s:String!){ variables(projectId:$p, environmentId:$e, serviceId:$s) }`,
         { p: PINS.projectId, e: PINS.environmentId, s: svc.id })).variables || {};
-      const u = String(cv.DATABASE_URL || '').trim();
+      // ── THE PENDING CREDENTIAL, IF ONE IS STAGED ────────────────────────
+      //
+      // The attestation has to bind the restricted role's credential, and the services have to be
+      // running when it is signed — and those two pull in opposite directions. Setting
+      // `DATABASE_URL` to the new role first makes Railway redeploy both services immediately,
+      // where they check the attestation they currently hold, find it binds the OLD digest, and
+      // refuse to boot. The office is then down for however long it takes the owner to sign, which
+      // on a key only they hold is not a duration I can bound.
+      //
+      // `PLAYNEXA_PENDING_DATABASE_URL` is the way out. It is read by nothing at boot, so staging
+      // it costs one harmless redeploy on the old credential; the attestation is signed against it;
+      // and the cutover then swaps it into `DATABASE_URL` in the same deploy that the already-stored
+      // attestation covers. One restart, with the credential and the statement about it agreeing.
+      //
+      // It takes precedence BECAUSE it is the one that is about to be live. Attesting the current
+      // credential while a pending one is staged would sign a digest with a known expiry.
+      const pending = String(cv.PLAYNEXA_PENDING_DATABASE_URL || '').trim();
+      const u = pending || String(cv.DATABASE_URL || '').trim();
+      if (pending) {
+        note(`${name}: attesting the PENDING credential, which the cutover will make live`);
+      }
       if (!u) die(`${name} has no DATABASE_URL.`, 'There is no credential to attest for it.');
       // An unresolved Railway reference would be attested as the literal text of the reference,
       // and the service would then compare its RESOLVED url against a digest of "${{...}}".
