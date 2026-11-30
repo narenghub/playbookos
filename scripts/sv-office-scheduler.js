@@ -196,6 +196,9 @@ function fetchInfra() {
 
   const id = await SV.assertSyntheticValidationDatabase(query, {
     entrypoint: ENTRY, pins: PINS, infra, credential: process.env.DATABASE_URL,
+    // Says where the five facts came from, so the credential condition reports what was actually
+    // compared. After the cutover the attested credential is the restricted role, not Railway's.
+    infraSource: HAS_ATTESTATION ? 'attestation' : 'railway',
     log: (m) => console.log(m),
   });
   if (!id.ok) {

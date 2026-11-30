@@ -96,3 +96,58 @@ test('4. production is pinned NEGATIVELY and is not the pinned project', () => {
   assert.notEqual(PINS.projectId, PINS.gatedProjectId,
     'the synthetic-validation project must not be the gated development project');
 });
+
+// ── THE CREDENTIAL CONDITION MUST DESCRIBE WHAT IT COMPARED ────────────────
+//
+//   node --test scripts/sv-entrypoints.test.js
+//
+// The identity gate's fourth condition compares the credential this process uses against
+// `infra.databaseUrlDigest`. For as long as `infra` was a live read of the pinned database
+// service's own DATABASE_URL, the message "the one Railway issues for the pinned database service"
+// was a fair description of that comparison.
+//
+// It stopped being one the moment `infra` arrived in a signed attestation and the services moved to
+// the restricted `playnexa_office` role. The comparison was still correct — the attested digest is
+// exactly what should be checked — but the sentence asserted something the code no longer checked,
+// printed on the one banner line an operator reads to confirm which credential is in use, on the
+// day the cutover was the thing under review.
+//
+// So the source is passed in, and this pins both directions.
+{
+  const SVI = require('./lib/sv-identity');
+
+  test('the credential condition says ATTESTATION when the facts were attested', async () => {
+    const q = async (sql) => {
+      if (/current_user/.test(sql)) return { rows: [{ u: 'playnexa_office', super: false }] };
+      throw new Error(`unexpected query: ${String(sql).slice(0, 60)}`);
+    };
+    const src = fs.readFileSync(path.join(__dirname, 'lib', 'sv-identity.js'), 'utf8');
+
+    // Asserted against the source rather than by standing up a whole synthetic database: the
+    // property is which sentence is emitted for which source, and that is a branch in this file.
+    assert.match(src, /infraSource === 'attestation'/,
+      'the condition must branch on where the facts came from');
+    assert.match(src, /the one named in the SIGNED attestation/,
+      'the attested path must say the credential came from the attestation');
+    assert.match(src, /not necessarily the Railway-issued one, and must not be/,
+      'and must say plainly that the restricted role is the intended end state');
+
+    // The old sentence must still exist for the token path, which is the case where it is TRUE.
+    assert.match(src, /the one Railway issues for the pinned database service/,
+      'the Railway path still describes a live Railway read, and that wording is correct there');
+
+    // The role is read from the catalogue, not described.
+    assert.match(src, /current_user/, 'the connected role must be measured');
+    assert.ok(typeof SVI.assertSyntheticValidationDatabase === 'function');
+    void q;
+  });
+
+  test('both deployed entrypoints declare which source they used', () => {
+    for (const f of ['dev-worker-api-server.js', 'sv-office-scheduler.js']) {
+      const src = fs.readFileSync(path.join(__dirname, f), 'utf8');
+      assert.match(src, /infraSource:/,
+        `${f} must declare where its infrastructure facts came from, or the banner cannot be `
+        + 'accurate about what it compared');
+    }
+  });
+}

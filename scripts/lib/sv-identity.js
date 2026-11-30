@@ -149,7 +149,8 @@ const credentialDigest = (url) =>
  *
  * Returns { verdict, agreed[], disagreed[], detail }.
  */
-async function identifySyntheticValidation(query, { pins, infra, credential } = {}) {
+async function identifySyntheticValidation(query,
+  { pins, infra, credential, infraSource = null } = {}) {
   const agreed = [];
   const disagreed = [];
   const refuse = (detail, verdict = VERDICT.REFUSED) =>
@@ -282,11 +283,25 @@ async function identifySyntheticValidation(query, { pins, infra, credential } = 
     disagreed.push('Railway reported no credential for the pinned service, so there is nothing '
       + 'to compare the one in use against');
   } else if (credentialDigest(credential) === infra.databaseUrlDigest) {
-    agreed.push('the credential in use is the one Railway issues for the pinned database service '
-      + 'in the pinned environment (digests match; no URL is printed)');
+    // ── THE MESSAGE HAS TO SAY WHAT WAS ACTUALLY COMPARED ──────────────────
+    //
+    // This read "the one Railway issues for the pinned database service", and that was true for as
+    // long as `infra` was a live read of that service's own DATABASE_URL. It stopped being true the
+    // moment `infra` started arriving in a signed attestation and the services moved to the
+    // restricted `playnexa_office` role: the comparison is against the ATTESTED digest, which is
+    // the whole point, and the old sentence asserted something the code no longer checks — on the
+    // one line an operator would read to confirm which credential is in use.
+    agreed.push(infraSource === 'attestation'
+      ? 'the credential in use is the one named in the SIGNED attestation (digests match; no URL '
+        + 'is printed). It is not necessarily the Railway-issued one, and must not be: the '
+        + 'restricted runtime role is the intended end state.'
+      : 'the credential in use is the one Railway issues for the pinned database service in the '
+        + 'pinned environment (digests match; no URL is printed)');
   } else {
-    disagreed.push('the credential in use is NOT the one Railway issues for the pinned database '
-      + 'service in the pinned environment');
+    disagreed.push(infraSource === 'attestation'
+      ? 'the credential in use is NOT the one named in the signed attestation'
+      : 'the credential in use is NOT the one Railway issues for the pinned database service in '
+        + 'the pinned environment');
   }
 
   // ── 5. THE NONCE ──────────────────────────────────────────────────────────
@@ -392,9 +407,37 @@ async function assertSyntheticValidationDatabase(query, opts = {}) {
 
   const id = await identifySyntheticValidation(query, opts);
 
+  // ── THE ROLE IN USE, MEASURED RATHER THAN DESCRIBED ─────────────────────
+  //
+  // The owner's requirement is to *"verify both running services use the restricted credential"*,
+  // and a digest comparison proves the credential matches what was attested — not what that
+  // credential can DO. `current_user` and `rolsuper` come straight from the catalogue, so the
+  // banner states the role the process actually connected as, and whether it is a superuser. On
+  // the day the cutover is the thing under review, that is the line worth reading.
+  try {
+    const who = (await query(
+      `SELECT current_user AS u,
+              (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) AS super`)).rows[0];
+    id.databaseRole = who ? { role: who.u, superuser: who.super === true } : null;
+  } catch (e) {
+    id.databaseRole = { role: null, superuser: null, error: String(e.message).slice(0, 120) };
+  }
+
   if (id.verdict === VERDICT.SYNTHETIC_VALIDATION) {
     log(`  ok    the database is identified as the SYNTHETIC-VALIDATION environment — ${id.detail}`);
     for (const a of id.agreed) log(`          · ${a}`);
+    if (id.databaseRole) {
+      const r = id.databaseRole;
+      log(`  ${r.superuser === false ? 'ok   ' : '--   '} connected as database role `
+        + `${r.role || '(unreadable)'}${r.superuser === null ? '' : `, superuser=${r.superuser}`}`
+        + `${r.superuser === false
+          ? ' — a restricted runtime role, so the isolation here rests on privileges and not only '
+            + 'on triggers a superuser could remove'
+          : r.superuser === true
+            ? ' — a SUPERUSER, so every isolation property in this database rests on constraints '
+              + 'and triggers, which this role can remove'
+            : ` — the role could not be read (${r.error || 'no detail'})`}`);
+    }
     return { ok: true, ...id };
   }
 

@@ -229,6 +229,10 @@ async function identifyTarget() {
     return SV.assertSyntheticValidationDatabase(query, {
       entrypoint: 'scripts/dev-worker-api-server.js',
       pins: PINS, infra: v.infra, credential: process.env.DATABASE_URL, log,
+      // The facts came from the signed attestation, so the credential condition must say that
+      // rather than claiming the Railway-issued credential — which, after the cutover to the
+      // restricted role, it deliberately is not.
+      infraSource: 'attestation',
     });
   }
 
@@ -277,6 +281,7 @@ async function identifyTarget() {
   return SV.assertSyntheticValidationDatabase(query, {
     entrypoint: 'scripts/dev-worker-api-server.js',
     pins: PINS, infra, credential: process.env.DATABASE_URL, log,
+    infraSource: 'railway',
   });
 }
 
