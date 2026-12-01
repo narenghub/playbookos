@@ -279,3 +279,31 @@ test('PSC codes are queried by default, and counted apart from NAICS', async () 
   assert.ok(Object.keys(stats.byFilter).some((k) => k.startsWith('psc=')),
     'the run must report what each filter contributed, so an empty code is visible as empty');
 });
+
+// ── KEYWORD DISCOVERY IS REFUSED, WITH THE MEASUREMENTS ─────────────────────
+
+test('free-text keyword discovery is refused rather than quietly flooding the board', () => {
+  // Measured 2026-12-01. It does not work in three ways, each of which LOOKS like it works:
+  //
+  //  · quotes are ignored and multi-word queries OR their tokens — `q="zzqqxx nonsense phrase"`
+  //    returns 20 records while `q=zzqqxx` returns 0, and a 14-keyword sweep produced 317 "open
+  //    solicitations" that were almost entirely BEARING,BALL and boiler stacks;
+  //  · single tokens are precise and mostly homonyms — nine valve assemblies matched `solvent`;
+  //  · CAS numbers return ZERO, including water and methanol.
+  //
+  // The third explains the first two: CAS numbers live in attachments, which this index does not
+  // cover, and the notice body it does cover is often under 100 characters.
+  assert.throws(() => SGS.buildKeywordFilter('stable isotope labeled'),
+    /not usable on this route/);
+  assert.throws(() => SGS.buildKeywordFilter('50-78-2'), /CAS numbers are not indexed/);
+  // And it points at what does work.
+  assert.throws(() => SGS.buildKeywordFilter('reagent'), /read the attachments/);
+  assert.strictEqual(SGS.KEYWORD_SEARCH_UNUSABLE.cas_indexed, false);
+});
+
+test("'q' is not an accepted filter parameter", () => {
+  // The next person asked for keyword discovery will reach for `q` first, and it will appear to
+  // work — it returns records, and records look like discovery working.
+  assert.ok(!SGS.FILTER_PARAMS.includes('q'));
+  assert.throws(() => SGS.buildFilter('q', '325199'), /not a filter this route honours/);
+});

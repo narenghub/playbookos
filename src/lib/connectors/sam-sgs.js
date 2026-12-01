@@ -110,6 +110,7 @@ const DEFAULT_PSC = ['6810', '6550', '6640', '6505'];
 // So an unrecognised parameter name is not a typo to be corrected later; it is a filter that
 // appears to work. Only names on this list may be used, and a total far above any plausible
 // per-filter population is treated as proof the filter was dropped (see IMPLAUSIBLE_TOTAL).
+// 'q' IS DELIBERATELY ABSENT. See KEYWORD_SEARCH_UNUSABLE below.
 const FILTER_PARAMS = Object.freeze(['naics', 'psc']);
 
 // No single NAICS or PSC filter legitimately matches this many active notices — the largest
@@ -132,6 +133,70 @@ const COLUMNS = Object.freeze([
   'Type', 'BaseType', 'ArchiveDate', 'SetASideCode', 'SetASide', 'ResponseDeadLine', 'NaicsCode',
   'ClassificationCode', 'PopCity', 'Active', 'AwardNumber', 'Link', 'Description',
 ]);
+
+// ── WHY THERE IS NO KEYWORD DISCOVERY ON THIS ROUTE ─────────────────────────
+//
+// Asked for, measured on 2026-12-01, and it does not work. Three separate ways, each of which
+// LOOKS like it works:
+//
+// 1. MULTI-WORD PHRASES ARE OR-ED, AND QUOTES ARE IGNORED.
+//    `q="stable isotope labeled"` and `q=stable isotope labeled` return the identical total (169),
+//    so the quotes do nothing. The results include BEARING,BALL,DUPLEX and a boiler-stack
+//    replacement. `q="zzqqxx nonsense phrase"` returns 20 records, while `q=zzqqxx` alone returns
+//    0 — which is the proof: an unmatched token contributes nothing and the others still match.
+//    Every multi-word scientific phrase therefore floods the board. A 14-keyword sweep returned
+//    317 "distinct open solicitations", almost all of them noise.
+//
+// 2. SINGLE TOKENS ARE PRECISE AND MOSTLY HOMONYMS. `potassium` returns 12, all genuinely
+//    potassium. But the vocabulary of laboratory supply collides with the vocabulary of industrial
+//    parts: a word-boundary re-check against title and description still left "BUFFER,PIPE
+//    WAFFENV", MAGNET WIRE matching `buffer`, and nine valve assemblies matching `solvent` —
+//    solvent-weld fittings and solvent resistance. 186 raw records reduced to 18, of which about
+//    three were chemicals.
+//
+// 3. CAS NUMBERS ARE NOT INDEXED AT ALL. The one keyword class that cannot match by accident,
+//    because it carries a check digit. Eight real CAS numbers — including water (7732-18-5) and
+//    methanol (67-56-1), which must appear somewhere in an active federal index — returned
+//    totalElements 0. Every one.
+//
+// POINT 3 EXPLAINS POINTS 1 AND 2, AND INVERTS THE DESIGN. CAS numbers live in ATTACHMENTS, and
+// the attachments are not in this search index. The notice body is: and the notice body is nearly
+// empty — four characters on "6505--Ramipril Capsules RFP", 28 on the USGS amplicon notice. There
+// is no text to search where the chemistry is written down.
+//
+// So keyword discovery is not a filter to add here. It is what
+// src/lib/office/solicitation-documents-job.js plus requirement-extraction's check-digit-validated
+// CAS matching already do, on the documents where CAS numbers actually appear. Harvest by the
+// structured codes, which are reliable; read the attachments, which is where the molecule is.
+//
+// Left as a constant and a guard rather than a comment in a document, because the next person to
+// be asked for keyword discovery will reach for `q` first, and it will appear to work.
+const KEYWORD_SEARCH_UNUSABLE = Object.freeze({
+  measured: '2026-12-01',
+  phrase_search: 'quotes ignored; multi-word queries OR their tokens',
+  nonsense_phrase_hits: 20,
+  cas_indexed: false,
+  reason: 'CAS numbers and technical requirements live in attachments, which this index does not '
+    + 'cover; the notice body it does cover is often under 100 characters',
+  use_instead: 'src/lib/office/solicitation-documents-job.js + requirement-extraction CAS matching',
+});
+
+/**
+ * Refuse a free-text keyword filter, with the measurements.
+ *
+ * Deliberately a throw and not a warning. A keyword sweep returns records, and records look like
+ * discovery working.
+ */
+function buildKeywordFilter(keyword) {
+  throw new HarvestError(
+    `free-text keyword discovery is not usable on this route (measured ${KEYWORD_SEARCH_UNUSABLE.measured}): `
+    + `${KEYWORD_SEARCH_UNUSABLE.phrase_search}; a nonsense phrase returns `
+    + `${KEYWORD_SEARCH_UNUSABLE.nonsense_phrase_hits} records; CAS numbers are not indexed. `
+    + `${KEYWORD_SEARCH_UNUSABLE.reason}. Use ${KEYWORD_SEARCH_UNUSABLE.use_instead} instead — `
+    + 'harvest by the structured codes and read the attachments, which is where the chemistry is '
+    + 'written down.',
+    { keyword, ...KEYWORD_SEARCH_UNUSABLE });
+}
 
 /**
  * Build one filter clause, refusing any parameter name the route does not act on.
@@ -444,6 +509,6 @@ async function harvest({
 
 module.exports = {
   SGS_SEARCH, SGS_DETAIL, DEFAULT_NAICS, DEFAULT_PSC, FILTER_PARAMS, IMPLAUSIBLE_TOTAL,
-  buildFilter, BIDDABLE_TYPES, COLUMNS, HarvestError,
+  buildFilter, buildKeywordFilter, KEYWORD_SEARCH_UNUSABLE, BIDDABLE_TYPES, COLUMNS, HarvestError,
   harvest, toCsv, toRow, assertShape, deadlineOf, fetchDescriptions, htmlToText,
 };
