@@ -350,8 +350,35 @@ async function gapReport(q, companyId, { today, biddingEntity = null } = {}) {
   });
 }
 
+/**
+ * Every credential row, whatever its status — the input to an eligibility profile.
+ *
+ * Deliberately NOT activeCapabilities(). That one answers "what may we rely on today", so it
+ * filters to verified and in-window before the caller sees anything. An eligibility profile needs
+ * the rows it rejects as well: a `planned` ISO 17025 for a laboratory under construction is the
+ * difference between telling the owner his accreditation is not yet usable and telling him it
+ * does not exist. The second is what a hard-coded exclusion says, and it was wrong.
+ *
+ * So the filtering happens in credentialProfile(), which keeps the rejected rows and reports them
+ * as planned, expired or held by another entity. Fixture-sourced evidence IS excluded here, for
+ * the same reason activeCapabilities excludes it: a demonstration run must not be able to confer
+ * eligibility, and the caller is where that would be forgotten.
+ */
+async function credentialRows(q, companyId) {
+  return (await q(
+    `SELECT code, name, kind, responsible_entity, verification_status,
+            valid_from, valid_to, evidence_source, verified_at
+       FROM verified_capabilities
+      WHERE company_id = $1
+        AND (evidence_source IS NULL OR evidence_source !~* '^[[:space:]]*FIXTURE\\M')
+      ORDER BY code, valid_from DESC NULLS LAST`,
+    [companyId],
+  )).rows;
+}
+
 module.exports = {
   CAPABILITY_AREAS,
+  credentialRows,
   AUTHORIZING_ROLES,
   RegistryRefused,
   propose,

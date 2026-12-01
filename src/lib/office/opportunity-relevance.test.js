@@ -254,3 +254,163 @@ test('an ineligible notice is recorded with its reasons, never silently dropped'
     'the board must be able to show WHY the pipeline is thin, which needs the evidence kept');
   assert.ok(R.VERDICTS.includes(r.verdict), 'INELIGIBLE must be a declared verdict');
 });
+
+// ── ELIGIBILITY IS A PROFILE, NOT A CONSTANT ────────────────────────────────
+//
+// The first version of the licence bars wrote one afternoon's evidence into the engine as a
+// permanent property: "Abiozen holds neither", "operates no laboratory". A QC and analytical
+// laboratory is being built in Buffalo Grove, and a constant in a source file would have gone on
+// contradicting it. These tests pin the property that replaced it.
+
+const cap = (over = {}) => ({
+  code: 'fda_establishment_registration',
+  responsible_entity: 'Abiozen LLC',
+  verification_status: 'verified',
+  valid_from: '2026-01-01',
+  valid_to: null,
+  ...over,
+});
+
+const ABI = { biddingEntity: 'Abiozen LLC', asOf: new Date('2026-12-01T00:00:00Z') };
+
+test('recording a credential lifts the bar, with no change to this file', () => {
+  const notice = ['6505', '325412', '6505--Ramipril Capsules RFP', 'Supply of capsules.'];
+
+  // Nothing recorded: barred. This is the state on 2026-12-01.
+  const before = of(...notice);
+  assert.strictEqual(before.verdict, 'INELIGIBLE');
+
+  // Both required credentials recorded, verified, current, held by the bidding entity.
+  const profile = R.credentialProfile([
+    cap(),
+    cap({ code: 'state_wholesale_distributor_licence' }),
+  ], ABI);
+  assert.deepStrictEqual(profile.held,
+    ['fda_establishment_registration', 'state_wholesale_distributor_licence']);
+
+  const after = R.assessRelevance({
+    psc_code: notice[0], naics_code: notice[1], title: notice[2], description: notice[3],
+  }, { credentials: profile });
+
+  assert.notStrictEqual(after.verdict, 'INELIGIBLE', JSON.stringify(after.reasons));
+  assert.strictEqual(after.eligibility_barred, false);
+  assert.deepStrictEqual(after.missing_credentials, []);
+  // A cleared bar is auditable, not invisible.
+  assert.ok(after.reasons.some((x) => /eligibility satisfied/.test(x)), JSON.stringify(after.reasons));
+});
+
+test('a partially satisfied bar still bars, and says what is already held', () => {
+  const profile = R.credentialProfile([cap()], ABI);
+  const r = R.assessRelevance(
+    { psc_code: '6505', naics_code: '325412', title: '6505--Ramipril Capsules RFP' },
+    { credentials: profile });
+  assert.strictEqual(r.verdict, 'INELIGIBLE');
+  assert.deepStrictEqual(r.missing_credentials, ['state_wholesale_distributor_licence']);
+  assert.ok(r.reasons.some((x) => /already held: fda establishment registration/.test(x)),
+    JSON.stringify(r.reasons));
+});
+
+test('a planned credential reads as IN PROGRESS, never as absent', () => {
+  // THE BUFFALO GROVE CASE. "Being built, not yet accredited" and "does not and will not exist"
+  // are different answers, and a hard-coded exclusion only ever gives the second.
+  const profile = R.credentialProfile([
+    cap({ code: 'iso_17025', verification_status: 'planned', valid_from: '2027-03-01' }),
+    cap({ verification_status: 'pending' }),
+    cap({ code: 'state_wholesale_distributor_licence', verification_status: 'planned' }),
+  ], ABI);
+  assert.deepStrictEqual(profile.held, [], 'planned and pending are never held');
+  assert.strictEqual(profile.planned.length, 3);
+
+  const r = R.assessRelevance(
+    { psc_code: '6505', naics_code: '325412', title: '6505--Ramipril Capsules RFP' },
+    { credentials: profile });
+  assert.strictEqual(r.verdict, 'INELIGIBLE');
+  assert.ok(r.credentials_in_progress.length >= 1, JSON.stringify(r.credentials_in_progress));
+  assert.ok(r.reasons.some((x) => /IN PROGRESS, NOT YET USABLE/.test(x)), JSON.stringify(r.reasons));
+  assert.ok(r.reasons.some((x) => /with no code change/.test(x)));
+});
+
+test('an expired credential stops counting on the day it expires', () => {
+  // A constant cannot express this at all, which is the other half of why it had to go.
+  const rows = [cap({ valid_to: '2026-11-30' }), cap({ code: 'state_wholesale_distributor_licence' })];
+
+  const lapsed = R.credentialProfile(rows, ABI);
+  assert.deepStrictEqual(lapsed.held, ['state_wholesale_distributor_licence']);
+  assert.ok(lapsed.planned.some((p) => p.expired_on === '2026-11-30'),
+    'an expiry is reported as an expiry, not as never having existed');
+
+  const stillValid = R.credentialProfile(rows,
+    { biddingEntity: 'Abiozen LLC', asOf: new Date('2026-11-29T00:00:00Z') });
+  assert.ok(stillValid.held.includes('fda_establishment_registration'));
+});
+
+test("a partner's credential never becomes ours", () => {
+  // The partner manufacturer's ISO 17025 is real and is not Abiozen's. A bid by Abiozen LLC
+  // cannot rest on it, and the registry's responsible_entity is what keeps them apart.
+  const profile = R.credentialProfile([
+    cap({ responsible_entity: 'Partner Manufacturing Pvt Ltd' }),
+    cap({ code: 'state_wholesale_distributor_licence', responsible_entity: 'Partner Manufacturing Pvt Ltd' }),
+  ], ABI);
+  assert.deepStrictEqual(profile.held, []);
+  assert.strictEqual(profile.held_by_other_entity.length, 2);
+
+  const r = R.assessRelevance(
+    { psc_code: '6505', naics_code: '325412', title: '6505--Ramipril Capsules RFP' },
+    { credentials: profile });
+  assert.strictEqual(r.verdict, 'INELIGIBLE');
+  // Visible, because a teaming arrangement is a legitimate route and an invisible credential
+  // cannot be considered.
+  assert.strictEqual(r.credentials_held_by_other_entity.length, 2);
+});
+
+test('no bidding entity means nothing can be attributed, and it says so', () => {
+  const profile = R.credentialProfile([cap()], { asOf: new Date('2026-12-01T00:00:00Z') });
+  assert.deepStrictEqual(profile.held, []);
+  assert.match(profile.note, /no bidding entity was supplied/);
+});
+
+test('an empty profile is reported as no input, not as a finding about the company', () => {
+  const profile = R.credentialProfile([], ABI);
+  assert.deepStrictEqual(profile.held, []);
+  assert.match(profile.note, /absence of input and is not a finding about the company/);
+});
+
+test('no bar text asserts what Abiozen lacks', () => {
+  // A bar states what the NOTICE requires. The moment one states what we do not hold, it is a
+  // hard-coded exclusion again.
+  const texts = [
+    ...R.LICENCE_BARS.map((b) => b[1]),
+    ...Object.values(R.PSC_BARS).map((b) => b[0]),
+  ];
+  for (const t of texts) {
+    assert.doesNotMatch(t, /Abiozen (holds|has|does not|operates)/i, t);
+    assert.doesNotMatch(t, /\b(we|our)\b/i, t);
+    assert.match(t, /requires|is a regulated|Federal Supply Class/i, t);
+  }
+});
+
+test('a credential window is compared as a date, not as a weekday name', () => {
+  // THE SIXTH INSTANCE OF A BUG THAT HAS SHIPPED FIVE TIMES. Postgres returns DATE columns as Date
+  // OBJECTS, and String(new Date('2027-03-01')).slice(0, 10) is "Mon Mar 01". Compared against an
+  // ISO day that sorts by weekday name — 'M' > '2' — so a credential valid from 2027 reads as
+  // current today and an expired one never lapses. Nothing throws.
+  //
+  // The repo's own sweep in scripts/check-opportunity-tracker.js caught the pattern. This pins the
+  // BEHAVIOUR, because a sweep only catches the spelling it knows and the next way to write it
+  // wrongly will be spelled differently.
+  const future = R.credentialProfile(
+    [cap({ valid_from: new Date('2027-03-01T00:00:00Z') })], ABI);
+  assert.deepStrictEqual(future.held, [],
+    'a credential that becomes valid in 2027 is NOT held on 2026-12-01');
+  assert.ok(future.planned.some((p) => p.expected_from === '2027-03-01'));
+
+  const lapsed = R.credentialProfile(
+    [cap({ valid_to: new Date('2026-01-01T00:00:00Z') })], ABI);
+  assert.deepStrictEqual(lapsed.held, [], 'a credential that expired in January is not current');
+  assert.ok(lapsed.planned.some((p) => p.expired_on === '2026-01-01'));
+
+  const current = R.credentialProfile(
+    [cap({ valid_from: new Date('2026-01-01T00:00:00Z'), valid_to: new Date('2027-01-01T00:00:00Z') })],
+    ABI);
+  assert.deepStrictEqual(current.held, ['fda_establishment_registration']);
+});

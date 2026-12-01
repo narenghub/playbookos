@@ -29,7 +29,7 @@ const RANK = require('./opportunity-rank');
 const ADVICE = require('./contract-advice');
 const COMP = require('./award-comparables');
 const { relevantLines } = require('./opportunity-qualify');
-const { assessRelevance } = require('./opportunity-relevance');
+const { assessRelevance, credentialProfile } = require('./opportunity-relevance');
 const { isoDay } = require('./iso-day');
 
 const DEFAULT_HORIZON_DAYS = 90;
@@ -239,6 +239,9 @@ async function buildBoard(queryFn, companyId, {
   scope = 'actionable',
   horizonDays = DEFAULT_HORIZON_DAYS,
   now = new Date(),
+  // WHOSE credentials count. Defaults to the company's own display name, so a partner-held
+  // accreditation can never be read as ours by omission.
+  biddingEntity = null,
 } = {}) {
   if (!companyId) throw new Error('buildBoard requires a companyId: every kernel table is company-welded');
 
@@ -247,7 +250,23 @@ async function buildBoard(queryFn, companyId, {
   const caps = await REG.activeCapabilities(queryFn, companyId, { today });
   const horizon = new Date(now.getTime() + horizonDays * 24 * 60 * 60 * 1000);
 
-  const withRelevance = rows.map((r) => ({ ...r, relevance: assessRelevance(r) }));
+  // THE ELIGIBILITY PROFILE, READ FRESH ON EVERY BOARD BUILD.
+  //
+  // Not a constant and not cached. An accreditation recorded in `verified_capabilities` this
+  // morning changes which notices are barred this afternoon, and one that lapsed overnight stops
+  // counting today — both with no deploy. `biddingEntity` defaults to the company's own display
+  // name inside credentialProfile's caller contract, so a partner-held row cannot be mistaken for
+  // ours.
+  const credentialRowsAll = await REG.credentialRows(queryFn, companyId);
+  const entity = biddingEntity
+    || (await queryFn(`SELECT display_name FROM companies WHERE id = $1`, [companyId]))
+      .rows[0]?.display_name
+    || null;
+  const credentials = credentialProfile(credentialRowsAll, { biddingEntity: entity, asOf: now });
+
+  const withRelevance = rows.map((r) => ({
+    ...r, relevance: assessRelevance(r, { credentials }),
+  }));
   const onBoard = scope === 'all' ? withRelevance : withRelevance.filter((r) => {
     if (r.relevance.verdict !== 'RELEVANT') return false;
     if (r.status !== 'open') return false;

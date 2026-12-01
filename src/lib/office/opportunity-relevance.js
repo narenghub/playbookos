@@ -52,6 +52,7 @@
 'use strict';
 
 const { BUSINESS_LINES } = require('./intake-schema');
+const { isoDay, onOrBefore, onOrAfter } = require('./iso-day');
 
 // ── THE PRIOR: PSC FAMILY ────────────────────────────────────────────────────
 //
@@ -196,11 +197,31 @@ const VETOES = Object.freeze([
 // supplying it without DEA registration is a federal offence. No score may cross that, so this is
 // evaluated before scoring and returns its own verdict.
 //
-// WHAT IS MISSING IS NAMED. From the registration on file Abiozen holds ISO 9001 and ISO/IEC
-// 27001, and does NOT hold FDA establishment registration, DEA registration, a state wholesale
-// drug distributor licence, ISO 17025 or GLP/GCP. Each bar below names the specific instrument
-// that is absent, for two reasons: an unexplained "not eligible" is unarguable and therefore never
-// gets corrected, and if Abiozen later obtains one of these the bar it lifts is explicit.
+// ── A BAR STATES WHAT THE NOTICE REQUIRES, NEVER WHAT WE LACK ────────────────
+//
+// CORRECTED 2026-12-01 (second pass). The first version of this list hard-coded the conclusion:
+// each entry asserted that Abiozen "holds neither" the named instruments and "operates no
+// laboratory". That is a snapshot of one afternoon's evidence written into the engine as a
+// permanent property of the company — and it is wrong in the direction that does real damage,
+// because a QC and analytical laboratory is being built in Buffalo Grove and the ISO 17025 that
+// goes with it would have been contradicted by a constant in a source file.
+//
+// So a bar now declares ONLY the credential a notice requires. Whether Abiozen holds it is read
+// from `verified_capabilities` — evidence-gated, dated, and scoped to the holding entity — and
+// passed in. The consequences, all deliberate:
+//
+//   · Record an accreditation in the registry and the matching notices stop being barred. No code
+//     change, no redeploy, no edit to this file.
+//   · A credential whose validity window has closed stops counting on the day it closes, which a
+//     constant can never express.
+//   · Partner-held credentials do not silently become ours: the registry rows carry
+//     responsible_entity, and the caller resolves them against the bidding entity.
+//   · An empty profile bars everything. That is the conservative default and NOT a claim about
+//     the company — it is the honest output of having been told nothing.
+//
+// A planned credential is reported as planned rather than absent. The Buffalo Grove laboratory is
+// the case this exists for: "in development, not yet accredited" and "does not and will not exist"
+// are different answers, and the second one is what a hard-coded exclusion keeps giving.
 //
 // STILL RECORDED, NEVER HIDDEN — the same rule the rest of this file obeys. These notices are the
 // evidence for why the pipeline is thin. A board that silently dropped them would show the owner an
@@ -224,9 +245,8 @@ const LICENCE_BARS = Object.freeze([
   // bicarbonate, ACS grade, 500 g" stays addressable while "Sodium Bicarbonate Injection USP,
   // 50 mEq/50 mL vial" does not.
   [/\b(tablets?|capsules?|caplets?|suppositor\w+|pre-?filled syringes?|unit[- ]dose|oral solution|solution for injection|injectable|ophthalmic (solution|ointment)|transdermal patch)\b/i,
-    'finished dosage form pharmaceutical — requires FDA establishment registration and a state '
-    + 'wholesale drug distributor licence; Abiozen supplies research-grade material, not drug '
-    + 'product for human administration',
+    'finished dosage form pharmaceutical for human administration — requires FDA establishment '
+    + 'registration and a state wholesale drug distributor licence',
     ['fda_establishment_registration', 'state_wholesale_distributor_licence']],
   [/\bpharmacy\s+(uniform\s+)?formulary|\bprime vendor\b|\bdispens\w+ to patients\b/i,
     'pharmacy supply programme — requires a state wholesale drug distributor licence and an FDA '
@@ -270,6 +290,95 @@ const PSC_BARS = Object.freeze({
 });
 
 /**
+ * Resolve a credential profile from `verified_capabilities` rows.
+ *
+ * THE POINT OF THE WHOLE REFACTOR. Nothing in this module knows what Abiozen holds; it is told,
+ * from rows whose `verification_status = 'verified'` is itself unreachable without evidence, a
+ * verifier, a date and an approval id — a CHECK constraint enforces that, so a planned
+ * accreditation cannot be promoted by editing one column.
+ *
+ * Three filters, each guarding a different way of accidentally claiming a credential:
+ *
+ *   · status must be 'verified'. 'planned' and 'pending' are reported separately, never held.
+ *   · the validity window must contain `asOf`. An accreditation expiring tomorrow counts today
+ *     and stops counting the day after, with no code change and no cron.
+ *   · responsible_entity must be the bidding entity. The partner manufacturer's ISO 17025 is
+ *     real and is not Abiozen's, and a bid by Abiozen LLC cannot rest on it.
+ *
+ * @param {object[]} rows   verified_capabilities rows
+ * @param {object} opts     biddingEntity (required to count anything), asOf
+ */
+function credentialProfile(rows = [], { biddingEntity = null, asOf = new Date() } = {}) {
+  // isoDay and the comparison helpers, NOT String().slice(0, 10) — see src/lib/office/iso-day.js.
+  // The first version of this function used the naive form and the sweep in
+  // scripts/check-opportunity-tracker.js caught it, which is the sixth time that coercion has been
+  // written in this repo. Postgres hands back DATE columns as Date objects, and
+  // String(new Date('2027-03-01')).slice(0, 10) is "Mon Mar 01" — compared against an ISO day it
+  // sorts by weekday name, so a credential valid from 2027 would have counted as current today
+  // and an expired one would never have lapsed. Nothing would have thrown.
+  const day = isoDay(asOf);
+  const norm = (x) => String(x || '').trim().toLowerCase();
+  const wanted = norm(biddingEntity);
+
+  const held = new Set();
+  const planned = new Map();
+  const heldByOthers = new Map();
+
+  for (const r of rows) {
+    const code = norm(r.code);
+    if (!code) continue;
+    const entity = norm(r.responsible_entity);
+    const inWindow = (!r.valid_from || onOrBefore(r.valid_from, day))
+      && (!r.valid_to || onOrAfter(r.valid_to, day));
+
+    if (r.verification_status !== 'verified' || !inWindow) {
+      // Planned, pending, disputed, revoked, or outside its window. Worth reporting — "being
+      // built" is a different answer from "absent" — and not worth counting.
+      if (!planned.has(code)) {
+        planned.set(code, {
+          code,
+          status: r.verification_status,
+          entity: r.responsible_entity || null,
+          expected_from: isoDay(r.valid_from),
+          expired_on: r.valid_to && isoDay(r.valid_to) < day ? isoDay(r.valid_to) : null,
+        });
+      }
+      continue;
+    }
+
+    // Verified and current — but whose?
+    if (!wanted) {
+      // No bidding entity supplied, so no row can be attributed. Refusing to count is the only
+      // safe reading: counting them would let one entity's accreditation qualify another's bid.
+      heldByOthers.set(code, r.responsible_entity || null);
+      continue;
+    }
+    if (entity && entity !== wanted) {
+      heldByOthers.set(code, r.responsible_entity || null);
+      continue;
+    }
+    held.add(code);
+  }
+
+  return {
+    bidding_entity: biddingEntity || null,
+    as_of: day,
+    held: [...held].sort(),
+    planned: [...planned.values()].sort((a, b) => a.code.localeCompare(b.code)),
+    held_by_other_entity: [...heldByOthers.entries()]
+      .map(([code, entity]) => ({ code, entity })).sort((a, b) => a.code.localeCompare(b.code)),
+    // Said plainly, because an empty profile looks identical to a company with no credentials and
+    // is not the same thing at all.
+    note: !rows.length
+      ? 'no capability rows were supplied — every credential reads as not held, which reflects '
+        + 'the absence of input and is not a finding about the company'
+      : (!biddingEntity
+        ? 'no bidding entity was supplied, so no verified row could be attributed to us'
+        : null),
+  };
+}
+
+/**
  * The licence bars a notice trips, if any.
  *
  * Returns every bar rather than the first: a pharmacy formulary notice listing controlled
@@ -298,6 +407,32 @@ function licenceBars(text, psc) {
   return hits;
 }
 
+/**
+ * Which of a notice's required credentials are not held, given a profile.
+ *
+ * `requires` is a property of the NOTICE. `unmet` is the only part that depends on us, and it is
+ * recomputed from the registry on every assessment — so the same notice flips from barred to
+ * assessable the moment an accreditation is recorded, and back if it lapses.
+ */
+function unmetRequirements(bars, profile) {
+  const held = new Set((profile && profile.held) || []);
+  const plannedBy = new Map(((profile && profile.planned) || []).map((p) => [p.code, p]));
+  const unmet = [];
+  for (const b of bars) {
+    const missing = b.missing.filter((c) => !held.has(c));
+    if (!missing.length) continue;
+    unmet.push({
+      ...b,
+      missing,
+      // Satisfied in part is worth saying: one more instrument may open the category.
+      satisfied: b.missing.filter((c) => held.has(c)),
+      // "Being built" rather than "absent", where the registry says so.
+      in_progress: missing.map((c) => plannedBy.get(c)).filter(Boolean),
+    });
+  }
+  return unmet;
+}
+
 function familyKey(psc) {
   if (!psc) return null;
   return String(psc).trim().toUpperCase().slice(0, 2) || null;
@@ -318,7 +453,11 @@ function clamp(n) {
  * @param {object} opp  psc_code, naics_code, title, description
  * @returns {{verdict:string, score:number, lines:string[], reasons:string[], vetoes:string[]}}
  */
-function assessRelevance(opp) {
+function assessRelevance(opp, {
+  // The credential profile, from credentialProfile(). Omitted means nothing is held — the
+  // conservative default, and a statement about the input rather than about the company.
+  credentials = null,
+} = {}) {
   const o = opp || {};
   const psc = o.psc_code ? String(o.psc_code).trim().toUpperCase() : null;
   const naics = o.naics_code ? String(o.naics_code).trim() : null;
@@ -335,7 +474,27 @@ function assessRelevance(opp) {
   // text of a morphine or radiopharmaceutical notice accumulates genuine evidence hits — it names
   // a molecule, a grade, a quantity — and would score its way to RELEVANT on the merits. The bar
   // is not that the evidence is weak. It is that the licence does not exist.
-  const bars = licenceBars(text, psc);
+  const required = licenceBars(text, psc);
+
+  // WHAT THE NOTICE REQUIRES, MINUS WHAT WE ACTUALLY HOLD.
+  //
+  // The bar only stands where a required credential is unmet. Record an accreditation in
+  // `verified_capabilities` — with its evidence, verifier, approval and validity window — and the
+  // notices that needed it stop being barred on the next assessment. That is the whole difference
+  // between an eligibility profile and a hard-coded exclusion, and it is why the Buffalo Grove
+  // laboratory will not need this file edited.
+  const bars = unmetRequirements(required, credentials);
+
+  // Every requirement met. The notice asked for credentials and we hold them, so eligibility is
+  // simply not the question here and it proceeds to ordinary scoring below. Recorded in reasons so
+  // a cleared bar is visible rather than invisible — the absence of a bar should be auditable too.
+  if (required.length && !bars.length) {
+    reasons.push(
+      `eligibility satisfied: the notice requires ${
+        [...new Set(required.flatMap((b) => b.missing))].join(', ').replace(/_/g, ' ')
+      }, held by ${(credentials && credentials.bidding_entity) || 'the bidding entity'} `
+      + `as of ${(credentials && credentials.as_of) || 'today'} [+0]`);
+  }
 
   // THE CLASS BAR IS BLUNTER THAN THE TEXT BARS, AND MUST NOT OVER-EXCLUDE.
   //
@@ -374,18 +533,37 @@ function assessRelevance(opp) {
   }
 
   if (bars.length) {
+    const inProgress = [...new Map(
+      bars.flatMap((b) => b.in_progress).map((p) => [p.code, p]),
+    ).values()];
     return {
       verdict: 'INELIGIBLE',
       score: 0,
       lines: [],
       reasons: [
-        ...bars.map((b) => `INELIGIBLE: "${b.matched}" — ${b.reason}`),
+        ...bars.map((b) => `INELIGIBLE: "${b.matched}" — ${b.reason}`
+          + (b.satisfied.length
+            ? ` (already held: ${b.satisfied.join(', ').replace(/_/g, ' ')})` : '')),
+        // "Being built" is not "absent", and a board that cannot tell them apart keeps telling the
+        // owner his own laboratory does not exist.
+        ...inProgress.map((p) => `IN PROGRESS, NOT YET USABLE: ${p.code.replace(/_/g, ' ')} is `
+          + `recorded as ${p.status}${p.entity ? ` for ${p.entity}` : ''}`
+          + `${p.expected_from ? `, valid from ${p.expected_from}` : ''}`
+          + `${p.expired_on ? `, EXPIRED ${p.expired_on}` : ''}`
+          + ' — this notice becomes assessable once it is verified in the registry, with no code '
+          + 'change'),
         'recorded rather than hidden: this notice is the evidence for why a licence is worth '
         + 'obtaining, and a board that dropped it could not show that',
+        ...(credentials && credentials.note ? [`profile: ${credentials.note}`] : []),
       ],
       vetoes: [],
-      // What would have to be true for this to become biddable. Never asserted as obtainable.
+      // What would have to be true for this to become biddable. Never asserted as obtainable, and
+      // computed against the registry rather than declared in this file.
       missing_credentials: [...new Set(bars.flatMap((b) => b.missing))].sort(),
+      credentials_in_progress: inProgress,
+      // Partner-held and therefore not ours to bid on — but worth seeing, because a teaming
+      // arrangement is a legitimate route and an invisible credential cannot be considered.
+      credentials_held_by_other_entity: (credentials && credentials.held_by_other_entity) || [],
       // No capability claim of any kind is made or implied here, in either direction.
       eligibility_barred: true,
     };
@@ -465,6 +643,8 @@ function assessRelevance(opp) {
 module.exports = {
   assessRelevance,
   licenceBars,
+  credentialProfile,
+  unmetRequirements,
   LICENCE_BARS,
   PSC_BARS,
   PSC_FAMILY,
