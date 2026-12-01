@@ -607,6 +607,17 @@ pf_step "a failing verifier exits non-zero, and a skip still exits 3" node scrip
 # quietly wired into startup. Each is re-asserted against the code as it stands, every run.
 pf_step "the SSRF guard refuses metadata, private ranges and redirects into them" node scripts/check-url-guard.js
 pf_step "the opportunity tracker cannot hand Excel a formula or invent a value" node scripts/check-opportunity-tracker.js
+# ── THE WHOLE PIPELINE, END TO END, AGAINST THE LIVE INDEX ───────────────────
+#
+# Discovery -> relevance -> eligibility -> attachments -> requirements -> matching -> deadline
+# evidence -> bid decision, run against real SAM.gov notices and real attachments. It exits
+# non-zero when a stage breaks its own invariants, so it is a check and not a thing somebody
+# remembers to look at.
+#
+# It runs --offline here. The live path reaches an undocumented route and a preflight that fails
+# because somebody else's service is down is a preflight people learn to ignore; the live run is
+# `node scripts/federal-pipeline-demo.js`, deliberately a separate decision.
+pf_step "the federal pipeline reaches a reasoned verdict and cannot open the human gate" node scripts/federal-pipeline-demo.js --offline
 # The date bug has shipped four times (qualification engine, deadline check, gap report, CSV export)
 # and was found a fifth time in contract-render.js, writing "Sat Nov 21" into a contract's payment
 # schedule. Fixing instances one at a time is what produced the fifth, so it is swept every run.

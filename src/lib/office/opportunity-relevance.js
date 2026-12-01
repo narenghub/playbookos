@@ -254,6 +254,78 @@ const LICENCE_BARS = Object.freeze([
       'fda_establishment_registration']],
 ]);
 
+// ── CAPABILITY BARS: WORK PERFORMED ON OUR OWN PREMISES ─────────────────────
+//
+// Added 2026-12-01, third pass, after running the whole pipeline end to end against the two real
+// sequencing solicitations. It produced the right answers for entirely the wrong reasons, which is
+// worse than producing wrong ones.
+//
+//   NIEHS 75N98027Q00090  →  PREPARE, "One thing stands between this and a bid",
+//                            blocked only by "response deadline not confirmed by a person".
+//
+// That contract needs high-throughput Sanger and whole-plasmid sequencing at 2,000–3,000 samples
+// per month, on the contractor's own instruments, with courier pickup from Research Triangle Park.
+// The engine saw "sample collection" and "sequencing" in the text, scored them as analytical
+// services, and concluded a deadline confirmation was the only thing in the way.
+//
+//   USGS 140G0226Q0047    →  SKIP, "Not our line of work", because the 108,000-character base
+//                            solicitation contains the words "missile" and "construction" in FAR
+//                            clause boilerplate.
+//
+// The right answer, by accident. Without those two words in the boilerplate it would also have
+// been PREPARE.
+//
+// WHAT WAS MISSING IS NOT A SCORE. A licence bar asks "may we lawfully supply this"; this asks a
+// different question — "is this work performed in a facility we operate" — and no amount of
+// vocabulary fit answers it. Abiozen supplies material. A notice asking for a service performed on
+// the contractor's premises with the contractor's instruments cannot be satisfied by supplying
+// material, however well the molecule is known.
+//
+// IT IS NOT AN EXCLUSION EITHER, and that is the instruction this obeys: R&D must not be dropped
+// wholesale, because a qualified partner may legitimately fulfil it. So the verdict is
+// PARTNER_REQUIRED and the next step is a human feasibility assessment of two things the notice
+// cannot answer — whether the solicitation permits the technical work to be subcontracted, and
+// whether a partner holds the SPECIFIC capability. ISO 17025 and GLP/GCP are not evidence of a
+// named instrument at a named throughput; the NIEHS review is the worked example.
+//
+// And it reads from the same profile the licence bars do, so the Buffalo Grove QC and analytical
+// laboratory lifts these the moment it is recorded as verified — no code change.
+const CAPABILITY_BARS = Object.freeze([
+  [/\bequipment\s+on-?site\b|\blisting\s+of\s+personnel\s+who\s+will\s+perform\s+the\s+work\s+on-?site\b|\bon-?site\s+personnel\b/i,
+    'the notice scores offerors on equipment and personnel AT THEIR OWN SITE',
+    ['on_site_laboratory']],
+  [/contractor'?s\s+(?:own\s+)?(?:laboratory|facility|facilities|premises)|\bat\s+the\s+Contractor'?s\s+facility\b/i,
+    'the work is performed at the contractor\'s own facility',
+    ['on_site_laboratory']],
+  [/\b(?:sufficient|maintain)\s+(?:personnel,\s*)?instrumentation\s+and\s+laborator(?:y|ies)\s+capacity\b|\bsequencing\s+instrumentation\b/i,
+    'the offeror must hold its own instrumentation and laboratory capacity',
+    ['on_site_laboratory']],
+  // A named sequencing platform. The USGS requirement is an operating Element AVITI, and the
+  // government refused three separate requests to accept a substitute — including an Illumina
+  // NextSeq 2000 from an actual university genomics core.
+  [/\bAVITI\b|\bMiSeq\b|\bNextSeq\b|\bamplicon\s+sequencing\b|\bSanger\s+(?:DNA\s+)?sequencing\b|\bwhole-?plasmid\s+sequencing\b|\blibrary\s+prep(?:aration)?\b/i,
+    'the notice requires sequencing performed on named instruments',
+    ['sequencing_laboratory']],
+  // Analytical testing performed by the offeror, as distinct from supplying a standard.
+  [/\b(?:HPLC|GC-?MS|LC-?MS|ICP-?MS)\s+(?:assay|analysis|testing)\s+(?:shall|must|will)\s+be\s+performed\b|\bmethod\s+validation\s+(?:shall|must)\s+be\s+performed\b/i,
+    'the notice requires analytical testing performed by the offeror',
+    ['iso_17025']],
+]);
+
+/** Capability requirements a notice states, and which of them are unmet. */
+function capabilityBars(text) {
+  const hits = [];
+  const seen = new Set();
+  for (const [re, reason, missing] of CAPABILITY_BARS) {
+    const m = String(text || '').match(re);
+    if (!m) continue;
+    if (seen.has(reason)) continue;
+    seen.add(reason);
+    hits.push({ matched: String(m[0]).slice(0, 48), reason, missing: [...missing] });
+  }
+  return hits;
+}
+
 // Score boundaries. RELEVANT goes to the owner's queue; MARGINAL is visible but separated;
 // NOT_RELEVANT is recorded with its reasons and kept off the board.
 const RELEVANT_AT = 60;
@@ -261,7 +333,7 @@ const MARGINAL_AT = 30;
 
 // INELIGIBLE is listed first because it outranks every other verdict and is decided before any of
 // them. It is not "very not relevant" — it means the work is squarely ours and we may not do it.
-const VERDICTS = Object.freeze(['INELIGIBLE', 'RELEVANT', 'MARGINAL', 'NOT_RELEVANT']);
+const VERDICTS = Object.freeze(['INELIGIBLE', 'PARTNER_REQUIRED', 'RELEVANT', 'MARGINAL', 'NOT_RELEVANT']);
 
 // A BAR CARRIED BY THE CODE ITSELF, not by the words.
 //
@@ -457,11 +529,34 @@ function assessRelevance(opp, {
   // The credential profile, from credentialProfile(). Omitted means nothing is held — the
   // conservative default, and a statement about the input rather than about the company.
   credentials = null,
+  // ── THE ATTACHMENT TEXT, KEPT SEPARATE FROM THE NOTICE TEXT ──────────────
+  //
+  // Added 2026-12-01 after feeding a full solicitation corpus in as `description` and watching the
+  // engine reject the USGS amplicon contract as "defense systems work — missile" and "construction
+  // work — construction". Both words are in FAR clause boilerplate inside a 108,000-character base
+  // solicitation. The right verdict, by accident: without those two words it would have come out
+  // PREPARE.
+  //
+  // The vetoes and the evidence weights are calibrated for a notice title and a synopsis — a few
+  // hundred characters of an agency describing what it wants. Run across every attachment they
+  // stop discriminating entirely, because a long federal solicitation eventually contains every
+  // word: a transportation clause, a construction wage determination, a defense priority rating.
+  // Scoring that is not more thorough, it is noise with a number on it.
+  //
+  // So the two texts answer different questions and are read separately. The NOTICE identifies the
+  // work, and scoring runs on it alone. The ATTACHMENTS specify the requirements, and only the
+  // CAPABILITY and LICENCE bars read them — categorical tests for a stated requirement, which do
+  // not degrade with length because they are looking for a specific demand rather than weighing
+  // vocabulary.
+  documentText = null,
 } = {}) {
   const o = opp || {};
   const psc = o.psc_code ? String(o.psc_code).trim().toUpperCase() : null;
   const naics = o.naics_code ? String(o.naics_code).trim() : null;
   const text = `${o.title || ''}\n${o.description || ''}`;
+  // What the bars read: the notice plus whatever documents have been extracted. A requirement
+  // stated only in a statement of work is still a requirement.
+  const barText = documentText ? `${text}\n${documentText}` : text;
 
   const reasons = [];
   const vetoes = [];
@@ -474,7 +569,7 @@ function assessRelevance(opp, {
   // text of a morphine or radiopharmaceutical notice accumulates genuine evidence hits — it names
   // a molecule, a grade, a quantity — and would score its way to RELEVANT on the merits. The bar
   // is not that the evidence is weak. It is that the licence does not exist.
-  const required = licenceBars(text, psc);
+  const required = licenceBars(barText, psc);
 
   // WHAT THE NOTICE REQUIRES, MINUS WHAT WE ACTUALLY HOLD.
   //
@@ -511,7 +606,7 @@ function assessRelevance(opp, {
   // This applies ONLY when the class bar is alone. A dosage form, a controlled substance or a
   // radiopharmaceutical in the text is never softened by research-sounding vocabulary around it.
   const classOnly = bars.length === 1 && bars[0].matched.startsWith('PSC ');
-  const researchUse = /\b(CAS\s*(no\.?|number|#)?\s*\d{2,7}-\d{2}-\d|reference standard|certified reference material|analytical standard|research[- ]grade|for (laboratory|research) use)\b/i.exec(text);
+  const researchUse = /\b(CAS\s*(no\.?|number|#)?\s*\d{2,7}-\d{2}-\d|reference standard|certified reference material|analytical standard|research[- ]grade|for (laboratory|research) use)\b/i.exec(barText);
   if (classOnly && researchUse) {
     return {
       verdict: 'MARGINAL',
@@ -566,6 +661,60 @@ function assessRelevance(opp, {
       credentials_held_by_other_entity: (credentials && credentials.held_by_other_entity) || [],
       // No capability claim of any kind is made or implied here, in either direction.
       eligibility_barred: true,
+    };
+  }
+
+  // 0b. CAN WE PERFORM IT — a different question from may we supply it.
+  //
+  // After the licence bars and before any scoring, for the same reason: a notice requiring work on
+  // the contractor's own premises is not made satisfiable by vocabulary fit, and the engine
+  // previously concluded a DEADLINE CONFIRMATION was all that stood between Abiozen and a bid on a
+  // contract needing Sanger sequencing at 2,000–3,000 samples a month.
+  //
+  // NOT an exclusion. A qualified partner may legitimately fulfil this, so the verdict names the
+  // two questions a person has to answer and assumes neither.
+  const capRequired = capabilityBars(barText);
+  const capUnmet = unmetRequirements(capRequired, credentials);
+  if (capUnmet.length) {
+    const capProgress = [...new Map(
+      capUnmet.flatMap((b) => b.in_progress).map((p) => [p.code, p]),
+    ).values()];
+    return {
+      verdict: 'PARTNER_REQUIRED',
+      // Deliberately below RELEVANT_AT, so no consumer reading only the number treats this as
+      // queue-ready — and deliberately not 0, because the work IS Abiozen's line and a partner
+      // route is real.
+      score: MARGINAL_AT,
+      lines: [...new Set(capUnmet.flatMap(() => ['analytical_services']))]
+        .filter((l) => BUSINESS_LINES.includes(l)),
+      reasons: [
+        ...capUnmet.map((b) => `PARTNER REQUIRED: "${b.matched}" — ${b.reason}; `
+          + `${b.missing.join(', ').replace(/_/g, ' ')} is not recorded as held`
+          + (b.satisfied.length ? ` (held: ${b.satisfied.join(', ').replace(/_/g, ' ')})` : '')),
+        ...capProgress.map((p) => `IN PROGRESS: ${p.code.replace(/_/g, ' ')} is recorded as `
+          + `${p.status}${p.expected_from ? `, valid from ${p.expected_from}` : ''} — this notice `
+          + 'becomes assessable once it is verified, with no code change'),
+        'NOT EXCLUDED. Two things decide whether a partner can fulfil it, and the notice answers '
+        + 'neither: whether the solicitation permits the technical work to be subcontracted, and '
+        + 'whether a qualified partner holds the SPECIFIC capability. An accreditation is not '
+        + 'evidence of a named instrument at a named throughput.',
+      ],
+      vetoes: [],
+      missing_credentials: [],
+      // Kept apart from missing_credentials: a licence is a legal bar, a capability is an
+      // operational one, and conflating them would put "build a laboratory" and "obtain a licence"
+      // in the same list.
+      missing_capabilities: [...new Set(capUnmet.flatMap((b) => b.missing))].sort(),
+      capabilities_in_progress: capProgress,
+      capabilities_held_by_other_entity: (credentials && credentials.held_by_other_entity) || [],
+      eligibility_barred: false,
+      partner_required: true,
+      verification_task: {
+        kind: 'assess_partner_feasibility',
+        detail: 'confirm (a) that the solicitation permits subcontracting the technical work and '
+          + '(b) that a named partner holds the specific capability, with evidence. Neither may '
+          + 'be assumed.',
+      },
     };
   }
 
@@ -636,13 +785,17 @@ function assessRelevance(opp, {
   return {
     verdict, score, lines: lineList, reasons, vetoes,
     missing_credentials: [],
+    missing_capabilities: [],
     eligibility_barred: false,
+    partner_required: false,
   };
 }
 
 module.exports = {
   assessRelevance,
   licenceBars,
+  capabilityBars,
+  CAPABILITY_BARS,
   credentialProfile,
   unmetRequirements,
   LICENCE_BARS,

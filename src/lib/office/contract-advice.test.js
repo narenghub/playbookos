@@ -207,3 +207,42 @@ test('INELIGIBLE never becomes a bid, and names the licence instead', () => {
   assert.notStrictEqual(r.verdict, 'SKIP');
   assert.ok(r.why.some((x) => /Would require/.test(x)), JSON.stringify(r.why));
 });
+
+test('PARTNER_REQUIRED is never one step from a bid', () => {
+  // What this function returned for NIEHS 75N98027Q00090 before 2026-12-01: PREPARE, "One thing
+  // stands between this and a bid", the one thing being a deadline confirmation. The contract
+  // needs Sanger and whole-plasmid sequencing at 2,000-3,000 samples a month on the contractor's
+  // own instruments, with courier pickup from Research Triangle Park.
+  const r = A.adviseOnContract({
+    title: 'DNA Sequencing Service',
+    status: 'open',
+    response_deadline: '2026-12-07T13:00:00Z',
+    relevance: {
+      verdict: 'PARTNER_REQUIRED',
+      score: 30,
+      lines: ['analytical_services'],
+      reasons: [
+        'PARTNER REQUIRED: "sequencing instrumentation" — the offeror must hold its own '
+        + 'instrumentation and laboratory capacity; sequencing laboratory is not recorded as held',
+        'NOT EXCLUDED. Two things decide whether a partner can fulfil it...',
+      ],
+      vetoes: [],
+      missing_credentials: [],
+      missing_capabilities: ['on_site_laboratory', 'sequencing_laboratory'],
+      eligibility_barred: false,
+      partner_required: true,
+    },
+    deadline_confirmed_at: null,
+  }, { now: new Date('2026-12-01T00:00:00Z') });
+
+  assert.strictEqual(r.verdict, 'PARTNER_REQUIRED', JSON.stringify(r));
+  assert.ok(!['BID', 'PREPARE'].includes(r.verdict));
+  // Exactly one step, and it is not a bid step. Writing a proposal before knowing whether the
+  // work can be subcontracted is how a federal proposal asserts something nobody verified.
+  assert.strictEqual(r.steps.length, 1);
+  assert.strictEqual(r.steps[0].kind, 'assess_partner_feasibility');
+  assert.deepStrictEqual(r.blocked_by, ['on_site_laboratory', 'sequencing_laboratory']);
+  // And not flattened into SKIP: the work IS Abiozen's line, and a partner route is real.
+  assert.notStrictEqual(r.verdict, 'SKIP');
+  assert.match(r.headline, /facility we do not operate/);
+});

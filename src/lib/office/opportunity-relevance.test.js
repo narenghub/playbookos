@@ -414,3 +414,110 @@ test('a credential window is compared as a date, not as a weekday name', () => {
     ABI);
   assert.deepStrictEqual(current.held, ['fda_establishment_registration']);
 });
+
+// ── CAN WE PERFORM IT, WHICH IS NOT MAY WE SUPPLY IT ────────────────────────
+//
+// Found by running the whole pipeline end to end against the two real sequencing solicitations.
+// It produced the right answers for entirely the wrong reasons, which is worse than wrong ones:
+// NIEHS came out PREPARE with "response deadline not confirmed by a person" as the ONLY blocker,
+// on a contract needing Sanger and whole-plasmid sequencing at 2,000-3,000 samples a month.
+
+const NIEHS_SOW = 'Independently and not as an agent of the Federal Government, the Contractor '
+  + 'shall provide all qualified personnel, supervision, services, materials, supplies, equipment, '
+  + 'software, facilities, transportation, and other resources necessary to perform the work '
+  + "described in this SOW. The Contractor shall maintain sufficient personnel, instrumentation "
+  + 'and laboratory capacity throughout the period of performance. Capability to perform '
+  + 'high-throughput Sanger DNA sequencing using appropriate automated instrumentation.';
+
+const USGS_FACTOR_A = 'Evaluation Factor A: Qualifications. Offerors shall provide a listing of '
+  + 'equipment on-site that will be used to complete work as described in the Performance Work '
+  + 'Statement and provide dates of the last calibration. Offerors shall provide a listing of '
+  + 'personnel who will perform the work on-site.';
+
+test('a notice requiring work on the contractor\'s own premises is PARTNER_REQUIRED', () => {
+  for (const [label, docText] of [['NIEHS', NIEHS_SOW], ['USGS', USGS_FACTOR_A]]) {
+    const r = R.assessRelevance(
+      { naics_code: '541714', title: 'Sequencing services', description: '' },
+      { credentials: R.credentialProfile([], ABI), documentText: docText });
+    assert.strictEqual(r.verdict, 'PARTNER_REQUIRED', `${label}: ${JSON.stringify(r.reasons)}`);
+    assert.ok(r.missing_capabilities.length, `${label} names no missing capability`);
+    assert.strictEqual(r.partner_required, true);
+    // NOT an eligibility bar. Nothing here is unlawful; it is unperformed.
+    assert.strictEqual(r.eligibility_barred, false);
+    assert.deepStrictEqual(r.missing_credentials, [],
+      'a capability gap must not be reported as a missing licence — "build a laboratory" and '
+      + '"obtain a licence" do not belong in the same list');
+    // And it is explicitly not an exclusion, because a partner may legitimately fulfil it.
+    assert.ok(r.reasons.some((x) => /NOT EXCLUDED/.test(x)));
+    assert.strictEqual(r.verification_task.kind, 'assess_partner_feasibility');
+  }
+});
+
+test('recording the laboratory capability lifts the partner requirement', () => {
+  // The Buffalo Grove case again, from the other side: when the laboratory is verified in the
+  // registry, these notices stop requiring a partner. No code change.
+  const held = R.credentialProfile([
+    cap({ code: 'on_site_laboratory' }),
+    cap({ code: 'sequencing_laboratory' }),
+    cap({ code: 'iso_17025' }),
+  ], ABI);
+  const r = R.assessRelevance(
+    { naics_code: '541714', title: 'Sequencing services', description: '' },
+    { credentials: held, documentText: NIEHS_SOW });
+  assert.notStrictEqual(r.verdict, 'PARTNER_REQUIRED', JSON.stringify(r.reasons));
+  assert.deepStrictEqual(r.missing_capabilities, []);
+});
+
+test('a planned laboratory reads as in progress, not as absent', () => {
+  const planned = R.credentialProfile([
+    cap({ code: 'on_site_laboratory', verification_status: 'planned', valid_from: '2027-06-01' }),
+  ], ABI);
+  const r = R.assessRelevance(
+    { naics_code: '541714', title: 'Sequencing services', description: '' },
+    { credentials: planned, documentText: USGS_FACTOR_A });
+  assert.strictEqual(r.verdict, 'PARTNER_REQUIRED');
+  assert.ok(r.capabilities_in_progress.some((p) => p.code === 'on_site_laboratory'));
+  assert.ok(r.reasons.some((x) => /IN PROGRESS/.test(x)), JSON.stringify(r.reasons));
+});
+
+// ── THE VETOES MUST NOT RUN OVER FAR BOILERPLATE ────────────────────────────
+
+test('attachment text does not feed the scoring vetoes', () => {
+  // THE SECOND HALF OF THE SAME DISCOVERY. Passing a full solicitation corpus as `description`
+  // made the engine reject the USGS amplicon contract as "defense systems work — missile" and
+  // "construction work — construction". Both words are in FAR clause boilerplate inside a
+  // 108,000-character base solicitation. The right verdict for a reason that had nothing to do
+  // with the contract — and without those two words it would have come out PREPARE.
+  //
+  // The vetoes are calibrated for a notice title and a synopsis. Across every attachment they
+  // stop discriminating, because a long federal solicitation eventually contains every word.
+  const boilerplate = 'TRANSPORTATION OF SUPPLIES BY SEA. NOTICE OF PRIORITY RATING FOR NATIONAL '
+    + 'DEFENSE. Clauses applicable to construction and to missile systems are incorporated by '
+    + 'reference. ' + USGS_FACTOR_A;
+
+  // As documentText: the capability bar fires and the vetoes do not get a vote.
+  const correct = R.assessRelevance(
+    { naics_code: '541714', title: 'Q--AMPLICON SEQUENCING SERVICES', description: '' },
+    { credentials: R.credentialProfile([], ABI), documentText: boilerplate });
+  assert.strictEqual(correct.verdict, 'PARTNER_REQUIRED', JSON.stringify(correct.reasons));
+  assert.deepStrictEqual(correct.vetoes, [],
+    'FAR boilerplate in an attachment must not veto the notice');
+
+  // The vetoes still work where they belong — on the notice's own text.
+  const genuine = R.assessRelevance({
+    naics_code: '541380', psc_code: 'H219',
+    title: 'USNS KAISER Ultrasonic Gauging Hull Special Survey', description: 'Hull survey.',
+  }, { credentials: R.credentialProfile([], ABI) });
+  assert.ok(genuine.vetoes.length, 'a hull survey in the notice title must still be vetoed');
+  assert.strictEqual(genuine.verdict, 'NOT_RELEVANT');
+});
+
+test('PARTNER_REQUIRED is a declared verdict and scores below the queue threshold', () => {
+  assert.ok(R.VERDICTS.includes('PARTNER_REQUIRED'));
+  const r = R.assessRelevance(
+    { naics_code: '541714', title: 'Sequencing', description: '' },
+    { credentials: R.credentialProfile([], ABI), documentText: NIEHS_SOW });
+  assert.ok(r.score < R.RELEVANT_AT,
+    'a consumer reading only the number must not treat this as queue-ready');
+  assert.ok(r.score > 0, 'nor as irrelevant — the work IS our line and a partner route is real');
+});

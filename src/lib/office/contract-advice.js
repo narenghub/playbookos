@@ -102,6 +102,43 @@ function adviseOnContract(row, { now = new Date() } = {}) {
     };
   }
 
+  // ── 1b. CAN WE PERFORM IT OURSELVES ────────────────────────────────────
+  //
+  // Added 2026-12-01, because without it this function returned PREPARE — "One thing stands
+  // between this and a bid" — for the NIEHS DNA sequencing contract, with the one thing being a
+  // deadline confirmation. The contract needs high-throughput Sanger and whole-plasmid sequencing
+  // at 2,000–3,000 samples per month on the contractor's own instruments, with courier pickup
+  // from Research Triangle Park.
+  //
+  // Reported as PARTNER_REQUIRED, not SKIP and not INELIGIBLE. The work is squarely Abiozen's
+  // line and a partner route is real — it is just not something the board may assume, so the only
+  // step offered is the assessment that would settle it.
+  if (rel && rel.verdict === 'PARTNER_REQUIRED') {
+    const gaps = rel.missing_capabilities || [];
+    return {
+      verdict: 'PARTNER_REQUIRED',
+      headline: 'Our line of work, performed in a facility we do not operate.',
+      why: [
+        ...(rel.reasons || []).filter((x) => /^PARTNER REQUIRED/.test(x)).slice(0, 2),
+        ...(gaps.length ? [`Needs: ${gaps.join(', ').replace(/_/g, ' ')}.`] : []),
+        ...(rel.reasons || []).filter((x) => /^IN PROGRESS/.test(x)).slice(0, 1),
+      ],
+      // ONE step, and it is not a bid step. Writing a proposal before knowing whether the work can
+      // be subcontracted and whether a partner holds the capability is how a federal proposal ends
+      // up asserting something nobody verified.
+      steps: [{
+        kind: 'assess_partner_feasibility',
+        what: 'Confirm the solicitation permits subcontracting the technical work, and that a '
+          + 'named partner holds the specific capability — with evidence. An accreditation is not '
+          + 'evidence of a named instrument at a named throughput.',
+        blocking: true,
+      }],
+      urgency: days !== null && days <= 14 ? 'high' : 'normal',
+      blocked_by: gaps,
+      days_to_deadline: days,
+    };
+  }
+
   // ── 2. IS IT OUR WORK AT ALL ───────────────────────────────────────────
   if (rel && rel.verdict === 'NOT_RELEVANT') {
     return {
