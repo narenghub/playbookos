@@ -47,25 +47,24 @@ const LINES = Object.freeze(['molecule_commerce', 'custom_synthesis', 'analytica
 
 const METHOD = 'deterministic-v1';
 
-// ── CAS REGISTRY NUMBERS ────────────────────────────────────────────────────
+// ── CAS REGISTRY NUMBERS — THE EXISTING LIBRARY, NOT A SECOND ONE ────────────
 //
-// The shape is 2–7 digits, 2 digits, 1 check digit. The shape ALONE is not enough: part numbers,
-// phone fragments and contract line items look identical ("36C25627-Q0-0" does not, but "1234-56-7"
-// certainly does). A CAS number carries a check digit, so an asserted CAS can be VERIFIED rather
-// than guessed — the last digit must equal the weighted sum of the preceding digits, mod 10.
+// src/lib/catalogue/cas.js already does this, and it does it better than the version that first
+// stood here. I wrote a duplicate before finding it; this is the correction.
 //
-// This matters more than it looks. A wrong CAS does not fail loudly; it silently matches the wrong
-// molecule in a 2,447-row catalogue, and the bid is then for a different chemical than the one the
-// Government asked for.
-const CAS_SHAPE = /\b(\d{2,7})-(\d{2})-(\d)\b/g;
-
-function casCheckDigitValid(whole) {
-  const digits = String(whole).replace(/-/g, '');
-  const check = Number(digits.slice(-1));
-  const body = digits.slice(0, -1).split('').reverse().map(Number);
-  const sum = body.reduce((acc, d, i) => acc + d * (i + 1), 0);
-  return sum % 10 === check;
-}
+// What the shared one has that mine did not:
+//
+//   · `(?<![\d-]) … (?![\d-])` lookarounds, so a CAS is not matched out of the middle of a longer
+//     digit run — my `\b` anchors would happily find "1234-56-7" inside "91234-56-78".
+//   · `collapseDigitHyphens`, for text layers that render every hyphen spaced — "205393 - 21 - 1".
+//     Its comment records a three-page supplier product list that reported ZERO products while
+//     appearing to parse cleanly. Solicitation attachments are PDFs, so this is exactly the input
+//     that problem comes from, and I would not have thought of it.
+//
+// The check digit is why a CAS can be VERIFIED rather than guessed, and that matters more than it
+// looks: a wrong CAS does not fail loudly, it silently matches the WRONG molecule and the bid is
+// then for a different chemical than the one the Government asked for.
+const CAS = require('../catalogue/cas');
 
 // ── QUANTITIES ─────────────────────────────────────────────────────────────
 //
@@ -133,7 +132,11 @@ const DELIVERY = /\b(?:within|deliver(?:y|ed)?\s*(?:in|within)?)\s*(\d{1,3})\s*(
 /** FOB terms, which decide who carries freight and therefore the landed cost. */
 const FOB = /\bF\.?O\.?B\.?\s*(destination|origin)\b/gi;
 
-const clean = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
+// Whitespace is normalised, and spaced hyphens between digits are closed up FIRST, because a PDF
+// text layer that renders "205393 - 21 - 1" carries a CAS number that no pattern will match until
+// it does. Narrow by construction: only a hyphen with a digit on both sides is touched, so chemical
+// names like "Pinanediol - L - phenylalanine" are left alone.
+const clean = (s) => CAS.collapseDigitHyphens(String(s == null ? '' : s)).replace(/\s+/g, ' ').trim();
 
 /** One candidate, with the provenance the schema demands. */
 function candidate({ kind, line = null, mandatory = true, description, specification = null,
@@ -184,19 +187,18 @@ function extractRequirements(record = {}) {
   };
 
   for (const [field, text] of fields) {
-    // ── CAS numbers: shape AND check digit ───────────────────────────────
-    for (const m of text.matchAll(CAS_SHAPE)) {
-      const whole = m[0];
-      if (!casCheckDigitValid(whole)) continue;   // shaped like a CAS, is not one
+    // ── CAS numbers: found and checksum-validated by the shared library ──
+    for (const hit of CAS.findCas(text)) {
+      const whole = hit.cas;
       add(candidate({
         kind: 'material',
         line: 'molecule_commerce',
         description: `Material identified by CAS ${whole}`,
         specification: `CAS ${whole}`,
         field,
-        start: m.index,
-        end: m.index + whole.length,
-        text: text.slice(Math.max(0, m.index - 60), m.index + whole.length + 60),
+        start: hit.index,
+        end: hit.index + whole.length,
+        text: text.slice(Math.max(0, hit.index - 60), hit.index + whole.length + 60),
         // High, because the check digit makes this verifiable rather than probable. Not 1.0:
         // the number is certainly a CAS, but that it is the DELIVERABLE is an inference.
         confidence: 0.9,
@@ -347,7 +349,11 @@ module.exports = {
   CERTIFICATIONS,
   ANALYTICAL,
   DOCUMENTATION,
-  casCheckDigitValid,
+  // Re-exported from src/lib/catalogue/cas.js rather than reimplemented. Named here so callers and
+  // tests of THIS surface do not need to know which module owns the checksum, and so a second
+  // implementation does not reappear the next time somebody needs one.
+  casCheckDigitValid: CAS.validCas,
+  findCas: CAS.findCas,
   extractRequirements,
   extractionCoverage,
 };

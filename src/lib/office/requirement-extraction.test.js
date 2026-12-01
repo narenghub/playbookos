@@ -40,6 +40,21 @@ test('a CAS-shaped token that fails its check digit produces no requirement', ()
     'a shaped-but-invalid number must not become a material requirement');
 });
 
+test('a CAS whose hyphens are spaced by the text layer is still found', () => {
+  // SOLICITATION ATTACHMENTS ARE PDFs. A text layer that renders "205393 - 21 - 1" carries a CAS
+  // number that no pattern matches until the digit-hyphens are closed up — src/lib/catalogue/cas.js
+  // records a three-page supplier list that reported ZERO products while appearing to parse
+  // cleanly. This behaviour comes from reusing that library instead of reimplementing it.
+  const reqs = E.extractRequirements({ title: 't', description: 'Supply CAS 205393 - 21 - 1 in bulk.' });
+  assert.ok(find(reqs, 'material', '205393-21-1'), 'the spaced form must still resolve to a CAS');
+});
+
+test('a CAS is not matched out of the middle of a longer digit run', () => {
+  // `\b` anchors would find "1234-56-78" acceptable. The shared library's lookarounds do not.
+  const reqs = E.extractRequirements({ title: 't', description: 'Part number 91234-56-78 applies.' });
+  assert.strictEqual(reqs.filter((r) => r.requirement_kind === 'material').length, 0);
+});
+
 // ── RESTRAINT ───────────────────────────────────────────────────────────────
 
 test('a certification is reported as REFERENCED, never as required', () => {
@@ -166,8 +181,18 @@ test('the extractor writes nothing and reaches no transport', () => {
   const LEX = require('../../../scripts/js-lex.js');
   const src = LEX.blankCommentsOnly(
     fs.readFileSync(path.join(__dirname, 'requirement-extraction.js'), 'utf8'));
-  for (const forbidden of ['INSERT', 'UPDATE ', 'DELETE', 'require(', 'fetch(']) {
+  for (const forbidden of ['INSERT', 'UPDATE ', 'DELETE', 'fetch(', 'http']) {
     assert.ok(!src.includes(forbidden),
       `the extractor must not ${forbidden} — it returns candidates and the caller persists them`);
   }
+
+  // `require` is NOT forbidden, and the first version of this assertion wrongly said it was. The
+  // property is that the extractor cannot write or reach the network, not that it cannot import —
+  // and a blanket ban on imports is what pushes somebody to reimplement a library that already
+  // exists, which is precisely the mistake this file had to correct for CAS validation.
+  //
+  // So the requires are enumerated instead. Every one must be a pure module.
+  const requires = [...src.matchAll(/require\(['"]([^'"]+)['"]\)/g)].map((m) => m[1]).sort();
+  assert.deepStrictEqual([...new Set(requires)], ['../catalogue/cas'],
+    'the extractor may import pure helpers and nothing else — no db, no mailer, no http client');
 });
