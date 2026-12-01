@@ -150,7 +150,11 @@ test('exactly the two authorized sources are seeded active — SAM.gov and the p
   // exactly rather than loosely: "at least these" would let a future source switch itself on
   // unnoticed, which is the opposite of what the activated flag is for.
   const active = CONNECTOR_SEED.filter((c) => c.activated).map((c) => c.source_key).sort();
-  assert.deepEqual(active, ['grants_gov', 'usaspending']);
+  // sam_sgs joins the list on 2026-12-01, by the owner's explicit words: "I approve sam_sgs
+  // activation at the next authorized deployment, subject to applicable SAM.gov access and usage
+  // restrictions." The list stays asserted EXACTLY, which is the whole value of it — "at least
+  // these" would let the next source switch itself on unnoticed.
+  assert.deepEqual(active, ['grants_gov', 'sam_sgs', 'usaspending']);
 
   // sam_sgs — the undocumented web backend the solicitation harvest actually runs on — is seeded
   // but NOT active, on purpose. Adding the source was an engineering change; declaring it authorized
@@ -159,11 +163,16 @@ test('exactly the two authorized sources are seeded active — SAM.gov and the p
   // source_sync_runs rows and its per-run visibility comes from workflow_health instead.
   const sgs = CONNECTOR_SEED.find((c) => c.source_key === 'sam_sgs');
   assert.ok(sgs, 'sam_sgs must be seeded — it is the source in use, and silence misdescribes it');
-  assert.strictEqual(sgs.activated, false, 'activation is a ruling, not a side effect of adding it');
-  assert.strictEqual(sgs.auth_mode, 'none');
+  assert.strictEqual(sgs.activated, true, 'authorized 2026-12-01');
+  // The record must still carry WHEN and BY WHAT it was activated. An activated flag with no
+  // provenance is indistinguishable from one somebody flipped while debugging, and this assertion
+  // is what previously stopped the engineering change and the ruling being done in one move.
+  assert.match(sgs.notes, /ACTIVATED 2026-12-01 by owner authorization/,
+    'activation must carry its authorization on the record, not only in a commit message');
+  assert.strictEqual(sgs.auth_mode, 'none',
+    'no credential is sent to this route — activation does not change that');
   assert.match(sgs.notes, /UNDOCUMENTED/,
-    'a source that can change without notice must say so on its own record');
-  assert.match(sgs.notes, /PREPARED, NOT ACTIVATED/);
+    'a source that can change without notice must say so on its own record, activated or not');
 
   // And it must stay distinct from sam_gov rather than becoming an activation of it: that row
   // describes the documented api.sam.gov, whose documented paths return empty 404s.
@@ -179,13 +188,27 @@ test('exactly the two authorized sources are seeded active — SAM.gov and the p
   assert.match(u.notes, /not name matching/);
 });
 
-test('no seeded ceiling is invented — every one is null or a documented number', () => {
+test('no seeded ceiling is invented — it is published, or declared as ours', () => {
+  // The distinction this guard protects, and it survived being inconvenient on 2026-12-01.
+  //
+  // A ceiling copied from somebody else's published quota is knowledge. A ceiling invented for
+  // somebody else's quota looks exactly like knowledge and is not, which is why a NULL was
+  // correct for every unmetered source.
+  //
+  // A SELF-IMPOSED ceiling is a third thing: a limit we choose, from our own measured volume, for
+  // a route whose operator publishes nothing. That is legitimate and is how you stay welcome on an
+  // undocumented endpoint — but only while it is unmistakably labelled as ours, because an
+  // unlabelled number is indistinguishable from the invented kind. So the label is required on the
+  // record itself, not in a comment: `notes` must say SELF-IMPOSED and must carry the basis.
   for (const c of CONNECTOR_SEED) {
-    if (c.daily_call_ceiling !== null) {
-      assert.equal(c.source_key, 'sam_gov',
-        `${c.source_key} has a ceiling of ${c.daily_call_ceiling} but no published limit — an `
-        + 'invented number looks like knowledge');
-    }
+    if (c.daily_call_ceiling === null) continue;
+    if (c.source_key === 'sam_gov') continue;          // published limit
+    assert.match(c.notes || '', /SELF-IMPOSED CEILING/,
+      `${c.source_key} has a ceiling of ${c.daily_call_ceiling} and no published limit, so its `
+      + 'record must declare the number as self-imposed — an unlabelled one reads as knowledge');
+    assert.match(c.notes || '', /Basis, measured/,
+      `${c.source_key} declares a self-imposed ceiling with no basis — a number with no derivation `
+      + 'is a guess wearing a label');
   }
 });
 

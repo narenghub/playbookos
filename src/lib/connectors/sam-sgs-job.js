@@ -10,6 +10,8 @@
 'use strict';
 
 const SGS = require('./sam-sgs');
+const OFFICIAL = require('./sam-official');
+const FRESH = require('./feed-freshness');
 const T = require('../office/opportunity-tracker');
 
 const SOURCE_KEY = 'sam_sgs';
@@ -62,13 +64,34 @@ async function openSyncRecord(q, { log, deps }) {
 }
 
 /** Close the record, in whichever direction. Never throws into the caller's result. */
-async function closeSyncRecord(rec, { ok, error, log, deps, watermark }) {
+async function closeSyncRecord(rec, { ok, error, log, deps, watermark, route, freshest, q }) {
   if (!rec || !rec.syncId) return;
   try {
     if (ok) await rec.S.completeSync(rec.ctx, rec.syncId, { highWaterMark: watermark }, deps);
     else await rec.S.endSyncUnsuccessfully(rec.ctx, rec.syncId, { status: 'failed', error }, deps);
   } catch (e) {
     log(`  sync record: NOT CLOSED — ${e.message}`);
+  }
+
+  // ── PROVENANCE AND FRESHNESS, WRITTEN SEPARATELY AND ALLOWED TO FAIL ──────
+  //
+  // Two of the conditions attached to the activation: record which interface produced the run, and
+  // record how fresh the data was. Written with their own UPDATE rather than through completeSync
+  // so that sync-run's contract is untouched — it is shared with grants_gov and usaspending, and
+  // widening it for one source is how a shared accessor acquires a source-specific parameter.
+  //
+  // A failure here is swallowed and logged. Telemetry about a harvest must never be able to fail
+  // the harvest: the row already records the outcome, and losing the route label is a worse
+  // trade than losing the run.
+  if (!q || (route === undefined && freshest === undefined)) return;
+  try {
+    await q(
+      `UPDATE source_sync_runs SET route = COALESCE($2, route),
+              freshest_record_at = COALESCE($3::timestamptz, freshest_record_at)
+        WHERE id = $1`,
+      [rec.syncId, route || null, freshest || null]);
+  } catch (e) {
+    log(`  [PROVENANCE FAIL] route/freshness not recorded: ${e.message}`);
   }
 }
 
@@ -93,13 +116,42 @@ async function runHarvestAndImport(q, {
     return { ok: true, stats: { recordsSeen: 0 }, declined: true };
   }
 
+  // WHICH INTERFACE, AND WHY. Decided once and recorded, rather than taken silently. The official
+  // API is preferred the moment a key exists; without one the undocumented backend is the only
+  // route, and the decision object says so in words that reach the sync row.
+  //
+  // The key is read here and NEVER passed to the SGS route, which sends no credential at all.
+  const routeChoice = OFFICIAL.chooseRoute({
+    apiKey: process.env.SAM_API_KEY || null,
+    preferOfficial: true,
+  });
+  log(`  route: ${routeChoice.route}${routeChoice.supported ? '' : ' (unsupported)'} — ${routeChoice.reason}`);
+
   let rows;
   let stats;
   try {
     ({ rows, stats } = await SGS.harvest({ log, ...harvestOpts }));
   } catch (e) {
-    await closeSyncRecord(rec, { ok: false, error: e.message, log, deps });
+    await closeSyncRecord(rec, {
+      ok: false, error: e.message, log, deps, q, route: routeChoice.route,
+    });
     throw e;
+  }
+
+  // Freshness is measured on the POSTED date of what came back, not on whether the run finished.
+  // A run that completes every three hours proves the job is alive and says nothing about whether
+  // the feed behind it is still producing — the distinction this project's incidents have all
+  // turned on.
+  const freshest = FRESH.freshestOf(rows);
+  const freshness = FRESH.assessFreshness({
+    sourceKey: SOURCE_KEY,
+    freshestRecordAt: freshest,
+    lastRunAt: new Date(),
+    lastRunStatus: 'completed',
+  });
+  if (freshness.alert) {
+    // Raised as a finding on the result, not sent. Nothing here reaches a transport.
+    log(`  [FEED FRESHNESS] ${freshness.note}`);
   }
 
   // ZERO RECORDS SEEN IS A FAILURE, NOT AN EMPTY DAY.
@@ -112,11 +164,13 @@ async function runHarvestAndImport(q, {
   if (stats.recordsSeen === 0) {
     const error = 'harvest saw ZERO records across every NAICS code — the route or its response '
       + `shape has changed. Verify ${SGS.SGS_SEARCH} by hand before trusting the board.`;
-    await closeSyncRecord(rec, { ok: false, error, log, deps });
-    return { ok: false, stats, error };
+    await closeSyncRecord(rec, {
+      ok: false, error, log, deps, q, route: routeChoice.route, freshest,
+    });
+    return { ok: false, stats, error, route: routeChoice, freshness };
   }
 
-  if (dryRun) return { ok: true, stats, dryRun: true, rows };
+  if (dryRun) return { ok: true, stats, dryRun: true, rows, route: routeChoice, freshness };
 
   const slug = process.env.PRPA_COMPANY_SLUG || 'abiozen';
 
@@ -150,7 +204,9 @@ async function runHarvestAndImport(q, {
   const c = await q(COMPANY_SQL, [slug]);
   if (!c.rows.length) {
     const error = `no active company with slug "${slug}"`;
-    await closeSyncRecord(rec, { ok: false, error, log, deps });
+    await closeSyncRecord(rec, {
+      ok: false, error, log, deps, q, route: routeChoice.route, freshest,
+    });
     return { ok: false, stats, error };
   }
 
@@ -202,7 +258,8 @@ async function runHarvestAndImport(q, {
   // notice date: this source is polled whole rather than walked by date, so "we read everything the
   // index offered at this time" is the only claim the run can honestly make.
   await closeSyncRecord(rec, {
-    ok: true, log, deps, watermark: new Date().toISOString().slice(0, 10),
+    ok: true, log, deps, q, watermark: new Date().toISOString().slice(0, 10),
+    route: routeChoice.route, freshest,
   });
 
   return {
@@ -212,6 +269,10 @@ async function runHarvestAndImport(q, {
     outcome: r.outcome,
     unmatchedHeaders: r.unmatchedHeaders || [],
     syncRecorded: !!(rec && rec.syncId),
+    // Provenance and freshness travel on the result too, so a caller that does not read the
+    // database still knows which interface answered and whether the feed is producing.
+    route: routeChoice,
+    freshness,
     syncUnrecordedReason: (rec && rec.unrecorded) || null,
   };
 }

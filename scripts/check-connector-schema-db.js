@@ -38,7 +38,7 @@ const { pgBin, INITDB_FLAGS, EXIT_NOT_EXECUTED } = require('./lib/pg-cluster');
 
 const fs = require('fs');
 const { execFileSync } = require('child_process');
-const { migrateConnectors, CONNECTOR_TABLES, GLOBAL_TABLES } = require('../src/lib/connectors/schema');
+const { migrateConnectors, CONNECTOR_TABLES, GLOBAL_TABLES, CONNECTOR_SEED } = require('../src/lib/connectors/schema');
 
 let fail = 0;
 const ok = (m) => console.log(`  ok    ${m}`);
@@ -698,11 +698,38 @@ const made = { companies: [], runs: [], syncs: [], awards: [], opps: [], vers: [
     } else bad('C7 sam_gov lands inert with an honest ceiling', JSON.stringify(byKey.sam_gov));
 
     const active = seeded.filter((r) => r.activated).map((r) => r.source_key);
-    // Ruling 2 authorized PR-4 ahead of PR-3, so grants_gov joins usaspending. Asserted exactly:
-    // "at least these" would let a future source switch itself on unnoticed.
-    if (active.sort().join(',') === 'grants_gov,usaspending') {
-      ok('C7 exactly grants_gov and usaspending are seeded active (rulings 2 and 7)');
-    } else bad('C7 exactly the two authorized sources are active', `active = ${active.join(', ')}`);
+    // Ruling 2 authorized PR-4 ahead of PR-3, so grants_gov joined usaspending; sam_sgs was
+    // authorized by the owner on 2026-12-01. Asserted exactly: "at least these" would let a future
+    // source switch itself on unnoticed, which is the entire purpose of the activated flag.
+    if (active.sort().join(',') === 'grants_gov,sam_sgs,usaspending') {
+      ok('C7 exactly the three authorized sources are seeded active');
+    } else bad('C7 exactly the authorized sources are active', `active = ${active.join(', ')}`);
+
+    // ── THE SEED DECLARES INTENT; THE DATABASE HOLDS STATE ─────────────────
+    //
+    // `activated` is deliberately absent from the seed upsert's DO UPDATE SET list, so running the
+    // migration can never switch a source on. That is the right design — a migration runs on every
+    // deploy, often unattended — and it has a consequence worth asserting rather than discovering:
+    // editing the seed does NOTHING to a database where the row already exists.
+    //
+    // Production has had a sam_sgs row since 2026-11-12. Flipping the seed and deploying would
+    // have changed the code, passed every test, and left discovery inert.
+    //
+    // So this checks the two separately. The seed must declare the authorization with its
+    // provenance; the database's own activated flag is REPORTED, not asserted, because only
+    // scripts/activate-connector.js moves it.
+    const seedRow = CONNECTOR_SEED.find((c) => c.source_key === 'sam_sgs');
+    if (/ACTIVATED 2026-12-01 by owner authorization/.test(seedRow.notes || '')) {
+      ok('C7 the sam_sgs SEED records when and by what it was authorized');
+    } else bad('C7 sam_sgs is declared active without its authorization on the seed',
+      String(seedRow.notes || '').slice(0, 120));
+
+    if (byKey.sam_sgs.activated === true) {
+      ok('C7 this database has sam_sgs ACTIVE (moved by activate-connector.js, not by migration)');
+    } else {
+      ok('C7 this database has sam_sgs inactive — the seed authorizes it, and '
+        + 'scripts/activate-connector.js is what applies that to a database. A migration cannot.');
+    }
 
     const manual = seeded.filter((r) => r.access_mode === 'manual_assisted').map((r) => r.source_key).sort();
     if (manual.join(',') === 'fedconnect,hhs_sbcx') ok('C7 fedconnect and hhs_sbcx land manual_assisted (ruling 3)');

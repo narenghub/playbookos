@@ -317,6 +317,24 @@ const DDL = [
   // ruling must never hold procurement revenue.
   // ---------------------------------------------------------------------------------------
   `ALTER TABLE funding_opportunities ADD COLUMN IF NOT EXISTS record_kind TEXT`,
+
+  // ── WHICH INTERFACE PRODUCED THIS RUN, AND HOW FRESH IT WAS ───────────────
+  //
+  // Added 2026-12-01 with the sam_sgs activation. Two of the owner's conditions need a column each
+  // and neither had one.
+  //
+  // `route` is source provenance. Discovery can come from the documented API or the undocumented
+  // backend, and "where did this board's data come from" must have an answer that does not depend
+  // on reading the code — particularly while one of the two routes could stop working overnight
+  // and the other needs a key that does not exist yet.
+  //
+  // `freshest_record_at` is data freshness, which is NOT the same as run recency and is the
+  // distinction that caused the original incident here. A run that completes every three hours
+  // proves the job is alive; it says nothing about whether the feed behind it is still producing.
+  // A harvest that succeeds while the newest notice it can see is eleven days old is a healthy job
+  // reading a dead feed, and uptime cannot tell those apart.
+  `ALTER TABLE source_sync_runs ADD COLUMN IF NOT EXISTS route TEXT`,
+  `ALTER TABLE source_sync_runs ADD COLUMN IF NOT EXISTS freshest_record_at TIMESTAMPTZ`,
   `ALTER TABLE funding_opportunities
      ADD CONSTRAINT funding_opportunities_record_kind_check
      CHECK (record_kind IS NULL OR record_kind IN ('grant_opportunity','forecast'))`,
@@ -950,11 +968,42 @@ const CONNECTOR_SEED = Object.freeze([
     kind: 'procurement',
     auth_mode: 'none',
     access_mode: 'api',
-    // No published quota, so NULL, by this seed's own rule that an invented number looks like
-    // knowledge. One harvest makes roughly 16 search calls plus one per missing description.
-    daily_call_ceiling: null,
-    activated: false,
-    notes: 'PREPARED, NOT ACTIVATED — see docs/connectors/sam-activation.md for the exact '
+    // SAM.gov publishes no quota for this undocumented route, so this is OURS, not theirs: a
+    // self-imposed limit set from measured volume, which is a different kind of number from a
+    // guess at somebody else's. Measured 2026-12-01: nine filters make nine search calls per
+    // harvest, plus one description fetch per notice we do not already hold, plus up to twenty
+    // attachment requests per notice read. Eight harvests a day at three-hourly cadence, with
+    // headroom for a first-run backlog, lands near 900.
+    //
+    // It is a CEILING, not a target. source_sync_runs CHECKs calls_made <= call_ceiling, so
+    // exceeding it fails the run and records status 'ceiling_reached' rather than being a log line
+    // nobody reads. Being rate-respectful to an undocumented endpoint is also the cheapest way to
+    // keep it available.
+    daily_call_ceiling: 900,
+    // ACTIVATED 2026-12-01 on the owner's explicit authorization: "I approve sam_sgs activation at
+    // the next authorized deployment, subject to applicable SAM.gov access and usage restrictions."
+    //
+    // The conditions attached to that authorization, each implemented rather than noted:
+    //   · prefer the official SAM.gov API once a key is configured — sam-official.chooseRoute()
+    //   · keep this route only as a monitored, reversible fallback — route recorded per run in
+    //     source_sync_runs.route, and `activated: false` still reverses it in one line
+    //   · rate limiting — daily_call_ceiling below, enforced by sync-run, not advisory
+    //   · failure alerts and freshness monitoring — src/lib/connectors/feed-freshness.js plus the
+    //     workflow watchdog
+    //   · never bypass authentication or access controls — no credential is sent to this route and
+    //     nothing gated is fetched; logistics.unnpp.gov and every other pre-registration site stays
+    //     untouched.
+    //
+    // This authorizes the CONNECTOR DECISION. It is not deployment authorization: the flag takes
+    // effect only when a release is separately authorized and the migration is run.
+    activated: true,
+    notes: 'ACTIVATED 2026-12-01 by owner authorization. '
+         + 'SELF-IMPOSED CEILING: the 900/day limit is OURS, not SAM.gov\'s — they publish no '
+         + 'quota for this route. Basis, measured 2026-12-01: nine search calls per harvest, '
+         + 'one description fetch per notice not already held, up to twenty attachment '
+         + 'requests per notice read, eight harvests a day at three-hourly cadence, plus '
+         + 'headroom for a first-run backlog. It is a ceiling, not a target. '
+         + 'See docs/connectors/sam-activation.md for the exact '
          + 'activation requirement, the official API alternative, usage restrictions, failure '
          + 'handling and rollback. Activation is an owner ruling, and this source is in use '
          + 'without one. Until the flag is flipped, sync-run refuses to open a sync for it and '
