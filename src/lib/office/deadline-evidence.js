@@ -86,6 +86,44 @@ const ms = (d) => {
   return Number.isNaN(t) ? null : t;
 };
 
+// ── A DAY IS NOT AN INSTANT ─────────────────────────────────────────────────
+//
+// Added after the first wiring of document extraction to this module produced a conflict on the
+// real USGS chain where there is none.
+//
+// Amendment 0005 says "Solicitation closes December 11, 2026" — a DAY, with no time of day in the
+// sentence. The feed says 2026-12-11T19:30:00Z — an INSTANT. Parsed as instants, the amendment
+// becomes midnight and the two appear to disagree by 19.5 hours, so the governing amendment and
+// the system of record are reported in conflict. They agree completely.
+//
+// Widening the tolerance to 24 hours would have hidden it, and would also have hidden a genuine
+// one-day discrepancy, which is the thing most worth catching. The actual error is comparing a day
+// against an instant as though both were instants: a date-only source asserts a day and says
+// nothing whatever about the time of day, so agreement between a day and an instant can only be
+// judged at day granularity.
+//
+// Hence every source carries a precision, and two sources are compared at the COARSER of the two.
+const dayOf = (t) => new Date(t).toISOString().slice(0, 10);
+
+/** 'day' when the source states a calendar date only, 'minute' when it carries a time. */
+function precisionOf(raw) {
+  if (raw instanceof Date) return 'minute';
+  const s = String(raw || '');
+  // 2026-12-11 or 12/11/2026 with nothing after it. A time, a 'T', or a zone makes it an instant.
+  return /^\s*\d{4}-\d{2}-\d{2}\s*$/.test(s) ? 'day' : 'minute';
+}
+
+/**
+ * Do two sources agree?
+ *
+ * At day granularity when either states only a day; otherwise within the tight tolerance, so a
+ * one-hour time-zone error still surfaces between two timestamped sources.
+ */
+function agree(a, b) {
+  if (a.precision === 'day' || b.precision === 'day') return dayOf(a.at) === dayOf(b.at);
+  return Math.abs(a.at - b.at) <= AGREEMENT_TOLERANCE_MS;
+}
+
 /**
  * Rank one source's standing. Higher supersedes lower.
  *
@@ -143,7 +181,7 @@ function assembleDeadlineEvidence({
     ...(feedDeadline ? [{ kind: 'feed', date: feedDeadline, label: 'SAM.gov feed' }] : []),
     ...sources.filter((s) => s && s.date),
   ]
-    .map((s) => ({ ...s, at: ms(s.date), rank: standing(s) }))
+    .map((s) => ({ ...s, at: ms(s.date), rank: standing(s), precision: precisionOf(s.date) }))
     .filter((s) => s.at !== null);
 
   // Tie the feed to the governing amendment, so the two are peers and a disagreement between them
@@ -184,7 +222,7 @@ function assembleDeadlineEvidence({
   for (const p of peers) {
     for (const q of peers) {
       if (p === q) continue;
-      if (Math.abs(p.at - q.at) > AGREEMENT_TOLERANCE_MS
+      if (!agree(p, q)
         && !conflicts.some((c) => c.b.at === p.at && c.a.at === q.at)) {
         conflicts.push({ a: p, b: q });
       }
@@ -192,7 +230,13 @@ function assembleDeadlineEvidence({
   }
 
   // Which equal-standing sources corroborate the governing date.
-  const agreeing = peers.filter((p) => Math.abs(p.at - governing.at) <= AGREEMENT_TOLERANCE_MS);
+  const agreeing = peers.filter((p) => agree(p, governing));
+
+  // WHICH INSTANT TO REPORT. Among peers that agree, the most precise one wins: the amendment is
+  // the instrument that fixes the DAY, and the feed is where the TIME OF DAY is administratively
+  // published. Reporting the amendment's midnight would move a 2:30 PM deadline fourteen and a
+  // half hours earlier and show a bid as late that was filed on time.
+  const reported = agreeing.find((p) => p.precision === 'minute') || governing;
 
   const chain = all.map((s) => ({
     kind: s.kind,
@@ -203,10 +247,15 @@ function assembleDeadlineEvidence({
   }));
 
   const confirmed = Boolean(confirmedAt && confirmedBy);
-  const expired = governing.at < ms(now);
+  // Expiry is judged on the reported instant. For a day-only governing source with no timestamped
+  // peer, that instant is midnight, which is the conservative reading — it can call a notice
+  // expired on its own closing day, and treating a closing day as still open all day is the error
+  // that loses a bid rather than merely flagging one for review.
+  const expired = reported.at < ms(now);
 
   const base = {
-    governing: new Date(governing.at).toISOString(),
+    governing: new Date(reported.at).toISOString(),
+    governing_precision: reported.precision,
     governing_source: {
       kind: governing.kind,
       sequence: Number.isFinite(governing.sequence) ? governing.sequence : null,
@@ -328,6 +377,6 @@ function summariseDeadlines(packets = []) {
 }
 
 module.exports = {
-  KINDS, STATUSES, AGREEMENT_TOLERANCE_MS, standing,
+  KINDS, STATUSES, AGREEMENT_TOLERANCE_MS, standing, precisionOf, agree,
   assembleDeadlineEvidence, summariseDeadlines,
 };

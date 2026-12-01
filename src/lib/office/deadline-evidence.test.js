@@ -273,3 +273,61 @@ test('the module cannot write, confirm, or reach anything', () => {
   const requires = [...src.matchAll(/require\(['"]([^'"]+)['"]\)/g)].map((m) => m[1]);
   assert.deepStrictEqual([...new Set(requires)], [], 'a pure module imports nothing');
 });
+
+// ── A DAY IS NOT AN INSTANT ─────────────────────────────────────────────────
+//
+// Wiring document extraction to this module produced a conflict on the real USGS chain where there
+// is none. Amendment 0005 says "Solicitation closes December 11, 2026" — a day. The feed says
+// 2026-12-11T19:30:00Z — an instant. Parsed as instants they appeared to disagree by 19.5 hours,
+// so the governing amendment and the system of record were reported in conflict. They agree.
+
+test('a date-only amendment agreeing with a timestamped feed is not a conflict', () => {
+  const p = D.assembleDeadlineEvidence({
+    feedDeadline: '2026-12-11T19:30:00Z',
+    sources: [{ kind: 'amendment', sequence: 5, date: '2026-12-11', label: 'Amd 0005' }],
+    now: NOW,
+  });
+  assert.deepStrictEqual(p.conflicts, [], JSON.stringify(p.conflicts));
+  assert.strictEqual(p.status, 'source_verified');
+});
+
+test('the reported instant comes from the timestamped peer, not the day-only one', () => {
+  // Reporting the amendment's midnight would move a 2:30 PM deadline 14.5 hours earlier and show
+  // a bid filed on time as late. The amendment fixes the DAY; the feed publishes the TIME OF DAY.
+  const p = D.assembleDeadlineEvidence({
+    feedDeadline: '2026-12-11T19:30:00Z',
+    sources: [{ kind: 'amendment', sequence: 5, date: '2026-12-11' }],
+    now: NOW,
+  });
+  assert.strictEqual(p.governing, '2026-12-11T19:30:00.000Z');
+  assert.strictEqual(p.governing_precision, 'minute');
+});
+
+test('a one-DAY disagreement still conflicts, which is what the tolerance must not hide', () => {
+  // Widening the tolerance to 24 hours would have silenced the false conflict above AND this,
+  // which is the one most worth catching.
+  const p = D.assembleDeadlineEvidence({
+    feedDeadline: '2026-12-11T19:30:00Z',
+    sources: [{ kind: 'amendment', sequence: 5, date: '2026-12-12' }],
+    now: NOW,
+  });
+  assert.strictEqual(p.status, 'conflicting');
+  assert.strictEqual(p.conflicts.length, 1);
+});
+
+test('an hour apart between two TIMESTAMPED sources still conflicts', () => {
+  // Day-granularity comparison applies only when a source states a day. Two instants are still
+  // compared tightly, so a time-zone error surfaces.
+  const p = D.assembleDeadlineEvidence({
+    feedDeadline: '2026-12-11T19:30:00Z',
+    sources: [{ kind: 'amendment', sequence: 5, date: '2026-12-11T20:30:00Z' }],
+    now: NOW,
+  });
+  assert.strictEqual(p.status, 'conflicting');
+});
+
+test('precision is read from the shape of the value', () => {
+  assert.strictEqual(D.precisionOf('2026-12-11'), 'day');
+  assert.strictEqual(D.precisionOf('2026-12-11T19:30:00Z'), 'minute');
+  assert.strictEqual(D.precisionOf(new Date('2026-12-11T19:30:00Z')), 'minute');
+});
