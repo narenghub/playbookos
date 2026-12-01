@@ -238,6 +238,23 @@ function assembleDeadlineEvidence({
   // half hours earlier and show a bid as late that was filed on time.
   const reported = agreeing.find((p) => p.precision === 'minute') || governing;
 
+  // ── CORROBORATION DOES NOT REQUIRE EQUAL STANDING ─────────────────────────
+  //
+  // Only conflict detection does. The two questions are different and were wrongly answered by the
+  // same set: on the real NIEHS notice the solicitation text states 7 December and the feed states
+  // the same moment, which is exactly a document independently confirming the system of record —
+  // and it came out as `unverified`, because a base solicitation is lower standing than the feed
+  // and so was not counted as a peer.
+  //
+  // It still must not count a date the chain has MOVED. If the base document says 4 September and
+  // the feed says 11 December with no amendment read, the base does not agree with the reported
+  // date and corroborates nothing — which is the honest `unverified`, and the case that the
+  // equal-standing rule got right by accident.
+  //
+  // So: any source of any standing that agrees with the reported instant corroborates it, the
+  // feed excepted, since the feed cannot corroborate itself.
+  const corroborating = all.filter((x) => x !== reported && x.kind !== 'feed' && agree(x, reported));
+
   const chain = all.map((s) => ({
     kind: s.kind,
     sequence: Number.isFinite(s.sequence) ? s.sequence : null,
@@ -278,7 +295,8 @@ function assembleDeadlineEvidence({
     })),
     human_confirmed: confirmed,
     confirmed_by: confirmed ? confirmedBy : null,
-    corroborating_sources: agreeing.length,
+    corroborating_sources: corroborating.length,
+    corroborated_by: corroborating.map((c) => ({ kind: c.kind, label: c.label || null })),
   };
 
   // 1. EXPIRED, unconditionally and before everything else.
@@ -325,13 +343,13 @@ function assembleDeadlineEvidence({
   }
 
   // 4. DOCUMENT AND FEED AGREE. Everything a machine can establish, and not confirmation.
-  if (agreeing.length > 1) {
+  if (corroborating.length) {
     return {
       ...base,
       status: 'source_verified',
       // Deliberately false. This is the line the whole module exists to hold.
       satisfies_biddable_gate: false,
-      note: `${agreeing.length} independent sources agree on this date`
+      note: `${corroborating.length} solicitation document(s) independently state this date`
         + (superseded.length ? `, superseding ${superseded.length} earlier date(s)` : '')
         + ' — ready for a person to confirm, which is still required',
       next_action: { kind: 'confirm_deadline' },

@@ -303,15 +303,60 @@ function findClosingDates(text, { source = null } = {}) {
     let m = re.exec(s);
     while (m) {
       const fragment = m[0];
-      // The excluded phrases are checked against a WIDER window than the match, because "Questions
-      // relating to this Solicitation shall be presented by e-mail to … not later 5:00 P.M.
-      // Eastern time, on August 27, 2026" puts the disqualifying word well before the date.
-      const window = s.slice(Math.max(0, m.index - 120), m.index + fragment.length + 40);
-      if (!NOT_A_CLOSE.some((bad) => bad.test(window))) {
-        const date = parseDateFragment(fragment)
-          // The date often follows the phrase rather than sitting inside it.
-          || parseDateFragment(s.slice(m.index, m.index + fragment.length + 60));
-        if (date && !seen.has(date)) {
+
+      // THE DATE IS LABELLED BY WHAT PRECEDES IT, NOT BY WHAT FOLLOWS.
+      //
+      // The first version checked the excluded phrases against a window reaching 40 characters
+      // PAST the match, and it silently lost three of the five real amendments. "Solicitation
+      // closes December 11, 2026." is followed in every one of them by "The period of performance
+      // will be updated at the time of award" — boilerplate, unrelated to the closing date, and
+      // close enough to trip the period-of-performance exclusion. Amendments 0003, 0004 and 0005
+      // produced no date at all, so the chain terminated at 0002 and the governing date came out
+      // as 23 October: a date already superseded, reported with every appearance of being
+      // evidenced.
+      //
+      // Looking backwards is what the real cases need. Every disqualifying label precedes its
+      // date — "Questions ... shall be presented ... not later 5:00 P.M. Eastern time, on August
+      // 27, 2026", "3. EFFECTIVE DATE 11/14/2026", "PERIOD OF PERFORMANCE: Base 01/04/2027" —
+      // and nothing in the observed set is disqualified by text that comes after.
+      //
+      // Measured AFTER this change against the real documents: all five amendments, the base
+      // solicitation and the NIEHS notice yield their dates, and the question cutoff still does
+      // not.
+      const searchEnd = m.index + fragment.length + 60;
+      const forward = s.slice(m.index, searchEnd);
+      const date = parseDateFragment(fragment) || parseDateFragment(forward);
+      if (date) {
+        // Where the date actually sits, so the exclusion window precedes THE DATE rather than the
+        // phrase. With a date in the forward extension those are different places, and it is the
+        // date whose label decides what it is.
+        const rel = forward.search(/\d/);
+        const dateAt = rel >= 0 ? m.index + rel : m.index;
+
+        // AND IT MUST NOT CROSS A SENTENCE BOUNDARY EITHER.
+        //
+        // A fixed 140-character lookback reaches into the previous sentence, and on the real NIEHS
+        // notice that sentence is: "Questions must be in writing and are due by Tuesday, November
+        // 24, 2026 at 8:00 A.M. EST." immediately before "All responses must be received by
+        // December 07, 2026". So the question-cutoff exclusion fired on a neighbouring sentence
+        // and the notice's own closing date — the one that governs the bid — was dropped.
+        //
+        // A label governs the date in ITS OWN sentence. Looking further back is not more careful,
+        // it is wrong in both directions at once: it over-excludes real closing dates while
+        // adding nothing, because a cutoff two sentences away was never going to be the date that
+        // was matched.
+        //
+        // The boundary is a terminator followed by whitespace. "8:00 A.M. EST" also breaks there,
+        // which only ever SHRINKS the window — and a smaller window means fewer false exclusions,
+        // which is the direction the errors have actually come from.
+        const lookback = s.slice(Math.max(0, dateAt - 200), dateAt);
+        const boundary = Math.max(
+          lookback.lastIndexOf('. '), lookback.lastIndexOf('.\n'),
+          lookback.lastIndexOf('\n\n'), lookback.lastIndexOf('; '),
+        );
+        const preceding = (boundary >= 0 ? lookback.slice(boundary + 1) : lookback)
+          + s.slice(dateAt, dateAt + 1);
+        if (!NOT_A_CLOSE.some((bad) => bad.test(preceding)) && !seen.has(date)) {
           seen.add(date);
           found.push({
             date,

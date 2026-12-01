@@ -311,3 +311,79 @@ test('the module reaches no network and writes nothing', () => {
   // The route CONSTANTS are strings here; no call is made with them.
   assert.ok(src.includes('https://sam.gov/api/prod/opps/v3/'), 'the routes are declared here');
 });
+
+// ── AN EXCLUSION MUST LOOK BACKWARDS, NOT FORWARDS ──────────────────────────
+
+test('boilerplate AFTER the closing date does not disqualify it', () => {
+  // THE BUG THIS PINS LOST THREE OF THE FIVE REAL AMENDMENTS.
+  //
+  // Verbatim from Amendment 0005. The exclusion window originally reached 40 characters past the
+  // match, and "The period of performance will be updated at the time of award" follows the
+  // closing sentence in every one of these amendments. So 0003, 0004 and 0005 yielded NO date,
+  // the chain terminated at 0002, and the governing deadline came out as 23 October — a date
+  // already superseded, reported with every appearance of being fully evidenced.
+  //
+  // Every disqualifying label PRECEDES its date. Nothing in the observed set is disqualified by
+  // what follows.
+  const text = 'Government.\nSolicitation closes December 11, 2026.\nThe period of performance '
+    + 'will be updated at\nthe time of award.\nAll other terms and conditions of the\nsolicitation '
+    + 'remain unchanged.';
+  assert.deepStrictEqual(S.findClosingDates(text).map((h) => h.date), ['2026-12-11'],
+    'the closing date must survive the period-of-performance boilerplate that follows it');
+});
+
+test('all five real amendments and the base document yield their dates', () => {
+  // The whole chain, as the extractor actually produces it. This is the measurement that matters:
+  // a chain missing its last three links resolves to a superseded date and looks evidenced.
+  const chain = [
+    ['Quotations are due no later than 2:30P.M. Eastern time, Sept 4, 2026, by e-mail to '
+      + 'yvette_sornberger@ios.doi.gov.', '2026-09-04'],
+    ['corresponding answers. Closing date will be\nextended to 9/18/2026.   Please see attachment',
+      '2026-09-18'],
+    ['competition. The new closing date and time for\nreceipt of quotations is October 23, 2026, at'
+      + '\n2:30 PM Eastern Time.\n\nThe period of performance will be updated at', '2026-10-23'],
+    ['solicitation and to extend the solicitation\nclosing date to November 5, 2026.\n\nThe period '
+      + 'of performance will be updated at', '2026-11-05'],
+    ['Solicitation closes December 11, 2026\n\nThe period of performance will be updated at\nthe '
+      + 'time of award.', '2026-12-11'],
+    ['Solicitation closes December 11, 2026.\n\n\n\nThe period of performance will be updated at',
+      '2026-12-11'],
+  ];
+  for (const [text, expected] of chain) {
+    assert.deepStrictEqual(S.findClosingDates(text).map((h) => h.date), [expected],
+      text.replace(/\n/g, ' ').slice(0, 60));
+  }
+});
+
+test('a date whose own label disqualifies it is still refused', () => {
+  // The backward window must keep working where the label sits before the date but after the
+  // matched phrase — otherwise fixing the forward overreach would open the question cutoff again.
+  const text = 'Response date: questions are due 5:00 P.M. Eastern time, on August 27, 2026.';
+  assert.deepStrictEqual(S.findClosingDates(text).map((h) => h.date), []);
+});
+
+test('a period-of-performance date is not harvested as a closing date', () => {
+  // And the forward extension must not reach past a phrase into an unrelated date.
+  const text = 'Date offers due: TBD. PERIOD OF PERFORMANCE: Base 01/04/2027 - 01/03/2028.';
+  assert.deepStrictEqual(S.findClosingDates(text).map((h) => h.date), []);
+});
+
+test('a question cutoff in the PREVIOUS sentence does not suppress the closing date', () => {
+  // Verbatim from the NIEHS notice, both sentences. A fixed lookback reached into the first one
+  // and the exclusion fired, dropping the closing date that governs the bid. A label governs the
+  // date in its own sentence; reaching further back is not more careful, it is wrong in both
+  // directions — over-excluding real dates while adding nothing, since a cutoff two sentences
+  // away was never the date that matched.
+  const text = 'Questions must be in writing and are due by Tuesday, November 24, 2026 at '
+    + '8:00 A.M. EST. All responses must be received by December 07, 2026 at 8:00 A.M. EST and '
+    + 'must reference solicitation number 75N98027Q00090.';
+  assert.deepStrictEqual(S.findClosingDates(text).map((h) => h.date), ['2026-12-07'],
+    'the closing date is 7 December; the 24 November question cutoff must not be taken either');
+});
+
+test('and the USGS question cutoff is still refused, in its own full paragraph', () => {
+  const text = 'Questions relating to this Solicitation shall be presented by e-mail to, '
+    + 'yvette_sornberger@ios.doi.gov not later 5:00 P.M. Eastern time, on August 27, 2026. '
+    + 'Questions should be worded to avoid disclosing quotation strategies.';
+  assert.deepStrictEqual(S.findClosingDates(text).map((h) => h.date), []);
+});

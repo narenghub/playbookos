@@ -331,3 +331,42 @@ test('precision is read from the shape of the value', () => {
   assert.strictEqual(D.precisionOf('2026-12-11T19:30:00Z'), 'minute');
   assert.strictEqual(D.precisionOf(new Date('2026-12-11T19:30:00Z')), 'minute');
 });
+
+test('a lower-standing document agreeing with the feed IS corroboration', () => {
+  // The real NIEHS case. Its solicitation text states 7 December and the feed states the same
+  // moment — a document independently confirming the system of record. It came out `unverified`
+  // because a base solicitation is lower standing than the feed and so was not counted as a peer.
+  // Corroboration and conflict are different questions; only the second needs equal standing.
+  const p = D.assembleDeadlineEvidence({
+    feedDeadline: '2026-12-07T13:00:00Z',
+    sources: [{ kind: 'base_solicitation', date: '2026-12-07', label: 'solicitation text' }],
+    now: NOW,
+  });
+  assert.strictEqual(p.status, 'source_verified', JSON.stringify(p));
+  assert.strictEqual(p.corroborating_sources, 1);
+  assert.strictEqual(p.corroborated_by[0].label, 'solicitation text');
+  // Still not biddable. A document agreeing with a feed is two machines agreeing.
+  assert.strictEqual(p.satisfies_biddable_gate, false);
+});
+
+test('a document stating a date the chain has MOVED corroborates nothing', () => {
+  // The case the equal-standing rule got right by accident, and which must survive relaxing it:
+  // base says 4 September, feed says 11 December, no amendment read. The base does not agree with
+  // the reported date, so there is no corroboration and the honest status is unverified.
+  const p = D.assembleDeadlineEvidence({
+    feedDeadline: '2026-12-11T19:30:00Z',
+    sources: [{ kind: 'base_solicitation', date: '2026-09-04', label: 'base' }],
+    now: NOW,
+  });
+  assert.strictEqual(p.status, 'unverified', JSON.stringify(p));
+  assert.strictEqual(p.corroborating_sources, 0);
+  assert.strictEqual(p.superseded.length, 1);
+});
+
+test('the feed cannot corroborate itself', () => {
+  const p = D.assembleDeadlineEvidence({
+    feedDeadline: '2026-12-11T19:30:00Z', sources: [], now: NOW,
+  });
+  assert.strictEqual(p.corroborating_sources, 0);
+  assert.strictEqual(p.status, 'unverified');
+});

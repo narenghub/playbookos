@@ -32,7 +32,7 @@
 // version; genuinely changed content does.
 'use strict';
 
-const VERSION = '2026-11-06.opportunities.v4';
+const VERSION = '2026-12-01.opportunities.v5';
 
 const CREATED_TABLES = Object.freeze([
   'opportunity_import_batches',
@@ -40,10 +40,12 @@ const CREATED_TABLES = Object.freeze([
   'opportunity_assessments',
   'opportunity_bid_reviews',
   'opportunity_duplicate_candidates',
+  'opportunity_documents',
 ]);
 
 // Children first.
 const ROLLBACK_ORDER = Object.freeze([
+  'opportunity_documents',
   'opportunity_duplicate_candidates',
   'opportunity_bid_reviews',
   'opportunity_assessments',
@@ -391,6 +393,69 @@ const DDL = [
        CHECK (resolution IS NULL OR resolution IN ('same_procurement','different_procurement','unclear')),
      UNIQUE (company_id, opportunity_id, other_id)
    )`,
+
+  // ── THE ATTACHMENTS, AND THE TEXT THAT WAS ACTUALLY READ ────────────────
+  //
+  // Added v5, 2026-12-01. The notice body does not contain the solicitation. Measured on the live
+  // index: "6505--Ramipril Capsules RFP" carries a FOUR-CHARACTER description. Every fact that
+  // decides a bid lives in an attachment, including the real closing date — USGS 140G0226Q0047
+  // states 4 September in its base document and closes 11 December after five amendments.
+  //
+  // `extracted_text` is stored rather than re-derived on demand, for three reasons: the route is
+  // undocumented and may be withdrawn, so the text we have read is the text we keep; requirement
+  // extraction and deadline evidence both read it and must read the SAME bytes; and an audit of a
+  // bid decision needs the document as it was when the decision was taken, not as it is now.
+  //
+  // NOT NULL on sha256 is the amendment detector. The same resource re-fetched with a different
+  // digest is a changed document, which is a thing agencies do without issuing an amendment.
+  `CREATE TABLE IF NOT EXISTS opportunity_documents (
+     id                 TEXT PRIMARY KEY,
+     company_id         TEXT NOT NULL REFERENCES companies(id),
+     opportunity_id     TEXT NOT NULL,
+     notice_id          TEXT NOT NULL,
+     resource_id        TEXT NOT NULL,
+     filename           TEXT NOT NULL,
+     -- From the FILENAME, not the text: 'amendment', 'statement_of_work', 'qa_attachment', etc.
+     document_kind      TEXT NOT NULL,
+     -- Amendment sequence, where the filename carries one. NULL is meaningful: deadline-evidence
+     -- treats an unnumbered amendment as the earliest, because it cannot be shown to supersede a
+     -- numbered one. A default of 0 or 1 here would silently promote it.
+     amendment_sequence INTEGER,
+     mime_type          TEXT,
+     byte_size          BIGINT,
+     sha256             TEXT NOT NULL,
+     -- NULL text with a retrieved_at set means retrieval worked and extraction did not — a scanned
+     -- PDF with no text layer, most often. Distinct from never having fetched it, which is the
+     -- absence of the row. "Nothing to read" and "we did not read it" must stay distinguishable.
+     extracted_text     TEXT,
+     extraction_method  TEXT,
+     extraction_error   TEXT,
+     retrieved_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     superseded_at      TIMESTAMPTZ,
+     CONSTRAINT opportunity_documents_kind_check
+       CHECK (document_kind IN ('base_solicitation','amendment','statement_of_work',
+                                'pricing_schedule','qa_attachment','evaluation_criteria',
+                                'wage_determination','other')),
+     -- An amendment sequence belongs only to an amendment. A sequence on a Q&A attachment is the
+     -- '_0001' revision-suffix misread, which would inject a Q&A date into the amendment chain at
+     -- governing standing.
+     CONSTRAINT opportunity_documents_sequence_only_on_amendments
+       CHECK (amendment_sequence IS NULL OR document_kind = 'amendment'),
+     CONSTRAINT opportunity_documents_sequence_positive
+       CHECK (amendment_sequence IS NULL OR amendment_sequence >= 0),
+     -- Extraction either produced text or recorded why it did not. A row with neither is a silent
+     -- gap, and a silent gap in document coverage is what makes a thin board look complete.
+     CONSTRAINT opportunity_documents_extraction_accounted
+       CHECK (extracted_text IS NOT NULL OR extraction_error IS NOT NULL),
+     -- One current row per (company, resource). A re-fetch with a new digest supersedes rather
+     -- than overwriting, so the version a decision was taken against survives.
+     CONSTRAINT opportunity_documents_unique_current
+       UNIQUE (company_id, resource_id, sha256)
+   )`,
+
+  `CREATE INDEX IF NOT EXISTS opportunity_documents_by_opportunity
+     ON opportunity_documents (company_id, opportunity_id, document_kind)
+   WHERE superseded_at IS NULL`,
 ];
 
 const ROLLBACK_EXTRA_DDL = [
