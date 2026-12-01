@@ -41,6 +41,11 @@ function withAlerts(name, fn, deps = {}) {
         console.warn(`[STOPPED_BY_POLICY] ${name}: ${blocked.scope_type}`
           + `${blocked.scope_key ? `:${blocked.scope_key}` : ''} — ${blocked.reason}`);
         recordRefusal({ stop: blocked, what: `cron:${name}` });
+        // A STOP is its own outcome, neither success nor failure. Recorded as a failure it would
+        // raise alarms about a decision somebody made deliberately; recorded as a success it would
+        // let a halted platform read as a running one.
+        await noteHealth(deps, 'recordStopped', name,
+          `${blocked.scope_type}${blocked.scope_key ? `:${blocked.scope_key}` : ''} — ${blocked.reason}`);
         // A DELIBERATE stop is silent by design: the operator pulled the switch and does not need
         // 37 emails telling them so. An UNKNOWN kill-state is the opposite — nobody asked for it,
         // it halts every scheduled job, and without this it would be visible only in Railway logs.
@@ -67,9 +72,23 @@ function withAlerts(name, fn, deps = {}) {
       return { stopped_by_policy: true, scope: 'global', reason: `kill-switch check failed: ${e.message}` };
     }
 
+    // ── RECORD THAT THE WORK HAPPENED, AT THE POINT ALL 42 CRONS PASS ──────
+    //
+    // `/health` says the server is up. Nothing said whether any workflow ran, which is why an
+    // argument that every cron had been dead for three weeks could not be checked against the
+    // platform itself. Recorded here for the same reason the kill switch lives here: a workflow
+    // cannot be scheduled without passing through this wrapper, so it cannot escape being observed.
+    //
+    // TELEMETRY NEVER FAILS THE WORK. A health write that throws must not turn a successful harvest
+    // into a failed one — but it is logged loudly, because a monitor that goes dark quietly is the
+    // thing being fixed, not a thing to reintroduce.
+    await noteHealth(deps, 'recordStart', name);
+
     try {
       await fn(...args);
+      await noteHealth(deps, 'recordSuccess', name);
     } catch (e) {
+      await noteHealth(deps, 'recordFailure', name, e && e.message ? e.message : String(e));
       try {
         await sendCronAlert(name, e);
       } catch (alertErr) {
@@ -78,6 +97,23 @@ function withAlerts(name, fn, deps = {}) {
       console.error(`[CRON FAIL] ${name}:`, e.message);
     }
   };
+}
+
+/**
+ * Write one workflow-health fact, and never let doing so break the cron.
+ *
+ * The swallow is deliberate and bounded: it catches only the recording, never the work. It logs
+ * rather than returning a value, because no caller has anything useful to do with "the telemetry
+ * write failed" beyond making it visible.
+ */
+async function noteHealth(deps, op, name, arg) {
+  try {
+    const H = deps.workflowHealth || require('./workflow-health');
+    const query = deps.query || require('./db').query;
+    await H[op](query, name, arg);
+  } catch (e) {
+    console.error(`[HEALTH FAIL] ${name}: ${op} did not record — ${e.message}`);
+  }
 }
 
 async function sendCronAlert(cronName, err) {
