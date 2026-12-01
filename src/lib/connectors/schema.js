@@ -914,6 +914,67 @@ const CONNECTOR_SEED = Object.freeze([
          + 'Abiozen SAM registration expires 2026-12-30.',
   },
   {
+    // ── WHAT THE HARVEST ACTUALLY USES ────────────────────────────────────────
+    //
+    // Its own row, deliberately NOT an activation of sam_gov above. That row describes
+    // https://api.sam.gov/ — the documented, api_key-authenticated API whose documented paths were
+    // measured returning empty 404s. Flipping its `activated` would have claimed we had verified
+    // access to an API we do not use and cannot currently get results from.
+    //
+    // This is the SAM.gov web interface's own JSON backend: no API key, no published contract, and
+    // it can change without notice. The harvest has run on it every three hours since 2026-11-12 —
+    // 183 harvests on record — so the honest position is a separate connector that says exactly
+    // what it is, rather than silence or a misdescribed one.
+    //
+    // NOT ACTIVATED, and that is a deliberate refusal to decide on the owner's behalf.
+    //
+    // `activated` is a governance flag set by owner ruling, not a description of what happens to be
+    // running — schema.test.js asserts the active list EXACTLY, on the stated grounds that "at
+    // least these" would let a future source switch itself on unnoticed. Seeding this one active
+    // would have been exactly that, done by the person adding the source.
+    //
+    // The tension is real and worth stating rather than resolving quietly: this backend IS in use,
+    // every three hours since 2026-11-12, authorized by the deploy that shipped it. So the registry
+    // and reality already disagree, and this row at least records the source truthfully instead of
+    // leaving it undocumented.
+    //
+    // WHAT ACTIVATION WOULD BUY: sync-run.js refuses a sync for an unactivated connector, so until
+    // the flag is flipped this harvest writes no `source_sync_runs` rows — SAM.gov still has no
+    // durable per-run record, which is the gap this connector was added to close. The wiring in
+    // sam-sgs-job.js is complete and tolerant: it records the run the moment activation happens, and
+    // until then it logs that it could not and harvests anyway. Per-run visibility meanwhile comes
+    // from workflow_health, which covers this cron like the other 41.
+    source_key: 'sam_sgs',
+    display_name: 'SAM.gov — solicitations via the web UI backend (undocumented)',
+    base_url: 'https://sam.gov/api/prod/sgs/v1/',
+    kind: 'procurement',
+    auth_mode: 'none',
+    access_mode: 'api',
+    // No published quota, so NULL, by this seed's own rule that an invented number looks like
+    // knowledge. One harvest makes roughly 16 search calls plus one per missing description.
+    daily_call_ceiling: null,
+    activated: false,
+    notes: 'PREPARED, NOT ACTIVATED — activation is an owner ruling, and this source is in use '
+         + 'without one. Until the flag is flipped, sync-run refuses to open a sync for it and '
+         + 'SAM.gov has no per-run record in source_sync_runs. '
+         + 'UNDOCUMENTED. The SAM.gov web UI\'s own backend at '
+         + 'https://sam.gov/api/prod/sgs/v1/search/?index=opp — serves application/hal+json, and '
+         + 'sending Accept: application/json gets a 406, so the connector sends no Accept header. '
+         + 'Verified live 2026-12-01: HTTP 200, _embedded.results an array, page.totalElements a '
+         + 'number, freshest record published that morning. Used because the documented api.sam.gov '
+         + 'paths (see sam_gov above) returned empty 404s. '
+         + 'Deadlines come from responseDateActual or responseDate — NOT responseDeadLine, which is '
+         + 'the documented API\'s spelling and is absent here; the connector asserts that a whole '
+         + 'page carrying neither is a field rename rather than data. '
+         + 'Dedupe on noticeId, track solicitationNumber across amendments. Biddable notice types '
+         + 'only: Solicitation and Combined Synopsis/Solicitation. '
+         + 'IT CAN CHANGE WITHOUT NOTICE AND WILL NOT ANNOUNCE IT, which is why the job treats zero '
+         + 'records across every NAICS code as a failure rather than an empty market. '
+         + 'Abiozen SAM registration expires 2026-12-30 — qualification is evaluated against each '
+         + 'solicitation\'s own deadline, so anything closing after that date is unqualifiable until '
+         + 'the registration is renewed.',
+  },
+  {
     source_key: 'fedconnect',
     display_name: 'FedConnect — EPA/DOE solicitations (portal)',
     base_url: 'https://www.fedconnect.net/FedConnect/',

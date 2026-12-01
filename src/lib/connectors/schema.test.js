@@ -151,6 +151,27 @@ test('exactly the two authorized sources are seeded active — SAM.gov and the p
   // unnoticed, which is the opposite of what the activated flag is for.
   const active = CONNECTOR_SEED.filter((c) => c.activated).map((c) => c.source_key).sort();
   assert.deepEqual(active, ['grants_gov', 'usaspending']);
+
+  // sam_sgs — the undocumented web backend the solicitation harvest actually runs on — is seeded
+  // but NOT active, on purpose. Adding the source was an engineering change; declaring it authorized
+  // is an owner ruling, and this assertion is what stopped the two being done in one move. Pinned so
+  // the gap is a recorded decision rather than an oversight: while it stays false, SAM.gov writes no
+  // source_sync_runs rows and its per-run visibility comes from workflow_health instead.
+  const sgs = CONNECTOR_SEED.find((c) => c.source_key === 'sam_sgs');
+  assert.ok(sgs, 'sam_sgs must be seeded — it is the source in use, and silence misdescribes it');
+  assert.strictEqual(sgs.activated, false, 'activation is a ruling, not a side effect of adding it');
+  assert.strictEqual(sgs.auth_mode, 'none');
+  assert.match(sgs.notes, /UNDOCUMENTED/,
+    'a source that can change without notice must say so on its own record');
+  assert.match(sgs.notes, /PREPARED, NOT ACTIVATED/);
+
+  // And it must stay distinct from sam_gov rather than becoming an activation of it: that row
+  // describes the documented api.sam.gov, whose documented paths return empty 404s.
+  const api = CONNECTOR_SEED.find((c) => c.source_key === 'sam_gov');
+  assert.strictEqual(api.activated, false);
+  assert.notStrictEqual(api.base_url, sgs.base_url,
+    'the documented API and the web backend are different dependencies and must not be conflated');
+
   const u = CONNECTOR_SEED.find((c) => c.source_key === 'usaspending');
   assert.strictEqual(u.daily_call_ceiling, null, 'no published quota — not a quota of nothing');
   assert.match(u.notes, /OBLIGATIONS at action time, not outlays/);

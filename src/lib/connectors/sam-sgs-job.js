@@ -12,6 +12,66 @@
 const SGS = require('./sam-sgs');
 const T = require('../office/opportunity-tracker');
 
+const SOURCE_KEY = 'sam_sgs';
+const OBJECTIVE_ID = 'obj-abiozen-federal-contracts';
+
+/**
+ * Open a durable record of this harvest, and never let failing to do so stop the harvest.
+ *
+ * SAM.gov had no row in `source_sync_runs` at all — only grants_gov did — so "when did this source
+ * last sync, and did it work?" had no answer for the source that matters most, and any screen
+ * reading that table for SAM showed nothing. That is what this fixes.
+ *
+ * ── WHY A REFUSAL HERE IS TOLERATED, WHEN grants-gov-job TREATS IT AS FATAL ──
+ *
+ * Because the two mean different things. The grants harvest writes THROUGH sync-run: no sync, no
+ * rows, so a refusal must reach the caller. This harvest writes through opportunity-tracker and has
+ * done since 2026-11-12; the sync row is a RECORD OF the work, not permission for it. SAM's
+ * authorization is the cron and the job's own guards, exactly as before this change.
+ *
+ * So a database that has not yet been seeded with the sam_sgs connector — any deploy that lands
+ * ahead of its migration — keeps harvesting and says loudly that it could not record the run.
+ * Stopping federal ingestion in order to gain a log row would be the wrong trade, and a deploy-order
+ * landmine in a correction meant to be releasable on its own.
+ */
+async function openSyncRecord(q, { log, deps }) {
+  const S = deps.sync || require('./sync-run');
+  const startRun = deps.beginObjectiveRun || require('../office/run').beginObjectiveRun;
+  const { cronIntentKey } = deps.runs || require('../runs');
+  try {
+    const begun = await startRun({
+      objectiveId: OBJECTIVE_ID,
+      trigger: 'cron',
+      triggerDetail: 'sam-gov-harvest',
+      workflow: 'federal-solicitation-harvest',
+      agent: 'sam-sgs-connector',
+      product: 'abiozen',
+      intentKey: cronIntentKey('sam-gov-harvest', new Date()),
+    }, deps);
+    if (begun.duplicate) return { declined: true };
+
+    const ctx = begun.context;
+    const { syncId } = await S.beginSync(ctx, { sourceKey: SOURCE_KEY, runId: begun.runId }, deps);
+    await S.chargeCalls(ctx, syncId, 1, deps);
+    return { ctx, syncId, S };
+  } catch (e) {
+    log(`  sync record: NOT OPENED — ${e.message} (the harvest continues; this run will not appear `
+      + 'in source_sync_runs)');
+    return { unrecorded: e.message };
+  }
+}
+
+/** Close the record, in whichever direction. Never throws into the caller's result. */
+async function closeSyncRecord(rec, { ok, error, log, deps, watermark }) {
+  if (!rec || !rec.syncId) return;
+  try {
+    if (ok) await rec.S.completeSync(rec.ctx, rec.syncId, { highWaterMark: watermark }, deps);
+    else await rec.S.endSyncUnsuccessfully(rec.ctx, rec.syncId, { status: 'failed', error }, deps);
+  } catch (e) {
+    log(`  sync record: NOT CLOSED — ${e.message}`);
+  }
+}
+
 const COMPANY_SQL = `SELECT id, slug, display_name AS name
                        FROM companies WHERE slug = $1 AND status = 'active' LIMIT 1`;
 
@@ -22,8 +82,25 @@ const COMPANY_SQL = `SELECT id, slug, display_name AS name
  * @param {object}   opts   { log, dryRun, harvestOpts }
  * @returns {{ok: boolean, stats: object, outcome?: object, batchId?: string, error?: string}}
  */
-async function runHarvestAndImport(q, { log = () => {}, dryRun = false, harvestOpts = {} } = {}) {
-  const { rows, stats } = await SGS.harvest({ log, ...harvestOpts });
+async function runHarvestAndImport(q, {
+  log = () => {}, dryRun = false, harvestOpts = {}, deps = {},
+} = {}) {
+  // Opened before the fetch, so a harvest that dies mid-flight leaves a 'running' row somebody can
+  // find, rather than no evidence that it was ever attempted.
+  const rec = dryRun ? null : await openSyncRecord(q, { log, deps });
+  if (rec && rec.declined) {
+    log('  declined: another run already owns this intent');
+    return { ok: true, stats: { recordsSeen: 0 }, declined: true };
+  }
+
+  let rows;
+  let stats;
+  try {
+    ({ rows, stats } = await SGS.harvest({ log, ...harvestOpts }));
+  } catch (e) {
+    await closeSyncRecord(rec, { ok: false, error: e.message, log, deps });
+    throw e;
+  }
 
   // ZERO RECORDS SEEN IS A FAILURE, NOT AN EMPTY DAY.
   //
@@ -33,12 +110,10 @@ async function runHarvestAndImport(q, { log = () => {}, dryRun = false, harvestO
   // This is the single check that keeps an undocumented dependency honest, and it is the reason
   // this harvester is allowed to exist at all.
   if (stats.recordsSeen === 0) {
-    return {
-      ok: false,
-      stats,
-      error: 'harvest saw ZERO records across every NAICS code — the route or its response shape '
-           + `has changed. Verify ${SGS.SGS_SEARCH} by hand before trusting the board.`,
-    };
+    const error = 'harvest saw ZERO records across every NAICS code — the route or its response '
+      + `shape has changed. Verify ${SGS.SGS_SEARCH} by hand before trusting the board.`;
+    await closeSyncRecord(rec, { ok: false, error, log, deps });
+    return { ok: false, stats, error };
   }
 
   if (dryRun) return { ok: true, stats, dryRun: true, rows };
@@ -74,7 +149,9 @@ async function runHarvestAndImport(q, { log = () => {}, dryRun = false, harvestO
     + `· none published ${stats.descriptions.empty} · failed ${stats.descriptions.failed}`);
   const c = await q(COMPANY_SQL, [slug]);
   if (!c.rows.length) {
-    return { ok: false, stats, error: `no active company with slug "${slug}"` };
+    const error = `no active company with slug "${slug}"`;
+    await closeSyncRecord(rec, { ok: false, error, log, deps });
+    return { ok: false, stats, error };
   }
 
   const r = await T.importCsv(q, {
@@ -121,13 +198,22 @@ async function runHarvestAndImport(q, { log = () => {}, dryRun = false, harvestO
     log(`  expired: sweep FAILED — ${e.message}`);
   }
 
+  // The watermark is the run date, matching what the grants harvest records. It is not the newest
+  // notice date: this source is polled whole rather than walked by date, so "we read everything the
+  // index offered at this time" is the only claim the run can honestly make.
+  await closeSyncRecord(rec, {
+    ok: true, log, deps, watermark: new Date().toISOString().slice(0, 10),
+  });
+
   return {
     ok: true,
     stats,
     batchId: r.batchId,
     outcome: r.outcome,
     unmatchedHeaders: r.unmatchedHeaders || [],
+    syncRecorded: !!(rec && rec.syncId),
+    syncUnrecordedReason: (rec && rec.unrecorded) || null,
   };
 }
 
-module.exports = { runHarvestAndImport };
+module.exports = { runHarvestAndImport, SOURCE_KEY, OBJECTIVE_ID };
