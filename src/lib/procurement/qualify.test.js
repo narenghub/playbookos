@@ -32,7 +32,14 @@ const GOOD_RECORD = {
   requiredCapabilities: ['cap-api-sourcing'],
   requiredAccreditations: ['acc-iso-17025'],
 };
-const GOOD_REGISTRATION = { uei: 'GW4MAZJHFV44', cage: '0P2Q9', status: 'Active', expiresOn: '2027-06-30' };
+// `legalName` decides WHOSE accreditations may satisfy a requirement. Without it the capability
+// gates fail closed, because a solicitation names the standard and not the company, and a partner's
+// certificate must not satisfy a requirement on the offeror. It comes from the SAM registration
+// because that names the entity which would actually sign the offer.
+const GOOD_REGISTRATION = {
+  uei: 'GW4MAZJHFV44', cage: '0P2Q9', status: 'Active', expiresOn: '2027-06-30',
+  legalName: 'Abiozen LLC',
+};
 // Real verified_capabilities row shape, because the gates resolve through the registry module and a
 // simplified test-only shape would be testing a path production does not take.
 const VERIFIED = {

@@ -15,11 +15,22 @@
 const assert = require('node:assert');
 const { test } = require('node:test');
 const {
-  effectiveAsOf, unusableReason, resolveRequirement, coversScope, daysUntilExpiry,
+  effectiveAsOf: rawEffectiveAsOf, unusableReason, resolveRequirement, coversScope, daysUntilExpiry,
   USABLE_STATUS, RECORDED_BUT_UNUSABLE, SCOPE_KINDS,
 } = require('./capability-registry');
 
 const TODAY = '2026-11-05';
+
+// A requirement no longer resolves against an accreditation unless it can be established that the
+// HOLDER IS THE OFFEROR — an unstated bidding entity now fails closed, because a solicitation names
+// the standard and not the company, and a partner's certificate must not satisfy a requirement on
+// us. See the note in capability-registry.resolveRequirement.
+//
+// Almost every test below is about scope, expiry or status rather than about whose accreditation it
+// is, and `row()` makes Abiozen the holder, so the bidding entity is defaulted to match. Tests that
+// are genuinely about entity either name one on the requirement or override it here.
+const effectiveAsOf = (rows, asOf, opts = {}) => rawEffectiveAsOf(rows, asOf,
+  { biddingEntity: 'Abiozen LLC', ...opts });
 
 const row = (over = {}) => ({
   id: 'acc-iso-17025',
@@ -221,9 +232,40 @@ test('one entity cannot bid on another entity\'s accreditation', () => {
   assert.match(out.reason, /held, but by another entity.*cannot rest on another entity's accreditation/s);
 });
 
-test('a requirement naming no entity is satisfied by whichever entity holds it', () => {
-  const e = effectiveAsOf([row({ responsible_entity: 'CRO360' })], TODAY);
-  assert.equal(resolveRequirement('acc-iso-17025', e).satisfied, true);
+test('a requirement naming no entity resolves against the BIDDING entity, not whoever holds it', () => {
+  // THIS TEST PREVIOUSLY ASSERTED THE OPPOSITE — "satisfied by whichever entity holds it" — with no
+  // rationale beyond the behaviour itself. It contradicted the principle asserted twelve lines
+  // above, that a bid by one entity cannot rest on another entity's accreditation. Both could
+  // coexist only because that one requires the REQUIREMENT to name an entity, and a solicitation
+  // never does: it says "the offeror shall hold ISO/IEC 17025", naming the standard.
+  //
+  // Measured against Abiozen's real position — the partner manufacturer holds ISO 17025, Abiozen
+  // does not — the old behaviour meant a truthfully recorded partner accreditation would qualify
+  // Abiozen for work it is not accredited to do. No fabricated data; the fabrication was the
+  // inference, and it would have left as a false certification in a federal proposal.
+  const partnerHeld = effectiveAsOf([row({ responsible_entity: 'CRO360' })], TODAY,
+    { biddingEntity: 'Abiozen LLC' });
+  const out = resolveRequirement('acc-iso-17025', partnerHeld);
+  assert.equal(out.satisfied, false);
+  assert.equal(out.heldByAnotherEntity, true);
+  assert.match(out.reason, /the bid would be made by "Abiozen LLC"/);
+
+  // And the ordinary case still works: the offeror's own accreditation satisfies it.
+  const ownHeld = effectiveAsOf([row({ responsible_entity: 'Abiozen LLC' })], TODAY,
+    { biddingEntity: 'Abiozen LLC' });
+  assert.equal(resolveRequirement('acc-iso-17025', ownHeld).satisfied, true);
+});
+
+test('an unstated bidding entity fails closed rather than accepting anybody\'s certificate', () => {
+  // "Nobody told us who is bidding" is not a reason to accept a certificate held by someone else.
+  // Reporting "no row" would be a lie in the other direction, because there IS a row — so the
+  // answer names the holder and says what is missing.
+  const e = rawEffectiveAsOf([row({ responsible_entity: 'CRO360' })], TODAY);  // no biddingEntity
+  const out = resolveRequirement('acc-iso-17025', e);
+  assert.equal(out.satisfied, false);
+  assert.equal(out.entityUnverified, true);
+  assert.match(out.reason, /held by "CRO360"/);
+  assert.match(out.reason, /cannot be established that the holder is the offeror/);
 });
 
 test('two entities may each hold the same code, and each resolves to its own', () => {
