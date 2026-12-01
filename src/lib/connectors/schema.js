@@ -954,7 +954,9 @@ const CONNECTOR_SEED = Object.freeze([
     // knowledge. One harvest makes roughly 16 search calls plus one per missing description.
     daily_call_ceiling: null,
     activated: false,
-    notes: 'PREPARED, NOT ACTIVATED — activation is an owner ruling, and this source is in use '
+    notes: 'PREPARED, NOT ACTIVATED — see docs/connectors/sam-activation.md for the exact '
+         + 'activation requirement, the official API alternative, usage restrictions, failure '
+         + 'handling and rollback. Activation is an owner ruling, and this source is in use '
          + 'without one. Until the flag is flipped, sync-run refuses to open a sync for it and '
          + 'SAM.gov has no per-run record in source_sync_runs. '
          + 'UNDOCUMENTED. The SAM.gov web UI\'s own backend at '

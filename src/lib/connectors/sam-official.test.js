@@ -1,0 +1,197 @@
+// ── THE DOCUMENTED ROUTE, AND THE SPELLING THAT COST A RUN ──────────────────
+//
+//   node --test src/lib/connectors/sam-official.test.js
+//
+// Nothing here reaches the network: the documented route has no anonymous mode and this session
+// holds no key, so what can be tested is the request contract, the envelope guards, and the two
+// things most likely to go wrong silently — a secret in a log line, and a field name borrowed from
+// the other route.
+
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const O = require('./sam-official');
+
+const KEY = 'test-key-not-a-real-one';
+const base = { apiKey: KEY, postedFrom: '2026-11-01', postedTo: '2026-12-01' };
+
+// ── THE FIELD NAME ──────────────────────────────────────────────────────────
+
+test('this route reads responseDeadLine, and the OTHER route does not have it', () => {
+  // THE BUG THIS PINS. A NAICS probe written against the undocumented SGS route using the
+  // documented spelling read `undefined` on every record, so every notice looked like it had no
+  // closing date, so the probe reported ZERO open opportunities — a plausible answer for a quiet
+  // week. Nothing threw.
+  assert.strictEqual(O.deadlineOf({ responseDeadLine: '2026-12-11T14:30:00-05:00' }),
+    '2026-12-11T14:30:00-05:00');
+
+  // The SGS spellings must NOT satisfy this route's reader...
+  assert.strictEqual(O.deadlineOf({ responseDate: '2026-12-11T19:30:00+00:00' }), null);
+  assert.strictEqual(O.deadlineOf({ responseDateActual: '2026-12-11T19:30:00+00:00' }), null);
+
+  // ...and the reverse, which is the direction the real mistake went.
+  const SGS = require('./sam-sgs');
+  // Falsy, not specifically null: sam-sgs.deadlineOf returns '' for an absent deadline and that
+  // is its existing contract. What matters is that the documented spelling yields NOTHING there —
+  // which is the failure, caught loudly in a test rather than quietly in a harvest.
+  assert.ok(!SGS.deadlineOf({ responseDeadLine: '2026-12-11T14:30:00-05:00' }),
+    'the documented spelling must read as absent on the undocumented route');
+  assert.strictEqual(SGS.deadlineOf({ responseDate: '2026-12-11T19:30:00+00:00' }),
+    '2026-12-11T19:30:00+00:00');
+});
+
+// ── THE KEY IS A SECRET IN A QUERY STRING ───────────────────────────────────
+
+test('a built URL can be logged only after redaction', () => {
+  // The key travels in the query string on this route, so EVERY url built here contains a secret.
+  // An error message quoting the failing URL is the obvious thing to write, and it would put the
+  // key in logs that people who should not have it can read.
+  const { url } = O.buildSearch(base);
+  assert.ok(url.includes(KEY), 'the real URL must carry the key, or the request fails');
+  assert.ok(!O.redact(url).includes(KEY), 'the redacted form must not');
+  assert.match(O.redact(url), /api_key=\[REDACTED\]/);
+  // Redaction must not eat the rest of the query.
+  assert.match(O.redact(url), /postedFrom=11%2F01%2F2026/);
+});
+
+test('the key is never read from the environment inside the builder', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const LEX = require('../../../scripts/js-lex.js');
+  const src = LEX.blankCommentsOnly(
+    fs.readFileSync(path.join(__dirname, 'sam-official.js'), 'utf8'));
+  assert.ok(!/process\.env/.test(src),
+    'the key is an argument, so a test cannot pick up a real one by accident and a caller cannot '
+    + 'forget where it came from');
+});
+
+test('no api_key is a refusal, not an anonymous request', () => {
+  for (const bad of [undefined, null, '', '   ']) {
+    assert.throws(() => O.buildSearch({ ...base, apiKey: bad }),
+      /requires an api_key/, String(bad));
+  }
+});
+
+// ── THE MANDATORY WINDOW ────────────────────────────────────────────────────
+
+test('postedFrom and postedTo are required, because there is no "everything active" query', () => {
+  // The main behavioural difference from the SGS route, and the reason the harvest has to carry a
+  // window rather than asking for whatever is currently open.
+  assert.throws(() => O.buildSearch({ apiKey: KEY, postedTo: '2026-12-01' }), /REQUIRED/);
+  assert.throws(() => O.buildSearch({ apiKey: KEY, postedFrom: '2026-11-01' }), /REQUIRED/);
+});
+
+test('dates are formatted MM/dd/yyyy', () => {
+  assert.strictEqual(O.samDate('2026-12-07'), '12/07/2026');
+  assert.strictEqual(O.samDate(new Date('2026-01-02T00:00:00Z')), '01/02/2026');
+  assert.throws(() => O.samDate('not a date'), /is not a date/);
+});
+
+test('a range over one year is refused with the remedy named', () => {
+  assert.throws(
+    () => O.buildSearch({ ...base, postedFrom: '2024-01-01', postedTo: '2026-12-01' }),
+    /permits at most 365/);
+  // And the boundary is usable.
+  assert.ok(O.buildSearch({ ...base, postedFrom: '2026-01-01', postedTo: '2026-12-01' }).url);
+});
+
+test('postedFrom after postedTo is refused', () => {
+  assert.throws(() => O.buildSearch({ ...base, postedFrom: '2026-12-01', postedTo: '2026-11-01' }),
+    /is after/);
+});
+
+// ── A WRONG ptype RETURNS FEWER ROWS, NOT AN ERROR ──────────────────────────
+
+test('an unconfirmed notice-type code is refused unless asked for deliberately', () => {
+  // 'a' and 'o' are documented by GSA. The rest are conventional SAM codes and unverified here,
+  // because verifying them needs a key. A wrong ptype does not error — it returns a smaller
+  // result set, which looks exactly like a quiet week. Same shape as the responseDeadLine bug,
+  // and not worth re-creating on a guess.
+  assert.ok(O.buildSearch({ ...base, ptype: 'o' }).url.includes('ptype=o'));
+  assert.ok(O.buildSearch({ ...base, ptype: 'a' }).url.includes('ptype=a'));
+
+  assert.throws(() => O.buildSearch({ ...base, ptype: 'k' }),
+    /has NOT been confirmed against the live API/);
+  assert.ok(O.buildSearch({ ...base, ptype: 'k', allowUnconfirmedPtype: true }).url
+    .includes('ptype=k'));
+
+  assert.throws(() => O.buildSearch({ ...base, ptype: 'zz' }), /not a notice-type code/);
+  assert.deepStrictEqual([...O.CONFIRMED_PTYPES].sort(), ['a', 'o']);
+});
+
+test('NAICS and PSC map to ncode and ccode, not to their SGS names', () => {
+  const { url } = O.buildSearch({ ...base, naics: '325199', psc: '6810' });
+  assert.ok(url.includes('ncode=325199'), url);
+  assert.ok(url.includes('ccode=6810'), url);
+  // The SGS parameter names must not appear — they are a different interface.
+  assert.ok(!/[?&]naics=/.test(url));
+  assert.ok(!/[?&]psc=/.test(url));
+});
+
+// ── THE ENVELOPE ────────────────────────────────────────────────────────────
+
+test('a renamed envelope throws rather than harvesting nothing', () => {
+  const { results, total } = O.assertEnvelope({ opportunitiesData: [{ noticeId: 'x' }], totalRecords: 1 });
+  assert.strictEqual(results.length, 1);
+  assert.strictEqual(total, 1);
+
+  // An empty harvest is indistinguishable from a quiet week, so the envelope is checked loudly.
+  assert.throws(() => O.assertEnvelope({ data: [] }, 'ncode=325199'),
+    /carries no opportunitiesData array/);
+  assert.throws(() => O.assertEnvelope({ opportunitiesData: [] }),
+    /carries no totalRecords/);
+});
+
+test('totalRecords is required because pagination cannot terminate without it', () => {
+  assert.throws(() => O.assertEnvelope({ opportunitiesData: [], totalRecords: null }),
+    /a harvest that stops early looks complete/);
+});
+
+// ── ONE ROW SHAPE FOR BOTH ROUTES ───────────────────────────────────────────
+
+test('a record maps onto the same row shape the SGS harvest produces', () => {
+  const SGS = require('./sam-sgs');
+  const row = O.toRow({
+    noticeId: '39a788e82d06474b82aa030f8f5e5bda',
+    title: 'Q--AMPLICON SEQUENCING SERVICES',
+    solicitationNumber: '140G0226Q0047',
+    responseDeadLine: '2026-12-11T14:30:00-05:00',
+    naicsCode: '541714',
+    type: 'Solicitation',
+  });
+  // Every column the importer maps must be present, so one importer serves both routes and
+  // neither can drift from it independently.
+  for (const col of SGS.COLUMNS) {
+    assert.ok(Object.prototype.hasOwnProperty.call(row, col), `missing column ${col}`);
+  }
+  assert.strictEqual(row.ResponseDeadLine, '2026-12-11T14:30:00-05:00');
+  assert.strictEqual(row['Sol#'], '140G0226Q0047');
+});
+
+// ── WHICH ROUTE, AND WHY ────────────────────────────────────────────────────
+
+test('without a key the only route is the unsupported one, and it says so', () => {
+  const d = O.chooseRoute({ apiKey: null });
+  assert.strictEqual(d.route, 'sgs');
+  assert.strictEqual(d.supported, false);
+  assert.match(d.reason, /undocumented/);
+  assert.match(d.reason, /can change or disappear without notice/);
+});
+
+test('with a key the documented route is preferred, and SGS becomes the fallback', () => {
+  const d = O.chooseRoute({ apiKey: KEY });
+  assert.strictEqual(d.route, 'official');
+  assert.strictEqual(d.supported, true);
+  assert.strictEqual(d.fallback, 'sgs',
+    'the undocumented route stays available as a fallback — it is the one that works today');
+});
+
+test('the choice is returned rather than taken silently', () => {
+  // "Where did this board's data come from" must have an answer that does not require reading the
+  // code, particularly while one of the two routes could stop working on any given morning.
+  const d = O.chooseRoute({ apiKey: KEY, preferOfficial: false });
+  assert.strictEqual(d.route, 'sgs');
+  assert.match(d.reason, /explicitly/);
+});
