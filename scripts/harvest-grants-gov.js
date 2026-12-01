@@ -62,6 +62,11 @@ async function main() {
     + ` over ${r.stats.pages} page(s)`);
   log(`  sort verified       : ${r.stats.sortVerified} of ${r.stats.searched} keyword(s)`);
   log(`  duplicates in run   : ${r.stats.duplicatesWithinRun}`);
+  // Always 0 today, and said out loud rather than omitted: the search response carries no revision
+  // history, so an amended grant is updated in place with no version trail. See the note in
+  // grants-gov-job.js — the table and the normalizer exist, nothing joins them.
+  log(`  amendment versions  : ${r.stats.versions ?? 0}`
+    + `${(r.stats.versions ?? 0) === 0 ? '  (search hits carry no revision history — known gap)' : ''}`);
   log(`  forecasts excluded  : ${r.stats.forecastsExcluded}`);
   log(`  normalised          : ${r.stats.normalized}`);
   log(`  skipped (no key)    : ${r.stats.skipped}`);

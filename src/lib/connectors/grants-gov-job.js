@@ -346,6 +346,25 @@ async function runGrantsHarvest({
     stats.inserted = up.inserted;
     stats.updated = up.updated;
 
+    // ── AMENDMENTS: A KNOWN GAP, REPORTED RATHER THAN IMPLIED ───────────────
+    //
+    // Measured 2026-12-01: this is always 0, and will be until something changes. The version
+    // trail is fed from `normalized.versions`, which only `normalizeDetail` produces — and the
+    // harvest never calls it, because the search response carries no revision history at all.
+    // `normalizeSearchHit` returns no `versions` and no `currentRevision`.
+    //
+    // So a grant amended after posting has its row updated IN PLACE with no record of what changed:
+    // funding_opportunity_versions stays empty and current_revision stays null. The table, the
+    // upsert support and the normalizer all exist; nothing joins them — the same shape as this
+    // connector's original defect, where the adapter and the persistence layer were both correct
+    // and nothing called either.
+    //
+    // Closing it means one detail fetch per opportunity (623 on the measured catch-up), which is a
+    // scope decision rather than a bug fix. Surfaced here so the zero is a visible fact instead of
+    // an absence nobody reads, because "amendments are handled" is exactly the kind of claim this
+    // codebase keeps discovering was never true.
+    stats.versions = up.versions || 0;
+
     // The watermark moves only here, only on success.
     //
     // A RUN THAT DID NOT READ EVERYTHING DOES NOT EARN A WATERMARK. If a keyword failed part way

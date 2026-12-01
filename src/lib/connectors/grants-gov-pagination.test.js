@@ -250,6 +250,24 @@ test('the same opportunity reached twice is upserted once', async () => {
   assert.ok(res.stats.duplicatesWithinRun >= 2, 'the repeats must be counted, not silently dropped');
 });
 
+// ── AMENDMENTS ──────────────────────────────────────────────────────────────
+
+test('search-hit ingestion records no amendment history, and that is pinned as a known gap', () => {
+  // Not an aspiration — a measurement. The version trail is fed from `normalized.versions`, which
+  // only normalizeDetail produces, and the harvest never calls it because the search response
+  // carries no revision history. So a grant amended after posting is updated IN PLACE with no
+  // record of what changed.
+  //
+  // Pinned so the gap is a recorded fact rather than an assumption. If someone later wires the
+  // detail fetch, this assertion fails and forces the claim to be re-stated deliberately — which is
+  // the opposite of discovering months later that "amendments are handled" was never true.
+  const n = G.normalizeSearchHit(hit(1), { companyId: 'co-1' });
+  assert.strictEqual(n.versions, undefined,
+    'if this now has versions, amendment handling changed — update the claim, do not delete the test');
+  assert.strictEqual(n.currentRevision, undefined);
+  assert.ok('rawJson' in n, 'the raw response IS retained, so a later backfill has something to read');
+});
+
 // ── THE RESPONSE IS NOT TAKEN ON TRUST ──────────────────────────────────────
 
 test('a page that is not newest-first fails the harvest', async () => {
