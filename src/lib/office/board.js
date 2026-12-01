@@ -162,6 +162,17 @@ function shapeForBoard(r, benchmarksArg) {
       lines: r.relevance.lines,
       reasons: r.relevance.reasons,
       vetoes: r.relevance.vetoes,
+      // Why these reach the row, and are not left for the client to infer: the board groups a
+      // PARTNER_REQUIRED notice into its own bucket, and a browser re-deriving that judgement
+      // would hold a second definition of it. The two drift, and the one on screen is the one
+      // people act on. Also what the UI needs to say WHICH credential or capability is in the
+      // way — an unexplained bar is unarguable and therefore never gets corrected.
+      missing_credentials: r.relevance.missing_credentials || [],
+      missing_capabilities: r.relevance.missing_capabilities || [],
+      credentials_in_progress: r.relevance.credentials_in_progress || [],
+      capabilities_in_progress: r.relevance.capabilities_in_progress || [],
+      eligibility_barred: Boolean(r.relevance.eligibility_barred),
+      partner_required: Boolean(r.relevance.partner_required),
     } : null,
 
     pricing: pricingFor(r, benchmarks),

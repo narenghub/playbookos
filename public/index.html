@@ -2656,6 +2656,75 @@ function prpaCapsBanner(c) {
     + 'a loading error.</div></div>';
 }
 
+// A row the engine says needs a partner. Read from the stored verdict rather than re-derived
+// here: the browser must not hold a second definition of a judgement the server already made,
+// because the two drift and the one on screen is the one people act on.
+function prpaIsPartnerRow(r) {
+  var rel = (r && r.relevance) || {};
+  var adv = (r && r.advice) || {};
+  return rel.verdict === 'PARTNER_REQUIRED' || adv.verdict === 'PARTNER_REQUIRED';
+}
+
+// ── WHY THE BOARD IS THIS SIZE ───────────────────────────────────────────────
+//
+// On 2026-12-01 this board held 199 current opportunities and showed 0 biddable. That number was
+// correct and it carried no reason, so it read as an outage and started a production incident
+// investigation. The harvest was fine. Most of what it finds in Abiozen's own codes is work
+// Abiozen is not licensed to supply — finished dosage drugs, radiopharmaceuticals, vaccines, a
+// pharmacy formulary — and the rest was waiting on a human deadline confirmation that nobody had
+// been given the evidence to make.
+//
+// So the count is shown with its reasons beside it. A short board that explains itself is a
+// finding; a short board that does not is read as a bug, and the first fix attempted is always to
+// widen the harvest, which makes it worse.
+//
+// Not a plain `function` by accident: Annex B hoists a plain function declaration out of a block
+// but not an async one, and this file's inline onclick handlers need globals. This one is
+// synchronous and called from prpaTrackerShell, so a declaration is correct here.
+function prpaWhyPanel(b) {
+  if (!b) return '';
+  var rel = b.relevance_breakdown || {};
+  var blocked = b.blocked_by_credential || [];
+  var chip = function (label, n, colour) {
+    if (!n) return '';
+    return '<span style="display:inline-block;padding:3px 9px;margin:0 6px 6px 0;border-radius:11px;'
+      + 'font-size:12px;background:' + colour + '1a;color:' + colour + ';border:1px solid ' + colour + '40">'
+      + prpaEsc(label) + ' <b>' + n + '</b></span>';
+  };
+
+  var chips = chip('Worth working', rel.RELEVANT, 'var(--navy)')
+    + chip('Needs a partner', rel.PARTNER_REQUIRED, '#b45309')
+    + chip('Not licensed', rel.INELIGIBLE, 'var(--danger)')
+    + chip('Marginal', rel.MARGINAL, 'var(--gray)')
+    + chip('Not our line', rel.NOT_RELEVANT, 'var(--gray)');
+
+  // Each row counts the notices ONE missing credential bars. It is input to a licensing decision
+  // and nothing more: it does not assert that any credential is obtainable, worth obtaining, or
+  // that holding it would make Abiozen able to deliver the work.
+  var credRows = blocked.slice(0, 6).map(function (c) {
+    return '<tr><td style="padding:4px 10px 4px 0;font-size:13px">'
+      + prpaEsc(String(c.credential).replace(/_/g, ' ')) + '</td>'
+      + '<td style="padding:4px 0;font-size:13px;font-weight:700;text-align:right">' + c.notices + '</td></tr>';
+  }).join('');
+
+  return '<div class="card">'
+    + '<div class="card-title">Why the board is this size</div>'
+    + '<div style="font-size:12px;color:var(--gray);margin:-8px 0 12px;line-height:1.5">'
+    + 'Harvested <b>' + (b.harvested || 0) + '</b> · shown <b>' + (b.shown || 0) + '</b> · '
+    + 'filtered out <b>' + (b.filtered_out || 0) + '</b>'
+    + (b.horizon_days ? ' · horizon ' + b.horizon_days + ' days' : '')
+    + '</div>'
+    + '<div style="margin-bottom:' + (credRows ? '14px' : '0') + '">' + chips + '</div>'
+    + (credRows
+      ? '<div style="font-size:12px;color:var(--gray);margin-bottom:6px">'
+        + 'Notices blocked by a credential we do not hold. This sizes a licensing decision — it '
+        + 'does not say any of these is obtainable or worth obtaining, and holding one would not '
+        + 'by itself mean we can deliver the work.</div>'
+        + '<table style="border-collapse:collapse">' + credRows + '</table>'
+      : '')
+    + '</div>';
+}
+
 function prpaTrackerShell() {
   var s = window._prpaState;
   var q = s.queue || {};
@@ -2665,7 +2734,8 @@ function prpaTrackerShell() {
     deadline: (q.awaiting_deadline_confirmation || []).length,
     decide: (q.awaiting_decision || []).length,
     flagged: (q.flagged || []).length,
-    barred: s.rows.filter(function (r) { return r.ranking.bars.length; }).length
+    barred: s.rows.filter(function (r) { return r.ranking.bars.length; }).length,
+    partner: s.rows.filter(prpaIsPartnerRow).length
   };
   function tab(key, label, n) {
     var on = s.filter === key;
@@ -2678,6 +2748,7 @@ function prpaTrackerShell() {
   }
   return prpaDatasetBanner(s.dataset)
     + prpaCapsBanner(s.caps)
+    + prpaWhyPanel(s.board)
     + '<div class="card">'
     + '<div class="card-title">Federal contracts</div>'
     + '<div style="margin-bottom:14px">'
@@ -2685,6 +2756,7 @@ function prpaTrackerShell() {
     + tab('deadline', 'Confirm deadline', counts.deadline)
     + tab('decide', 'Awaiting decision', counts.decide)
     + tab('flagged', 'Flagged', counts.flagged)
+    + tab('partner', 'Needs a partner', counts.partner)
     + tab('barred', 'Barred', counts.barred)
     + tab('all', 'All', counts.all)
     + '</div>'
@@ -2725,6 +2797,11 @@ function prpaVisibleRows() {
   if (s.filter === 'all') rows = s.rows;
   else if (s.filter === 'work') rows = s.rows.filter(function (r) { return !r.ranking.bars.length; });
   else if (s.filter === 'barred') rows = s.rows.filter(function (r) { return r.ranking.bars.length; });
+  // PARTNER_REQUIRED is its own bucket, because it is neither 'worth working' nor 'barred'.
+  // The work is squarely ours and performed in a facility we do not operate, so a partner
+  // feasibility assessment is the one next step — folding it into either neighbouring tab loses
+  // exactly that. See src/lib/office/opportunity-relevance.js.
+  else if (s.filter === 'partner') rows = s.rows.filter(prpaIsPartnerRow);
   else if (s.filter === 'deadline') rows = q.awaiting_deadline_confirmation || [];
   else if (s.filter === 'decide') rows = q.awaiting_decision || [];
   else if (s.filter === 'flagged') rows = q.flagged || [];
