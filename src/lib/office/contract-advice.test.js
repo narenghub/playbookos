@@ -176,3 +176,34 @@ test('every verdict is one of the four, and every step has an owner', () => {
     }
   }
 });
+
+test('INELIGIBLE never becomes a bid, and names the licence instead', () => {
+  // The failure this prevents: by every measure the advice engine looks at — PSC family, NAICS,
+  // a named molecule, a firm deadline, a priced line — a VA radiopharmaceutical solicitation is
+  // an excellent opportunity. Before 2026-12-01 an INELIGIBLE row fell through every branch and
+  // came out the far end recommending a bid.
+  const r = A.adviseOnContract({
+    title: 'Minneapolis VAHCS FDG (Fluorodeoxyglucose F18) Solicitation',
+    status: 'open',
+    response_deadline: '2026-12-13T17:00:00Z',
+    relevance: {
+      verdict: 'INELIGIBLE',
+      score: 0,
+      lines: [],
+      reasons: ['INELIGIBLE: "PSC 6505" — Federal Supply Class 6505 is Drugs and Biologicals'],
+      vetoes: [],
+      missing_credentials: ['fda_establishment_registration', 'nrc_materials_licence'],
+      eligibility_barred: true,
+    },
+    pricing: { unit_price: 1200, quantity: 40 },
+  }, { now: new Date('2026-12-01T00:00:00Z') });
+
+  assert.strictEqual(r.verdict, 'INELIGIBLE', JSON.stringify(r));
+  assert.strictEqual(r.steps.length, 0, 'there is no bid step for work we may not perform');
+  assert.strictEqual(r.urgency, 'none', 'a deadline we cannot answer is not urgent');
+  assert.deepStrictEqual(r.blocked_by,
+    ['fda_establishment_registration', 'nrc_materials_licence']);
+  // And it is NOT flattened into SKIP: the licence is the actionable part.
+  assert.notStrictEqual(r.verdict, 'SKIP');
+  assert.ok(r.why.some((x) => /Would require/.test(x)), JSON.stringify(r.why));
+});

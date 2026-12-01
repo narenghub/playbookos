@@ -59,7 +59,7 @@ test('assertShape throws without a total — a truncated harvest must not look f
 
 test('an empty first page against a non-zero total is an ERROR, not an empty harvest', async () => {
   await assert.rejects(
-    SGS.harvest({ naics: ['325412'], fetchImpl: ok(page([], 232)) }),
+    SGS.harvest({ naics: ['325412'], psc: [], fetchImpl: ok(page([], 232)) }),
     /returned an empty first page/);
 });
 
@@ -67,7 +67,7 @@ test('a whole page with no deadline key is treated as a field rename, not as dat
   const noDeadline = Array.from({ length: 6 }, (_, i) =>
     notice({ _id: `n${i}`, responseDate: undefined, responseDateActual: undefined }));
   await assert.rejects(
-    SGS.harvest({ naics: ['325412'], fetchImpl: ok(page(noDeadline, 6)) }),
+    SGS.harvest({ naics: ['325412'], psc: [], fetchImpl: ok(page(noDeadline, 6)) }),
     /deadline field has been renamed/);
 });
 
@@ -75,7 +75,7 @@ test('a record with no _id is refused — the dedupe natural key cannot be absen
   const bad = notice({ _id: undefined });
   delete bad._id;
   await assert.rejects(
-    SGS.harvest({ naics: ['325412'], fetchImpl: ok(page([bad], 1)) }),
+    SGS.harvest({ naics: ['325412'], psc: [], fetchImpl: ok(page([bad], 1)) }),
     /no _id/);
 });
 
@@ -87,7 +87,7 @@ test('only biddable notice types are harvested — Sources Sought and awards are
     notice({ _id: 'd', type: 'Presolicitation' }),
     notice({ _id: 'e', type: 'Combined Synopsis/Solicitation' }),
   ];
-  const { rows } = await SGS.harvest({ naics: ['325412'], fetchImpl: ok(page(mixed, 5)) });
+  const { rows } = await SGS.harvest({ naics: ['325412'], psc: [], fetchImpl: ok(page(mixed, 5)) });
   assert.deepStrictEqual(rows.map((r) => r.NoticeId).sort(), ['a', 'e']);
 });
 
@@ -97,7 +97,7 @@ test('notices whose deadline has passed are skipped, and counted', async () => {
     notice({ _id: 'old', responseDate: '2020-05-28T17:00:00+00:00' }),
     notice({ _id: 'new', responseDate: '2026-12-01T17:00:00+00:00' }),
   ];
-  const { rows, stats } = await SGS.harvest({ naics: ['325412'], now, fetchImpl: ok(page(recs, 2)) });
+  const { rows, stats } = await SGS.harvest({ naics: ['325412'], psc: [], now, fetchImpl: ok(page(recs, 2)) });
   assert.deepStrictEqual(rows.map((r) => r.NoticeId), ['new']);
   assert.strictEqual(stats.closedSkipped, 1);
 });
@@ -106,7 +106,7 @@ test('onlyOpen:false keeps what the index calls active', async () => {
   const now = new Date('2026-11-09T00:00:00Z');
   const recs = [notice({ _id: 'old', responseDate: '2020-05-28T17:00:00+00:00' })];
   const { rows } = await SGS.harvest({
-    naics: ['325412'], now, onlyOpen: false, fetchImpl: ok(page(recs, 1)),
+    naics: ['325412'], psc: [], now, onlyOpen: false, fetchImpl: ok(page(recs, 1)),
   });
   assert.strictEqual(rows.length, 1);
 });
@@ -149,14 +149,14 @@ test('responseDateActual wins over responseDate — it carries the real local ti
 
 test('an HTTP error is raised, never swallowed into an empty harvest', async () => {
   const bad = async () => ({ ok: false, status: 503, json: async () => ({}) });
-  await assert.rejects(SGS.harvest({ naics: ['325412'], fetchImpl: bad }), /HTTP 503/);
+  await assert.rejects(SGS.harvest({ naics: ['325412'], psc: [], fetchImpl: bad }), /HTTP 503/);
 });
 
 test('no Accept header is sent — this endpoint answers 406 to application/json', async () => {
   // Measured 2026-11-08: it cost a failed harvest run. Asserted so it cannot be "tidied" back in.
   let seen = null;
   const spy = async (url, opts) => { seen = opts.headers; return { ok: true, status: 200, json: async () => page([], 0) }; };
-  await SGS.harvest({ naics: ['325412'], fetchImpl: spy });
+  await SGS.harvest({ naics: ['325412'], psc: [], fetchImpl: spy });
   assert.ok(seen, 'no request was made');
   const keys = Object.keys(seen).map((k) => k.toLowerCase());
   assert.ok(!keys.includes('accept'), `an Accept header was sent: ${JSON.stringify(seen)}`);
@@ -221,4 +221,61 @@ test('the per-run request ceiling is honoured, so a backlog cannot become a stam
   assert.strictEqual(calls, 3);
   assert.strictEqual(stats.fetched, 3);
   assert.strictEqual(stats.skipped, 7);
+});
+
+// ── A FILTER THAT IS IGNORED RATHER THAN REJECTED ────────────────────────────
+//
+// Measured against the live route on 2026-12-01: `&psc=6820` returns totalElements 0, and
+// `&pscCode=6820` returns totalElements 45190 — the whole active index — with HTTP 200 and no
+// warning of any kind. The wrong spelling looks like a wildly successful filter.
+
+test('only parameter names the route actually honours may be used', () => {
+  assert.strictEqual(SGS.buildFilter('naics', '325199'), 'naics=325199');
+  assert.strictEqual(SGS.buildFilter('psc', '6810'), 'psc=6810');
+
+  // The exact spelling that silently returned the entire index.
+  assert.throws(() => SGS.buildFilter('pscCode', '6820'), /not a filter this route honours/);
+  assert.throws(() => SGS.buildFilter('naicsCode', '325199'), /not a filter this route honours/);
+  assert.throws(() => SGS.buildFilter('psc', 'nonsense'), /not a NAICS or PSC code/);
+});
+
+test('a total too large to be one code is refused as an ignored filter, not ingested', async () => {
+  // What the server returns when it drops the filter: a healthy-looking page of real notices and a
+  // total of 45,190. Harvesting it would report a successful run with a record count.
+  const flood = [notice({ _id: 'a' }), notice({ _id: 'b' }), notice({ _id: 'c' }),
+    notice({ _id: 'd' }), notice({ _id: 'e' })];
+  await assert.rejects(
+    SGS.harvest({ naics: ['325199'], psc: [], fetchImpl: ok(page(flood, 45190)) }),
+    (e) => {
+      assert.match(e.message, /the filter was ignored/);
+      assert.strictEqual(e.detail.total, 45190);
+      return true;
+    },
+    'a 45,190-record answer to a single-code query must stop the harvest');
+});
+
+test('a plausible total for one code is harvested normally', async () => {
+  // 541715 measured 476 on 2026-12-01 — the largest real single-code population. Nothing near the
+  // ceiling, so the guard must not fire on ordinary volume.
+  const { rows } = await SGS.harvest({
+    naics: ['541715'], psc: [], fetchImpl: ok(page([notice({ _id: 'z' })], 476)),
+  });
+  assert.strictEqual(rows.length, 1);
+});
+
+test('PSC codes are queried by default, and counted apart from NAICS', async () => {
+  // The discovery correction of 2026-12-01: what the government is BUYING (PSC 6810 Chemicals) is
+  // a better filter for a distributor than who it expects to sell it (NAICS). A default that
+  // queried NAICS only is how a board fills with drug-manufacturing notices nobody can bid.
+  assert.ok(SGS.DEFAULT_PSC.includes('6810'), 'chemicals is the line Abiozen actually supplies');
+  assert.ok(SGS.DEFAULT_NAICS.includes('325199'), 'basic organic chemicals carries the real volume');
+  assert.ok(SGS.DEFAULT_NAICS.includes('424690'), "the registration's own code was missing");
+
+  const { stats } = await SGS.harvest({
+    naics: ['325199'], fetchImpl: ok(page([notice({ _id: 'q' })], 1)),
+  });
+  assert.strictEqual(stats.pscQueried, SGS.DEFAULT_PSC.length);
+  assert.strictEqual(stats.filtersQueried, 1 + SGS.DEFAULT_PSC.length);
+  assert.ok(Object.keys(stats.byFilter).some((k) => k.startsWith('psc=')),
+    'the run must report what each filter contributed, so an empty code is visible as empty');
 });

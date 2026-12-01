@@ -297,6 +297,26 @@ async function buildBoard(queryFn, companyId, {
         acc[r.relevance.verdict] = (acc[r.relevance.verdict] || 0) + 1;
         return acc;
       }, {}),
+
+      // WHY THE BOARD IS SHORT. Added 2026-12-01, when the honest answer to "where are the
+      // opportunities" turned out to be that most of what the harvest finds in Abiozen's own
+      // codes is work it is not licensed to supply — finished dosage drugs, radiopharmaceuticals,
+      // vaccines, a pharmacy formulary. A board showing a handful of rows and no explanation
+      // invites the conclusion that the harvest is broken, which is the wrong fix and the one that
+      // was attempted first.
+      //
+      // Each entry counts the notices that one missing credential bars. It is input to a licensing
+      // decision and nothing more: it does NOT assert that any credential is obtainable, worth
+      // obtaining, or that holding it would make Abiozen able to deliver the work. Capability
+      // remains the capability registry's question, answered against recorded evidence.
+      eligibility_barred: withRelevance.filter((r) => r.relevance.eligibility_barred).length,
+      blocked_by_credential: Object.entries(
+        withRelevance.reduce((acc, r) => {
+          for (const c of (r.relevance.missing_credentials || [])) acc[c] = (acc[c] || 0) + 1;
+          return acc;
+        }, {}),
+      ).sort((a, b) => b[1] - a[1]).map(([credential, notices]) => ({ credential, notices })),
+
       benchmarks_loaded: benchmarks.size,
     },
   };

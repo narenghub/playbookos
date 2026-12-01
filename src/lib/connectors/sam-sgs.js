@@ -65,7 +65,57 @@ const SGS_DETAIL = 'https://sam.gov/api/prod/opps/v2/opportunities/';
 const HEADERS = { 'User-Agent': 'PlaybookOS/1.0 (+https://app.playnexa.ai)' };
 
 // What Abiozen could actually bid on. Overridable so this is not a code change to retune.
-const DEFAULT_NAICS = ['325412', '325411', '541380', '541714', '541715', '621511'];
+//
+// CORRECTED 2026-12-01, after measuring every candidate code against the live index. The previous
+// list was six codes, all of them MANUFACTURING or SERVICES: 325412/325411 make drugs, 541380
+// tests, 541714/541715 do research, 621511 runs a clinical lab. Abiozen does none of those — it
+// DISTRIBUTES research chemicals and reagents. So the board filled with finished-dosage drug and
+// R&D-services notices nobody here can lawfully bid, and the supply notices Abiozen exists to sell
+// into were never fetched at all.
+//
+// 424690 — the owner's recorded SAM registration code, and the obviously right one for a chemical
+// wholesaler — IS ADDED HERE, AND IT WILL NOT PRODUCE BUSINESS. Measured on 2026-12-01: ONE record
+// in the entire active index, ZERO of them open. Contracting officers classify a reagent purchase
+// by what the thing IS (325199 basic organic chemical, 325998 other chemical preparation) and not
+// by what the seller is, so a wholesaler's own code is nearly unused on the buy side. It stays in
+// the list because it is a registered code and its absence was a real gap; it is NOT the fix.
+//
+// The codes that actually carry addressable supply notices are 325199 and 325998, with 325413 for
+// diagnostic reagents. Those are the addition that matters.
+const DEFAULT_NAICS = [
+  '325412', '325411', '541380', '541714', '541715', '621511',
+  '325199', '325998', '325413', '424690',
+];
+
+// PRODUCT SERVICE CODES. What the government is BUYING, which is a better question than who it
+// expects to sell it. PSC 6810 Chemicals separates a drum of potassium chromate from PSC 6505
+// Drugs and Biologicals — and that split is precisely the eligibility line for Abiozen, which has
+// no FDA establishment registration, no DEA registration and no state wholesale drug distributor
+// licence, and therefore cannot supply 6505 at any price.
+//
+// 6505 is harvested anyway, deliberately. A notice nobody here can bid is still worth holding: it
+// is the evidence FOR the exclusion, and a board that silently omits it cannot show the owner why
+// the pipeline is thin. src/lib/office/opportunity-relevance.js marks them, it does not drop them.
+const DEFAULT_PSC = ['6810', '6550', '6640', '6505'];
+
+// A SILENT FILTER FAILURE, measured 2026-12-01 — the reason queries are built through buildQuery()
+// instead of by string concatenation at the call site.
+//
+// This route accepts `psc` and IGNORES `pscCode`. An ignored parameter does not 400 and does not
+// warn: `&pscCode=6820` returned HTTP 200 and totalElements 45190 — THE ENTIRE INDEX, every active
+// notice on SAM.gov, presented as if it were the 6820 result set. The same query with `psc` returns
+// 0, which is the true answer. Harvesting the first spelling would have ingested tens of thousands
+// of unrelated notices and reported a successful run with a healthy-looking count.
+//
+// So an unrecognised parameter name is not a typo to be corrected later; it is a filter that
+// appears to work. Only names on this list may be used, and a total far above any plausible
+// per-filter population is treated as proof the filter was dropped (see IMPLAUSIBLE_TOTAL).
+const FILTER_PARAMS = Object.freeze(['naics', 'psc']);
+
+// No single NAICS or PSC filter legitimately matches this many active notices — the largest
+// measured on 2026-12-01 was 541715 at 476. A total at or above this means the filter was ignored
+// and the response is the whole index.
+const IMPLAUSIBLE_TOTAL = 5000;
 
 // Only these can be priced and bid. Sources Sought, Presolicitation and Award Notice are
 // intelligence, not solicitations — src/lib/office/qualify.js refuses to call anything else
@@ -82,6 +132,26 @@ const COLUMNS = Object.freeze([
   'Type', 'BaseType', 'ArchiveDate', 'SetASideCode', 'SetASide', 'ResponseDeadLine', 'NaicsCode',
   'ClassificationCode', 'PopCity', 'Active', 'AwardNumber', 'Link', 'Description',
 ]);
+
+/**
+ * Build one filter clause, refusing any parameter name the route does not act on.
+ *
+ * The whole point: `pscCode` is accepted by the server and silently ignored, so a misspelling is
+ * not caught at the request and is invisible in the response. It has to be caught here.
+ */
+function buildFilter(param, value) {
+  if (!FILTER_PARAMS.includes(param)) {
+    throw new HarvestError(
+      `"${param}" is not a filter this route honours — allowed: ${FILTER_PARAMS.join(', ')}. `
+      + 'An unrecognised filter name is NOT rejected by SAM.gov: it is dropped, and the response '
+      + 'is the entire unfiltered index returned with HTTP 200.',
+      { param, allowed: [...FILTER_PARAMS] });
+  }
+  if (!/^\d{3,6}$/.test(String(value))) {
+    throw new HarvestError(`"${value}" is not a NAICS or PSC code`, { param, value });
+  }
+  return `${param}=${encodeURIComponent(value)}`;
+}
 
 class HarvestError extends Error {
   constructor(message, detail) {
@@ -268,6 +338,7 @@ async function fetchDescriptions(rows, {
  */
 async function harvest({
   naics = DEFAULT_NAICS,
+  psc = DEFAULT_PSC,
   types = BIDDABLE_TYPES,
   pageSize = 100,
   maxPagesPerNaics = 5,
@@ -282,9 +353,15 @@ async function harvest({
 } = {}) {
   const seen = new Set();
   const rows = [];
+  const queries = [
+    ...naics.map((value) => ({ param: 'naics', value })),
+    ...psc.map((value) => ({ param: 'psc', value })),
+  ];
   const stats = {
-    naicsQueried: naics.length, pagesFetched: 0, recordsSeen: 0,
-    biddable: 0, withDeadline: 0, withoutDeadline: 0, closedSkipped: 0, byNaics: {},
+    naicsQueried: naics.length, pscQueried: psc.length, filtersQueried: queries.length,
+    pagesFetched: 0, recordsSeen: 0,
+    biddable: 0, withDeadline: 0, withoutDeadline: 0, closedSkipped: 0,
+    byNaics: {}, byFilter: {},
   };
 
   const isOpen = (iso) => {
@@ -293,14 +370,25 @@ async function harvest({
     return !Number.isNaN(d.getTime()) && d.getTime() >= now.getTime();
   };
 
-  for (const code of naics) {
+  for (const { param, value: code } of queries) {
     let before = seen.size;
     for (let page = 0; page < maxPagesPerNaics; page += 1) {
       const url = `${SGS_SEARCH}?index=opp&page=${page}&size=${pageSize}`
-        + `&is_active=true&naics=${encodeURIComponent(code)}&sort=-modifiedDate`;
+        + `&is_active=true&${buildFilter(param, code)}&sort=-modifiedDate`;
       const payload = await getJson(url, { fetchImpl });
-      const { results, total } = assertShape(payload, `naics=${code} page=${page}`);
+      const { results, total } = assertShape(payload, `${param}=${code} page=${page}`);
       stats.pagesFetched += 1;
+
+      // THE FILTER WAS IGNORED. `pscCode` returned the whole 45,190-notice index with HTTP 200 on
+      // 2026-12-01; a harvest that trusted it would have reported a record run. No legitimate
+      // single-code population approaches this, so the run stops rather than ingest the index.
+      if (total >= IMPLAUSIBLE_TOTAL) {
+        throw new HarvestError(
+          `${param}=${code} returned ${total} records — no single code matches that many active `
+          + 'notices, so the filter was ignored and this response is the entire index. Refusing '
+          + 'to ingest. Check that the parameter name is still one the route recognises.',
+          { param, value: code, total, implausibleAbove: IMPLAUSIBLE_TOTAL });
+      }
 
       // A first page that is empty while the index claims records exist is a BROKEN HARVEST, not
       // an empty one. Reported as an error rather than quietly contributing nothing.
@@ -336,15 +424,17 @@ async function harvest({
       // no deadline, so one record missing it is ordinary; a whole page missing it is not.
       if (results.length >= 5 && deadlineKeysOnPage === 0) {
         throw new HarvestError(
-          `no record on naics=${code} page=${page} carried responseDate or responseDateActual — `
+          `no record on ${param}=${code} page=${page} carried responseDate or responseDateActual — `
           + 'the deadline field has been renamed; every ingested notice would be non-biddable',
-          { naics: code, page, pageRecords: results.length });
+          { param, value: code, page, pageRecords: results.length });
       }
 
       if ((page + 1) * pageSize >= total) break;
     }
-    stats.byNaics[code] = seen.size - before;
-    log(`  naics ${code}: ${stats.byNaics[code]} biddable`);
+    const found = seen.size - before;
+    stats.byFilter[`${param}=${code}`] = found;
+    if (param === 'naics') stats.byNaics[code] = found;
+    log(`  ${param} ${code}: ${found} biddable`);
   }
 
   stats.biddable = rows.length;
@@ -353,6 +443,7 @@ async function harvest({
 }
 
 module.exports = {
-  SGS_SEARCH, SGS_DETAIL, DEFAULT_NAICS, BIDDABLE_TYPES, COLUMNS, HarvestError,
+  SGS_SEARCH, SGS_DETAIL, DEFAULT_NAICS, DEFAULT_PSC, FILTER_PARAMS, IMPLAUSIBLE_TOTAL,
+  buildFilter, BIDDABLE_TYPES, COLUMNS, HarvestError,
   harvest, toCsv, toRow, assertShape, deadlineOf, fetchDescriptions, htmlToText,
 };

@@ -174,12 +174,129 @@ const VETOES = Object.freeze([
   [/\b(construction|renovation|roof replacement|demolition)\b/i, 65, 'construction work'],
 ]);
 
+// ── LICENCE BARS: RELEVANT WORK ABIOZEN MAY NOT LAWFULLY SUPPLY ──────────────
+//
+// ADDED 2026-12-01, because the scoring above gets this exactly backwards and the live board
+// proved it.
+//
+// PSC family 65 carries a base of 85 — "drugs, biologicals, in-vitro diagnostics, laboratory
+// supplies" — and that is correct about relevance and catastrophic as advice. Measured against the
+// live index on 2026-12-01, the open 6505 notices in Abiozen's codes were: Minneapolis VAHCS FDG,
+// Nitroglycerin SL Tablets, Radiopharmaceuticals for Muskogee VAMC, VA Loma Linda FDG, Ramipril
+// Capsules, Sodium Bicarbonate injection, Morphine Sulfate Solution, Filgrastim Syringes, two
+// influenza vaccines, and the Department of War Pharmacy Uniform Formulary. Every one scored
+// RELEVANT and sorted to the top of the owner's queue. Abiozen cannot lawfully supply a single one
+// of them.
+//
+// AN ELIGIBILITY BAR IS NOT A WEIGHT. The vetoes above subtract points, which is right for a hull
+// survey — strong enough text evidence should be able to rescue a miscoded record. It is wrong
+// here. A notice for morphine sulfate solution is genuinely, strongly relevant to a chemical
+// distributor's vocabulary: it names a molecule, a grade and a quantity, and it would accumulate
+// evidence hits all the way up. The reason not to bid it is not that it scored too low. It is that
+// supplying it without DEA registration is a federal offence. No score may cross that, so this is
+// evaluated before scoring and returns its own verdict.
+//
+// WHAT IS MISSING IS NAMED. From the registration on file Abiozen holds ISO 9001 and ISO/IEC
+// 27001, and does NOT hold FDA establishment registration, DEA registration, a state wholesale
+// drug distributor licence, ISO 17025 or GLP/GCP. Each bar below names the specific instrument
+// that is absent, for two reasons: an unexplained "not eligible" is unarguable and therefore never
+// gets corrected, and if Abiozen later obtains one of these the bar it lifts is explicit.
+//
+// STILL RECORDED, NEVER HIDDEN — the same rule the rest of this file obeys. These notices are the
+// evidence for why the pipeline is thin. A board that silently dropped them would show the owner an
+// empty page and explain nothing.
+const LICENCE_BARS = Object.freeze([
+  [/\b(radiopharmaceutical\w*|fluorodeoxyglucose|FDG|F-?18|technetium|Tc-?99m?|radioisotope dose)\b/i,
+    'radiopharmaceutical — requires an NRC or Agreement State radioactive materials licence and a '
+    + 'registered radiopharmacy', ['nrc_materials_licence', 'radiopharmacy_registration']],
+
+  [/\b(vaccine|biosimilar|filgrastim|epoetin|insulin|monoclonal antibod\w*|blood bank reagent)\b/i,
+    'biologic, vaccine or blood product — requires an FDA biologics licence holder or an '
+    + 'authorised distributor of record', ['fda_bla_or_authorised_distributor']],
+
+  [/\b(morphine|oxycodone|hydrocodone|fentanyl|ketamine|methadone|buprenorphine|amphetamine)\b/i,
+    'controlled substance — requires DEA registration', ['dea_registration']],
+  [/\bschedule\s+(I{1,3}V?|[1-5])\s+(controlled substance|drug)/i,
+    'controlled substance — requires DEA registration', ['dea_registration']],
+
+  // Finished dosage form. The pharmaceutical presentations a pharmacy dispenses, as distinct from
+  // research-grade material in a bottle. Anchored on the presentation word so that "sodium
+  // bicarbonate, ACS grade, 500 g" stays addressable while "Sodium Bicarbonate Injection USP,
+  // 50 mEq/50 mL vial" does not.
+  [/\b(tablets?|capsules?|caplets?|suppositor\w+|pre-?filled syringes?|unit[- ]dose|oral solution|solution for injection|injectable|ophthalmic (solution|ointment)|transdermal patch)\b/i,
+    'finished dosage form pharmaceutical — requires FDA establishment registration and a state '
+    + 'wholesale drug distributor licence; Abiozen supplies research-grade material, not drug '
+    + 'product for human administration',
+    ['fda_establishment_registration', 'state_wholesale_distributor_licence']],
+  [/\bpharmacy\s+(uniform\s+)?formulary|\bprime vendor\b|\bdispens\w+ to patients\b/i,
+    'pharmacy supply programme — requires a state wholesale drug distributor licence and an FDA '
+    + 'registered establishment', ['state_wholesale_distributor_licence',
+      'fda_establishment_registration']],
+]);
+
 // Score boundaries. RELEVANT goes to the owner's queue; MARGINAL is visible but separated;
 // NOT_RELEVANT is recorded with its reasons and kept off the board.
 const RELEVANT_AT = 60;
 const MARGINAL_AT = 30;
 
-const VERDICTS = Object.freeze(['RELEVANT', 'MARGINAL', 'NOT_RELEVANT']);
+// INELIGIBLE is listed first because it outranks every other verdict and is decided before any of
+// them. It is not "very not relevant" — it means the work is squarely ours and we may not do it.
+const VERDICTS = Object.freeze(['INELIGIBLE', 'RELEVANT', 'MARGINAL', 'NOT_RELEVANT']);
+
+// A BAR CARRIED BY THE CODE ITSELF, not by the words.
+//
+// Found while testing the text bars above against the live titles. Two of the open notices are
+// called "6505--Sodium Bicarbonate (VA-27-00011802)" and "6505--Nitroglycerin SL Tablets" — and
+// their descriptions are FOUR CHARACTERS LONG. The Nitroglycerin one trips the dosage-form
+// pattern on its title. The sodium bicarbonate one trips nothing at all: no dosage word, no
+// controlled substance, nothing. On text alone it reads as a bulk chemical, scores RELEVANT on
+// PSC family 65's base of 85, and lands at the top of the queue — and it is a VA pharmaceutical
+// buy for an injectable drug product.
+//
+// Which is the whole lesson: a text classifier cannot bar what the text does not say, and a title
+// plus four characters says nothing. PSC 6505 is the Federal Supply Class for Drugs and
+// Biologicals — pharmaceutical product for administration. Research-grade chemicals are 6810 and
+// diagnostic reagents are 6550, both of which stay fully addressable. So the class is the bar,
+// regardless of how little the notice bothers to say.
+const PSC_BARS = Object.freeze({
+  6505: ['Federal Supply Class 6505 is Drugs and Biologicals — pharmaceutical product intended '
+    + 'for administration, which requires FDA establishment registration and a state wholesale '
+    + 'drug distributor licence. Research chemicals (6810) and diagnostic reagents (6550) are '
+    + 'unaffected by this bar.',
+  ['fda_establishment_registration', 'state_wholesale_distributor_licence']],
+  6508: ['Federal Supply Class 6508 is Medicated Cosmetics and Toiletries — a regulated drug '
+    + 'product class requiring FDA establishment registration',
+  ['fda_establishment_registration']],
+});
+
+/**
+ * The licence bars a notice trips, if any.
+ *
+ * Returns every bar rather than the first: a pharmacy formulary notice listing controlled
+ * substances trips two, and an owner deciding what licences to pursue needs both.
+ */
+function licenceBars(text, psc) {
+  const hits = [];
+  const seen = new Set();
+
+  // The class bar first — it holds even when the notice says nothing at all, which is exactly the
+  // case the text patterns cannot reach.
+  const cls = psc ? String(psc).trim().toUpperCase().slice(0, 4) : null;
+  if (cls && PSC_BARS[cls]) {
+    const [reason, missing] = PSC_BARS[cls];
+    seen.add(reason);
+    hits.push({ matched: `PSC ${cls}`, reason, missing: [...missing] });
+  }
+
+  for (const [re, reason, missing] of LICENCE_BARS) {
+    const m = String(text || '').match(re);
+    if (!m) continue;
+    if (seen.has(reason)) continue;
+    seen.add(reason);
+    hits.push({ matched: String(m[0]).slice(0, 40), reason, missing: [...missing] });
+  }
+  return hits;
+}
 
 function familyKey(psc) {
   if (!psc) return null;
@@ -211,6 +328,68 @@ function assessRelevance(opp) {
   const vetoes = [];
   const lines = new Set();
   let score = 0;
+
+  // 0. ELIGIBILITY, BEFORE ANYTHING IS SCORED.
+  //
+  // Deliberately first and deliberately categorical. Scoring this would be a design error: the
+  // text of a morphine or radiopharmaceutical notice accumulates genuine evidence hits — it names
+  // a molecule, a grade, a quantity — and would score its way to RELEVANT on the merits. The bar
+  // is not that the evidence is weak. It is that the licence does not exist.
+  const bars = licenceBars(text, psc);
+
+  // THE CLASS BAR IS BLUNTER THAN THE TEXT BARS, AND MUST NOT OVER-EXCLUDE.
+  //
+  // FSC 6505 does include bulk drug substance, so a notice coded 6505 whose text plainly describes
+  // research-grade material — a CAS number, a reference standard, a certificate of analysis — may
+  // be a legitimate research-chemical purchase that the contracting officer coded by molecule
+  // rather than by use. Barring it outright would be the over-exclusion the owner warned against.
+  //
+  // Clearing it would be worse. Whether Abiozen may supply a bulk drug substance to a federal
+  // agency turns on what the agency does with it, and the notice rarely says. So neither verdict
+  // is available on this evidence, and the honest output is the third one: relevant, not cleared,
+  // licence question named, task raised. A machine that cannot tell says it cannot tell.
+  //
+  // This applies ONLY when the class bar is alone. A dosage form, a controlled substance or a
+  // radiopharmaceutical in the text is never softened by research-sounding vocabulary around it.
+  const classOnly = bars.length === 1 && bars[0].matched.startsWith('PSC ');
+  const researchUse = /\b(CAS\s*(no\.?|number|#)?\s*\d{2,7}-\d{2}-\d|reference standard|certified reference material|analytical standard|research[- ]grade|for (laboratory|research) use)\b/i.exec(text);
+  if (classOnly && researchUse) {
+    return {
+      verdict: 'MARGINAL',
+      score: MARGINAL_AT,
+      lines: ['molecule_commerce'],
+      reasons: [
+        `${bars[0].matched} — ${bars[0].reason}`,
+        `but the text describes research-grade material ("${String(researchUse[0]).slice(0, 40)}"), `
+        + 'so the class code may reflect the molecule rather than the intended use',
+        'NOT CLEARED AND NOT EXCLUDED: whether Abiozen may supply this depends on what the agency '
+        + 'administers it for, which the notice does not state. Confirm the intended use with the '
+        + 'contracting officer before any pricing work.',
+      ],
+      vetoes: [],
+      missing_credentials: [...bars[0].missing],
+      eligibility_barred: false,
+      licence_verification_required: true,
+    };
+  }
+
+  if (bars.length) {
+    return {
+      verdict: 'INELIGIBLE',
+      score: 0,
+      lines: [],
+      reasons: [
+        ...bars.map((b) => `INELIGIBLE: "${b.matched}" — ${b.reason}`),
+        'recorded rather than hidden: this notice is the evidence for why a licence is worth '
+        + 'obtaining, and a board that dropped it could not show that',
+      ],
+      vetoes: [],
+      // What would have to be true for this to become biddable. Never asserted as obtainable.
+      missing_credentials: [...new Set(bars.flatMap((b) => b.missing))].sort(),
+      // No capability claim of any kind is made or implied here, in either direction.
+      eligibility_barred: true,
+    };
+  }
 
   // 1. PSC family prior.
   const fam = familyKey(psc);
@@ -276,11 +455,18 @@ function assessRelevance(opp) {
     verdict = 'NOT_RELEVANT';
   }
 
-  return { verdict, score, lines: lineList, reasons, vetoes };
+  return {
+    verdict, score, lines: lineList, reasons, vetoes,
+    missing_credentials: [],
+    eligibility_barred: false,
+  };
 }
 
 module.exports = {
   assessRelevance,
+  licenceBars,
+  LICENCE_BARS,
+  PSC_BARS,
   PSC_FAMILY,
   NAICS_BONUS,
   EVIDENCE,

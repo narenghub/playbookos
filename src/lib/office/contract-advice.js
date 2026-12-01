@@ -71,7 +71,38 @@ function adviseOnContract(row, { now = new Date() } = {}) {
   const steps = [];
   const blocked = [];
 
-  // ── 1. IS IT OUR WORK AT ALL ───────────────────────────────────────────
+  // ── 1. MAY WE LAWFULLY DO IT ───────────────────────────────────────────
+  //
+  // BEFORE relevance, because this is the one answer no amount of fit can overturn. Added
+  // 2026-12-01: an INELIGIBLE row previously fell through every branch below and came out the far
+  // end carrying a BID recommendation, since by every other measure — PSC family, NAICS, named
+  // molecule, firm deadline — a VA radiopharmaceutical solicitation looks like an excellent
+  // opportunity. It is one; it is somebody else's.
+  //
+  // NOT reported as SKIP. "Not our line of work" and "squarely our line, and unlawful for us"
+  // are different findings, and flattening them loses the only part the owner can act on: a
+  // licence that, if obtained, would open a category the board can already size.
+  if (rel && rel.verdict === 'INELIGIBLE') {
+    const missing = (rel.missing_credentials || []);
+    return {
+      verdict: 'INELIGIBLE',
+      headline: 'Our line of work, but we are not licensed to supply it.',
+      why: [
+        ...(rel.reasons || []).filter((x) => /^INELIGIBLE/.test(x)).slice(0, 2),
+        ...(missing.length
+          ? [`Would require: ${missing.join(', ').replace(/_/g, ' ')}.`]
+          : []),
+      ],
+      // No bid steps. The only legitimate action is a decision about credentials, and that is the
+      // owner's to make — not a task the board can assign itself.
+      steps: [],
+      urgency: 'none',
+      blocked_by: missing,
+      days_to_deadline: days,
+    };
+  }
+
+  // ── 2. IS IT OUR WORK AT ALL ───────────────────────────────────────────
   if (rel && rel.verdict === 'NOT_RELEVANT') {
     return {
       verdict: 'SKIP',
