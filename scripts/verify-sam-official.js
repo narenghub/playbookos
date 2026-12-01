@@ -68,26 +68,47 @@ const iso = (d) => d.toISOString().slice(0, 10);
   const { url } = O.buildSearch({ apiKey: KEY, postedFrom: iso(FROM), postedTo: iso(TO), limit: 10 });
   say(`  GET ${O.redact(url)}`);
   const first = await get(url);
-  if (first.status === 401 || first.status === 403) {
-    bad(`the key was rejected (HTTP ${first.status})`, first.raw.slice(0, 200));
-    say('\nFAIL  the key did not authenticate. Check it was pasted whole into the Railway variable.');
+  // ── WHAT ANSWERED, WHICH IS A DIFFERENT QUESTION FROM WHETHER IT SAID YES ─
+  //
+  // api.sam.gov sits behind api.data.gov, and api.data.gov refuses a request in a characteristic
+  // way: a JSON body carrying `error.code` — API_KEY_MISSING, API_KEY_INVALID, OVER_RATE_LIMIT.
+  // It does not return zero bytes.
+  //
+  // So the FIRST thing to establish is whether the gateway answered at all, because that decides
+  // whether the credential is even implicated. Checked before the status code, since the body is
+  // the more specific evidence.
+  const gatewayCode = (first.body && first.body.error && first.body.error.code) || null;
+  if (gatewayCode) {
+    // The gateway is reachable and has an opinion about the key. This is the one branch that DOES
+    // implicate the credential, and it is kept separate for exactly that reason.
+    bad(`the api.data.gov gateway refused the request: ${gatewayCode}`);
+    say('');
+    say('  The gateway IS reachable, and this is about the key itself:');
+    say('    API_KEY_MISSING  — the api_key parameter did not arrive');
+    say('    API_KEY_INVALID  — the key is wrong, truncated, or has been regenerated');
+    say('    OVER_RATE_LIMIT  — the key is valid and its allowance is spent');
     process.exit(1);
   }
-  // ── AN EMPTY 404 IS ITS OWN DIAGNOSIS, NOT A SHAPE CHANGE ────────────────
+
+  // ── A ZERO-BYTE 404 IS ITS OWN DIAGNOSIS, NOT A SHAPE CHANGE ─────────────
   //
-  // Measured 2026-12-01 from the build container: every path on api.sam.gov answers HTTP 404 with
-  // an EMPTY body and no content-type — including the bare host, and including with no api_key
-  // parameter at all. The egress proxy reported no refusal (no [agent-proxy] diagnostics on a
-  // foreground failure), and api.data.gov itself answers 200, so the tunnel works.
+  // Measured 2026-12-01: every path on api.sam.gov answers HTTP 404 with an EMPTY body and no
+  // content-type — /opportunities/v2/search, /prod/opportunities/v2/search, /v1 and the bare host;
+  // with a key, with a throwaway key, and with no api_key at all. The egress proxy reported no
+  // refusal (no [agent-proxy] diagnostics on a foreground failure) and api.data.gov itself answers
+  // 200.
   //
-  // The first version of this script called that "the response shape has changed", which is wrong
-  // and would have sent somebody to fix the adapter. An empty 404 to an unauthenticated request is
-  // not a shape change and not a rejected key — the service did not serve the path at all.
+  // Zero bytes is the discriminator, and what it RULES OUT is more useful than what it proves:
+  // whatever answered, it was not the api.data.gov gateway considering our key. So a 404 from any
+  // network — including the owner's own laptop — does not implicate the credential. A JSON 403
+  // with an API_KEY_* code would, and is handled above.
   //
-  // It also tells you nothing about whether the key is valid, which is the honest and the
-  // frustrating part: a 404 arrives before authentication is considered.
+  // The first version of this script called a 404 "the response shape has changed", which is wrong
+  // and would have sent somebody to fix the adapter. Getting this distinction wrong sends somebody
+  // to regenerate a credential that was never the problem.
   if (first.status === 404 && !first.raw.trim()) {
-    bad('api.sam.gov answered an EMPTY 404 — the documented path did not serve this request');
+    bad('api.sam.gov answered a ZERO-BYTE 404 — not an api.data.gov key refusal, so whatever '
+      + 'answered was not the gateway considering the key');
     say('');
     say('  This is NOT evidence that the key is wrong, and NOT evidence that the response shape');
     say('  changed. An empty 404 arrives before authentication is considered. What it does mean:');
@@ -102,9 +123,11 @@ const iso = (d) => d.toISOString().slice(0, 10);
     console.log('    curl -s -o /dev/null -w "%{http_code}\\n" \\');
     console.log('      "https://api.sam.gov/opportunities/v2/search?api_key=$SAM_API_KEY'
       + '&postedFrom=11/01/2026&postedTo=12/01/2026&limit=1"');
-    say('  200 means this container\'s egress is the problem and the key is fine.');
-    say('  404 means the documented path is not serving, and the fallback route is why discovery');
-    say('  still works.');
+    say('  A JSON 403 carrying error.code API_KEY_INVALID or API_KEY_MISSING is the only answer');
+    say('  that implicates the key — and it would also prove the gateway is reachable. A 200 means');
+    say('  the key is fine and this container\'s egress is the problem. Another zero-byte 404 means');
+    say('  the path is not served to that network either, and the key is STILL not implicated.');
+    say('  Do not regenerate the credential on a 404.');
     say('');
     say('FAIL  the documented API could not be reached from here. Discovery continues on the');
     say('      fallback route, which is precisely why it was kept.');
