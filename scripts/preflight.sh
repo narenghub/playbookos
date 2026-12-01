@@ -618,6 +618,10 @@ pf_step "the opportunity tracker cannot hand Excel a formula or invent a value" 
 # because somebody else's service is down is a preflight people learn to ignore; the live run is
 # `node scripts/federal-pipeline-demo.js`, deliberately a separate decision.
 pf_step "the federal pipeline reaches a reasoned verdict and cannot open the human gate" node scripts/federal-pipeline-demo.js --offline
+# Production runs opportunity-schema v4 and this release is v5. Every other schema harness applies
+# the DDL to an EMPTY database — the one state production will never be in — so none of them
+# exercised the upgrade. Skips with exit 0 where no Postgres is configured, and SAYS it skipped.
+pf_step "the schema upgrade over a populated previous version is additive and reversible" node scripts/check-opportunity-schema-upgrade.js
 # The date bug has shipped four times (qualification engine, deadline check, gap report, CSV export)
 # and was found a fifth time in contract-render.js, writing "Sat Nov 21" into a contract's payment
 # schedule. Fixing instances one at a time is what produced the fifth, so it is swept every run.
