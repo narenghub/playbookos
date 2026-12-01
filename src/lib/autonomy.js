@@ -449,6 +449,12 @@ const CRON_SCOPES = {
   // belongs to no one business, and an operator halting Abiozen should not blind the channel that
   // says which supplier correspondence is in an unknown state.
   'hourly-send-reconciliation':              { company: null,      agent: null },
+  // The workflow watchdog. Platform-level for the same reason as the two above, plus one of its
+  // own: an operator stopping a single company must not blind the channel that reports whether the
+  // platform's own scheduled work is running at all. Stopping it deliberately is still possible —
+  // `workflow=hourly-50-workflow-watchdog` — which is right, because choosing to stop being told is
+  // a decision, and it is recorded as `stopped` rather than passing for health.
+  'hourly-50-workflow-watchdog':             { company: null,      agent: null },
   'daily-0utc-metrics-snapshot':             { company: null,      agent: null },
   // SAM.gov harvest. company-scoped: it writes federal_opportunities rows for ONE company, so
   // halting Abiozen must halt it. agent null — it reads a public index and files what it finds;

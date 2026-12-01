@@ -62,6 +62,9 @@ const EXPECTED_INTERVAL_MINUTES = Object.freeze({
   'hourly-25-cphi-reply-sync': 60,                // 25 * * * *
   'hourly-45-inquiry-poll': 60,                   // 45 * * * *
   'hourly-send-reconciliation': 60,               // 41 * * * *
+  'hourly-50-workflow-watchdog': 60,              // 50 * * * * — it monitors itself too, and its
+                                                  // own absence is the one thing it cannot report
+
   'hourly-05-cphi-followup': 2940,                // 5 * * * 1-5 — Fri 23:05 → Mon 00:05
   // ── every few hours ──
   'sam-gov-harvest-3h': 180,                      // 20 0,3,6,9,12,15,18,21 * * *
@@ -128,6 +131,11 @@ async function migrateWorkflowHealth(query) {
       last_error                 TEXT,
       last_detail                TEXT,
       consecutive_failures       INTEGER NOT NULL DEFAULT 0,
+      -- When this workflow was last ALERTED ON, which is not when it last failed. Without it the
+      -- watchdog either raises the same stale workflow every fifteen minutes until nobody reads the
+      -- feed, or raises it once and never says it recovered — and recovery inferred from the
+      -- absence of a new alert is exactly the silence this table exists to stop being trusted.
+      alerted_at                 TIMESTAMPTZ,
       runs_total                 BIGINT  NOT NULL DEFAULT 0,
       successes_total            BIGINT  NOT NULL DEFAULT 0,
       failures_total             BIGINT  NOT NULL DEFAULT 0,
@@ -300,8 +308,28 @@ async function staleWorkflows(query, opts = {}) {
   return [...problems, ...missing].sort((a, b) => a.workflow.localeCompare(b.workflow));
 }
 
+/** Record that this workflow has been alerted on, so it is not raised again until the cooldown. */
+async function markAlerted(query, workflow) {
+  await query('UPDATE workflow_health SET alerted_at = NOW() WHERE workflow = $1', [workflow]);
+}
+
+/** Clear the alert mark once a workflow is healthy again. */
+async function clearAlerted(query, workflow) {
+  await query('UPDATE workflow_health SET alerted_at = NULL WHERE workflow = $1', [workflow]);
+}
+
+/** Workflows currently carrying an alert mark — the set a recovery is owed to. */
+async function alertedWorkflows(query) {
+  const { rows } = await query(
+    'SELECT workflow, alerted_at FROM workflow_health WHERE alerted_at IS NOT NULL ORDER BY workflow');
+  return rows.map((r) => ({ workflow: r.workflow, alertedAt: r.alerted_at }));
+}
+
 module.exports = {
   EXPECTED_INTERVAL_MINUTES,
+  markAlerted,
+  clearAlerted,
+  alertedWorkflows,
   STALE_FACTOR,
   OUTCOMES,
   migrateWorkflowHealth,

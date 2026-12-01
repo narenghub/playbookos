@@ -1188,6 +1188,34 @@ cron.schedule('7,22,37,52 * * * *', withAlerts('quarter-hourly-office-recovery',
 // exception id derives from the claim id, so an hourly scan leaves ONE open incident per unresolved
 // attempt rather than a fresh critical alert every hour.
 //
+// ── THE WORKFLOW WATCHDOG ────────────────────────────────────────────────────
+//
+// Reads workflow_health, raises a notification for anything stale, failing or never-run, and clears
+// the ones that recovered. It sends no email: a capability:email.send STOP is in force and operator
+// alerts are deliberately NOT exempt from it (mailer.js downgrades email.alert to email.send before
+// the gate), so these alerts land in the in-app feed instead of looking for an exemption.
+//
+// A WATCHDOG ON THE SCHEDULER IT WATCHES IS A KNOWN WEAKNESS, not an oversight. If node-cron itself
+// wedges then this wedges with it, and its silence reads as health — the exact inference this whole
+// area exists to stop trusting. It is here because it costs almost nothing and catches the common
+// case: one workflow dying while the rest keep running. The case it CANNOT catch is the scheduler
+// dying whole, and that needs a pull from outside this process —
+// scripts/workflow-health-report.js, which exits non-zero when anything is unhealthy.
+//
+// Minute 50: after the :41 reconciliation, and not :00 where every other scheduler fires.
+cron.schedule('50 * * * *', withAlerts('hourly-50-workflow-watchdog', async () => {
+  const { runWatchdog } = require('./src/lib/workflow-health-watchdog');
+  const r = await runWatchdog(query);
+  if (r.healthy) {
+    console.log('[CRON] workflow watchdog: every workflow within its cadence'
+      + `${r.recovered.length ? ` · ${r.recovered.length} recovered` : ''}`);
+  } else {
+    console.log(`[CRON] workflow watchdog: ${r.problemCount} unhealthy — ${r.raised.length} raised, `
+      + `${r.suppressed.length} in cooldown, ${r.recovered.length} recovered`);
+    for (const x of r.raised) console.log(`[CRON]   RAISED ${x.workflow}: ${x.reason}`);
+  }
+}));
+
 // Minute 41 deliberately: not :00, where every other scheduler in the world also fires.
 cron.schedule('41 * * * *', withAlerts('hourly-send-reconciliation', async (firedAt) => {
   const { instrumentedRun } = require('./src/lib/run-ledger');
