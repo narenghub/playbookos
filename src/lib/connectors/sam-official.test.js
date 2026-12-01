@@ -195,3 +195,75 @@ test('the choice is returned rather than taken silently', () => {
   assert.strictEqual(d.route, 'sgs');
   assert.match(d.reason, /explicitly/);
 });
+
+// ── PAGINATION: BOTH FAILURE MODES ARE SILENT ───────────────────────────────
+
+test('a complete window is planned to the last page', () => {
+  const p = O.planPages({ total: 250, limit: 100 });
+  assert.deepStrictEqual(p.pages, [
+    { offset: 0, limit: 100 }, { offset: 100, limit: 100 }, { offset: 200, limit: 100 },
+  ]);
+  assert.strictEqual(p.complete, true);
+  assert.strictEqual(p.note, null);
+});
+
+test('a truncated harvest says so instead of looking complete', () => {
+  // Stopping early looks exactly like a complete harvest of a smaller market. The grants.gov
+  // harvest reported 276 of 1,487 records this way and read as a quiet week for three weeks.
+  const p = O.planPages({ total: 10000, limit: 100, maxPages: 5 });
+  assert.strictEqual(p.pages.length, 5);
+  assert.strictEqual(p.pages_needed, 100);
+  assert.strictEqual(p.complete, false);
+  assert.match(p.note, /TRUNCATED/);
+  assert.match(p.note, /must not be reported as a complete read/);
+});
+
+test('an exact multiple of the limit does not plan a phantom page', () => {
+  const p = O.planPages({ total: 200, limit: 100 });
+  assert.strictEqual(p.pages.length, 2);
+  assert.strictEqual(O.planPages({ total: 0, limit: 100 }).pages.length, 0);
+});
+
+test('a missing total is refused, because the loop cannot terminate without it', () => {
+  for (const bad of [undefined, null, NaN, 'many', -1]) {
+    assert.throws(() => O.planPages({ total: bad, limit: 100 }), /totalRecords|numeric/, String(bad));
+  }
+});
+
+test('a short page ends the loop whatever the total claims', () => {
+  // The independent check. `totalRecords` is the server's number; a server that under-reports it
+  // would otherwise make the loop stop early while agreeing with itself, and one that pads it
+  // would walk the offset past the end — where an empty page with HTTP 200 is an infinite loop.
+  assert.deepStrictEqual(O.isLastPage({ received: 40, limit: 100, offset: 0, total: 9999 }),
+    { stop: true, reason: 'short page — fewer records than the limit' });
+  assert.strictEqual(O.isLastPage({ received: 0, limit: 100, offset: 500, total: 9999 }).stop, true);
+  assert.strictEqual(O.isLastPage({ received: 100, limit: 100, offset: 0, total: 250 }).stop, false);
+  assert.deepStrictEqual(O.isLastPage({ received: 100, limit: 100, offset: 150, total: 250 }),
+    { stop: true, reason: 'reached totalRecords' });
+});
+
+// ── THE MANDATORY WINDOW MAKES A BACKFILL SEVERAL REQUESTS ──────────────────
+
+test('a range longer than a year is split into windows that do not overlap', () => {
+  const w = O.planWindows({ from: '2025-01-01', to: '2026-12-01' });
+  assert.ok(w.length >= 2, JSON.stringify(w));
+  assert.strictEqual(w[0].postedFrom, '01/01/2025');
+  // No overlap: each window starts the day after the previous one ended, so a record cannot be
+  // harvested twice and counted as an amendment of itself.
+  for (let i = 1; i < w.length; i += 1) {
+    const prevEnd = new Date(w[i - 1].postedTo.replace(/(\d\d)\/(\d\d)\/(\d{4})/, '$3-$1-$2'));
+    const thisStart = new Date(w[i].postedFrom.replace(/(\d\d)\/(\d\d)\/(\d{4})/, '$3-$1-$2'));
+    assert.ok(thisStart > prevEnd, `window ${i} overlaps window ${i - 1}`);
+  }
+  // And every window is individually acceptable to buildSearch.
+  for (const win of w) {
+    const iso = (d) => d.replace(/(\d\d)\/(\d\d)\/(\d{4})/, '$3-$1-$2');
+    assert.ok(O.buildSearch({ apiKey: KEY, postedFrom: iso(win.postedFrom), postedTo: iso(win.postedTo) }).url);
+  }
+});
+
+test('a window inside the limit is one window', () => {
+  const w = O.planWindows({ from: '2026-11-01', to: '2026-12-01' });
+  assert.strictEqual(w.length, 1);
+  assert.deepStrictEqual(w[0], { postedFrom: '11/01/2026', postedTo: '12/01/2026' });
+});

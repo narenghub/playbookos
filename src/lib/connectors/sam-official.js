@@ -210,6 +210,100 @@ function toRow(rec) {
   };
 }
 
+// ── PAGINATION, AND THE TWO WAYS IT ENDS BADLY ──────────────────────────────
+//
+// This route pages by `offset`, and `totalRecords` is what tells a loop when to stop. Both failure
+// modes are silent:
+//
+//   · stopping early looks like a complete harvest of a smaller market. The grants.gov harvest
+//     reported 276 of 1,487 records this way and read as a quiet week for three weeks.
+//   · never stopping walks the offset past the end, and an API that answers an out-of-range offset
+//     with an empty page rather than an error produces an infinite loop with a healthy status code.
+//
+// So the loop is bounded three ways at once: by `totalRecords`, by an explicit page ceiling, and by
+// a short-page check — a page smaller than the limit is the last page, whatever the total claims.
+// The third exists because `totalRecords` is the server's number, and a server that under-reports
+// it would otherwise make the loop stop early while agreeing with itself.
+const MAX_PAGES = 50;
+
+/**
+ * Plan the page requests for one window, without making any.
+ *
+ * Pure, so the arithmetic is testable with no key and no network — which matters because this is
+ * the part that cannot be checked by looking at one response.
+ *
+ * @returns {{pages: object[], complete: boolean, note: string|null}}
+ */
+function planPages({ total, limit = 100, maxPages = MAX_PAGES } = {}) {
+  if (!Number.isFinite(total) || total < 0) {
+    throw new OfficialApiError('planPages needs a numeric totalRecords — pagination cannot '
+      + 'terminate correctly without it, and a harvest that stops early looks complete',
+    { total });
+  }
+  if (!Number.isFinite(limit) || limit < 1) {
+    throw new OfficialApiError(`limit must be a positive number, got ${limit}`);
+  }
+  const needed = Math.ceil(total / limit);
+  const pages = [];
+  for (let i = 0; i < Math.min(needed, maxPages); i += 1) {
+    pages.push({ offset: i * limit, limit });
+  }
+  const complete = needed <= maxPages;
+  return {
+    pages,
+    total,
+    pages_needed: needed,
+    complete,
+    // A truncated harvest says so. This is the line between "the market is this size" and "we
+    // stopped reading", and conflating them is how a thin board gets believed.
+    note: complete ? null
+      : `${needed} pages needed for ${total} records but the ceiling is ${maxPages}; this harvest `
+        + 'is TRUNCATED and must not be reported as a complete read of the window',
+  };
+}
+
+/**
+ * Should the loop stop after this page?
+ *
+ * The short-page rule is the independent check: a page returning fewer records than the limit is
+ * the last page regardless of what `totalRecords` said. It catches both a server under-reporting
+ * the total and one that pads it.
+ */
+function isLastPage({ received, limit, offset, total }) {
+  if (received < limit) return { stop: true, reason: 'short page — fewer records than the limit' };
+  if (Number.isFinite(total) && offset + received >= total) {
+    return { stop: true, reason: 'reached totalRecords' };
+  }
+  if (received === 0) return { stop: true, reason: 'empty page' };
+  return { stop: false, reason: null };
+}
+
+/**
+ * Split a date range into windows this route will accept.
+ *
+ * `postedFrom`/`postedTo` are mandatory and may not span more than a year, so any longer backfill
+ * is several requests by construction. Returned as a plan rather than walked, so a caller can see
+ * how many windows a backfill will cost before it starts making them.
+ */
+function planWindows({ from, to, maxDays = MAX_RANGE_DAYS } = {}) {
+  const start = new Date(from);
+  const end = new Date(to);
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+    throw new OfficialApiError('planWindows needs two parseable dates', { from, to });
+  }
+  if (end < start) throw new OfficialApiError(`from ${from} is after to ${to}`);
+  const windows = [];
+  let cursor = new Date(start);
+  while (cursor < end) {
+    const next = new Date(cursor.getTime() + maxDays * 86400000);
+    const stop = next > end ? end : next;
+    windows.push({ postedFrom: samDate(cursor), postedTo: samDate(stop) });
+    if (stop >= end) break;
+    cursor = new Date(stop.getTime() + 86400000);   // next day, so windows do not overlap
+  }
+  return windows;
+}
+
 /**
  * Which route to use, and why.
  *
@@ -242,5 +336,7 @@ function chooseRoute({ apiKey = null, preferOfficial = true } = {}) {
 module.exports = {
   OFFICIAL_SEARCH, DATE_FORMAT, MAX_RANGE_DAYS, PTYPE, CONFIRMED_PTYPES,
   OfficialApiError,
+  MAX_PAGES,
   samDate, buildSearch, redact, deadlineOf, assertEnvelope, toRow, chooseRoute,
+  planPages, isLastPage, planWindows,
 };
