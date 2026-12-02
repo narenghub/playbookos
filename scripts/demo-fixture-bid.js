@@ -58,6 +58,37 @@ const log = (s) => process.stdout.write(`${s}\n`);
 const bar = (c = '─') => c.repeat(90);
 let failures = 0;
 
+/**
+ * Assert that an operation is REFUSED, by constraint name.
+ *
+ * The first version pattern-matched the error TEXT, and one of the four guards reported a false
+ * failure because of it: the settlement constraint refused the write exactly as designed, and the
+ * regex /evidence|satisf/ did not match
+ * "violates check constraint opportunity_verification_tasks_settlement".
+ *
+ * That is the defect of this whole project in miniature — a measurement standing in for the
+ * property — and it is worse in a test than in production, because a false failure trains the
+ * reader to ignore the suite. A constraint NAME is stable and specific; the sentence around it is
+ * neither.
+ */
+async function refuses(label, fn, constraintName) {
+  try {
+    await fn();
+  } catch (e) {
+    const msg = String(e.message || '');
+    if (!constraintName || msg.includes(constraintName)) {
+      log(`    ok    ${label}`);
+      return true;
+    }
+    failures += 1;
+    log(`    FAIL  ${label} — refused, but not by ${constraintName}: ${msg.slice(0, 120)}`);
+    return false;
+  }
+  failures += 1;
+  log(`    FAIL  ${label} — the operation was ALLOWED`);
+  return false;
+}
+
 function check(label, condition, detail) {
   if (condition) {
     log(`    ok    ${label}`);
@@ -221,28 +252,23 @@ async function main() {
     }
     log(`    created ${made.assignments.length} assignments`);
 
-    // The guard is the point, so it is exercised rather than assumed.
-    let guardRefused = false;
-    try {
-      await query(
+    // The guards are the point, so they are exercised rather than assumed. These two are raised by
+    // prpa_assignment_guard, a trigger function, so the identifier to look for is its own name
+    // rather than a constraint — the message is RAISE EXCEPTION text and a wording change would
+    // otherwise silently turn these into false failures.
+    await refuses('the guard refuses an assignment to a user who does not exist',
+      () => query(
         `INSERT INTO opportunity_assignments
            (id, company_id, opportunity_id, responsibility, assigned_to, assigned_by, due_on, status)
          VALUES ($1,$2,$3,'confirm_deadline','nobody@nowhere.invalid',$4,$5,'open')`,
-        [`fx-asg-${TOKEN}-ghost`, co, oppId, actors.assigner, day(1)]);
-      made.assignments.push(`fx-asg-${TOKEN}-ghost`);
-    } catch (e) { guardRefused = /active|user|assignee/i.test(e.message); }
-    check('the guard refuses an assignment to a user who does not exist', guardRefused);
+        [`fx-asg-${TOKEN}-ghost`, co, oppId, actors.assigner, day(1)]));
 
-    let dueGuardRefused = false;
-    try {
-      await query(
+    await refuses('the guard refuses a due date after the response deadline',
+      () => query(
         `INSERT INTO opportunity_assignments
            (id, company_id, opportunity_id, responsibility, assigned_to, assigned_by, due_on, status)
          VALUES ($1,$2,$3,'confirm_deadline',$4,$5,$6,'open')`,
-        [`fx-asg-${TOKEN}-late`, co, oppId, actors.assignee, actors.assigner, day(40)]);
-      made.assignments.push(`fx-asg-${TOKEN}-late`);
-    } catch (e) { dueGuardRefused = /due|deadline/i.test(e.message); }
-    check('the guard refuses a due date after the response deadline', dueGuardRefused);
+        [`fx-asg-${TOKEN}-late`, co, oppId, actors.assignee, actors.assigner, day(40)]));
 
     // ── 3. ACKNOWLEDGMENT AND ESCALATION, AGAINST THE STORED ROWS ───────────
     log(`\n${bar('━')}\n  STAGE 3 — acknowledgment and escalation\n${bar('━')}`);
@@ -267,13 +293,11 @@ async function main() {
       `UPDATE opportunity_assignments
           SET escalated_at = NOW(), escalated_to = $2, escalation_reason = $3
         WHERE id = $1`, [silent[0].id, esc.to, esc.reason]);
-    let escGuard = false;
-    try {
-      await query(
+    await refuses('an escalation without a usable reason is refused by the database',
+      () => query(
         `UPDATE opportunity_assignments SET escalated_at = NOW(), escalated_to = $2,
-                escalation_reason = 'short' WHERE id = $1`, [silent[1].id, esc.to]);
-    } catch (e) { escGuard = /escalation/i.test(e.message); }
-    check('an escalation without a usable reason is refused by the database', escGuard);
+                escalation_reason = 'short' WHERE id = $1`, [silent[1].id, esc.to]),
+      'opportunity_assignments_escalation_accounted');
 
     const reEsc = (await query('SELECT * FROM opportunity_assignments WHERE id = $1', [silent[0].id])).rows[0];
     check('an escalated assignment does not re-escalate for the same cause',
@@ -301,13 +325,11 @@ async function main() {
       (await query('SELECT assignment_id FROM opportunity_verification_tasks WHERE id = $1', [t2]))
         .rows[0].assignment_id === null);
 
-    let settleGuard = false;
-    try {
-      await query(
+    await refuses('a task cannot be satisfied without naming the evidence',
+      () => query(
         `UPDATE opportunity_verification_tasks SET state = 'satisfied', settled_at = NOW()
-          WHERE id = $1`, [t2]);
-    } catch (e) { settleGuard = /evidence|satisf/i.test(e.message); }
-    check('a task cannot be satisfied without naming the evidence', settleGuard);
+          WHERE id = $1`, [t2]),
+      'opportunity_verification_tasks_settlement');
 
     await query(
       `UPDATE opportunity_verification_tasks
@@ -323,18 +345,18 @@ async function main() {
 
     // ── 5. THE ASSESSMENT, ON FIXTURE BASIS ─────────────────────────────────
     log(`\n${bar('━')}\n  STAGE 5 — assessment, and the control that makes it safe\n${bar('━')}`);
-    let qualifiedRefused = false;
-    try {
-      await query(
+    // The single most important assertion in this file. If it ever stops holding, a demonstration
+    // run can write a row saying Abiozen is QUALIFIED for something on simulated evidence.
+    await refuses(
+      'THE CONTROL: a fixture basis can NEVER produce a QUALIFIED verdict',
+      () => query(
         `INSERT INTO opportunity_assessments
            (id, company_id, opportunity_id, assessed_by, verdict, business_lines, reasons,
             evidence_capability_ids, evidence_basis)
          VALUES ($1,$2,$3,'demo-fixture-bid.js','QUALIFIED', ARRAY['molecule_commerce'],
                  ARRAY['fixture'], ARRAY['fx-cap'],'fixture')`,
-        [`fx-asmt-${TOKEN}-bad`, co, oppId]);
-      made.assessments.push(`fx-asmt-${TOKEN}-bad`);
-    } catch (e) { qualifiedRefused = /fixture|qualif/i.test(e.message); }
-    check('THE CONTROL: a fixture basis can NEVER produce a QUALIFIED verdict', qualifiedRefused);
+        [`fx-asmt-${TOKEN}-bad`, co, oppId]),
+      'opportunity_assessments_fixture_can_never_qualify');
 
     const asmtId = `fx-asmt-${TOKEN}`;
     await query(
