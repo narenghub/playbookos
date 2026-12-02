@@ -297,13 +297,55 @@ async function main() {
       log('  nothing seeds a row. assertSendAllowed() is fail-closed on an UNREADABLE stop state;');
       log('  an empty table is perfectly readable and means ALLOW. A brand-new environment is');
       log('  therefore the most permissive one, not the safest.');
-      if (!isProd) { fail++; findings.push('autonomy_stops is empty — no global stop is set in a non-production environment'); }
+      if (!isProd) { fail++; findings.push('autonomy_stops is empty — nothing covers any external-effect capability'); }
     } else {
       log(`  ${r.rows.length} stop(s) in force:`);
       for (const s of r.rows) log(`    ${s.scope_type}${s.scope_key ? `:${s.scope_key}` : ' (GLOBAL)'} — ${s.reason}`);
-      const global = r.rows.some((s) => s.scope_type === 'global');
-      log(`  global stop : ${global ? 'YES' : 'no'}`);
-      if (!global && !isProd) { fail++; findings.push('no GLOBAL stop is set in a non-production environment'); }
+    }
+
+    // ── A GLOBAL STOP IS THE WRONG INSTRUMENT, AND THIS CHECK USED TO DEMAND IT ──
+    //
+    // Until now this section FAILED a non-production environment that had no GLOBAL stop. That
+    // requirement is what broke federal discovery: withAlerts treats every cron as consequential and
+    // a global stop matches every scope, so setting one to satisfy this check halted the READ-ONLY
+    // SAM.gov harvest along with everything else, and the board sat on a single harvest for four
+    // hours while the audit reported the environment contained.
+    //
+    // The check demanded the very thing that caused the outage, and would have pushed the next
+    // person to re-create it with the audit's blessing. CLAUDE.md already says a test that pressures
+    // the next person toward a more destructive action is worse than no test. This was one, and I
+    // wrote it.
+    //
+    // WHAT ACTUALLY MATTERS is that each capability able to reach the outside world cannot: either
+    // its credential is absent — the primary control, which fails at the transport whichever road
+    // the code took — or a capability stop covers it, for credentials that must stay. Read-only
+    // discovery is deliberately not in this set, because it reaches no one.
+    const EXTERNAL_CAPABILITIES = [
+      { capability: 'email.send', credentials: ['RESEND_API_KEY', 'GOOGLE_SERVICE_ACCOUNT_JSON', 'GOOGLE_REFRESH_TOKEN'] },
+      { capability: 'whatsapp.send', credentials: ['TWILIO_AUTH_TOKEN'] },
+      { capability: 'llm.call', credentials: ['ANTHROPIC_API_KEY'] },
+    ];
+    const stoppedCaps = new Set(r.rows.filter((x) => x.scope_type === 'capability').map((x) => x.scope_key));
+    if (r.rows.some((x) => x.scope_type === 'global')) {
+      log('');
+      log('  A GLOBAL stop is in force. It also halts READ-ONLY discovery, because withAlerts treats');
+      log('  every cron as consequential and a global stop matches every scope. Prefer capability');
+      log('  stops plus CRON_MODE, which together can say "read, but reach no one".');
+      if (!isProd) { fail++; findings.push('a GLOBAL stop is set — it halts read-only federal discovery too'); }
+    }
+    log('');
+    for (const e of EXTERNAL_CAPABILITIES) {
+      const present = e.credentials.filter((c) => typeof process.env[c] === 'string' && process.env[c].trim() !== '');
+      const isStopped = stoppedCaps.has(e.capability);
+      const contained = present.length === 0 || isStopped;
+      log(`  ${contained ? 'contained' : 'REACHABLE'}  ${e.capability} — `
+        + (present.length === 0
+          ? 'no credential for it in this environment'
+          : `credential present, ${isStopped ? 'capability stop in force' : 'NO STOP'}`));
+      if (!contained && !isProd) {
+        fail++;
+        findings.push(`${e.capability} has a credential present and no capability stop`);
+      }
     }
   } catch (e) {
     log(`  could not read autonomy_stops: ${e.message}`);
