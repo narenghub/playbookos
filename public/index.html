@@ -2637,8 +2637,74 @@ function prpaDatasetBanner(d) {
         + (d.harvest_runs ? ' · ' + prpaEsc(d.harvest_runs) + ' harvest(s) on record' : '')
       : 'Harvested <b>' + prpaEsc(d.as_of) + '</b> from ' + prpaEsc(d.harvest && d.harvest.source))
     + ' · refresh: ' + prpaEsc(d.refresh)
-    + '</div></div>';
+    + '</div>'
+    // ── REFRESH NOW (owner directive 2026-12-02, item 2) ────────────────────
+    // Inside the dataset banner deliberately: the control that changes the feed's age belongs
+    // beside the statement of how old it is, not in a menu two clicks away.
+    + '<div style="margin-top:10px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">'
+    + '<button id="prpa-refresh-btn" onclick="prpaRefreshNow()" '
+    + 'style="background:var(--navy);color:#fff;border:none;padding:6px 14px;border-radius:4px;'
+    + 'font-size:12px;font-weight:600;cursor:pointer">Refresh now</button>'
+    + '<span id="prpa-refresh-out" style="font-size:12px;color:var(--gray)"></span>'
+    + '</div>'
+    + '</div>';
 }
+
+// ── RUN A DISCOVERY HARVEST FROM THE BOARD ──────────────────────────────────
+//
+// window.-assigned, as an async function MUST be when an inline onclick calls it: Annex B hoists a
+// plain `function` out of a block but not an `async function`, so a block-scoped async handler
+// throws ReferenceError on click and does nothing visible. That failure mode is in CLAUDE.md
+// because it has happened here before.
+//
+// Reports every count the server returns, including the zeroes. A refresh that found nothing new
+// must say so in those words — a button that goes quiet is how an operator concludes the feed is
+// broken, which is exactly the misreading this whole board exists to prevent.
+window.prpaRefreshNow = async function prpaRefreshNow() {
+  var btn = document.getElementById('prpa-refresh-btn');
+  var out = document.getElementById('prpa-refresh-out');
+  if (!btn || !out) return;
+  btn.disabled = true;
+  btn.textContent = 'Refreshing…';
+  out.style.color = 'var(--gray)';
+  out.textContent = 'Reading SAM.gov. A full pass is 25 pages and takes about a minute.';
+  try {
+    var r = await API('/prpa/tracker/refresh', { method: 'POST' });
+    var c = r.counts || {};
+    if (r.stopped) {
+      out.style.color = 'var(--warn)';
+      out.textContent = 'Stopped by policy (' + prpaEsc(r.scope) + '): ' + prpaEsc(r.reason)
+        + ' — nothing was fetched and nothing was written.';
+      return;
+    }
+    if (!r.ok) {
+      out.style.color = 'var(--danger)';
+      // The harvest fails LOUDLY by design. Surfacing the message rather than a generic failure is
+      // the difference between "the source changed" and "the market is quiet", which look identical
+      // from an empty board.
+      out.textContent = 'Harvest failed: ' + prpaEsc(r.error || 'unknown')
+        + ' — the board still shows the last good data.';
+      return;
+    }
+    out.style.color = (c.inserted || c.amended) ? 'var(--navy)' : 'var(--gray)';
+    out.textContent = c.seen + ' seen · ' + c.inserted + ' new · ' + c.amended + ' amended · '
+      + c.unchanged + ' unchanged · ' + c.closed + ' closed · ' + c.rejected + ' rejected · '
+      + c.failed + ' failed'
+      + (r.ran_for_ms ? '  (' + Math.round(r.ran_for_ms / 1000) + 's)' : '');
+    if (r.note) out.textContent += ' — ' + r.note;
+    // Only reload the board when something actually changed. Re-rendering on an unchanged result
+    // would make an ordinary quiet refresh look like activity.
+    if (c.inserted || c.amended || c.closed) {
+      setTimeout(function () { if (typeof navigate === 'function') navigate('prpa-tracker'); }, 1500);
+    }
+  } catch (e) {
+    out.style.color = 'var(--danger)';
+    out.textContent = 'Refresh could not complete: ' + prpaEsc(e.message || String(e));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Refresh now';
+  }
+};
 
 function prpaCapsBanner(c) {
   if (!c) return '';

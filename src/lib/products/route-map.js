@@ -284,6 +284,9 @@ const PRPA = [
   'GET /api/prpa/tracker/duplicates',
   'POST /api/prpa/tracker/duplicates/:id/resolve',
   'POST /api/prpa/tracker/assess',
+  // Reads SAM.gov and writes only our own federal tables — the same work the three-hourly cron
+  // does, triggered by a person looking at the board.
+  'POST /api/prpa/tracker/refresh',
   'GET /api/prpa/tracker/export.csv',
   'GET /api/prpa/tracker/audit',
   'GET /api/prpa/tracker/capabilities',
