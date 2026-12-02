@@ -38,7 +38,10 @@
 
 const { usd } = require('./award-comparables');
 
-const VERDICTS = Object.freeze(['BID NOW', 'PREPARE', 'WATCH', 'SKIP']);
+// INELIGIBLE and CANNOT FULFIL are returned by the two branches below that answer a question no
+// amount of fit overturns. They were missing from this list while already being returned, which is
+// the kind of omission that makes a "valid verdict" assertion pass by never seeing them.
+const VERDICTS = Object.freeze(['BID NOW', 'PREPARE', 'WATCH', 'SKIP', 'INELIGIBLE', 'CANNOT FULFIL']);
 
 // Inside this many days a confirmed, unblocked contract is urgent rather than merely open.
 const URGENT_DAYS = 14;
@@ -117,7 +120,7 @@ function adviseOnContract(row, { now = new Date() } = {}) {
     const gaps = rel.missing_capabilities || [];
     return {
       verdict: 'PARTNER_REQUIRED',
-      headline: 'Our line of work, performed in a facility we do not operate.',
+      headline: 'Our line of work, in a facility this company has no record of operating.',
       why: [
         ...(rel.reasons || []).filter((x) => /^PARTNER REQUIRED/.test(x)).slice(0, 2),
         ...(gaps.length ? [`Needs: ${gaps.join(', ').replace(/_/g, ' ')}.`] : []),
@@ -187,11 +190,59 @@ function adviseOnContract(row, { now = new Date() } = {}) {
   if (unobtainable.length) {
     return {
       verdict: 'SKIP',
-      headline: 'Reserved for a certification Abiozen cannot obtain.',
+      headline: 'Reserved for a certification that is not on record and not obtainable by application.',
       why: unobtainable.slice(0, 2),
       steps: [],
       urgency: 'none',
       blocked_by: unobtainable,
+      days_to_deadline: days,
+    };
+  }
+
+  // ── 3b. WHAT THE RANKER ALREADY JUDGED UNFULFILLABLE ────────────────────
+  //
+  // Found 2026-12-02 by cross-checking two layers against each other on the live staging board:
+  // seven of twenty-six shown opportunities carried ranking tier BARRED and advice verdict PREPARE
+  // at the same time. One of them —
+  //
+  //   "Microbiology Culture Media & Blood Reagents"
+  //   ranking.bars: cannot_be_fulfilled — the notice references cGMP and no verified certification
+  //                 or accreditation of any kind is on record
+  //   advice: PREPARE — "5 things stand between this and a bid."
+  //   advice.steps[0]: "Open the notice and confirm the response deadline" — owner: procurement
+  //
+  // — told a procurement person to start work on something another layer of the same system had
+  // already decided could not be performed. Nothing in this module read `ranking`, so a hard bar
+  // discovered by the feasibility engine simply never arrived here.
+  //
+  // THE DEFECT CLASS, AGAIN. Two layers compute a verdict; the one rendered as the ACTION ignores
+  // the one that found the bar. It is the same shape as a gate that is consulted and ignored, and
+  // as a checker whose exit status nobody reads: the information existed, was correct, and did not
+  // reach the decision.
+  //
+  // WHY NOT 'SKIP'. SKIP's headline is "Not our line of work", and this is squarely our line of
+  // work — these are reagents. Flattening the two loses the only part the owner can act on: SKIP
+  // means stop looking, this means a capability decision would open it. Same reason INELIGIBLE is
+  // reported separately from SKIP above.
+  const rankBars = ((r.ranking && r.ranking.bars) || [])
+    .filter((b) => b && b.kind === 'cannot_be_fulfilled');
+  if (rankBars.length) {
+    const details = rankBars.map((b) => b.detail).filter(Boolean);
+    return {
+      verdict: 'CANNOT FULFIL',
+      headline: 'Our line of work, and on present evidence it cannot be performed.',
+      why: details.slice(0, 2),
+      // No bid-preparation steps, deliberately. The only honest action is a capability decision,
+      // and that belongs to the owner rather than to a queue this board fills by itself. Confirming
+      // a deadline on a notice we cannot fulfil is work that cannot lead anywhere.
+      steps: [step(
+        'Decide whether to acquire the capability this notice requires, or let it close',
+        'Naresh',
+        `${details[0] || 'A requirement in the notice has no verified capability on record.'} `
+        + 'This is reversible: record verified evidence against the requirement and the bar lifts on '
+        + 'the next assessment.')],
+      urgency: 'none',
+      blocked_by: details,
       days_to_deadline: days,
     };
   }

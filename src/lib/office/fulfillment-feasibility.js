@@ -164,7 +164,7 @@ function assessFeasibility(opp, ctx = {}) {
   if (product_class === 'oem_diagnostic_consumable') {
     set('proprietary_oem', 'blocked',
       `the deliverable is ${manufacturer ? `${manufacturer}'s` : 'a named manufacturer\'s'} proprietary `
-      + 'diagnostic consumable. Abiozen has no channel to it, and a chemical supplier cannot source it '
+      + 'diagnostic consumable. No distribution channel to it is on record, and a chemical supplier cannot source it '
       + 'at any price — these products do not exist in a chemical catalogue');
   } else if (product_class === 'clinical_diagnostic_consumable') {
     // The distinction ruling 24 item 6 asks for, stated at the point it changes the answer.
@@ -177,7 +177,7 @@ function assessFeasibility(opp, ctx = {}) {
   } else if (product_class === 'radiopharmaceutical') {
     set('proprietary_oem', 'blocked',
       'the deliverable is a radiopharmaceutical. Two independent barriers: it requires an NRC or '
-      + 'Agreement State radioactive materials licence, which Abiozen does not hold, and a '
+      + 'Agreement State radioactive materials licence, which is not on record, and a '
       + 'short half-life isotope must be produced near the point of use — neither is a sourcing problem');
   } else if (product_class === 'facility_service' || product_class === 'unrelated') {
     set('proprietary_oem', 'blocked',
@@ -199,7 +199,7 @@ function assessFeasibility(opp, ctx = {}) {
     set('oem_authorization', 'blocked', `the notice requires it: ${String(verified.bar).slice(0, 90)}`);
   } else if (/letter of authorization|authorized (dealer|distributor|reseller)|852\.212-71|gray market/i
     .test(`${opp.title || ''} ${opp.description || ''}`)) {
-    set('oem_authorization', 'blocked', 'the notice text requires OEM authorization, which Abiozen does not hold');
+    set('oem_authorization', 'blocked', 'the notice text requires OEM authorization, which is not on record');
   } else if (product_class === 'oem_diagnostic_consumable') {
     set('oem_authorization', 'unknown',
       'the notice does not require an authorization letter, but the product is OEM-proprietary. '
@@ -231,7 +231,7 @@ function assessFeasibility(opp, ctx = {}) {
   // 4. MINIMUM ORDER QUANTITIES
   const qtyHay = `${opp.title || ''} ${opp.description || ''}`;
   const moq = qtyHay.match(/minimum (order|quantity|purchase)[^.]{0,60}/i);
-  if (moq) set('minimum_order_quantity', 'unknown', `the notice states: "${moq[0].slice(0, 80)}" — compare against supplier MOQ, which we do not have`);
+  if (moq) set('minimum_order_quantity', 'unknown', `the notice states: "${moq[0].slice(0, 80)}" — compare against supplier MOQ, which is not on record`);
   else set('minimum_order_quantity', 'unknown', 'no quantities stated in the notice, and no supplier MOQ on record — neither side of the comparison exists');
 
   // 5. FULFILMENT LEAD TIME
@@ -257,8 +257,21 @@ function assessFeasibility(opp, ctx = {}) {
   const certText = qtyHay.match(/\b(ISO[\s/]?\d{4,5}|CLIA|CAP[- ]accredit|NELAP|ELAP|GLP|GCP|cGMP|FDA[- ]approved|510\(k\)|DEA registration|state licen[cs]e)\b/i);
   const heldCerts = caps.filter((c) => ['accreditation', 'certification', 'regulatory_authorization'].includes(c.kind));
   if (certText && !heldCerts.length) {
+    // PHRASING, AND IT IS NOT COSMETIC. This said "and Abiozen holds NO verified certification or
+    // accreditation of any kind" — a claim about the COMPANY, stated as a settled fact, written by
+    // a module that only ever reads the registry.
+    //
+    // opportunity-relevance.js was refactored on the owner's instruction — "do not hard-code current
+    // unverified capabilities as permanent business exclusions" — so that nothing in it knows what
+    // Abiozen holds; it is told. Its test forbids bar text containing "Abiozen holds", "does not" or
+    // "operates no". THIS MODULE WAS NEVER COVERED BY THAT, so the same sentence survived next door.
+    // The refactor fixed the place the defect was looked for.
+    //
+    // What this function actually knows is that the registry returned nothing. That is a statement
+    // about the record, it is true, and it stops being true the moment somebody records evidence —
+    // which is exactly the updateable profile the owner asked for.
     set('required_certifications', 'blocked',
-      `the notice references ${certText[0]} and Abiozen holds NO verified certification or accreditation of any kind`);
+      `the notice references ${certText[0]} and no verified certification or accreditation is on record`);
   } else if (certText) {
     set('required_certifications', 'unknown', `the notice references ${certText[0]}; check scope against what is held`);
   } else if (!heldCerts.length) {

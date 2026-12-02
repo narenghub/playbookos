@@ -244,5 +244,89 @@ test('PARTNER_REQUIRED is never one step from a bid', () => {
   assert.deepStrictEqual(r.blocked_by, ['on_site_laboratory', 'sequencing_laboratory']);
   // And not flattened into SKIP: the work IS Abiozen's line, and a partner route is real.
   assert.notStrictEqual(r.verdict, 'SKIP');
-  assert.match(r.headline, /facility we do not operate/);
+  assert.match(r.headline, /no record of operating/);
+});
+
+// ── A HARD BAR FOUND BY THE RANKER MUST REACH THE ADVICE ────────────────────
+//
+// Found on the live staging board 2026-12-02: seven of twenty-six shown opportunities carried
+// ranking tier BARRED and advice verdict PREPARE simultaneously, because nothing in
+// contract-advice.js read `ranking`. The board told procurement to start work on a notice another
+// layer of the same system had already judged unfulfillable.
+test('a cannot_be_fulfilled bar is never reported as PREPARE', () => {
+  const row = {
+    title: 'Microbiology Culture Media & Blood Reagents',
+    status: 'open',
+    response_deadline: '2026-12-20',
+    deadline_confirmed: false,
+    relevance: { verdict: 'RELEVANT', score: 70, reasons: [], vetoes: [], missing_credentials: [] },
+    ranking: {
+      score: 40,
+      tier: 'BARRED',
+      bars: [{
+        kind: 'cannot_be_fulfilled',
+        detail: 'required_certifications: the notice references cGMP and no verified certification '
+          + 'or accreditation is on record',
+      }],
+    },
+    missing_evidence: [],
+  };
+  const r = A.adviseOnContract(row, { now: new Date('2026-12-01T00:00:00Z') });
+
+  assert.strictEqual(r.verdict, 'CANNOT FULFIL', JSON.stringify(r));
+  assert.ok(!['BID NOW', 'PREPARE'].includes(r.verdict), 'a hard bar must not advise bid preparation');
+  assert.match(r.headline, /cannot be performed/);
+  assert.ok(r.blocked_by.some((b) => /cGMP/.test(b)), 'the bar must be carried in blocked_by');
+
+  // Exactly one step, and it is a capability DECISION rather than bid preparation. Confirming a
+  // deadline on a notice that cannot be fulfilled is work that cannot lead anywhere.
+  assert.strictEqual(r.steps.length, 1);
+  assert.strictEqual(r.steps[0].owner, 'Naresh');
+  assert.ok(!/deadline/i.test(r.steps[0].action), 'the step must not be a bid-preparation step');
+  assert.match(r.steps[0].detail, /reversible/,
+    'the bar must be stated as liftable by evidence, not as a permanent exclusion');
+});
+
+// SKIP means "not our line of work". These are reagents — squarely the line of work — so flattening
+// the two would lose the only part the owner can act on.
+test('CANNOT FULFIL is not flattened into SKIP, and the verdict is a declared one', () => {
+  const row = {
+    status: 'open',
+    response_deadline: '2026-12-20',
+    relevance: { verdict: 'RELEVANT', score: 70, reasons: [], vetoes: [], missing_credentials: [] },
+    ranking: { tier: 'BARRED', bars: [{ kind: 'cannot_be_fulfilled', detail: 'no verified certification is on record' }] },
+  };
+  const r = A.adviseOnContract(row, { now: new Date('2026-12-01T00:00:00Z') });
+  assert.notStrictEqual(r.verdict, 'SKIP');
+  assert.ok(A.VERDICTS.includes(r.verdict),
+    `${r.verdict} is returned but not declared in VERDICTS — an undeclared verdict makes a "valid verdict" assertion pass by never seeing it`);
+});
+
+// The negative control: without the bar, the same row advises PREPARE. Otherwise the branch above
+// could be swallowing every row and the assertions would still pass.
+test('without a hard bar the same row still advises PREPARE', () => {
+  const row = {
+    status: 'open',
+    response_deadline: '2026-12-20',
+    deadline_confirmed: false,
+    relevance: { verdict: 'RELEVANT', score: 70, reasons: [], vetoes: [], missing_credentials: [] },
+    ranking: { tier: 'REVIEW', bars: [] },
+    missing_evidence: [],
+  };
+  const r = A.adviseOnContract(row, { now: new Date('2026-12-01T00:00:00Z') });
+  assert.strictEqual(r.verdict, 'PREPARE', JSON.stringify(r));
+});
+
+// A bar of another kind must NOT trigger the branch — only cannot_be_fulfilled is a hard bar.
+test('a non-fulfilment bar does not suppress bid preparation', () => {
+  const row = {
+    status: 'open',
+    response_deadline: '2026-12-20',
+    deadline_confirmed: false,
+    relevance: { verdict: 'RELEVANT', score: 70, reasons: [], vetoes: [], missing_credentials: [] },
+    ranking: { tier: 'REVIEW', bars: [{ kind: 'some_other_concern', detail: 'worth a look' }] },
+    missing_evidence: [],
+  };
+  const r = A.adviseOnContract(row, { now: new Date('2026-12-01T00:00:00Z') });
+  assert.strictEqual(r.verdict, 'PREPARE', JSON.stringify(r));
 });
