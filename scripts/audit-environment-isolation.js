@@ -66,9 +66,18 @@ const bar = (c = '─') => c.repeat(78);
 //              back — a published post, a sent email, a charged card, a rewritten shared index, a
 //              pushed commit. These must be ABSENT outside production.
 //   crossenv   reads or writes a database belonging to another environment. Must be ABSENT.
+//   shared     the SAME VALUE is in use in production, so exposure here is exposure there. The
+//              credential does nothing to the outside world by itself, which is exactly why it gets
+//              missed: it reads as local while quietly making a staging compromise a production one.
+//              Fixed by giving the environment its OWN value, not by deleting it — staging needs an
+//              admin login to be useful at all. Fails outside production until it has one.
 //   metered    costs money and nothing else; a staging run wastes credit but changes no state that
 //              anyone outside sees. Reported, never failed on.
 //   local      confined to this environment.
+//   placeholder  a template value nobody replaced. Not a credential and not harmless: it is a
+//              variable the code may branch on, and a deployment that "has a key" when the key is
+//              the word YOUR_SEARCH_API_KEY is a deployment that fails at the far end of a call
+//              rather than at configuration time.
 //
 // A credential whose absence would stop the environment working at all is still classified by what
 // it can DO, not by how inconvenient its absence is. Inconvenience is not a containment argument.
@@ -85,6 +94,27 @@ const CREDENTIALS = [
   { name: 'ALGOLIA_API_KEY', effect: 'external', channel: 'Algolia (WRITE key)', can: 'REWRITES abiozen_products — the index the live marketplace searches' },
   { name: 'GITHUB_TOKEN', effect: 'external', channel: 'GitHub', can: 'writes to the repository' },
   { name: 'NEWSAPI_KEY', effect: 'metered', channel: 'NewsAPI', can: 'consumes a shared request quota' },
+  { name: 'LINKEDIN_CLIENT_SECRET', effect: 'external', channel: 'LinkedIn OAuth', can: 'mints a new posting token even after the access token is removed' },
+  { name: 'LINKEDIN_ORG_CLIENT_SECRET', effect: 'external', channel: 'LinkedIn OAuth (company page)', can: 'mints a company-page posting token' },
+  { name: 'STRIPE_WEBHOOK_SECRET', effect: 'external', channel: 'Stripe', can: 'validates live Stripe callbacks, so staging would accept and act on real payment events' },
+  { name: 'TWILIO_ACCOUNT_SID', effect: 'local', channel: 'WhatsApp (Twilio)', can: 'identifies the account; inert without TWILIO_AUTH_TOKEN' },
+  { name: 'ALGOLIA_ANALYTICS_KEY', effect: 'metered', channel: 'Algolia Analytics (read)', can: 'reads search analytics; cannot write the index' },
+  { name: 'ALGOLIA_RECOMMENDATION_KEY', effect: 'metered', channel: 'Algolia Recommend (read)', can: 'reads recommendations; cannot write the index' },
+  { name: 'ALGOLIA_USAGE_KEY', effect: 'metered', channel: 'Algolia Usage (read)', can: 'reads usage figures; cannot write the index' },
+
+  // ── shared with production ──
+  //
+  // Each of these is the SAME VALUE as production's. None reaches the outside world on its own,
+  // which is why they survived the first pass of this audit: they look local. They are not. An
+  // admin password that works in both places means anyone who gets into staging is in production,
+  // and a webhook secret that validates in both means a caller who learns it can drive either.
+  { name: 'ADMIN_PASSWORD', effect: 'shared', channel: 'this app\'s admin login', can: 'signs in as the owner — and the same value signs in to PRODUCTION' },
+  { name: 'TRIGGERS_SECRET', effect: 'shared', channel: 'inbound trigger endpoint', can: 'fires scheduled jobs; the same value is accepted by production' },
+  { name: 'PLAYBOOKOS_WEBHOOK_SECRET', effect: 'shared', channel: 'inbound webhook', can: 'authenticates webhook callers; the same value is accepted by production' },
+  { name: 'ENGAGEMENT_SECRET', effect: 'shared', channel: 'engagement tracking endpoint', can: 'signs engagement callbacks; the same value is accepted by production' },
+
+  // ── placeholder ──
+  { name: 'YOUR_SEARCH_API_KEY', effect: 'placeholder', channel: '(none — a template value)', can: 'nothing; it is the literal placeholder text from a setup guide' },
 
   // ── cross-environment database ──
   { name: 'ABIOZEN_DATABASE_URL', effect: 'crossenv', channel: "Abiozen production Django DB", can: 'reads another product\'s production database' },
@@ -125,21 +155,30 @@ async function main() {
   log('1. CREDENTIALS BY BLAST RADIUS');
   log(bar());
 
-  for (const group of ['external', 'crossenv', 'metered', 'local']) {
+  for (const group of ['external', 'crossenv', 'shared', 'placeholder', 'metered', 'local']) {
     const rows = CREDENTIALS.filter((c) => c.effect === group);
     log(`\n  ${group.toUpperCase()}`);
     for (const c of rows) {
       const here = present(c.name);
-      const bad = here && !isProd && (group === 'external' || group === 'crossenv');
+      const FAILING = ['external', 'crossenv', 'shared', 'placeholder'];
+      const bad = here && !isProd && FAILING.includes(group);
       if (bad) {
         fail++;
         findings.push(`${c.name} — ${c.can}`);
-        log(`  REACHABLE  ${c.name}`);
+        log(`  ${group === 'shared' ? 'SHARED    ' : group === 'placeholder' ? 'PLACEHOLD ' : 'REACHABLE '} ${c.name}`);
         log(`             ${c.channel} — ${c.can}`);
       } else if (here) {
         log(`  present    ${c.name}  (${c.channel})`);
       } else {
-        log(`  absent     ${c.name}  (${c.channel}) — fails closed at the transport`);
+        // The reason absence is GOOD differs by class, and one sentence for all of them would be
+        // wrong for most: a missing transport credential fails closed, a missing shared secret
+        // simply is not shared, and a missing placeholder was never anything.
+        const why = group === 'shared' ? 'not shared with production'
+          : group === 'placeholder' ? 'no template value left behind'
+            : group === 'crossenv' ? 'no route to another environment'
+              : group === 'metered' || group === 'local' ? 'not configured here'
+                : 'fails closed at the transport';
+        log(`  absent     ${c.name}  (${c.channel}) — ${why}`);
       }
     }
   }
@@ -258,8 +297,11 @@ async function main() {
   log(`FAIL — ${fail} finding(s). This environment is NOT contained.`);
   for (const f of findings) log(`  · ${f}`);
   log('');
-  log('Each is fixed by REMOVING the credential from this environment, not by adding a code gate:');
-  log('an absent credential fails at the transport whichever road the code took to reach it.');
+  log('EXTERNAL and CROSSENV are fixed by REMOVING the credential from this environment, not by');
+  log('adding a code gate: an absent credential fails at the transport whichever road the code took.');
+  log('SHARED is fixed by giving this environment its OWN value — deleting an admin password makes');
+  log('the environment unusable, and reusing production\'s makes a compromise here a compromise there.');
+  log('A PLACEHOLDER is fixed by removing it, so the failure happens at configuration time.');
   log(bar('═'));
   process.exit(1);
 }
