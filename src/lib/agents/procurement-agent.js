@@ -1,3 +1,4 @@
+const { publicBaseUrl } = require('../public-host');
 // Procurement Agent — daily sourcing briefing (v1) + automated supplier outreach (v2).
 // v1: pulls market-intelligence demand and has Claude propose sourcing tasks, routed
 // to the approval queue for the CEO.
@@ -16,7 +17,7 @@ const rfqGuard = require('../procurement/rfq-identity-guard');
 
 const AGENT = 'procurement-agent';
 const PROC_MODEL = 'claude-opus-4-8';
-const BASE_URL = () => process.env.BASE_URL || 'https://playbook.abiozen.com';
+const BASE_URL = () => publicBaseUrl('https://playbook.abiozen.com');
 
 function mondayOf(date = new Date()) {
   const d = new Date(date);

@@ -1,3 +1,4 @@
+const { publicBaseUrl } = require('./public-host');
 const crypto = require('crypto');
 const { query } = require('./db');
 const { excludeExternalSql } = require('./roles');
@@ -33,7 +34,7 @@ function weeklyReportHtml({ monthRevenue, monthTarget, pct, analysis }) {
         <h3 style="color:#0D7377">AI Analysis</h3>
         <p style="line-height:1.7;color:#333">${analysis}</p>
         <hr style="border:none;border-top:1px solid #eee;margin:16px 0">
-        <p style="font-size:12px;color:#888">View full dashboard: ${process.env.BASE_URL || 'http://localhost:3000'}</p>
+        <p style="font-size:12px;color:#888">View full dashboard: ${publicBaseUrl('http://localhost:3000')}</p>
       </div>
     </div>
   `;
@@ -142,7 +143,7 @@ async function scoreAllAndCoach({ dryRun = false, date = null } = {}) {
     <p style="white-space:pre-wrap;margin:0 0 12px 0">${row.note}</p>
     ${row.blockers && row.blockers.length ? `<p style="font-size:12px;color:#888;margin:0">Blockers detected: ${row.blockers.join('; ')}</p>` : ''}
     <hr style="border:none;border-top:1px solid #eee;margin:16px 0">
-    <p style="font-size:11px;color:#888;margin:0">View dashboard: ${process.env.BASE_URL || 'http://localhost:3000'}</p>
+    <p style="font-size:11px;color:#888;margin:0">View dashboard: ${publicBaseUrl('http://localhost:3000')}</p>
   </div>
 </div>`
       });

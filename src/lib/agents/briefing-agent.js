@@ -1,3 +1,4 @@
+const { publicBaseUrl } = require('../public-host');
 const crypto = require('crypto');
 const { query } = require('../db');
 const { runClaudeAnalysis } = require('../core');
@@ -272,7 +273,7 @@ function renderBriefingEmail(data, briefingText) {
       </table>
     </div>` : ''}
     <hr style="border:none;border-top:1px solid #eee;margin:20px 0">
-    <p style="font-size:11px;color:#888;margin:0">View full dashboard: ${process.env.BASE_URL || 'http://localhost:3000'}</p>
+    <p style="font-size:11px;color:#888;margin:0">View full dashboard: ${publicBaseUrl('http://localhost:3000')}</p>
   </div>
 </div>`;
 }
