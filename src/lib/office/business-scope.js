@@ -151,6 +151,27 @@ const SUPPLY_SIGNALS = Object.freeze([
 
 const SERVICE_PSC = /^(Q|B|H|R|F)/i;
 
+// ── SUPPLIES CODES, WHERE SILENCE MEANS "GO AND LOOK" ───────────────────────
+//
+// 65 (medical/dental/veterinary), 66 (instruments and laboratory equipment) and 68 (chemicals and
+// chemical products) are the federal supply groups our materials business lives in.
+//
+// This exists because of what the first run of this report did to "Propylene Glycol" — PSC 6810,
+// relevance 97, closing that same day. No category matched, because the stored description carries
+// no reagent-grade vocabulary, so it landed in "outside the named scope: records that inflate a
+// count without adding an opportunity". That is a chemical purchase, and the report had buried it
+// under the heading for noise.
+//
+// The tempting fix was a title rule: the title IS a molecule name, so call it a research chemical.
+// That is wrong, and the pool-chlorine test says why — "Sodium hypochlorite for pool maintenance"
+// is also a molecule name in PSC 6810, and is also not our business. A title cannot separate them.
+//
+// So the honest classification is neither. A supplies-coded record with nothing readable is an
+// UNKNOWN, and the action it implies is "fetch the notice", not "reject". Putting it in the
+// cannot-tell-yet group is the difference between the owner seeing three chemical buys that need
+// a document pulled and seeing them filed as noise.
+const SUPPLY_GROUP_PSC = /^(65|66|68)/;
+
 function anyMatch(patterns, text) {
   for (const re of patterns) if (re.test(text)) return re;
   return null;
@@ -187,27 +208,48 @@ function classifyScope({ title = '', text = '', psc = '', naics = '', noticeType
   }
   const rdCoded = RD_PSC.test(psc || '') || RD_NAICS.test(naics || '');
 
+  const hasSupplyLanguage = anyMatch(SUPPLY_SIGNALS.map(([re]) => re), hay);
+
   if (funding.length) {
     character = 'research_funding';
     reasons.push(...funding.map((f) => `character: ${f}`));
-  } else if (rdCoded && thin) {
-    // R&D-coded with nothing to read. Not called funding — called unclear, loudly — because
-    // guessing here is how a procurement gets filed as a grant and dropped.
-    character = 'unclear';
-    reasons.push('character: R&D-coded, but the solicitation text is too thin to tell a purchase '
-      + 'from a funding announcement — fetch the notice before deciding');
-  } else {
-    const supply = anyMatch(SUPPLY_SIGNALS.map(([re]) => re), hay);
-    if (supply) {
-      character = 'supply';
-      reasons.push('character: quantities, delivery or shipping terms — a purchase of goods');
-    } else if (SERVICE_PSC.test(psc || '')) {
-      character = 'services';
-      reasons.push(`character: PSC ${psc} is a services code`);
-    } else if (rdCoded) {
+  } else if (rdCoded) {
+    // R&D CODES ARE DECIDED BEFORE PURCHASE LANGUAGE, not after.
+    //
+    // The first version checked supply signals first, and a NASA R&D solicitation containing the
+    // word "deliverable" came out as a purchase of goods. An R&D code is a stronger statement
+    // about the instrument than the presence of a delivery noun, which appears in almost every
+    // research solicitation ever written.
+    if (thin) {
+      character = 'unclear';
+      reasons.push('character: R&D-coded, and the stored text is too thin to tell a purchase from '
+        + 'a funding announcement — fetch the notice before deciding');
+    } else if (hasSupplyLanguage) {
+      // Genuinely ambiguous: agencies do buy R&D services on ordinary contracts. Saying so is
+      // better than picking, because picking wrong in either direction loses the record.
+      character = 'unclear';
+      reasons.push('character: R&D-coded but carrying purchase language — this could be a contract '
+        + 'or an assistance instrument, and only the notice says which');
+    } else {
       character = 'research_funding';
       reasons.push(`character: R&D-coded (${psc || naics}) with no purchase language`);
     }
+  } else if (hasSupplyLanguage) {
+    character = 'supply';
+    reasons.push('character: quantities, delivery or shipping terms — a purchase of goods');
+  } else if (SERVICE_PSC.test(psc || '')) {
+    character = 'services';
+    reasons.push(`character: PSC ${psc} is a services code`);
+  }
+
+  // A supplies-coded record that matched no category is an UNKNOWN, not a rejection. See
+  // SUPPLY_GROUP_PSC: this is what keeps a chemical purchase out of the noise bucket.
+  const needsNotice = !categories.length && SUPPLY_GROUP_PSC.test(psc || '')
+    && character !== 'research_funding';
+  if (needsNotice) {
+    character = 'unclear';
+    reasons.push(`character: PSC ${psc} is a materials supply group, but nothing in the stored `
+      + 'text identifies what is being bought — fetch the notice; do not file this as out of scope');
   }
 
   return {
@@ -215,6 +257,7 @@ function classifyScope({ title = '', text = '', psc = '', naics = '', noticeType
     category_labels: categories.map((c) => CATEGORIES[c].label),
     in_named_scope: categories.length > 0,
     commercial_character: character,
+    needs_notice: needsNotice,
     // The one the owner actually asked for: a thing we could sell, in a category he named.
     genuine_commercial: categories.length > 0
       && (character === 'supply' || character === 'services'),

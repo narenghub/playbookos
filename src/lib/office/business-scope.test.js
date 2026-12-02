@@ -90,6 +90,43 @@ test('a PSC alone never puts something in scope', () => {
   assert.strictEqual(r.genuine_commercial, false);
 });
 
+test('a supplies-coded record with nothing readable is UNKNOWN, not rejected', () => {
+  // The defect this fixes, from the first live run: "Propylene Glycol", PSC 6810, relevance 97,
+  // closing that same day, was filed under "records that inflate a count without adding an
+  // opportunity" because the stored description carries no reagent vocabulary. A chemical
+  // purchase had been put under the heading for noise.
+  const r = S.classifyScope({ title: 'Propylene Glycol', text: '', psc: '6810', naics: '325998' });
+  assert.strictEqual(r.needs_notice, true);
+  assert.strictEqual(r.commercial_character, 'unclear');
+  assert.ok(r.reasons.some((x) => /do not file this as out of scope/.test(x)));
+});
+
+test('the unknown rule does NOT fire once a category is identified', () => {
+  // It is a fallback for silence, not a blanket over PSC 65/66/68. A record whose text names a
+  // category has been judged, and must not be sent back for a document fetch.
+  const r = S.classifyScope({
+    title: 'Reagent-grade acetonitrile', text: long('ACS-grade solvent, deliver 20 litres.'),
+    psc: '6810',
+  });
+  assert.strictEqual(r.needs_notice, false);
+  assert.strictEqual(r.commercial_character, 'supply');
+  assert.ok(r.genuine_commercial);
+});
+
+test('an R&D code outranks a delivery noun', () => {
+  // A NASA R&D solicitation containing the word "deliverable" came out as a purchase of goods on
+  // the first run. An R&D code is a stronger statement about the instrument than a delivery noun,
+  // which appears in nearly every research solicitation ever written.
+  const r = S.classifyScope({
+    title: 'Venous Thrombosis (VT)',
+    text: long('The contractor shall deliver quarterly reports on each deliverable.'),
+    psc: 'AN22', naics: '541715',
+  });
+  assert.notStrictEqual(r.commercial_character, 'supply');
+  assert.strictEqual(r.commercial_character, 'unclear');
+  assert.ok(r.reasons.some((x) => /could be a contract or an assistance instrument/.test(x)));
+});
+
 test('R&D-coded with no text is UNCLEAR, not quietly filed as funding', () => {
   // Guessing here is how a real procurement gets filed as a grant and dropped. The honest output
   // is "fetch the notice", and it must say so.

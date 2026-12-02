@@ -66,6 +66,10 @@ function section(title, rows, note) {
     } else {
       log('    scope: NO named category matched in the text');
     }
+    if (scope.needs_notice) {
+      log('    → a materials supply code with nothing readable. PULL THE NOTICE: this is where a '
+        + 'genuine chemical purchase hides.');
+    }
     if (scope.text_was_thin) {
       // Said explicitly every time. "No category matched" and "there was almost nothing to match
       // against" are different answers, and only the second one tells a reader to fetch the notice
@@ -122,6 +126,14 @@ async function main() {
     + '← scores well, but no named category appears in the text');
   log(`  cannot tell yet    : ${String(t.unclear.length).padStart(3)}  `
     + '← the notice must be fetched before this can be judged');
+  const needsNotice = considered.filter((x) => x.scope.needs_notice).length;
+  if (needsNotice) {
+    log('');
+    log(`  of which ${needsNotice} carr${needsNotice === 1 ? 'ies' : 'y'} a materials supply code `
+      + '(PSC 65/66/68) with nothing readable in the stored text.');
+    log('  Those are the likeliest genuine chemical purchases on the board, and the only thing');
+    log('  standing between them and a decision is a document fetch.');
+  }
 
   const byCat = new Map();
   for (const { scope } of considered) {
