@@ -32,7 +32,7 @@
 // version; genuinely changed content does.
 'use strict';
 
-const VERSION = '2026-12-02.opportunities.v6';
+const VERSION = '2026-12-02.opportunities.v7';
 
 const CREATED_TABLES = Object.freeze([
   'opportunity_import_batches',
@@ -501,6 +501,37 @@ const DDL = [
        'confirm_deadline','verify_capability','source_supplier','price_quote',
        'assemble_proposal','obtain_approval','submit_response'
      )),
+     -- ── v7: ACKNOWLEDGMENT AND ESCALATION ARE FACTS, NOT STATUSES ──────────────
+     --
+     -- The temptation was to add 'acknowledged' and 'escalated' to the status CHECK. Both are
+     -- wrong, and for the same reason: an assignment that has been acknowledged is still OPEN,
+     -- and so is one that has been escalated. Folding them into status would make it impossible
+     -- to express the two states that matter most — open and unacknowledged, and open and
+     -- escalated — because a row has one status and these are independent of it.
+     --
+     -- The first is the whole point of tracking acknowledgment at all. SILENCE IS THE SIGNAL.
+     -- An assignment nobody has opened is not progressing, and it looks identical to one being
+     -- worked on if the only thing recorded is "open".
+     acknowledged_at   TIMESTAMPTZ,
+     acknowledged_by   TEXT,
+     escalated_at      TIMESTAMPTZ,
+     escalated_to      TEXT,
+     escalation_reason TEXT,
+     -- Acknowledgment is a person saying "I have this". A timestamp with no name is an event with
+     -- no author, which is exactly what an escalation later has to argue about.
+     CONSTRAINT opportunity_assignments_ack_has_author CHECK (
+       (acknowledged_at IS NULL AND acknowledged_by IS NULL)
+       OR (acknowledged_at IS NOT NULL AND acknowledged_by IS NOT NULL
+           AND length(btrim(acknowledged_by)) > 0)),
+     -- An escalation must name who it went to AND why. An escalation with no reason is a
+     -- notification, and the person receiving it cannot act on it.
+     CONSTRAINT opportunity_assignments_escalation_accounted CHECK (
+       (escalated_at IS NULL AND escalated_to IS NULL AND escalation_reason IS NULL)
+       OR (escalated_at IS NOT NULL AND escalated_to IS NOT NULL
+           AND escalation_reason IS NOT NULL AND length(btrim(escalation_reason)) >= 10)),
+     -- Acknowledgment cannot precede the assignment it acknowledges.
+     CONSTRAINT opportunity_assignments_ack_after_assigned CHECK (
+       acknowledged_at IS NULL OR acknowledged_at >= assigned_at),
      CONSTRAINT opportunity_assignments_status CHECK (status IN ('open','blocked','done','cancelled')),
      -- A terminal state carries its account and its timestamp; a live one carries neither. Both
      -- halves matter: "done" with no resolution is the status flip this is meant to prevent, and a
@@ -570,6 +601,50 @@ const DDL = [
   `CREATE TRIGGER prpa_assignment_guard_trg
      BEFORE INSERT OR UPDATE ON opportunity_assignments
      FOR EACH ROW EXECUTE FUNCTION prpa_assignment_guard()`,
+
+  // ── v7 — ACKNOWLEDGMENT AND ESCALATION, APPLIED TO AN EXISTING TABLE ──────
+  //
+  // These columns are declared in the CREATE TABLE above, which is where a reader looks for the
+  // shape. On a database that ALREADY HAS the table — staging does, as of this morning — that
+  // CREATE is a silent no-op and the columns never arrive.
+  //
+  // That is the defect of the day, in its fourth costume: the migration looks applied, nothing
+  // errors, and the first symptom is a column-does-not-exist at the moment a feature first writes
+  // to it. v6's tables never reached staging; the boot check's list omitted them; the objective row
+  // was never seeded anywhere. Each one was a thing declared and not actually applied.
+  //
+  // So the columns and their constraints are ALSO stated as idempotent ALTERs, following the
+  // verified_capabilities pattern above: ADD COLUMN IF NOT EXISTS, then DROP CONSTRAINT IF EXISTS
+  // before ADD CONSTRAINT, because Postgres has no ADD CONSTRAINT IF NOT EXISTS and a re-run must
+  // not fail on a constraint that is already correct.
+  `ALTER TABLE opportunity_assignments ADD COLUMN IF NOT EXISTS acknowledged_at TIMESTAMPTZ`,
+  `ALTER TABLE opportunity_assignments ADD COLUMN IF NOT EXISTS acknowledged_by TEXT`,
+  `ALTER TABLE opportunity_assignments ADD COLUMN IF NOT EXISTS escalated_at TIMESTAMPTZ`,
+  `ALTER TABLE opportunity_assignments ADD COLUMN IF NOT EXISTS escalated_to TEXT`,
+  `ALTER TABLE opportunity_assignments ADD COLUMN IF NOT EXISTS escalation_reason TEXT`,
+  `ALTER TABLE opportunity_assignments
+     DROP CONSTRAINT IF EXISTS opportunity_assignments_ack_has_author`,
+  `ALTER TABLE opportunity_assignments
+     ADD CONSTRAINT opportunity_assignments_ack_has_author CHECK (
+       (acknowledged_at IS NULL AND acknowledged_by IS NULL)
+       OR (acknowledged_at IS NOT NULL AND acknowledged_by IS NOT NULL
+           AND length(btrim(acknowledged_by)) > 0))`,
+  `ALTER TABLE opportunity_assignments
+     DROP CONSTRAINT IF EXISTS opportunity_assignments_escalation_accounted`,
+  `ALTER TABLE opportunity_assignments
+     ADD CONSTRAINT opportunity_assignments_escalation_accounted CHECK (
+       (escalated_at IS NULL AND escalated_to IS NULL AND escalation_reason IS NULL)
+       OR (escalated_at IS NOT NULL AND escalated_to IS NOT NULL
+           AND escalation_reason IS NOT NULL AND length(btrim(escalation_reason)) >= 10))`,
+  `ALTER TABLE opportunity_assignments
+     DROP CONSTRAINT IF EXISTS opportunity_assignments_ack_after_assigned`,
+  `ALTER TABLE opportunity_assignments
+     ADD CONSTRAINT opportunity_assignments_ack_after_assigned CHECK (
+       acknowledged_at IS NULL OR acknowledged_at >= assigned_at)`,
+  // The board's hottest read: what is open, unacknowledged, and running out of time.
+  `CREATE INDEX IF NOT EXISTS opportunity_assignments_attention_idx
+     ON opportunity_assignments (company_id, status, due_on)
+     WHERE status IN ('open','blocked')`,
 
   // ── THE VERIFICATION TASKS THEMSELVES, MADE DURABLE ───────────────────────
   //
