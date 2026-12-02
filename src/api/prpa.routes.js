@@ -756,7 +756,7 @@ router.post('/prpa/tracker/refresh', [authMiddleware, staffOnly, adminOnly, reso
 
     await audit(req, {
       action: 'discovery.refresh',
-      detail: { batch_id: out.batchId || null, counts, route: (out.route && out.route.route) || null },
+      detail: { batch_id: out.batchId || null, counts, route: out.route || null },
     });
 
     if (!out.ok) {
@@ -771,7 +771,11 @@ router.post('/prpa/tracker/refresh', [authMiddleware, staffOnly, adminOnly, reso
       ok: true,
       counts,
       batch_id: out.batchId || null,
-      route: (out.route && out.route.route) || null,
+      // The interface that ACTUALLY fetched these rows, not the one we would prefer. Until
+      // 2026-12-02 this read out.route.route, which was the PREFERENCE and said 'official' on
+      // every run while every record came from the SGS fallback.
+      route: out.route || null,
+      preferred_route: (out.preferred_route && out.preferred_route.route) || null,
       freshness: out.freshness || null,
       ran_for_ms: Date.now() - started,
       // Zero new is an ORDINARY outcome and must not read as a fault. Said here so the UI does not

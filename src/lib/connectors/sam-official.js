@@ -312,6 +312,18 @@ function planWindows({ from, to, maxDays = MAX_RANGE_DAYS } = {}) {
  * does not depend on reading the code — particularly while one of the two routes is undocumented
  * and could stop working on any given morning.
  */
+// ── THIS RETURNS A PREFERENCE, NOT AN OBSERVATION ───────────────────────────
+//
+// It answers "which interface would we like to use", from one input: whether a key exists. It does
+// NOT contact anything, so it cannot and does not tell you which interface produced any records.
+//
+// That distinction was lost once and it mattered. sam-sgs-job recorded this value as the run's
+// `route`, so every sync row and every Refresh Now response said `official` on a day when
+// api.sam.gov returned a zero-byte 404 from three independent networks and the job's fetch was an
+// unconditional call to the SGS backend. A false provenance label, in a federal compliance pipeline.
+//
+// A caller that needs to state where data CAME FROM must record what actually fetched it. The name
+// of this function is `choose`, and choosing is not doing.
 function chooseRoute({ apiKey = null, preferOfficial = true } = {}) {
   if (apiKey && String(apiKey).trim()) {
     return {

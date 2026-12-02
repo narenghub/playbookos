@@ -267,3 +267,39 @@ test('a window inside the limit is one window', () => {
   assert.strictEqual(w.length, 1);
   assert.deepStrictEqual(w[0], { postedFrom: '11/01/2026', postedTo: '12/01/2026' });
 });
+
+// ── chooseRoute IS A PREFERENCE, AND CALLERS MUST NOT READ IT AS PROVENANCE ──
+//
+// On 2026-12-02 every harvest recorded `route: official` while 100% of records came from the SGS
+// backend, because the job stored this function's answer as the run's route. chooseRoute contacts
+// nothing; it reports what we would prefer given a key.
+test('chooseRoute says official whenever a key exists, having contacted nothing', () => {
+  const c = O.chooseRoute({ apiKey: 'any-non-empty-value', preferOfficial: true });
+  assert.strictEqual(c.route, 'official');
+  // The proof that it is a preference and not an observation: the same answer for a key that
+  // could not possibly work.
+  const bogus = O.chooseRoute({ apiKey: 'definitely-not-a-real-key', preferOfficial: true });
+  assert.strictEqual(bogus.route, 'official');
+  assert.strictEqual(bogus.fallback, 'sgs');
+});
+
+test('with no key it reports sgs and marks it unsupported', () => {
+  const c = O.chooseRoute({ apiKey: null });
+  assert.strictEqual(c.route, 'sgs');
+  assert.strictEqual(c.supported, false);
+  assert.match(c.reason, /undocumented/);
+});
+
+// The harvest job must record what FETCHED. This asserts the job no longer stores the preference as
+// the route — read from source, because the alternative is a live harvest in a unit test.
+test('the harvest job records the route that ran, not the one preferred', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const src = fs.readFileSync(path.join(__dirname, 'sam-sgs-job.js'), 'utf8');
+  assert.ok(/const ACTUAL_ROUTE = 'sgs'/.test(src),
+    'the job must name the interface that actually fetched');
+  assert.ok(!/route: routeChoice\.route/.test(src),
+    'the job is still recording the PREFERENCE as the route');
+  assert.ok(/preferred_route/.test(src),
+    'the preference must still be reported, beside the actual route rather than instead of it');
+});

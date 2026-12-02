@@ -125,7 +125,31 @@ async function runHarvestAndImport(q, {
     apiKey: process.env.SAM_API_KEY || null,
     preferOfficial: true,
   });
-  log(`  route: ${routeChoice.route}${routeChoice.supported ? '' : ' (unsupported)'} — ${routeChoice.reason}`);
+  log(`  preferred route: ${routeChoice.route} — ${routeChoice.reason}`);
+
+  // ── THE ROUTE THAT RAN, NOT THE ROUTE THAT WAS PREFERRED ─────────────────
+  //
+  // Found 2026-12-02 by reading a live Refresh Now response that said `route: "official"`, on a day
+  // when api.sam.gov had been measured as unreachable from three independent networks.
+  //
+  // chooseRoute() returns a PREFERENCE. It answers "which interface would we like", and it says
+  // 'official' the moment a SAM_API_KEY exists — it never asks whether that interface answers. The
+  // fetch below is unconditionally SGS.harvest(). The official route is not attempted here at all.
+  //
+  // So every run was recording `route: official` into the sync row and onto the board while one
+  // hundred percent of the records came from the undocumented SGS backend. A false provenance label,
+  // written to the database, in a pipeline whose whole purpose is federal compliance — and it is the
+  // same defect class as the rest: a MEASUREMENT (a key is present) standing in for the PROPERTY
+  // (that interface produced these rows).
+  //
+  // ACTUAL_ROUTE is what fetched. When the official route is implemented as a real attempt, this
+  // becomes the result of that attempt rather than a constant, and the preference stays beside it so
+  // "we wanted official and used SGS" remains sayable.
+  const ACTUAL_ROUTE = 'sgs';
+  if (routeChoice.route !== ACTUAL_ROUTE) {
+    log(`  actual route  : ${ACTUAL_ROUTE} — the official route is not attempted by this job; `
+      + 'the preference above is recorded, not performed');
+  }
 
   let rows;
   let stats;
@@ -133,7 +157,7 @@ async function runHarvestAndImport(q, {
     ({ rows, stats } = await SGS.harvest({ log, ...harvestOpts }));
   } catch (e) {
     await closeSyncRecord(rec, {
-      ok: false, error: e.message, log, deps, q, route: routeChoice.route,
+      ok: false, error: e.message, log, deps, q, route: ACTUAL_ROUTE,
     });
     throw e;
   }
@@ -165,12 +189,12 @@ async function runHarvestAndImport(q, {
     const error = 'harvest saw ZERO records across every NAICS code — the route or its response '
       + `shape has changed. Verify ${SGS.SGS_SEARCH} by hand before trusting the board.`;
     await closeSyncRecord(rec, {
-      ok: false, error, log, deps, q, route: routeChoice.route, freshest,
+      ok: false, error, log, deps, q, route: ACTUAL_ROUTE, freshest,
     });
-    return { ok: false, stats, error, route: routeChoice, freshness };
+    return { ok: false, stats, error, route: ACTUAL_ROUTE, preferred_route: routeChoice, freshness };
   }
 
-  if (dryRun) return { ok: true, stats, dryRun: true, rows, route: routeChoice, freshness };
+  if (dryRun) return { ok: true, stats, dryRun: true, rows, route: ACTUAL_ROUTE, preferred_route: routeChoice, freshness };
 
   const slug = process.env.PRPA_COMPANY_SLUG || 'abiozen';
 
@@ -205,7 +229,7 @@ async function runHarvestAndImport(q, {
   if (!c.rows.length) {
     const error = `no active company with slug "${slug}"`;
     await closeSyncRecord(rec, {
-      ok: false, error, log, deps, q, route: routeChoice.route, freshest,
+      ok: false, error, log, deps, q, route: ACTUAL_ROUTE, freshest,
     });
     return { ok: false, stats, error };
   }
@@ -259,7 +283,7 @@ async function runHarvestAndImport(q, {
   // index offered at this time" is the only claim the run can honestly make.
   await closeSyncRecord(rec, {
     ok: true, log, deps, q, watermark: new Date().toISOString().slice(0, 10),
-    route: routeChoice.route, freshest,
+    route: ACTUAL_ROUTE, freshest,
   });
 
   return {
@@ -271,7 +295,8 @@ async function runHarvestAndImport(q, {
     syncRecorded: !!(rec && rec.syncId),
     // Provenance and freshness travel on the result too, so a caller that does not read the
     // database still knows which interface answered and whether the feed is producing.
-    route: routeChoice,
+    route: ACTUAL_ROUTE,
+    preferred_route: routeChoice,
     freshness,
     syncUnrecordedReason: (rec && rec.unrecorded) || null,
   };
