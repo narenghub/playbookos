@@ -80,11 +80,14 @@ const PSC_FAMILY = Object.freeze({
   B5: { base: 55, lines: ['analytical_services'],
     note: 'studies/analysis — "Sample Analysis, Maurepas cyanotoxin", "Laboratory Analysis of Water Samples"' },
 
-  // ── Medical services (Q-family). The core of the analytical line. ──
-  Q3: { base: 85, lines: ['analytical_services'],
-    note: 'medical laboratory testing — "New Reference Lab Testing | VISN 15" (the one that qualified)' },
-  Q5: { base: 70, lines: ['analytical_services'],
-    note: 'medical services — "NWI Offsite Pathology Services"' },
+  // ── Medical services (Q-family). Clinical delivery, which is NOT the current priority. ──
+  Q3: { base: 40, lines: ['analytical_services'],
+    note: 'medical laboratory testing — clinical diagnostics, OUTSIDE the current priority as of '
+      + '2026-12-02; still scoreable because analytical testing of materials is in scope, but no '
+      + 'longer the heaviest weight in the engine ("New Reference Lab Testing | VISN 15")' },
+  Q5: { base: 30, lines: ['analytical_services'],
+    note: 'medical services — pathology and clinical service delivery, outside the current priority '
+      + '("NWI Offsite Pathology Services")' },
 
   // ── Quality control, testing and inspection (H-family). Genuinely split; text decides. ──
   H3: { base: 25, lines: ['analytical_services'],
@@ -94,8 +97,16 @@ const PSC_FAMILY = Object.freeze({
   H2: { base: 0, lines: [], note: 'equipment inspection — "USNS KAISER Ultrasonic Gauging Hull Survey"' },
 
   // ── Goods. When the government buys the molecule itself. ──
-  65: { base: 85, lines: ['molecule_commerce'],
-    note: 'drugs, biologicals, in-vitro diagnostics, laboratory supplies' },
+  //
+  // These are now a FALLBACK. The 65 and 66 families each span products Abiozen supplies and
+  // products it has nothing to do with — 6810 reagent chemicals and 6515 surgical instruments are
+  // both "goods", and only one is a molecule — so the discriminating weight lives in PSC_GROUP
+  // below, on the full four-character code.
+  65: { base: 55, lines: ['molecule_commerce'],
+    note: 'medical and laboratory goods — a broad family; the four-digit code decides' },
+  66: { base: 10, lines: [],
+    note: 'instruments and laboratory equipment — mostly instruments, which are not the business; '
+      + '6640 laboratory supplies is the exception and is scored on its own code' },
   68: { base: 80, lines: ['molecule_commerce'],
     note: 'chemicals, dyes, gases, chemical specialties' },
   87: { base: 60, lines: ['molecule_commerce'], note: 'agricultural chemicals (older coding)' },
@@ -105,6 +116,63 @@ const PSC_FAMILY = Object.freeze({
   F1: { base: 10, lines: ['analytical_services'],
     note: 'environmental services — "D AND D LABORATORY STEAM & WATER TESTING"' },
   R4: { base: 0, lines: [], note: 'professional services — "Watercraft and Ship Simulator Support"' },
+});
+
+// ── THE FOUR-CHARACTER CODE, WHICH IS WHERE THE BUSINESS ACTUALLY LIVES ──────
+//
+// Added 2026-12-02 from a MEASUREMENT of the 197 stored opportunities, not from a guess. The PSC
+// families present were:
+//
+//   AC 60 · 66 20 · AN 18 · AJ 14 · 65 7 · B5 6 · 68 5 · AR 5 · H2 4 · Q3 4 · AS 3 · R4 2
+//
+// Two things were wrong with that, and both are about weight landing in the wrong place.
+//
+// 1. FAMILY 66 HAD NO ENTRY AT ALL, so twenty records scored nothing and fell out as "not a family
+//    this engine recognises". Among them is PSC 6640 — Laboratory Equipment and Supplies — which
+//    sam-sgs.js harvests DELIBERATELY and which returned 27 biddable notices, the largest single
+//    contributor of any filter. The harvester was fetching the most on-business category in the
+//    feed and the scorer was discarding it for want of a table row.
+//
+// 2. Q3 CARRIED 85 — the highest weight in the engine — on four records, for medical laboratory
+//    testing. The owner's instruction of 2026-12-02 puts clinical diagnostic testing outside the
+//    current priority. Analytical TESTING of materials remains in scope; running clinical
+//    diagnostics on patients is a different business, and the engine was ranking it top.
+//
+// Checked before the two-character family and REPLACES it rather than adding to it, so a code with
+// its own weight is scored once. Where a four-digit code is absent the family prior still applies,
+// which is why family 66 keeps a small non-zero value rather than nothing.
+const PSC_GROUP = Object.freeze({
+  // ── The core: the government buying the substance itself ──
+  6810: { base: 85, lines: ['molecule_commerce'],
+    note: 'chemicals — reagent and laboratory grades, the centre of the research-chemical business' },
+  6850: { base: 80, lines: ['molecule_commerce'],
+    note: 'miscellaneous chemical specialties' },
+  6640: { base: 75, lines: ['molecule_commerce'],
+    note: 'laboratory equipment and supplies — consumables, labware and reagents; the largest '
+      + 'on-business category in the live feed' },
+  6820: { base: 65, lines: ['molecule_commerce'], note: 'dyes' },
+  6830: { base: 55, lines: ['molecule_commerce'], note: 'gases — supplied, not manufactured' },
+
+  // In-vitro diagnostic SUBSTANCES are a reagent purchase. That is a product, and distinct from
+  // performing clinical diagnostics, which is not the current priority.
+  6550: { base: 45, lines: ['molecule_commerce'],
+    note: 'in-vitro diagnostic substances — a reagent purchase, not a diagnostic service' },
+
+  // ── Explicitly outside the current priority, scored so the REASON is specific ──
+  // UNREACHABLE, AND KEPT DELIBERATELY. PSC_BARS returns INELIGIBLE for 6505 before scoring is
+  // reached, with a better reason than this one — it names the FDA establishment registration and
+  // state wholesale distributor licence, and says explicitly that 6810 research chemicals and 6550
+  // diagnostic reagents are unaffected. This row therefore never executes. It is here so that a
+  // reader of the priority table is not left to infer the exclusion from an absence, and it is
+  // labelled unreachable so nobody mistakes it for the control that does the work.
+  6505: { base: 0, lines: [],
+    note: 'drugs and biologicals — finished pharmaceutical distribution, outside the current '
+      + 'priority (the operative control is the INELIGIBLE bar in PSC_BARS, not this row)' },
+  6515: { base: 0, lines: [], note: 'medical and surgical instruments — not the business' },
+  6630: { base: 10, lines: [],
+    note: 'chemical analysis instruments — the instrument, not the chemical' },
+  6665: { base: 10, lines: [], note: 'hazard-detecting instruments — an instrument' },
+  6625: { base: 0, lines: [], note: 'electrical measurement instruments — not the business' },
 });
 
 // ── CORROBORATION: NAICS ─────────────────────────────────────────────────────
@@ -138,6 +206,23 @@ const EVIDENCE = Object.freeze([
   [/\b(reference standard|certified reference material|analytical standard)\b/i, 14, 'molecule_commerce'],
   [/\b(reagent|compound librar\w*|research chemical|fine chemical|excipient)\b/i, 10, 'molecule_commerce'],
   [/\b(impurit\w*|metabolite|isotope[- ]labell?ed|deuterated)\b/i, 12, 'molecule_commerce'],
+
+  // ── Named by the owner on 2026-12-02 as core business, and absent from this table until now ──
+  //
+  // "research chemicals, building blocks, intermediates, APIs, stable isotope-labeled molecules,
+  // custom synthesis, analytical testing and qualified CRO partnerships."
+  //
+  // Building blocks and intermediates had NO pattern at all, and the isotope pattern above missed
+  // every way a chemist actually writes a label: "stable isotope", "13C", "15N", "D6", "C13-labeled".
+  // A solicitation for deuterated internal standards is one of the most distinctly on-business
+  // things in the feed, and it was scoring on the word "deuterated" alone or not at all.
+  [/\b(stable[- ]isotope|isotopolog\w*|isotopically[- ]?(labell?ed|enriched))\b/i, 16, 'molecule_commerce'],
+  [/(\b|[^A-Za-z])(13C|15N|2H|18O|D[0-9]{1,2})[- ](labell?ed|enriched|standard)/i, 16, 'molecule_commerce'],
+  [/\b(internal standards?|surrogate standards?|spiking solutions?)\b/i, 12, 'molecule_commerce'],
+  [/\b(building blocks?|synthetic intermediates?|key intermediates?|advanced intermediates?)\b/i, 14, 'molecule_commerce'],
+  [/\b(boronic acids?|heterocycl\w*|amino acid derivatives?|protected amino acids?|linkers?)\b/i, 10, 'molecule_commerce'],
+  [/\b(purity|assay)\s*(of\s*)?(>|≥|not less than)?\s*9[0-9](\.[0-9]+)?\s*%/i, 12, 'molecule_commerce'],
+  [/\b(USP|EP|BP|JP|ACS)[- ]grade\b/i, 12, 'molecule_commerce'],
 
   // Synthesis
   [/\b(custom synthesis|contract manufactur\w*|route scouting|process chemistry)\b/i, 16, 'custom_synthesis'],
@@ -718,15 +803,20 @@ function assessRelevance(opp, {
     };
   }
 
-  // 1. PSC family prior.
+  // 1. PSC prior — the four-digit code first, the family only as a fallback.
+  //
+  // REPLACES rather than adds: a code with its own weight is scored once, or 6810 would collect
+  // both its own 85 and family 68's 80 and arrive at a ceiling-clamped 100 for the wrong reason.
   const fam = familyKey(psc);
-  const prior = fam ? PSC_FAMILY[fam] : null;
+  const group = psc ? PSC_GROUP[String(psc).trim().toUpperCase().slice(0, 4)] : null;
+  const prior = group || (fam ? PSC_FAMILY[fam] : null);
+  const priorLabel = group ? `PSC ${psc}` : `PSC ${psc} (${fam})`;
   if (prior) {
     score += prior.base;
     for (const l of prior.lines) lines.add(l);
     reasons.push(prior.base > 0
-      ? `PSC ${psc} (${fam}): ${prior.note} [+${prior.base}]`
-      : `PSC ${psc} (${fam}) carries no weight: ${prior.note} [+0]`);
+      ? `${priorLabel}: ${prior.note} [+${prior.base}]`
+      : `${priorLabel} carries no weight: ${prior.note} [+0]`);
   } else if (psc) {
     reasons.push(`PSC ${psc} is not a family this engine recognises — decided on text alone [+0]`);
   } else {
@@ -801,6 +891,7 @@ module.exports = {
   LICENCE_BARS,
   PSC_BARS,
   PSC_FAMILY,
+  PSC_GROUP,
   NAICS_BONUS,
   EVIDENCE,
   VETOES,

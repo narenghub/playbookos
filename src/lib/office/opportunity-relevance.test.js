@@ -521,3 +521,102 @@ test('PARTNER_REQUIRED is a declared verdict and scores below the queue threshol
     'a consumer reading only the number must not treat this as queue-ready');
   assert.ok(r.score > 0, 'nor as irrelevant — the work IS our line and a partner route is real');
 });
+
+// ── THE BUSINESS CORRECTION OF 2026-12-02 ───────────────────────────────────
+//
+// Owner: "research chemicals, building blocks, intermediates, APIs, stable isotope-labeled
+// molecules, custom synthesis, analytical testing and qualified CRO partnerships… Finished
+// pharmaceutical distribution, clinical diagnostic testing, unrelated instruments and unrelated
+// defense work are not our current priority."
+//
+// Driven by a measurement of the 197 stored opportunities, whose PSC families were:
+//   AC 60 · 66 20 · AN 18 · AJ 14 · 65 7 · B5 6 · 68 5 · AR 5 · H2 4 · Q3 4 · AS 3 · R4 2
+
+test('PSC 6640 laboratory supplies scores — it was the largest harvested category and scored nothing', () => {
+  const r = of('6640', '325998', 'Laboratory Consumables and Reagents, Annual Requirement');
+  assert.ok(r.score >= 60, `6640 scored ${r.score}: ${JSON.stringify(r.reasons)}`);
+  assert.ok(r.lines.includes('molecule_commerce'));
+  assert.ok(['RELEVANT', 'MARGINAL'].includes(r.verdict), r.verdict);
+});
+
+// The four-digit code REPLACES the family prior. Added together, 6810's 85 and family 68's 80 would
+// clamp at 100 — a ceiling reached for the wrong reason, and indistinguishable from a perfect fit.
+test('a four-digit code replaces the family prior rather than stacking with it', () => {
+  const r = of('6810', null, 'Reagent grade solvents');
+  const priorReasons = r.reasons.filter((x) => /^PSC 6810/.test(x));
+  assert.strictEqual(priorReasons.length, 1, `expected one PSC reason, got ${JSON.stringify(priorReasons)}`);
+  assert.ok(/\+85\]/.test(priorReasons[0]), priorReasons[0]);
+  assert.ok(!priorReasons[0].includes('(68)'), 'the family label leaked into a four-digit match');
+});
+
+test('clinical diagnostic testing is no longer the heaviest weight in the engine', () => {
+  const heaviest = Math.max(...Object.values(R.PSC_FAMILY).map((f) => f.base));
+  assert.ok(R.PSC_FAMILY.Q3.base < heaviest,
+    `Q3 is ${R.PSC_FAMILY.Q3.base} and the heaviest family prior is ${heaviest}`);
+  const topGroup = Math.max(...Object.values(R.PSC_GROUP).map((g) => g.base));
+  assert.ok(R.PSC_FAMILY.Q3.base < topGroup,
+    'clinical testing outranks the core product codes');
+});
+
+// Finished pharmaceutical distribution: scored zero, and the reason has to SAY why rather than
+// leaving a reader to infer it from an absence.
+// My first version of this test asserted the wrong mechanism and failed, which was the useful
+// outcome: 6505 is stopped by the INELIGIBLE bar in PSC_BARS BEFORE scoring runs, so the PSC_GROUP
+// row never executes. The bar's reason is the better one — it names the registrations required and
+// says 6810 and 6550 are unaffected — so the test now asserts what actually protects the board.
+test('finished pharmaceutical distribution is barred, and the bar spares research chemicals', () => {
+  const r = of('6505', null, 'Pharmaceuticals, annual supply');
+  assert.strictEqual(r.verdict, 'INELIGIBLE', JSON.stringify(r.reasons));
+  assert.ok(r.reasons.some((x) => /establishment registration/i.test(x)), JSON.stringify(r.reasons));
+  // The bar must not spill onto the core business.
+  assert.notStrictEqual(of('6810', null, 'Reagent grade solvents').verdict, 'INELIGIBLE');
+  assert.notStrictEqual(of('6550', null, 'Diagnostic reagents, bulk').verdict, 'INELIGIBLE');
+});
+
+test('unrelated instruments carry little or nothing', () => {
+  assert.strictEqual(R.PSC_GROUP['6625'].base, 0);
+  assert.ok(R.PSC_GROUP['6630'].base <= 10, 'a chemical ANALYSIS INSTRUMENT is not a chemical');
+});
+
+// ── The vocabulary the engine did not have ──────────────────────────────────
+//
+// "deuterated" was the only isotope word in the table, so none of the ways a chemist actually
+// writes a label scored at all.
+test('stable isotope-labeled molecules are recognised in the forms chemists write', () => {
+  for (const t of [
+    'Stable Isotope Labeled Internal Standards for LC-MS',
+    'Supply of 13C-labeled amino acids',
+    'Isotopically enriched 15N compounds',
+    'D6-labeled surrogate standard procurement',
+  ]) {
+    const r = of(null, null, t);
+    assert.ok(r.score > 0, `no evidence fired for: ${t}`);
+    assert.ok(r.lines.includes('molecule_commerce'), `${t} → ${JSON.stringify(r.lines)}`);
+  }
+});
+
+test('building blocks and intermediates are recognised', () => {
+  for (const t of [
+    'Synthetic intermediates for medicinal chemistry programme',
+    'Boronic acid building blocks, catalogue quantities',
+    'Key intermediate supply, 5 kg',
+  ]) {
+    const r = of(null, null, t);
+    assert.ok(r.score > 0, `no evidence fired for: ${t}`);
+    assert.ok(r.lines.includes('molecule_commerce'), t);
+  }
+});
+
+test('grade and purity specifications corroborate a molecule purchase', () => {
+  const r = of(null, null, 'Sodium chloride, USP-grade, purity not less than 99.5%');
+  assert.ok(r.score > 0, JSON.stringify(r.reasons));
+  assert.ok(r.lines.includes('molecule_commerce'));
+});
+
+// The negative control for the whole correction: unrelated defense R&D is the largest family in the
+// feed (AC, 60 of 197) and must stay out. If this ever passes as relevant, the correction above has
+// widened the net rather than aimed it.
+test('unrelated defense R&D stays out', () => {
+  const r = of('AC', null, 'Advanced Metal Castings R&D for Naval Propulsion');
+  assert.ok(['NOT_RELEVANT', 'MARGINAL'].includes(r.verdict), `${r.verdict} score=${r.score}`);
+});
