@@ -1,0 +1,270 @@
+#!/usr/bin/env node
+// ── WHAT CAN THIS ENVIRONMENT DO TO THE OUTSIDE WORLD? ───────────────────────
+//
+//   node scripts/audit-environment-isolation.js            # audit THIS process's environment
+//   node scripts/audit-environment-isolation.js --expect-production
+//
+// Run it INSIDE the environment being audited — the Railway service console for a deployed
+// environment. It reads the live process environment, so it reports what is actually there rather
+// than what a dashboard or a handoff document says is there.
+//
+// Exit status is the verdict: 0 contained, 1 a credential or reachability that should not exist
+// here does, 2 bad usage.
+//
+// ── WHY THIS EXISTS ─────────────────────────────────────────────────────────
+//
+// Created 2026-12-02, after standing up a staging environment and reporting it isolated on the
+// strength of having removed three variables — ABIOZEN_DATABASE_URL, RESEND_API_KEY and
+// TWILIO_AUTH_TOKEN. The owner's reply was "do not assume removing three variables establishes
+// complete isolation", and he was right. A Railway environment duplicated from production starts
+// with EVERY production credential, and three of around a dozen externally-effective ones had been
+// dealt with. Still present and still live:
+//
+//   LINKEDIN_ACCESS_TOKEN        publishes to a REAL LinkedIn profile
+//   ALGOLIA_API_KEY              WRITE key for abiozen_products — the index the live marketplace searches
+//   GOOGLE_SERVICE_ACCOUNT_JSON  Gmail send, a second email transport that does not use Resend
+//   GOOGLE_REFRESH_TOKEN         the same, via OAuth
+//   APOLLO_API_KEY               sequences and contacts
+//   STRIPE_SECRET_KEY            charges and refunds
+//   GITHUB_TOKEN                 writes to the repository
+//
+// ── AND THE PART THAT MATTERS MORE THAN THE LIST ────────────────────────────
+//
+// `cron.schedule(...)` is called UNCONDITIONALLY in server.js, around forty times. There is no
+// environment gate anywhere near it. So a staging container that is merely *online* has every
+// scheduled job armed, including the LinkedIn content cron and the email engine.
+//
+// And the kill switch does not cover for that here: `autonomy_stops` is created empty by the
+// migration and nothing seeds a row into it. On a FRESH database nothing is stopped, so
+// assertSendAllowed() — which is fail-closed on an UNREADABLE stop state — reads a perfectly
+// readable "no stops" and ALLOWS. A fresh environment is therefore the most permissive one, which
+// is the opposite of the intuition that a new environment is empty and therefore harmless.
+//
+// So containment here rests on CREDENTIAL ABSENCE, not on a gate. That is deliberate: an absent
+// credential fails at the transport no matter which road the code took to get there, and this
+// repository has already found two separate cases of a capability gate being bypassed by a second
+// road to the same provider (see src/lib/email-gate.js). A gate is a claim about code. An absent
+// credential is a property of the environment.
+//
+// THE STOP IS STILL WORTH SETTING — it covers paths whose credentials must stay for the environment
+// to be useful at all — but it is the second layer, and this script reports it as such rather than
+// treating it as the answer.
+
+'use strict';
+
+require('dotenv').config();
+
+const EXPECT_PRODUCTION = process.argv.includes('--expect-production');
+const log = (s) => process.stdout.write(`${s}\n`);
+const bar = (c = '─') => c.repeat(78);
+
+// ── THE CLASSIFICATION ──────────────────────────────────────────────────────
+//
+// `effect` is the only field that decides the verdict:
+//
+//   external   acting on this credential is visible OUTSIDE this environment and cannot be taken
+//              back — a published post, a sent email, a charged card, a rewritten shared index, a
+//              pushed commit. These must be ABSENT outside production.
+//   crossenv   reads or writes a database belonging to another environment. Must be ABSENT.
+//   metered    costs money and nothing else; a staging run wastes credit but changes no state that
+//              anyone outside sees. Reported, never failed on.
+//   local      confined to this environment.
+//
+// A credential whose absence would stop the environment working at all is still classified by what
+// it can DO, not by how inconvenient its absence is. Inconvenience is not a containment argument.
+const CREDENTIALS = [
+  // ── external effect ──
+  { name: 'RESEND_API_KEY', effect: 'external', channel: 'email (Resend)', can: 'sends real email to real addresses' },
+  { name: 'GOOGLE_SERVICE_ACCOUNT_JSON', effect: 'external', channel: 'email (Gmail, service account)', can: 'sends real email — a SECOND transport that does not touch Resend' },
+  { name: 'GOOGLE_REFRESH_TOKEN', effect: 'external', channel: 'email (Gmail, OAuth)', can: 'sends real email as the authorising user' },
+  { name: 'GOOGLE_CLIENT_SECRET', effect: 'external', channel: 'Google OAuth', can: 'completes the OAuth exchange the refresh token needs' },
+  { name: 'TWILIO_AUTH_TOKEN', effect: 'external', channel: 'WhatsApp (Twilio)', can: 'sends real WhatsApp messages' },
+  { name: 'LINKEDIN_ACCESS_TOKEN', effect: 'external', channel: 'LinkedIn', can: 'PUBLISHES to a real LinkedIn profile or company page' },
+  { name: 'APOLLO_API_KEY', effect: 'external', channel: 'Apollo.io', can: 'reads and modifies live sequences and contacts' },
+  { name: 'STRIPE_SECRET_KEY', effect: 'external', channel: 'Stripe', can: 'charges and refunds real money' },
+  { name: 'ALGOLIA_API_KEY', effect: 'external', channel: 'Algolia (WRITE key)', can: 'REWRITES abiozen_products — the index the live marketplace searches' },
+  { name: 'GITHUB_TOKEN', effect: 'external', channel: 'GitHub', can: 'writes to the repository' },
+  { name: 'NEWSAPI_KEY', effect: 'metered', channel: 'NewsAPI', can: 'consumes a shared request quota' },
+
+  // ── cross-environment database ──
+  { name: 'ABIOZEN_DATABASE_URL', effect: 'crossenv', channel: "Abiozen production Django DB", can: 'reads another product\'s production database' },
+  { name: 'RECONCILE_PLAN_DATABASE_URL', effect: 'crossenv', channel: 'another PlaybookOS database', can: 'reads or writes a database that is not this environment\'s' },
+  { name: 'TEST_DATABASE_URL', effect: 'crossenv', channel: 'another PlaybookOS database', can: 'reads or writes a database that is not this environment\'s' },
+
+  // ── metered only ──
+  { name: 'ANTHROPIC_API_KEY', effect: 'metered', channel: 'Anthropic API', can: 'spends model credit' },
+  { name: 'OPENAI_API_KEY', effect: 'metered', channel: 'OpenAI API', can: 'spends model credit' },
+  { name: 'GOOGLE_PLACES_API_KEY', effect: 'metered', channel: 'Google Places', can: 'spends request quota' },
+
+  // ── read-only external, no effect on anything outside ──
+  { name: 'SAM_API_KEY', effect: 'local', channel: 'SAM.gov (read-only)', can: 'reads public federal opportunity data' },
+  { name: 'ALGOLIA_SEARCH_KEY', effect: 'local', channel: 'Algolia (search-only key)', can: 'searches; cannot write' },
+  { name: 'JWT_SECRET', effect: 'local', channel: 'this app', can: 'signs sessions for this environment only' },
+];
+
+const present = (n) => typeof process.env[n] === 'string' && process.env[n].trim() !== '';
+
+async function main() {
+  const envName = process.env.RAILWAY_ENVIRONMENT_NAME || process.env.RAILWAY_ENVIRONMENT || '(not a Railway deploy)';
+  const isProd = EXPECT_PRODUCTION || /^production$/i.test(String(envName));
+
+  log(`\n${bar('═')}`);
+  log('ENVIRONMENT ISOLATION AUDIT');
+  log(bar('═'));
+  log(`  environment : ${envName}`);
+  log(`  audited as  : ${isProd ? 'PRODUCTION — external effects are expected here' : 'NON-PRODUCTION — external effects must not be reachable'}`);
+  log(`  node        : ${process.version}`);
+  log('');
+  log('  Reads the LIVE process environment. Values are never printed — only presence.');
+
+  let fail = 0;
+  const findings = [];
+
+  // ── 1. CREDENTIALS ────────────────────────────────────────────────────────
+  log(`\n${bar()}`);
+  log('1. CREDENTIALS BY BLAST RADIUS');
+  log(bar());
+
+  for (const group of ['external', 'crossenv', 'metered', 'local']) {
+    const rows = CREDENTIALS.filter((c) => c.effect === group);
+    log(`\n  ${group.toUpperCase()}`);
+    for (const c of rows) {
+      const here = present(c.name);
+      const bad = here && !isProd && (group === 'external' || group === 'crossenv');
+      if (bad) {
+        fail++;
+        findings.push(`${c.name} — ${c.can}`);
+        log(`  REACHABLE  ${c.name}`);
+        log(`             ${c.channel} — ${c.can}`);
+      } else if (here) {
+        log(`  present    ${c.name}  (${c.channel})`);
+      } else {
+        log(`  absent     ${c.name}  (${c.channel}) — fails closed at the transport`);
+      }
+    }
+  }
+
+  // ── 2. ANY OTHER CREDENTIAL-SHAPED VARIABLE THIS SCRIPT DOES NOT KNOW ─────
+  //
+  // The classification above is a list, and a list goes stale the moment somebody adds a variable.
+  // An audit that only checks what it already knows about reports a clean environment for exactly
+  // the credential nobody thought to classify. So: name anything that LOOKS like a secret and is
+  // not classified, and make it a finding rather than silence.
+  log(`\n${bar()}`);
+  log('2. UNCLASSIFIED CREDENTIAL-SHAPED VARIABLES');
+  log(bar());
+  const known = new Set(CREDENTIALS.map((c) => c.name));
+  const SECRETISH = /(KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|_SID|_DSN|AUTH)$/;
+  // Railway and the platform inject their own; they are scoped to this environment by construction.
+  const PLATFORM = /^(RAILWAY_|NIXPACKS_|NODE_|npm_|MISE_)/;
+  const unclassified = Object.keys(process.env)
+    .filter((k) => SECRETISH.test(k) && !known.has(k) && !PLATFORM.test(k))
+    .sort();
+
+  if (unclassified.length === 0) {
+    log('  none — every credential-shaped variable in this environment is classified above.');
+  } else {
+    log(`  ${unclassified.length} variable(s) look like credentials and are NOT classified:`);
+    for (const k of unclassified) log(`    ${k}`);
+    log('');
+    log('  UNKNOWN is not the same as SAFE. Each needs a line in CREDENTIALS above saying what it');
+    log('  can do, and then this audit can answer for it. Until then this is INCOMPLETE, not clean.');
+    if (!isProd) {
+      fail++;
+      findings.push(`${unclassified.length} unclassified credential-shaped variable(s): ${unclassified.join(', ')}`);
+    }
+  }
+
+  // ── 3. DATABASE REACHABILITY ──────────────────────────────────────────────
+  //
+  // Not "is a URL configured" — where does it actually POINT. A connection string aimed at another
+  // environment's host is a cross-environment reference whatever it is named, and on 2026-12-01 one
+  // was: staging carried production's literal URL, reached staging's Postgres by hostname, and was
+  // refused on the password. The refusal was luck, not containment.
+  log(`\n${bar()}`);
+  log('3. DATABASE REACHABILITY');
+  log(bar());
+  const dbVars = Object.keys(process.env).filter((k) => /DATABASE_URL$|_PG_URL$|^PGURL$/.test(k));
+  const hostOf = (u) => { try { return new URL(u).hostname; } catch { return null; } };
+  const mine = hostOf(process.env.DATABASE_URL || '') || '(unparseable)';
+  log(`  this environment's DATABASE_URL host : ${mine}`);
+  for (const k of dbVars) {
+    const h = hostOf(process.env[k] || '');
+    if (!h) { log(`  ${k}: unparseable — reported, not interpreted`); continue; }
+    if (h === mine) { log(`  same host   ${k} → ${h}`); continue; }
+    log(`  OTHER HOST  ${k} → ${h}`);
+    if (!isProd) { fail++; findings.push(`${k} points at ${h}, not this environment's database`); }
+  }
+
+  // ── 4. SCHEDULED JOBS ─────────────────────────────────────────────────────
+  log(`\n${bar()}`);
+  log('4. SCHEDULED JOBS');
+  log(bar());
+  const path = require('node:path');
+  const fs = require('node:fs');
+  const serverSrc = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+  const cronCount = (serverSrc.match(/cron\.schedule\(/g) || []).length;
+  const gated = /if\s*\([^)]*(RAILWAY_ENVIRONMENT|CRON_ENABLED|DISABLE_CRON)[^)]*\)[\s\S]{0,400}cron\.schedule\(/.test(serverSrc);
+  log(`  cron.schedule() call sites in server.js : ${cronCount}`);
+  log(`  gated by an environment check           : ${gated ? 'yes' : 'NO'}`);
+  if (!gated) {
+    log('');
+    log('  Every scheduled job is armed wherever this process runs. In a non-production');
+    log('  environment that means the LinkedIn content cron, the email engine and the outreach');
+    log('  agent all fire on their normal schedule. Containment therefore has to come from the');
+    log('  credentials above, not from the scheduler.');
+    if (!isProd) { fail++; findings.push(`${cronCount} cron jobs are armed with no environment gate`); }
+  }
+
+  // ── 5. THE KILL SWITCH, AS A SECOND LAYER ─────────────────────────────────
+  log(`\n${bar()}`);
+  log('5. KILL SWITCH STATE (second layer, not the answer)');
+  log(bar());
+  try {
+    const { query } = require('../src/lib/db');
+    const r = await query('SELECT scope_type, scope_key, reason FROM autonomy_stops ORDER BY scope_type, scope_key');
+    if (r.rows.length === 0) {
+      log('  autonomy_stops is EMPTY — nothing is stopped.');
+      log('');
+      log('  On a fresh database this is the DEFAULT, because the migration creates the table and');
+      log('  nothing seeds a row. assertSendAllowed() is fail-closed on an UNREADABLE stop state;');
+      log('  an empty table is perfectly readable and means ALLOW. A brand-new environment is');
+      log('  therefore the most permissive one, not the safest.');
+      if (!isProd) { fail++; findings.push('autonomy_stops is empty — no global stop is set in a non-production environment'); }
+    } else {
+      log(`  ${r.rows.length} stop(s) in force:`);
+      for (const s of r.rows) log(`    ${s.scope_type}${s.scope_key ? `:${s.scope_key}` : ' (GLOBAL)'} — ${s.reason}`);
+      const global = r.rows.some((s) => s.scope_type === 'global');
+      log(`  global stop : ${global ? 'YES' : 'no'}`);
+      if (!global && !isProd) { fail++; findings.push('no GLOBAL stop is set in a non-production environment'); }
+    }
+  } catch (e) {
+    log(`  could not read autonomy_stops: ${e.message}`);
+    log('  Reported, not interpreted. An unreadable stop table is not evidence either way about');
+    log('  containment — it is a reason this audit is incomplete.');
+    fail++;
+    findings.push(`autonomy_stops unreadable: ${e.message}`);
+  }
+
+  // ── VERDICT ───────────────────────────────────────────────────────────────
+  log(`\n${bar('═')}`);
+  if (fail === 0) {
+    log(isProd
+      ? 'PASS — production, and every classified credential is accounted for.'
+      : 'PASS — no externally-effective credential and no cross-environment database is reachable.');
+    log(bar('═'));
+    process.exit(0);
+  }
+  log(`FAIL — ${fail} finding(s). This environment is NOT contained.`);
+  for (const f of findings) log(`  · ${f}`);
+  log('');
+  log('Each is fixed by REMOVING the credential from this environment, not by adding a code gate:');
+  log('an absent credential fails at the transport whichever road the code took to reach it.');
+  log(bar('═'));
+  process.exit(1);
+}
+
+main().catch((e) => {
+  console.error(`audit-environment-isolation: ${e.message}`);
+  process.exit(1);
+});
