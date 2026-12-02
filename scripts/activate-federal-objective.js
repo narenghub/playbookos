@@ -68,10 +68,18 @@ async function main() {
     process.exit(2);
   }
 
-  // Through the accessor. setObjectiveStatus is scoped by company as well as by id, so an
-  // activation cannot reach another company's row even with the right objective id.
-  const ctx = { companyId: o.company_id };
-  const updated = await scope.setObjectiveStatus(ctx, { id: OBJECTIVE_ID, status: 'active' });
+  // ceoSetObjectiveStatus, not setObjectiveStatus. The context-taking one cannot do this and the
+  // reason is a cycle, not a policy: a resolved context needs a run, a run needs an active
+  // objective, and the objective being activated is draft. See the K2 note in scope.js.
+  //
+  // The company is READ OFF THE STORED OBJECTIVE and never chosen here, so this script cannot
+  // activate an objective belonging to a company it was pointed at by mistake.
+  const updated = await scope.ceoSetObjectiveStatus({
+    companyId: o.company_id,
+    id: OBJECTIVE_ID,
+    status: 'active',
+    actor: process.env.ACTIVATED_BY || 'activate-federal-objective.js',
+  });
   if (!updated || updated.status !== 'active') {
     log('FAIL  the update reported success and the row is not active.');
     process.exit(1);

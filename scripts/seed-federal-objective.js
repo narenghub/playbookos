@@ -50,7 +50,16 @@ const { query } = require('../src/lib/db');
 const scope = require('../src/lib/office/scope');
 
 const OBJECTIVE_ID = 'obj-abiozen-federal-contracts';
-const COMPANY_ID = process.env.OFFICE_COMPANY_ID || 'abiozen';
+// DERIVED, not defaulted. The first version hard-coded 'abiozen' and the office kernel's company
+// is 'co-abiozen', so --apply refused with "company does not exist" — which was the guard working,
+// but on a guess this script had no business making. A company id is not something to assume: one
+// wrong value creates an objective under a tenant nobody meant, and the composite MATCH FULL keys
+// would then carry it everywhere.
+//
+// So: an explicit OFFICE_COMPANY_ID wins; otherwise, if the kernel holds exactly ONE company, that
+// is the answer and no guess was needed; otherwise refuse and list them. Same posture as
+// resolveCompanyForReadSession, which refuses on more than one rather than picking a default.
+const EXPLICIT_COMPANY_ID = (process.env.OFFICE_COMPANY_ID || '').trim() || null;
 
 // 'supervised', not 'bounded'. Bounded would let the agent act inside a budget without asking;
 // supervised keeps a human in the loop for anything consequential. Discovery is read-only and is
@@ -111,13 +120,27 @@ async function main() {
     process.exit(1);
   }
 
-  const company = await query('SELECT id FROM companies WHERE id = $1', [COMPANY_ID]);
-  if (!company.rows.length) {
-    // Refused rather than created. An objective is company-scoped under a MATCH FULL composite FK,
-    // and inventing the company it hangs off would put the whole office kernel on a row nobody
-    // decided to create.
-    log(`\nFAIL  company "${COMPANY_ID}" does not exist. Refusing to invent it.`);
-    log('      Set OFFICE_COMPANY_ID, or provision the company first.');
+  const all = await query('SELECT id FROM companies ORDER BY id');
+  const ids = all.rows.map((r) => r.id);
+  let COMPANY_ID = EXPLICIT_COMPANY_ID;
+
+  if (COMPANY_ID) {
+    if (!ids.includes(COMPANY_ID)) {
+      // Refused rather than created. An objective is company-scoped under a MATCH FULL composite
+      // FK, and inventing the company it hangs off would put the office kernel on a row nobody
+      // decided to create.
+      log(`\nFAIL  OFFICE_COMPANY_ID="${COMPANY_ID}" does not exist. Refusing to invent it.`);
+      log(`      Companies present: ${ids.join(', ') || '(none)'}`);
+      process.exit(1);
+    }
+  } else if (ids.length === 1) {
+    COMPANY_ID = ids[0];
+    log(`\ncompany  ${COMPANY_ID}  (the only one in the kernel — derived, not assumed)`);
+  } else {
+    log(`\nFAIL  ${ids.length} companies exist, so which one owns this objective is UNKNOWN.`);
+    log(`      Companies: ${ids.join(', ') || '(none)'}`);
+    log('      Set OFFICE_COMPANY_ID explicitly. Refusing to pick a default: a federal objective');
+    log('      under the wrong tenant is not a mistake that announces itself.');
     process.exit(1);
   }
 
