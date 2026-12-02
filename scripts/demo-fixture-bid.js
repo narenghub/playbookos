@@ -138,10 +138,14 @@ async function main() {
   try {
     // ── 1. THE FIXTURE OPPORTUNITY ──────────────────────────────────────────
     log(`\n${bar('━')}\n  STAGE 1 — the fixture opportunity\n${bar('━')}`);
+    // source_detail must begin 'FIXTURE:' — opportunity_import_batches_fixture_is_labelled, a
+    // control already in the schema from ruling 21 priority 3, which this script's first run
+    // discovered by being refused. The label belongs on the data, not only in a report.
     await query(
       `INSERT INTO opportunity_import_batches
          (id, company_id, source, imported_by, source_detail, row_count, accepted_count)
-       VALUES ($1,$2,'fixture','demo-fixture-bid.js','isolated demonstration — not a live import',1,1)`,
+       VALUES ($1,$2,'fixture','demo-fixture-bid.js',
+               'FIXTURE: isolated bid-workflow demonstration. Not a live import, not a real solicitation.',1,1)`,
       [batchId, co]);
     made.batches.push(batchId);
 
