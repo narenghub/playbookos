@@ -35,13 +35,37 @@ const OBJECTIVE_ID = 'obj-abiozen-federal-contracts';
  * ahead of its migration — keeps harvesting and says loudly that it could not record the run.
  * Stopping federal ingestion in order to gain a log row would be the wrong trade, and a deploy-order
  * landmine in a correction meant to be releasable on its own.
+ *
+ * ── CORRECTED 2026-12-02: THAT ARGUMENT IS RIGHT ABOUT THE SYNC ROW AND WRONG ABOUT THE RUN ──
+ *
+ * It was written about a missing CONNECTOR row, where it holds exactly as stated. What actually
+ * went missing was the OBJECTIVE, and the two failures are not the same thing wearing different
+ * names.
+ *
+ * Measured on staging: five unattended harvests at a three-hourly cadence, zero rows in
+ * source_sync_runs. `obj-abiozen-federal-contracts` does not exist — both federal jobs reference
+ * it by literal id and nothing in the repository creates it — so startRun threw every time, this
+ * function swallowed it, and the harvest ran.
+ *
+ * The sync row IS a record of the work, and may be lost without stopping it. THE AGENT RUN IS NOT.
+ * sync-run.js states why: "the agent_run is what carries the kill switch, the cost ledger and the
+ * audit trail, so a sync outside a run would be a sync nobody can stop." A scheduled job running
+ * where no stop can reach it is not a missing log line; it is unsupervised automation, and it had
+ * been running on a timer.
+ *
+ * So the two failures are now separated. A failure to open the agent_run REFUSES — loudly, with
+ * the command that fixes it. A failure to open the sync row or charge the call keeps harvesting,
+ * exactly as argued above.
  */
 async function openSyncRecord(q, { log, deps }) {
   const S = deps.sync || require('./sync-run');
   const startRun = deps.beginObjectiveRun || require('../office/run').beginObjectiveRun;
   const { cronIntentKey } = deps.runs || require('../runs');
+
+  // ── THE ENVELOPE. Not optional, and not a record. ──
+  let begun;
   try {
-    const begun = await startRun({
+    begun = await startRun({
       objectiveId: OBJECTIVE_ID,
       trigger: 'cron',
       triggerDetail: 'sam-gov-harvest',
@@ -50,16 +74,26 @@ async function openSyncRecord(q, { log, deps }) {
       product: 'abiozen',
       intentKey: cronIntentKey('sam-gov-harvest', new Date()),
     }, deps);
-    if (begun.duplicate) return { declined: true };
+  } catch (e) {
+    log('  REFUSING TO HARVEST — the agent_run could not be opened.');
+    log(`    ${e.message}`);
+    log('    The run carries the kill switch, the cost ledger and the audit trail. Harvesting');
+    log('    without one is automation nothing can stop, which is worse than not harvesting.');
+    log('    If the objective is missing: node scripts/seed-federal-objective.js --apply');
+    return { refused: e.message };
+  }
+  if (begun.duplicate) return { declined: true };
 
-    const ctx = begun.context;
+  const ctx = begun.context;
+  // ── THE RECORD. Losing it costs visibility, not control, so it does not stop the work. ──
+  try {
     const { syncId } = await S.beginSync(ctx, { sourceKey: SOURCE_KEY, runId: begun.runId }, deps);
     await S.chargeCalls(ctx, syncId, 1, deps);
     return { ctx, syncId, S };
   } catch (e) {
-    log(`  sync record: NOT OPENED — ${e.message} (the harvest continues; this run will not appear `
-      + 'in source_sync_runs)');
-    return { unrecorded: e.message };
+    log(`  sync record: NOT OPENED — ${e.message} (the harvest continues inside its agent_run; `
+      + 'this run will not appear in source_sync_runs)');
+    return { ctx, unrecorded: e.message };
   }
 }
 
@@ -114,6 +148,15 @@ async function runHarvestAndImport(q, {
   if (rec && rec.declined) {
     log('  declined: another run already owns this intent');
     return { ok: true, stats: { recordsSeen: 0 }, declined: true };
+  }
+  // ok:false, not ok:true. A refusal is a FAILURE to harvest and must reach the cron alerting as
+  // one — reporting it as a successful no-op is how this condition stayed invisible for a day,
+  // five scheduled runs and roughly two hundred stored opportunities.
+  if (rec && rec.refused) {
+    return {
+      ok: false, refused: true, error: `agent_run could not be opened: ${rec.refused}`,
+      stats: { recordsSeen: 0 },
+    };
   }
 
   // WHICH INTERFACE, AND WHY. Decided once and recorded, rather than taken silently. The official

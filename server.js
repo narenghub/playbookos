@@ -177,7 +177,12 @@ app.get('/health', async (req, res) => {
       remedy: 'node scripts/migrate.js  (and scripts/migrate-opportunities.js --apply for v6)',
     });
   }
-  return res.json({ status: 'ok', ...base, db: 'connected', schema: 'ready' });
+  // Advisories ride along on a 200. They name controls that are inert — not reasons the server
+  // cannot serve — and a condition that only appears on a failing health check is a condition
+  // nobody sees on the day it starts mattering.
+  const body = { status: 'ok', ...base, db: 'connected', schema: 'ready' };
+  if (schema.advisories && schema.advisories.length) body.advisories = schema.advisories;
+  return res.json(body);
 });
 
 // Public sitemap for Google — lists the generated catalog landing-page URLs on

@@ -33,8 +33,10 @@ const REQUIRED_TABLES = Object.freeze([
   // database they 500'd, because the scripts that create them were in no migration chain and were
   // run by hand. A readiness check that omits them would call that database ready.
   'users', 'activity_logs', 'notifications', 'outreach',
-  // the office kernel every company-welded table references
-  'companies',
+  // the office kernel every company-welded table references. `objectives` is here because
+  // REQUIRED_ROWS probes a row inside it: without the table the probe raises instead of
+  // answering, and a check that cannot run is not a check that passed.
+  'companies', 'objectives',
   // PRPA — the product this release is for
   'federal_opportunities', 'opportunity_import_batches', 'opportunity_assessments',
   'opportunity_bid_reviews', 'opportunity_duplicate_candidates', 'opportunity_audit_events',
@@ -119,6 +121,52 @@ const REQUIRED_TRIGGERS = Object.freeze([
     'without it an assignment may name a departed user or fall due after the bid closes'],
 ]);
 
+// ── AND A MISSING ROW IS THE FIFTH, AND THE ONE THIS FILE KEPT CALLING READY ──
+//
+// Found 2026-12-02. Staging had five unattended SAM.gov harvests at an exact three-hourly cadence
+// and ZERO rows in source_sync_runs. The cause was not a table, a column, a constraint or a
+// trigger. It was a MISSING ROW: `obj-abiozen-federal-contracts`, which sam-sgs-job.js and
+// grants-gov-job.js both reference by literal id and which nothing in the repository creates.
+//
+// beginObjectiveRun therefore threw on every run, the job caught it, logged "sync record: NOT
+// OPENED", and harvested anyway. sync-run.js states what that costs: "the agent_run is what
+// carries the kill switch, the cost ledger and the audit trail, so a sync outside a run would be
+// a sync nobody can stop." That is what had been happening — on a schedule.
+//
+// A schema with every table, column, constraint and trigger in place and no objective row is a
+// schema this check called READY and an application that cannot record, meter or stop its own
+// scheduled work. So rows that the application cannot run without are asserted here too.
+//
+// ── ADVISORY, NOT BOOT-BLOCKING, AND THAT DISTINCTION IS THE POINT ──────────
+//
+// The first version of this failed the boot. Preflight caught it: ENG-003's check — "the app
+// starts and works with no superuser and no DDL" — went red, because a freshly migrated database
+// has no objective and so could not start.
+//
+// That was the right failure. An objective carries an autonomy tier and an approval policy: it is
+// a GOVERNANCE decision, not schema. Blocking the boot on it would mean a deploy fails because
+// nobody has set an autonomy dial, which pushes whoever is on call to seed it blindly to get the
+// server up — producing an unconsidered governance decision, which is the exact opposite of the
+// control's purpose.
+//
+// The server can serve every page without this row. What CANNOT proceed without it is the
+// harvest, and that is where the hard refusal now lives (sam-sgs-job.js openSyncRecord). So this
+// list is reported — at boot, and on /health — and does not block either.
+//
+// Kept deliberately short. This is NOT a fixtures list and must not become one: a row belongs here
+// only when its absence silently disables a control, which is the property that made this one
+// invisible for as long as it was.
+const ADVISORY_ROWS = Object.freeze([
+  {
+    table: 'objectives',
+    where: "id = 'obj-abiozen-federal-contracts'",
+    because: 'both federal harvests open their agent_run against it. Without the row every '
+      + 'scheduled harvest runs outside the run envelope — no kill switch, no quota ledger, no '
+      + 'cost attribution — and says so in one log line nobody reads.',
+    remedy: 'node scripts/seed-federal-objective.js --apply',
+  },
+]);
+
 /**
  * Check the schema. Reads only.
  *
@@ -130,6 +178,7 @@ async function check(q) {
   const missingColumns = [];
   const staleConstraints = [];
   const unguarded = [];
+  const advisories = [];
   try {
     for (const t of REQUIRED_TABLES) {
       const r = await q(`SELECT to_regclass($1) IS NOT NULL AS present`, [`public.${t}`]);
@@ -179,15 +228,26 @@ async function check(q) {
         unguarded.push(`${t}.${name} is attached ${n} time(s), expected exactly 1 — ${why}`);
       }
     }
+    for (const r of ADVISORY_ROWS) {
+      if (missingTables.includes(r.table)) continue;
+      // EXISTS, not a count. The question is whether the application can find the row it needs,
+      // and a second row would be a different fault reported in a different place.
+      const got = await q(`SELECT EXISTS (SELECT 1 FROM ${r.table} WHERE ${r.where}) AS present`);
+      if (!got.rows[0] || got.rows[0].present !== true) {
+        advisories.push(`${r.table} has no row where ${r.where} — ${r.because} Fix: ${r.remedy}`);
+      }
+    }
   } catch (e) {
     return {
-      ready: false, missingTables, missingColumns, staleConstraints, unguarded, error: e.message,
+      ready: false, missingTables, missingColumns, staleConstraints, unguarded, advisories,
+      error: e.message,
     };
   }
   return {
+    // advisories are DELIBERATELY absent from this conjunction. See the note above ADVISORY_ROWS.
     ready: !missingTables.length && !missingColumns.length && !staleConstraints.length
       && !unguarded.length,
-    missingTables, missingColumns, staleConstraints, unguarded,
+    missingTables, missingColumns, staleConstraints, unguarded, advisories,
   };
 }
 
@@ -199,9 +259,15 @@ async function check(q) {
  */
 async function assertReadyOrExit(q, { log = console.log, err = console.error, exit = process.exit } = {}) {
   const r = await check(q);
+  // Advisories are printed in BOTH directions — ready or not. A warning that only appears on a
+  // failing boot is a warning nobody sees on the day it starts mattering.
+  for (const a of (r.advisories || [])) {
+    err(`[boot] ADVISORY: ${a}`);
+    err('[boot]   The server starts. The control this row governs does not.');
+  }
   if (r.ready) {
-    log('[boot] schema check: ready — required tables, columns and check constraints all present '
-      + '(no DDL executed)');
+    log('[boot] schema check: ready — required tables, columns, constraints and triggers all '
+      + `present (no DDL executed)${(r.advisories || []).length ? ' — SEE ADVISORIES ABOVE' : ''}`);
     return r;
   }
   err('[boot] SCHEMA NOT READY — refusing to start.');
@@ -215,6 +281,7 @@ async function assertReadyOrExit(q, { log = console.log, err = console.error, ex
   // places: one needs a migration, the other needs the trigger re-attached to a table that is
   // already there and already accepting writes.
   for (const g of r.unguarded) err(`[boot]   unguarded: ${g}`);
+
   err('[boot]');
   err('[boot] Migrations are no longer run at boot (ENG-003). Run them as the migrator role:');
   err('[boot]     node scripts/migrate.js');
@@ -226,4 +293,4 @@ async function assertReadyOrExit(q, { log = console.log, err = console.error, ex
 }
 
 module.exports = { check, assertReadyOrExit, REQUIRED_TABLES, REQUIRED_COLUMNS,
-  REQUIRED_CHECK_VALUES, REQUIRED_TRIGGERS };
+  REQUIRED_CHECK_VALUES, REQUIRED_TRIGGERS, ADVISORY_ROWS };
