@@ -620,3 +620,65 @@ test('unrelated defense R&D stays out', () => {
   const r = of('AC', null, 'Advanced Metal Castings R&D for Naval Propulsion');
   assert.ok(['NOT_RELEVANT', 'MARGINAL'].includes(r.verdict), `${r.verdict} score=${r.score}`);
 });
+
+// ── PSC 6640 IS "EQUIPMENT **AND** SUPPLIES", AND I SCORED THE WRONG HALF ─────
+//
+// I raised 6640 to 75 on 2026-12-02 because it was the largest contributor in the feed, and
+// reported the resulting "RELEVANT 34 → 55" as progress. The workflow demonstration then picked the
+// top-ranked 6640 notice: "Induction heater with water chiller option".
+//
+// All 22 open 6640 titles, read: 21 are capital equipment. Exactly one is a consumable. So the
+// improvement was mostly the "unrelated instruments" the owner excluded by name. Measuring the SIZE
+// of a category is not measuring its RELEVANCE.
+//
+// These are REAL titles from the live feed, not invented ones.
+test('capital equipment under a laboratory PSC is not relevant', () => {
+  for (const t of [
+    'RFP-A27-0598 Induction heater with water chiller option',
+    'Programmable AC/DC Power Supply System',
+    'Portable Handheld NIR Analyzer for Cannabis and Drug Screening',
+    'ION SOURCE CONTROLLERS',
+    'Brand Name or Equal Sepor, Inc. Instruments',
+    'Two-Zone Tube Furnace Integrated with Glovebox and Purification System',
+    'Hitachi X-MET8000 Expert Geo XRFs & Accessories',
+    'Two Automated SPE Units',
+    'Tektronix TDP1500 differential probe',
+    '3D Laser Sensor',
+    'Eriez Model L-8 Wet Electromagnetic Separator',
+    'Baxter/Hill-Rom Helux Pro Surgical Light System',
+  ]) {
+    const r = of('6640', null, t);
+    assert.strictEqual(r.verdict, 'NOT_RELEVANT', `${t} → ${r.verdict} (${r.score})`);
+  }
+});
+
+// The other half must still come through, or the veto has simply closed the category.
+test('consumables and labware under the same PSC still come through', () => {
+  for (const t of [
+    'Laboratory Consumables and Reagents, Annual Requirement',
+    'Pipette tips and microplates, annual supply',
+    'STOPPER,BOTTLE',
+    'Culture media and agar plates, recurring supply',
+    'Chromatography column and syringe filters',
+  ]) {
+    const r = of('6640', null, t);
+    assert.ok(['RELEVANT', 'MARGINAL'].includes(r.verdict), `${t} → ${r.verdict} (${r.score})`);
+  }
+});
+
+// The plural bug, twice in one day: \b(controller)\b cannot match "CONTROLLERS". Pinned, because it
+// is the specific way these pattern tables fail and I have now made it in both directions.
+test('equipment vetoes match plural forms', () => {
+  for (const t of ['CONTROLLERS', 'power supplies', 'differential probes', 'laser sensors',
+    'tube furnaces', 'analyzers', 'spectrometers', 'centrifuges']) {
+    const r = of('6640', null, `Procurement of ${t} for the laboratory`);
+    assert.strictEqual(r.verdict, 'NOT_RELEVANT', `plural "${t}" → ${r.verdict} (${r.score})`);
+  }
+});
+
+// A chromatography COLUMN is a consumable; a chromatograph is an instrument. The negative lookahead
+// is the only thing separating them and it would be silently lost in a refactor.
+test('a chromatography column is not a chromatograph', () => {
+  assert.ok(['RELEVANT', 'MARGINAL'].includes(of('6640', null, 'Chromatography column, C18, 10 pack').verdict));
+  assert.strictEqual(of('6640', null, 'Gas chromatograph with autosampler').verdict, 'NOT_RELEVANT');
+});

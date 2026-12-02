@@ -147,9 +147,26 @@ const PSC_GROUP = Object.freeze({
     note: 'chemicals — reagent and laboratory grades, the centre of the research-chemical business' },
   6850: { base: 80, lines: ['molecule_commerce'],
     note: 'miscellaneous chemical specialties' },
-  6640: { base: 75, lines: ['molecule_commerce'],
-    note: 'laboratory equipment and supplies — consumables, labware and reagents; the largest '
-      + 'on-business category in the live feed' },
+  // 6640 IS "LABORATORY EQUIPMENT **AND** SUPPLIES", AND THE TWO HALVES ARE OPPOSITE BUSINESSES.
+  //
+  // I set this to 75 on 2026-12-02 because 6640 was the largest contributor in the feed, and that
+  // raise produced most of a "RELEVANT 34 → 55" improvement I reported as a win. Then the workflow
+  // demonstration picked the top-ranked 6640 notice and it was "Induction heater with water chiller
+  // option". Reading all 22 open 6640 titles: induction heaters, programmable power supplies, NIR
+  // analyzers, ion source controllers, flotation cells, differential probes, robotic platforms, a
+  // surgical light system, XRF guns, a tube furnace. TWENTY-ONE of the 22 are capital equipment.
+  // Exactly one — "STOPPER,BOTTLE" — is a consumable.
+  //
+  // So the improvement was mostly the "unrelated instruments" the owner excluded by name, and I had
+  // reported the count as progress without reading what was in it. Measuring the SIZE of a category
+  // is not measuring its RELEVANCE, which is the same substitution this whole engine exists to stop.
+  //
+  // A weak prior now: 6640 is the right family and says nothing on its own. The consumable evidence
+  // below has to carry it, and the capital-equipment veto takes it back down when the notice is for
+  // an instrument.
+  6640: { base: 20, lines: [],
+    note: 'laboratory equipment AND supplies — the family is right and ambiguous; consumable '
+      + 'evidence in the text has to carry it, because most of this family is instruments' },
   6820: { base: 65, lines: ['molecule_commerce'], note: 'dyes' },
   6830: { base: 55, lines: ['molecule_commerce'], note: 'gases — supplied, not manufactured' },
 
@@ -224,6 +241,14 @@ const EVIDENCE = Object.freeze([
   [/\b(purity|assay)\s*(of\s*)?(>|≥|not less than)?\s*9[0-9](\.[0-9]+)?\s*%/i, 12, 'molecule_commerce'],
   [/\b(USP|EP|BP|JP|ACS)[- ]grade\b/i, 12, 'molecule_commerce'],
 
+  // ── WHAT MAKES A 6640 NOTICE A SUPPLIES NOTICE RATHER THAN AN EQUIPMENT ONE ──
+  // These are the words that distinguish the half of "Laboratory Equipment and Supplies" Abiozen
+  // actually sells. Without one of them a 6640 notice stays on its weak prior.
+  [/\b(reagents?|consumables?|labware|glassware|disposables?)\b/i, 30, 'molecule_commerce'],
+  [/\b(pipette tips?|vials?|septa|stoppers?|cuvettes?|petri dishes?|microplates?)\b/i, 28, 'molecule_commerce'],
+  [/\b(culture m(edia|edium)|agar|buffers?|standard solutions?|calibration standards?)\b/i, 28, 'molecule_commerce'],
+  [/\b(chromatography column|SPE cartridges?|syringe filters?|membrane filters?)\b/i, 26, 'molecule_commerce'],
+
   // Synthesis
   [/\b(custom synthesis|contract manufactur\w*|route scouting|process chemistry)\b/i, 16, 'custom_synthesis'],
   [/\b(synthes\w+|scale[- ]?up|kilo ?lab|cGMP intermediate|peptide synthesis)\b/i, 12, 'custom_synthesis'],
@@ -258,6 +283,17 @@ const VETOES = Object.freeze([
   [/\b(calibration of|surface plate|torque wrench|gauge block)\b/i, 40, 'instrument calibration, not analysis'],
   [/\b(software development|cybersecurity|help desk|IT support|cloud migration)\b/i, 55, 'information technology work'],
   [/\b(construction|renovation|roof replacement|demolition)\b/i, 65, 'construction work'],
+
+  // ── CAPITAL EQUIPMENT WEARING A LABORATORY CODE ─────────────────────────
+  //
+  // The owner put "unrelated instruments" outside the current priority. PSC 6640 and 66xx are full
+  // of them, and an instrument purchase is not a molecule purchase however laboratory it sounds.
+  // Taken from the 22 open 6640 titles actually in the feed, not invented.
+  [/\b(analyz|spectrometers?|spectrophotometers?|chromatograph(?!y column)|microscopes?|centrifuges?)\w*/i, 55, 'an analytical instrument, not a consumable'],
+  [/\b(furnaces?|incubators?|autoclaves?|freezers?|cryo(cart|stat)s?|gloveboxe?s?|fume hoods?)\b/i, 55, 'laboratory capital equipment'],
+  [/\b(power supp(ly|lies)|controllers?|probes?|sensors?|robotic platforms?|benchtop (instruments?|systems?)|XRFs?)\b/i, 50, 'an instrument or a component of one'],
+  [/\b(induction heaters?|separators?|flotation|gradient makers?|light systems?|SPE units?)\b/i, 50, 'process or laboratory machinery'],
+  [/\bbrand[- ]name or equal\b/i, 30, 'a named-make equipment buy, which a distributor of substances cannot satisfy'],
 ]);
 
 // ── LICENCE BARS: RELEVANT WORK ABIOZEN MAY NOT LAWFULLY SUPPLY ──────────────
