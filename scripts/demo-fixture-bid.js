@@ -23,8 +23,14 @@
  *     says Abiozen is qualified for anything.
  *  3. Every id carries a `fx-` prefix and a single run token, so cleanup can delete exactly what
  *     this run made and nothing else.
- *  4. notice_type is 'fixture', which is not in BIDDABLE_NOTICE_TYPES, so the generated
- *     is_biddable column is false and the fixture can never appear on a biddable board.
+ *  4. the deadline is NEVER humanly confirmed, so the generated is_biddable column stays false
+ *     and the fixture cannot reach a biddable board.
+ *
+ *     An earlier version used notice_type='fixture' for this. That is not a notice type —
+ *     NOTICE_TYPES describes what SAM actually publishes — and inventing one would have polluted
+ *     that vocabulary to buy a separation the deadline gate already provides. So the fixture
+ *     carries the REAL type it imitates, combined_synopsis, and stays non-biddable for the better
+ *     reason: nobody confirmed the deadline, which is the actual human gate.
  *
  * ── CLEANUP: ONLY WHAT THIS RUN CREATED, BY ID ──────────────────────────────
  *
@@ -115,7 +121,7 @@ async function main() {
 
   if (DRY) {
     log('\n  PLAN');
-    log('    1. a FIXTURE- solicitation, notice_type=fixture so is_biddable can never be true');
+    log('    1. a FIXTURE- solicitation, deadline never confirmed, so is_biddable stays false');
     log('    2. six assignments across the real responsibility vocabulary');
     log('    3. one acknowledged, one left silent past the grace window, one overdue');
     log('    4. the escalation rule asserted against the rows as stored');
@@ -134,6 +140,10 @@ async function main() {
   const oppId = `fx-opp-${TOKEN}`;
   const batchId = `fx-batch-${TOKEN}`;
   const deadline = new Date(Date.now() + 14 * 86_400_000);
+  // federal_opportunities_hash demands a real sha256. A placeholder string is refused, which is
+  // right: content_hash is what version detection compares, and a fake one would make every
+  // re-import of this row look like an amendment.
+  const contentHash = crypto.createHash('sha256').update(`fixture:${TOKEN}`).digest('hex');
 
   try {
     // ── 1. THE FIXTURE OPPORTUNITY ──────────────────────────────────────────
@@ -154,11 +164,11 @@ async function main() {
          (id, company_id, import_batch_id, solicitation_number, title, agency, naics_code, psc_code,
           content_hash, notice_type, response_deadline, deadline_has_time, posted_date, description,
           status, source_url)
-       VALUES ($1,$2,$3,$4,$5,'FIXTURE AGENCY (not a real buyer)','325998','6810',$6,'fixture',
-               $7,true,$8,$9,'open','https://example.invalid/fixture')`,
+       VALUES ($1,$2,$3,$4,$5,'FIXTURE AGENCY (not a real buyer)','325998','6810',$6,
+               'combined_synopsis',$7,true,$8,$9,'open','https://example.invalid/fixture')`,
       [oppId, co, batchId, `FIXTURE-${TOKEN}`,
         `FIXTURE — reagent-grade propylene glycol, 200 L (DEMONSTRATION ONLY, NOT A REAL SOLICITATION)`,
-        `fixture-${TOKEN}`, iso(deadline), day(-1),
+        contentHash, iso(deadline), day(-1),
         'Simulated solicitation used to demonstrate the bid workflow end to end. '
         + 'Reagent-grade propylene glycol, USP, 200 litres, delivered. Not a real requirement.']);
     made.opportunities.push(oppId);
@@ -168,8 +178,17 @@ async function main() {
       [oppId])).rows[0];
     check('the fixture is labelled in its solicitation number',
       String(stored.solicitation_number).startsWith('FIXTURE-'));
-    check('is_biddable is FALSE — a fixture can never reach a biddable board',
+    // notice_type is combined_synopsis — the REAL type this fixture imitates, because 'fixture'
+    // is not a notice type and adding one would pollute a vocabulary that describes what SAM
+    // actually publishes. (An earlier commit message of mine claimed otherwise; it was wrong.)
+    //
+    // So is_biddable stays false for the better reason: NOBODY HAS CONFIRMED THE DEADLINE. That
+    // is the real human gate, and demonstrating it holding is worth more than demonstrating a
+    // made-up notice type being excluded.
+    check('is_biddable is FALSE — the deadline has not been humanly confirmed',
       stored.is_biddable === false, `is_biddable=${stored.is_biddable}`);
+    check('and it is false for that reason, not for lack of a deadline',
+      stored.deadline_confirmed_at === null);
 
     // ── 2. ASSIGNMENTS ──────────────────────────────────────────────────────
     log(`\n${bar('━')}\n  STAGE 2 — durable assignments\n${bar('━')}`);
