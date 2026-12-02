@@ -2647,6 +2647,7 @@ function prpaDatasetBanner(d) {
     + 'font-size:12px;font-weight:600;cursor:pointer">Refresh now</button>'
     + '<span id="prpa-refresh-out" style="font-size:12px;color:var(--gray)"></span>'
     + '</div>'
+    + '<div id="prpa-refresh-funnel"></div>'
     + '</div>';
 }
 
@@ -2692,6 +2693,24 @@ window.prpaRefreshNow = async function prpaRefreshNow() {
       + c.failed + ' failed'
       + (r.ran_for_ms ? '  (' + Math.round(r.ran_for_ms / 1000) + 's)' : '');
     if (r.note) out.textContent += ' — ' + r.note;
+    // How every raw record was disposed of, so the gap between raw and kept is explained on the
+    // board rather than being two numbers nobody can reconcile.
+    var fn = r.funnel;
+    if (fn) {
+      var fEl = document.getElementById('prpa-refresh-funnel');
+      if (fEl) {
+        fEl.innerHTML = '<div style="margin-top:8px;font-size:12px;color:var(--gray)">'
+          + '<strong>' + fn.raw_records_seen + '</strong> raw records over '
+          + fn.pages_fetched + ' pages and ' + fn.filters_queried + ' filters → '
+          + fn.wrong_notice_type + ' wrong notice type · '
+          + fn.duplicates + ' duplicate · '
+          + fn.closed + ' closed · '
+          + '<strong>' + fn.unique_biddable + ' unique biddable</strong>'
+          + (fn.unaccounted ? ' · <span style="color:var(--danger)">' + fn.unaccounted
+            + ' UNACCOUNTED — a record left by a door nothing counts</span>' : '')
+          + '</div>';
+      }
+    }
     // Only reload the board when something actually changed. Re-rendering on an unchanged result
     // would make an ordinary quiet refresh look like activity.
     if (c.inserted || c.amended || c.closed) {

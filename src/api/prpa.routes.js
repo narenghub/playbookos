@@ -744,6 +744,25 @@ router.post('/prpa/tracker/refresh', [authMiddleware, staffOnly, adminOnly, reso
     // Every count the owner asked for, named the way the board names them. `failed` is the harvest
     // itself failing, which is a different thing from a record being rejected — a failed run tells
     // you nothing about the source, a rejected record tells you something about that record.
+    const st = out.stats || {};
+
+    // ── HOW EVERY RECORD SEEN WAS DISPOSED OF ────────────────────────────────
+    //
+    // Owner directive item 2. "1,705 seen, 194 kept" is two numbers with no checkable relationship;
+    // this is the relationship. Every record leaves by exactly one door, and `unaccounted` is
+    // non-zero only when one left by a door nothing counts — the condition under which silent data
+    // loss is indistinguishable from ordinary filtering.
+    const funnel = {
+      raw_records_seen: st.recordsSeen || 0,
+      wrong_notice_type: st.wrongNoticeType || 0,
+      duplicates: st.duplicates || 0,
+      closed: st.closedSkipped || 0,
+      unique_biddable: st.biddable || 0,
+      unaccounted: typeof st.unaccounted === 'number' ? st.unaccounted : null,
+      pages_fetched: st.pagesFetched || 0,
+      filters_queried: st.filtersQueried || 0,
+    };
+
     const counts = {
       seen: (out.stats && out.stats.recordsSeen) || 0,
       inserted: n(o.inserted),
@@ -770,6 +789,7 @@ router.post('/prpa/tracker/refresh', [authMiddleware, staffOnly, adminOnly, reso
     res.json({
       ok: true,
       counts,
+      funnel,
       batch_id: out.batchId || null,
       // The interface that ACTUALLY fetched these rows, not the one we would prefer. Until
       // 2026-12-02 this read out.route.route, which was the PREFERENCE and said 'official' on
