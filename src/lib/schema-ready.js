@@ -44,6 +44,20 @@ const REQUIRED_TABLES = Object.freeze([
   // looking for a missing ALTER instead of a missing CREATE. It also belongs here on its own
   // merits: the inquiry agent writes to it on every message, inbound and outbound.
   'inquiry_messages',
+  // v6, added 2026-12-02 AFTER this check called a database ready without them.
+  //
+  // They were committed, tested against a real Postgres, proven idempotent and reversible, and
+  // deployed. They never reached staging's database — boot reported "schema check: ready", /health
+  // answered 200 with db:"connected", and the first symptom was
+  // `relation "opportunity_assignments" does not exist` at the moment a feature first touched the
+  // table, which for a table nothing reads until an assignment is created could have been weeks.
+  //
+  // The gate was not missing. THE LIST WAS. Worth stating plainly, because the lesson is not "add
+  // a readiness check" — this file already was one — it is that such a check is only ever as good
+  // as its enumeration, and an enumeration maintained by hand lags the schema every time somebody
+  // adds a table without opening this file. The same note sits above outreach.partner_id, one
+  // release earlier, for the same reason.
+  'opportunity_assignments', 'opportunity_verification_tasks',
 ]);
 
 // Columns whose absence means a migration applied only partly — the case a table-existence check
@@ -83,6 +97,28 @@ const REQUIRED_CHECK_VALUES = Object.freeze([
   ['inquiry_messages', 'inquiry_messages_direction_check', 'outbound_pending'],
 ]);
 
+// ── AND A TRIGGER IS THE FOURTH ─────────────────────────────────────────────
+//
+// Tables, columns and CHECK constraints are covered above. A trigger is none of the three, and
+// `prpa_assignment_guard_trg` is the only thing standing between an assignment row and two
+// falsehoods: an assignee who is not an active user, and a due date AFTER the solicitation's
+// response deadline. Both are enforced in the database rather than the application precisely
+// because an assignment can be written by more than one path.
+//
+// Its failure mode is the quietest in the file. The FUNCTION can exist — CREATE OR REPLACE
+// FUNCTION having run — while the TRIGGER is not attached, so every guard silently passes. Nothing
+// errors. Rows just stop being checked, and the first evidence is an assignment due three weeks
+// after the bid closed.
+//
+// So it is asserted by attachment, counted: zero means unguarded, and more than one means the same
+// guard fires repeatedly, which is how a reversible migration becomes a duplicating one.
+// scripts/migrate-opportunities.js already asserts exactly this after applying; boot did not, and a
+// migration applied by hand or half-rolled-back would not have been caught.
+const REQUIRED_TRIGGERS = Object.freeze([
+  ['opportunity_assignments', 'prpa_assignment_guard_trg',
+    'without it an assignment may name a departed user or fall due after the bid closes'],
+]);
+
 /**
  * Check the schema. Reads only.
  *
@@ -93,6 +129,7 @@ async function check(q) {
   const missingTables = [];
   const missingColumns = [];
   const staleConstraints = [];
+  const unguarded = [];
   try {
     for (const t of REQUIRED_TABLES) {
       const r = await q(`SELECT to_regclass($1) IS NOT NULL AS present`, [`public.${t}`]);
@@ -125,12 +162,32 @@ async function check(q) {
         staleConstraints.push(`${t}.${name} does not admit '${value}'`);
       }
     }
+    for (const [t, name, why] of REQUIRED_TRIGGERS) {
+      if (missingTables.includes(t)) continue;
+      // Counted, not tested for existence. 0 means the guard is not attached and every write goes
+      // unchecked; >1 means it fires more than once per row, which is how a reversible migration
+      // becomes a duplicating one. Both are faults, and they are different faults.
+      const r = await q(
+        `SELECT COUNT(*)::int AS n
+           FROM pg_trigger tg
+           JOIN pg_class rel ON rel.oid = tg.tgrelid
+           JOIN pg_namespace n ON n.oid = rel.relnamespace
+          WHERE n.nspname = 'public' AND rel.relname = $1
+            AND tg.tgname = $2 AND NOT tg.tgisinternal`, [t, name]);
+      const n = (r.rows[0] && r.rows[0].n) || 0;
+      if (n !== 1) {
+        unguarded.push(`${t}.${name} is attached ${n} time(s), expected exactly 1 — ${why}`);
+      }
+    }
   } catch (e) {
-    return { ready: false, missingTables, missingColumns, staleConstraints, error: e.message };
+    return {
+      ready: false, missingTables, missingColumns, staleConstraints, unguarded, error: e.message,
+    };
   }
   return {
-    ready: !missingTables.length && !missingColumns.length && !staleConstraints.length,
-    missingTables, missingColumns, staleConstraints,
+    ready: !missingTables.length && !missingColumns.length && !staleConstraints.length
+      && !unguarded.length,
+    missingTables, missingColumns, staleConstraints, unguarded,
   };
 }
 
@@ -154,6 +211,10 @@ async function assertReadyOrExit(q, { log = console.log, err = console.error, ex
   // Reported in its own words. "stale constraint" and "missing column" send a reader to different
   // places, and a constraint that exists with the wrong predicate would otherwise be invisible.
   for (const c of r.staleConstraints) err(`[boot]   stale constraint: ${c}`);
+  // Its own line, with its own word. "unguarded" and "missing table" send a reader to different
+  // places: one needs a migration, the other needs the trigger re-attached to a table that is
+  // already there and already accepting writes.
+  for (const g of r.unguarded) err(`[boot]   unguarded: ${g}`);
   err('[boot]');
   err('[boot] Migrations are no longer run at boot (ENG-003). Run them as the migrator role:');
   err('[boot]     node scripts/migrate.js');
@@ -165,4 +226,4 @@ async function assertReadyOrExit(q, { log = console.log, err = console.error, ex
 }
 
 module.exports = { check, assertReadyOrExit, REQUIRED_TABLES, REQUIRED_COLUMNS,
-  REQUIRED_CHECK_VALUES };
+  REQUIRED_CHECK_VALUES, REQUIRED_TRIGGERS };

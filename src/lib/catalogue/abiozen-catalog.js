@@ -1,3 +1,21 @@
+// ── SUPERSEDED 2026-12-02: THIS IS THE FALLBACK, NOT THE AUTHORITATIVE CATALOGUE ──
+//
+// The authoritative catalogue read is now `./abiozen-bridge.js`, which calls
+// GET /aros/bridge/federal/catalog/ on the Abiozen Django storefront over the existing
+// X-AROS-Secret bridge. The owner ruled on 2026-12-02: "Do not treat the 114-record Algolia index
+// as our authoritative catalog."
+//
+// This module is kept, and still correct, for one reason: it is the only read that works when the
+// bridge secret is unset or the storefront is unreachable. But it must not be preferred, and the
+// reason is structural rather than a matter of freshness. An index can only ever return
+// `catalog_listing`, which is INDICATIVE — so a pipeline resting on it could never move a single
+// opportunity past feasibility, no matter how good the matching was. The ceiling was the SOURCE.
+// The bridge can return `stock_on_hand` and `prior_delivery`, which are SUFFICIENT, because the
+// Django side can see inventory_items.available_quantity and completed order lines. An index cannot
+// see either.
+//
+// Everything below this line is unchanged and remains accurate about what it does.
+//
 // ── THE ABIOZEN CATALOG, READ-ONLY, AND HONEST ABOUT WHAT A LISTING PROVES ───
 //
 //   const cat = require('./abiozen-catalog');

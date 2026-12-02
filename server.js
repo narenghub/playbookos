@@ -125,14 +125,59 @@ function serveShell(res) {
 // exact answer: `scripts/wait-for-deploy.sh`.
 const COMMIT = process.env.RAILWAY_GIT_COMMIT_SHA || null;
 
+// Set by /health below, not at boot: boot already refuses to start without the schema, so this is
+// for the case boot cannot see — a table dropped, or a trigger detached, while the process runs.
+let healthSchemaCache = null;
+
+// A HEALTHCHECK THAT ANSWERS FOR THE APPLICATION, NOT JUST THE SERVER.
+//
+// This endpoint used to report {status:"ok", db:"connected"} whenever SELECT 1 succeeded. On
+// 2026-12-02 it did exactly that for hours while opportunity_assignments did not exist, so a
+// deploy that could not work was reported operational — the same shape as the 2026-09-30 outage in
+// CLAUDE.md, where /health stayed green over a blank SPA.
+//
+// So it now also asserts that THIS BUILD's tables are present, and returns 503 when they are not.
+// Railway gates a deploy on this path, so a build whose migration has not run does not go live and
+// the previous deploy keeps serving: no half-working deployment, and no outage.
 app.get('/health', async (req, res) => {
   const base = { uptime: process.uptime(), timestamp: new Date().toISOString(), commit: COMMIT };
   try {
     await query('SELECT 1');
-    res.json({ status: 'ok', ...base, db: 'connected' });
   } catch (e) {
-    res.status(503).json({ status: 'error', ...base, db: 'error', error: e.message });
+    return res.status(503).json({ status: 'error', ...base, db: 'error', error: e.message });
   }
+  // Cached once ready, re-probed while not. Caching only the SUCCESS is the whole policy: a ready
+  // schema cannot become unready without a deliberate rollback, so caching that is free, whereas
+  // caching a FAILURE would keep reporting a fault that a migration had already fixed — which is
+  // how a safety check becomes an obstacle and then gets switched off.
+  let schema = healthSchemaCache;
+  if (!schema || !schema.ready) {
+    try {
+      schema = await schemaReady.check(query);
+      healthSchemaCache = schema;
+    } catch (e) {
+      // The probe FAILING is not the same as a table being absent, and must not be reported as
+      // "ready" or as a specific missing table. It is an unknown, and an unknown schema is not one
+      // a deploy can be called operational on.
+      return res.status(503).json({
+        status: 'error', ...base, db: 'connected', schema: 'unknown', error: e.message,
+      });
+    }
+  }
+  if (!schema.ready) {
+    // Both facts, together. "db connected" on its own is what made the 2026-09-30 outage and the
+    // v6 gap look healthy; stating it beside the schema verdict is the correction. `status` stays
+    // "error" rather than a new word so a monitor that alerts on status!=="ok" keeps working.
+    return res.status(503).json({
+      status: 'error', ...base, db: 'connected', schema: 'incomplete',
+      missing_tables: schema.missingTables, missing_columns: schema.missingColumns,
+      stale_constraints: schema.staleConstraints, unguarded: schema.unguarded,
+      error: 'The server is running and the database is reachable, but this build is missing '
+        + 'schema it cannot work without. The deploy is NOT operational.',
+      remedy: 'node scripts/migrate.js  (and scripts/migrate-opportunities.js --apply for v6)',
+    });
+  }
+  return res.json({ status: 'ok', ...base, db: 'connected', schema: 'ready' });
 });
 
 // Public sitemap for Google — lists the generated catalog landing-page URLs on
