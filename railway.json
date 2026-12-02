@@ -3,6 +3,7 @@
   "deploy": {
     "startCommand": "node server.js",
     "preDeployCommand": [
+      "node scripts/provision-if-empty.js",
       "node scripts/migrate-inquiry-direction-check.js --apply"
     ],
     "healthcheckPath": "/health",
