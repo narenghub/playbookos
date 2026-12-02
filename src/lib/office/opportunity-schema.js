@@ -32,7 +32,7 @@
 // version; genuinely changed content does.
 'use strict';
 
-const VERSION = '2026-12-01.opportunities.v5';
+const VERSION = '2026-12-02.opportunities.v6';
 
 const CREATED_TABLES = Object.freeze([
   'opportunity_import_batches',
@@ -41,10 +41,14 @@ const CREATED_TABLES = Object.freeze([
   'opportunity_bid_reviews',
   'opportunity_duplicate_candidates',
   'opportunity_documents',
+  'opportunity_assignments',
+  'opportunity_verification_tasks',
 ]);
 
 // Children first.
 const ROLLBACK_ORDER = Object.freeze([
+  'opportunity_verification_tasks',
+  'opportunity_assignments',
   'opportunity_documents',
   'opportunity_duplicate_candidates',
   'opportunity_bid_reviews',
@@ -456,10 +460,209 @@ const DDL = [
   `CREATE INDEX IF NOT EXISTS opportunity_documents_by_opportunity
      ON opportunity_documents (company_id, opportunity_id, document_kind)
    WHERE superseded_at IS NULL`,
+
+  // ── v6 — WHO IS DOING THIS, AND BY WHEN ───────────────────────────────────
+  //
+  // Until now the pipeline could say an opportunity was relevant, what its deadline was, and what
+  // was unproven about Abiozen's ability to perform it — and then nothing. The verification tasks
+  // it produced existed only as the RETURN VALUE of opportunity-relevance.js and
+  // requirement-matching.js: computed on every read, owned by nobody, due never, and gone the
+  // moment the response was rendered.
+  //
+  // That is the same defect class as the rest of this file, in its purest form: a MEASUREMENT
+  // standing in for the PROPERTY. "The system identifies what needs verifying" was true. "Anyone is
+  // going to verify it" was never established, and the board gave no way to tell the two apart.
+  //
+  // The owner's standing rule is that missing evidence must generate a verification task rather
+  // than an invented positive result. A task that is recomputed and discarded does not satisfy that
+  // rule; it only satisfies the half of it that is easy to demonstrate.
+  `CREATE TABLE IF NOT EXISTS opportunity_assignments (
+     id              TEXT PRIMARY KEY,
+     company_id      TEXT NOT NULL REFERENCES companies(id),
+     opportunity_id  TEXT NOT NULL,
+     -- What this person is on the hook for. Not a free-text job title: the board groups by it and a
+     -- typo would silently create a second, empty column.
+     responsibility  TEXT NOT NULL,
+     assigned_to     TEXT NOT NULL,
+     assigned_by     TEXT NOT NULL,
+     assigned_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     -- A DATE, deliberately, and compared as a DATE everywhere. Five separate defects in this
+     -- repository came from String(x).slice(0,10) on a value Postgres returns as a Date, which
+     -- yields "Mon Mar 01" and then sorts by weekday name.
+     due_on          DATE NOT NULL,
+     status          TEXT NOT NULL DEFAULT 'open',
+     -- Closing is an account of what happened, not a status flip. Enforced below.
+     resolution      TEXT,
+     resolved_at     TIMESTAMPTZ,
+     CONSTRAINT opportunity_assignments_opp_fk
+       FOREIGN KEY (opportunity_id, company_id)
+       REFERENCES federal_opportunities(id, company_id) MATCH FULL ON DELETE RESTRICT,
+     CONSTRAINT opportunity_assignments_responsibility CHECK (responsibility IN (
+       'confirm_deadline','verify_capability','source_supplier','price_quote',
+       'assemble_proposal','obtain_approval','submit_response'
+     )),
+     CONSTRAINT opportunity_assignments_status CHECK (status IN ('open','blocked','done','cancelled')),
+     -- A terminal state carries its account and its timestamp; a live one carries neither. Both
+     -- halves matter: "done" with no resolution is the status flip this is meant to prevent, and a
+     -- resolution sitting on an "open" row is a closure somebody forgot to record.
+     CONSTRAINT opportunity_assignments_terminal_accounted CHECK (
+       (status IN ('done','cancelled')
+         AND resolution IS NOT NULL AND length(btrim(resolution)) >= 10
+         AND resolved_at IS NOT NULL)
+       OR
+       (status IN ('open','blocked') AND resolution IS NULL AND resolved_at IS NULL)
+     ),
+     UNIQUE (id, company_id)
+   )`,
+
+  // One LIVE assignment per responsibility per opportunity. Closed ones accumulate as history — a
+  // reassignment after someone leaves must not be blocked by the row that records the departure.
+  `CREATE UNIQUE INDEX IF NOT EXISTS opportunity_assignments_one_live
+     ON opportunity_assignments (company_id, opportunity_id, responsibility)
+   WHERE status IN ('open','blocked')`,
+
+  `CREATE INDEX IF NOT EXISTS opportunity_assignments_by_person
+     ON opportunity_assignments (company_id, assigned_to, due_on)
+   WHERE status IN ('open','blocked')`,
+
+  // ── THE ASSIGNEE HAS TO BE A REAL, ACTIVE PERSON ──────────────────────────
+  //
+  // Same mechanism and same reason as prpa_capability_activation_guard above: a superuser
+  // connection bypasses GRANT, so a BEFORE trigger is the thing that actually holds. A foreign key
+  // to users(email) would check existence and say nothing about is_active, and an assignment to
+  // somebody who has left is indistinguishable on the board from work in progress — which is how
+  // an unstaffed bid looks staffed right up until the deadline.
+  //
+  // AND THE DUE DATE CANNOT FALL AFTER THE DEADLINE IT SERVES. A CHECK cannot reference another
+  // table, so this is the only place that comparison can live. A task due after the solicitation
+  // closes is not a task; it is a record that nobody looked at the date.
+  `CREATE OR REPLACE FUNCTION prpa_assignment_guard() RETURNS TRIGGER AS $fn$
+     DECLARE
+       actor_active INTEGER;
+       closes       DATE;
+     BEGIN
+       SELECT is_active INTO actor_active
+         FROM users WHERE email = NEW.assigned_to OR id = NEW.assigned_to;
+       IF actor_active IS NULL THEN
+         RAISE EXCEPTION 'opportunity_assignments: assigned_to % is not a known user', NEW.assigned_to
+           USING ERRCODE = 'check_violation';
+       END IF;
+       IF actor_active IS DISTINCT FROM 1 THEN
+         RAISE EXCEPTION 'opportunity_assignments: % is not an active user', NEW.assigned_to
+           USING ERRCODE = 'check_violation';
+       END IF;
+
+       SELECT response_deadline::date INTO closes
+         FROM federal_opportunities
+        WHERE id = NEW.opportunity_id AND company_id = NEW.company_id;
+       -- A NULL deadline is NOT a licence to pick any date. It means the deadline is unconfirmed,
+       -- which is itself the first assignment, so there is nothing to compare against and the row
+       -- stands. Silence here is deliberate and narrow.
+       IF closes IS NOT NULL AND NEW.due_on > closes THEN
+         RAISE EXCEPTION 'opportunity_assignments: due_on % is after the response deadline %',
+           NEW.due_on, closes USING ERRCODE = 'check_violation';
+       END IF;
+       RETURN NEW;
+     END;
+   $fn$ LANGUAGE plpgsql`,
+
+  `DROP TRIGGER IF EXISTS prpa_assignment_guard_trg ON opportunity_assignments`,
+  `CREATE TRIGGER prpa_assignment_guard_trg
+     BEFORE INSERT OR UPDATE ON opportunity_assignments
+     FOR EACH ROW EXECUTE FUNCTION prpa_assignment_guard()`,
+
+  // ── THE VERIFICATION TASKS THEMSELVES, MADE DURABLE ───────────────────────
+  //
+  // One row per thing that is unproven. The important constraint is the last one: a task cannot be
+  // marked SATISFIED without naming the evidence that satisfied it. That is the owner's rule
+  // — "missing evidence must generate a verification task, not an invented positive result" —
+  // expressed as something the database refuses rather than something the code remembers.
+  //
+  // `not_satisfiable` exists so that a real answer of "we cannot do this" is recordable without
+  // evidence, because the honest negative is not a positive and must not have to dress as one to be
+  // written down. It is the verdict that keeps PARTNER_REQUIRED and INELIGIBLE truthful.
+  `CREATE TABLE IF NOT EXISTS opportunity_verification_tasks (
+     id              TEXT PRIMARY KEY,
+     company_id      TEXT NOT NULL REFERENCES companies(id),
+     opportunity_id  TEXT NOT NULL,
+     assignment_id   TEXT,
+     -- What is unproven, in the solicitation's own terms, and which class of gap it is.
+     requirement     TEXT NOT NULL,
+     gap_kind        TEXT NOT NULL,
+     raised_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     state           TEXT NOT NULL DEFAULT 'open',
+     evidence_source TEXT,
+     evidence_class  TEXT,
+     settled_by      TEXT,
+     settled_at      TIMESTAMPTZ,
+     CONSTRAINT opportunity_verification_tasks_opp_fk
+       FOREIGN KEY (opportunity_id, company_id)
+       REFERENCES federal_opportunities(id, company_id) MATCH FULL ON DELETE RESTRICT,
+     -- MATCH SIMPLE, deliberately, and it is the ONE reference in this file that is not MATCH FULL.
+     --
+     -- MATCH FULL was written here first, by habit, copied from the mandatory references above. It
+     -- cannot work: MATCH FULL demands that every referencing column be NULL or every one be
+     -- non-NULL, company_id is NOT NULL, so assignment_id could never be NULL either. The reference
+     -- is OPTIONAL — a verification task is raised by the assessment and is the thing that PROMPTS
+     -- an assignment, so requiring one to exist first inverts the order of the work. The guard check
+     -- found it by trying to record a truthful "we do not hold a DEA registration", which needs no
+     -- assignee at all.
+     --
+     -- MATCH SIMPLE gives exactly the intended semantics and gives up nothing here: when
+     -- assignment_id IS NOT NULL the full pair must still match a real row, so the company welding
+     -- holds wherever there is anything to weld; when it IS NULL there is no reference to check. The
+     -- smuggling MATCH FULL exists to prevent — one column NULL to slip past the pair — needs
+     -- company_id to be nullable, and it is not.
+     --
+     -- ON DELETE RESTRICT rather than SET NULL: a composite SET NULL would try to NULL company_id
+     -- too and break its NOT NULL. Assignments are closed by status ('cancelled'), never deleted,
+     -- so RESTRICT describes what is actually true instead of handling a case that does not occur.
+     CONSTRAINT opportunity_verification_tasks_assignment_fk
+       FOREIGN KEY (assignment_id, company_id)
+       REFERENCES opportunity_assignments(id, company_id) MATCH SIMPLE ON DELETE RESTRICT,
+     CONSTRAINT opportunity_verification_tasks_gap_kind CHECK (gap_kind IN (
+       'licence','accreditation','capability','product_availability','supplier','deadline','document'
+     )),
+     CONSTRAINT opportunity_verification_tasks_state CHECK (state IN (
+       'open','satisfied','not_satisfiable'
+     )),
+     CONSTRAINT opportunity_verification_tasks_requirement CHECK (length(btrim(requirement)) >= 10),
+     -- The INDICATIVE classes are the ones that cannot establish a capability on their own. They
+     -- are the same set intake-schema.js already refuses to call evidence_sufficient, and naming
+     -- them here keeps one definition of "this does not settle it" rather than two.
+     CONSTRAINT opportunity_verification_tasks_evidence_class CHECK (
+       evidence_class IS NULL OR evidence_class IN (
+         'stock_on_hand','prior_delivery','method_validated','supplier_quote','accreditation'
+       )
+     ),
+     -- SATISFIED requires sufficient evidence, named, with who settled it and when.
+     -- NOT_SATISFIABLE requires the account but no evidence, because a truthful no needs none.
+     -- OPEN requires that none of it is filled in, so a half-settled task cannot read as settled.
+     CONSTRAINT opportunity_verification_tasks_settlement CHECK (
+       (state = 'satisfied'
+         AND evidence_source IS NOT NULL AND length(btrim(evidence_source)) >= 3
+         AND evidence_class IS NOT NULL
+         AND settled_by IS NOT NULL AND settled_at IS NOT NULL)
+       OR
+       (state = 'not_satisfiable'
+         AND evidence_class IS NULL
+         AND settled_by IS NOT NULL AND settled_at IS NOT NULL)
+       OR
+       (state = 'open'
+         AND evidence_source IS NULL AND evidence_class IS NULL
+         AND settled_by IS NULL AND settled_at IS NULL)
+     ),
+     UNIQUE (id, company_id)
+   )`,
+
+  `CREATE INDEX IF NOT EXISTS opportunity_verification_tasks_open
+     ON opportunity_verification_tasks (company_id, opportunity_id, gap_kind)
+   WHERE state = 'open'`,
 ];
 
 const ROLLBACK_EXTRA_DDL = [
   `DROP FUNCTION IF EXISTS prpa_capability_activation_guard()`,
+  `DROP FUNCTION IF EXISTS prpa_assignment_guard()`,
 ];
 
 const PRECONDITIONS = Object.freeze([

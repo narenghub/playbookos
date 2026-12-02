@@ -622,6 +622,10 @@ pf_step "the federal pipeline reaches a reasoned verdict and cannot open the hum
 # the DDL to an EMPTY database — the one state production will never be in — so none of them
 # exercised the upgrade. Skips with exit 0 where no Postgres is configured, and SAYS it skipped.
 pf_step "the schema upgrade over a populated previous version is additive and reversible" node scripts/check-opportunity-schema-upgrade.js
+# v6: who owns a bid task and by when, and the rule that missing evidence must stay missing. Starts
+# its own disposable cluster, so unlike the step above it cannot silently skip: it exits with the
+# not-executed code rather than 0 when no server binaries are found.
+pf_step "assignments and verification tasks hold in Postgres, every guard load-bearing" node scripts/check-opportunity-assignments-db.js
 # The date bug has shipped four times (qualification engine, deadline check, gap report, CSV export)
 # and was found a fifth time in contract-render.js, writing "Sat Nov 21" into a contract's payment
 # schedule. Fixing instances one at a time is what produced the fifth, so it is swept every run.
