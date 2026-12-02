@@ -243,16 +243,44 @@ async function main() {
   const fs = require('node:fs');
   const serverSrc = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
   const cronCount = (serverSrc.match(/cron\.schedule\(/g) || []).length;
-  const gated = /if\s*\([^)]*(RAILWAY_ENVIRONMENT|CRON_ENABLED|DISABLE_CRON)[^)]*\)[\s\S]{0,400}cron\.schedule\(/.test(serverSrc);
   log(`  cron.schedule() call sites in server.js : ${cronCount}`);
-  log(`  gated by an environment check           : ${gated ? 'yes' : 'NO'}`);
-  if (!gated) {
+
+  // ASK THE GATE, DO NOT PATTERN-MATCH THE SOURCE. The previous version of this section tested
+  // server.js with a regex for an `if` near a cron.schedule call — which measures the SHAPE of the
+  // code and not what this environment will actually run. Those differ the moment the gate moves,
+  // and it has: it now lives in the one wrapper all 43 jobs pass through. Calling the real function
+  // with the real environment is the only version of this check that cannot drift from the truth.
+  const { cronMode, schedulerBlock, DISCOVERY_JOBS } = require('../src/lib/cron-alerts');
+  const mode = cronMode(process.env);
+  log(`  CRON_MODE                               : ${mode}${process.env.CRON_MODE ? '' : ' (unset — the default)'}`);
+
+  // Named representatives of each thing the owner asked to prevent. Asked one at a time, by name,
+  // because "the mode looks right" is not evidence about any particular job.
+  const PROBES = [
+    ['sam-gov-harvest-3h', 'read-only federal discovery', true],
+    ['weekly-mon-10cst-linkedin-content', 'publishes to LinkedIn', false],
+    ['weekly-mon-930cst-email-engine', 'sends email', false],
+    ['weekday-910cst-outreach-agent', 'sends email', false],
+    ['nightly-23cst-research-agent', 'spends model credit', false],
+    ['daily-8utc-github-sync', 'writes to the repository', false],
+    ['daily-12cst-product-shadow-read', "reads another product's production database", false],
+  ];
+  for (const [name, what, shouldRun] of PROBES) {
+    const why = schedulerBlock(name, process.env);
+    const runs = !why;
+    const wrong = !isProd && runs !== shouldRun;
+    log(`  ${runs ? 'RUNS   ' : 'blocked'}  ${name} — ${what}`);
+    if (wrong) {
+      fail++;
+      findings.push(shouldRun
+        ? `${name} is BLOCKED, but read-only discovery must run here`
+        : `${name} RUNS here, and it ${what}`);
+    }
+  }
+  if (mode === 'all' && !isProd) {
     log('');
-    log('  Every scheduled job is armed wherever this process runs. In a non-production');
-    log('  environment that means the LinkedIn content cron, the email engine and the outreach');
-    log('  agent all fire on their normal schedule. Containment therefore has to come from the');
-    log('  credentials above, not from the scheduler.');
-    if (!isProd) { fail++; findings.push(`${cronCount} cron jobs are armed with no environment gate`); }
+    log('  Every scheduled job is armed wherever this process runs. Set CRON_MODE=discovery_only');
+    log(`  to permit only ${DISCOVERY_JOBS.join(' and ')}.`);
   }
 
   // ── 5. THE KILL SWITCH, AS A SECOND LAYER ─────────────────────────────────

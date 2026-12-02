@@ -1,5 +1,60 @@
 const { sendOperatorAlert } = require('./mailer');
 
+// ── WHICH SCHEDULED JOBS MAY RUN IN THIS ENVIRONMENT ────────────────────────
+//
+// Owner directive 2026-12-02 item 8: "Environment-specific scheduler controls that permit
+// authorized federal discovery while preventing external communications, financial transactions
+// and unauthorized model spending."
+//
+// WHY HERE. server.js calls cron.schedule() 43 times with no environment check anywhere near it, so
+// a container that is merely ONLINE has every job armed. Wrapping 43 call sites is 43 chances to
+// miss one. withAlerts is the single wrapper every one of them already passes through, and it is
+// already handed the job's NAME, so the decision is made once, by name, here.
+//
+// WHY OPT-OUT, AND WHY THAT IS NOT LAZINESS. CRON_MODE unset means 'all', so production — where it
+// is unset — behaves byte-for-byte as it did before this existed. A gate written the other way
+// round, enabled only where a variable says so, silently disables production's entire scheduler the
+// first time somebody forgets to set it. That failure is worse than the problem it solves, and
+// invisible: a cron that never fires produces no error.
+//
+// A GLOBAL STOP IS NOT A SUBSTITUTE, and this exists partly because I used one as a substitute. On
+// 2026-12-02 I set a global autonomy stop to contain staging. withAlerts treats every cron as
+// consequential and a global stop matches every scope, so it halted READ-ONLY SAM.gov discovery
+// along with everything else, and the board sat on a single harvest while I reported containment.
+// The kill switch answers "may autonomy ACT"; it has no way to say "read, but reach no one". That
+// distinction is a property of the environment, so it belongs in an environment control.
+const CRON_MODES = Object.freeze(['all', 'discovery_only', 'off']);
+
+// Jobs that READ a public source and write only our own tables. Listed by what they DO — no
+// outbound message, no payment, no model call — not by whether halting them is inconvenient.
+// Adding a name here is a claim that the job cannot reach anyone, and is reviewable as one.
+const DISCOVERY_JOBS = Object.freeze([
+  'sam-gov-harvest-3h',
+  'grants-gov-harvest-6h',
+]);
+
+function cronMode(env = process.env) {
+  const raw = String(env.CRON_MODE || 'all').toLowerCase().trim();
+  // An unrecognised value falls back to the PERMISSIVE default rather than halting everything: a
+  // typo in a variable must not be able to stop production's scheduler. Reported loudly instead.
+  if (!CRON_MODES.includes(raw)) {
+    console.warn(`[CRON_MODE] "${raw}" is not one of ${CRON_MODES.join(', ')} — running ALL jobs. `
+      + 'Fix the variable; a typo must not be able to halt a scheduler silently.');
+    return 'all';
+  }
+  return raw;
+}
+
+// null when the job may run; a reason string when it may not.
+function schedulerBlock(name, env = process.env) {
+  const mode = cronMode(env);
+  if (mode === 'all') return null;
+  if (mode === 'off') return 'CRON_MODE=off — no scheduled job runs in this environment';
+  if (DISCOVERY_JOBS.includes(name)) return null;
+  return 'CRON_MODE=discovery_only — this environment runs read-only discovery only '
+    + `(${DISCOVERY_JOBS.join(', ')})`;
+}
+
 // Wraps a cron callback so thrown exceptions trigger an alert email
 // to ALERT_EMAIL (fallback ADMIN_EMAIL) and never bubble. Phase 1 only
 // catches throws — soft errors logged via try/catch inside the body
@@ -30,6 +85,23 @@ function withAlerts(name, fn, deps = {}) {
     // STOPPED_BY_POLICY is its own outcome. It must never read as SUCCESS, and it must never read
     // as a generic failure either — a stop is a decision, and an operator scanning logs after
     // pulling the switch needs to see it took effect rather than guess from an absence.
+    // ── THE ENVIRONMENT GATE, BEFORE THE KILL SWITCH ────────────────────────
+    //
+    // First because it is the cheapest and the most certain: it reads one variable, touches no
+    // database, and cannot fail closed on an outage. A job refused here never reaches the stop
+    // check, which is right — "this environment does not run that job" is settled without asking
+    // whether autonomy is permitted.
+    //
+    // Deliberately NOT an alert. An operator who set CRON_MODE does not need an email every time
+    // it takes effect, and the refusal is recorded in health below exactly like a policy stop, so
+    // a halted job can never read as a successful one.
+    const envBlock = schedulerBlock(name);
+    if (envBlock) {
+      console.warn(`[SKIPPED_BY_ENVIRONMENT] ${name}: ${envBlock}`);
+      await noteHealth(deps, 'recordStopped', name, envBlock);
+      return;
+    }
+
     try {
       // Only the DB-touching half is injectable. scopesForCron is a pure lookup over a static map,
       // so taking it from a stub would mean a test could accidentally blank the cron's scopes and
@@ -179,4 +251,9 @@ function escapeHtml(s) {
   }[c]));
 }
 
-module.exports = { withAlerts, sendCronAlert };
+module.exports = {
+  withAlerts, sendCronAlert,
+  // Exported for the tests and for scripts/audit-environment-isolation.js, which must be able to
+  // report what this environment's scheduler will actually run rather than infer it from source.
+  cronMode, schedulerBlock, CRON_MODES, DISCOVERY_JOBS,
+};
