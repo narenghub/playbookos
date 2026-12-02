@@ -326,7 +326,95 @@ answers it beforehand.
 
 ## 10. Verification output
 
-*(filled from tool output — see the staging section below)*
+Every figure below is copied from tool output, not recalled.
+
+### The gate
+
+```
+scripts/preflight.sh          114 checks: 114 executed and passed · 0 failed · 0 did not execute
+                              exit 0 — "safe to push"
+full suite                    2978 pass · 0 fail   (node --test across src/ and scripts/)
+```
+
+**One honest note about the gate.** It ran on the deployable tree. Four markdown files under
+`docs/` were edited afterwards — this document and the three it references — and nothing in the
+repository imports them. The code, the SPA and the schema in the pushed commit are exactly what the
+114 checks saw.
+
+### Commits and what is NOT touched
+
+```
+PlaybookOS  feat/federal-intelligence   b42e52f14fae9223…   pushed, confirmed by git ls-remote
+PlaybookOS  main                        fda00b43defc4c02…   UNCHANGED
+ABIOZEN     feat/federal-catalog-bridge cb244b5f7cca0847…   pushed, confirmed by git ls-remote
+ABIOZEN     main                        a2e9d98b7014d177…   UNCHANGED
+```
+
+`git ls-remote` rather than the push's own success message, and because this clone's fetch refspec
+tracks only `main`, it is the only way to confirm a branch landed.
+
+### Staging, after the deploy
+
+```
+/health            {"status":"ok","db":"connected","schema":"ready",
+                    "commit":"b42e52f14fae9223…"}            ← the pushed commit
+check-spa-parse --url <staging>/      exit 0 — every inline and external script parses,
+                                      every entry point present   (914,608 bytes of HTML)
+/api/auth/me                          401 anonymously
+all 18 /federal/* routes              401 anonymously — mounted and gated
+                                      (404 would mean not mounted; 500, mounted and throwing)
+deployed HTML contains                federal-workflow ×6 · window.federalWorkflowPage ×8 ·
+                                      pages['federal-workflow'] ×1 · fwLinkBanner ×3 ·
+                                      window.fwApprove ×2 · window.fwClose ×2
+```
+
+### Database-backed checks, against a real server
+
+```
+check-connector-schema-db.js          exit 0 — including 8 new C16 assertions:
+                                        · a day is summed ACROSS runs (3 × 120 = 360)
+                                        · EIGHT runs of 120 exhaust a 900/day budget (960/900) —
+                                          every one of them passed the old per-run check
+                                        · the per-run check still reads 120/900 on the same data
+                                        · a 1,000-call charge is refused WHOLESALE and records 0
+                                        · filling the headroom records 900/900
+                                      44 fixtures removed by id, none leaked
+check-opportunity-assignments-db.js   exit 0 — rollback order satisfies all 11 foreign keys
+check-office-recovery-db.js           exit 0 — stale CREATED/RUNNING → ABANDONED, retry is a new run
+```
+
+### New test files
+
+```
+sam-sgs-accounting.test.js             7/7    the ledger equals an independently taken count
+day-budget.test.js                    10/10   the day is a day, pinned to UTC on both sides
+sam-route-equivalence.test.js         13/13   the two SAM.gov routes produce the same importer row
+abiozen-bridge-contract.test.js       19/19   the consumer reads the producer's own bytes
+bid-workflow.test.js                  20/20   assembly → approval → submission → outcome
+opportunity-audit-allowlist.test.js    6/6    allowlist, CHECK and call sites agree
+federal-route-reachability.test.js     6/6    every route has a door, in both directions
+federal-ui-server-agreement.test.js   10/10   every dropdown offers only what the server accepts
+ABIOZEN tests_catalog_contract        24/24   with no Django, no settings module, no dj_database_url
+```
+
+### What the smoke script could not do, and why
+
+`scripts/smoke-deployed.sh` **refused**, correctly:
+
+```
+REFUSED  b42e52f14fae is not an ancestor of origin/main, so a push to main will never
+         deploy it. Waiting for it to go live would spin until the timeout.
+```
+
+It is written for production, where deploys come from `main`. Staging deploys from this feature
+branch, so the guard that makes the script trustworthy for production makes it unusable for staging.
+Its three checks were run directly instead — `/health`, `check-spa-parse --url`, and the anonymous
+401 — and all three pass, as recorded above.
+
+**That is a real gap worth a flag**, not a workaround: the script's own header explains that the
+uptime heuristic reports a false pass and that this is why it compares commits. A staging deploy has
+no way to use it, so the environment that exists to catch problems before production is the one the
+smoke test cannot reach.
 
 ## 11. What is NOT done
 
