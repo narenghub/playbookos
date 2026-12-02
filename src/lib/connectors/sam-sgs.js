@@ -426,6 +426,16 @@ async function harvest({
     naicsQueried: naics.length, pscQueried: psc.length, filtersQueried: queries.length,
     pagesFetched: 0, recordsSeen: 0,
     biddable: 0, withDeadline: 0, withoutDeadline: 0, closedSkipped: 0,
+    // ── THE STAGES THAT USED TO VANISH ────────────────────────────────────
+    //
+    // Owner directive 2026-12-02 item 2: "Clearly distinguish raw results, duplicates, filtered
+    // records and unique opportunities."
+    //
+    // recordsSeen was 1,705 and biddable was 194, and nothing explained the other 1,511. Two of the
+    // three filters below `continue` without counting anything, so the funnel could not be
+    // reconciled and an unexplained drop was indistinguishable from a bug that silently ate records.
+    wrongNoticeType: 0,   // not a Solicitation / Combined Synopsis — most of the gap
+    duplicates: 0,        // the same notice reached by more than one NAICS or PSC query
     byNaics: {}, byFilter: {},
   };
 
@@ -469,7 +479,7 @@ async function harvest({
         stats.recordsSeen += 1;
         if (deadlineOf(rec)) deadlineKeysOnPage += 1;
         const t = (rec.type && rec.type.value) || '';
-        if (!types.includes(t)) continue;
+        if (!types.includes(t)) { stats.wrongNoticeType += 1; continue; }
         const nid = rec._id;
         if (!nid) {
           // The natural key is (company, source, notice id). Without it dedupe cannot work, so a
@@ -477,7 +487,10 @@ async function harvest({
           throw new HarvestError('a SAM.gov record arrived with no _id — the natural key for '
             + 'deduplication is absent, refusing to ingest', { title: rec.title });
         }
-        if (seen.has(nid)) continue;
+        // Counted, not silent: a notice matching several of our filters is EXPECTED — 6640 and
+        // 325998 overlap heavily — and the size of that overlap is a fact about how well the filter
+        // set is aimed, not noise to discard.
+        if (seen.has(nid)) { stats.duplicates += 1; continue; }
         const row = toRow(rec);
         if (onlyOpen && !isOpen(row.ResponseDeadLine)) { stats.closedSkipped += 1; continue; }
         seen.add(nid);
@@ -503,6 +516,25 @@ async function harvest({
   }
 
   stats.biddable = rows.length;
+
+  // ── THE FUNNEL MUST ADD UP ────────────────────────────────────────────────
+  //
+  // Every record seen leaves by exactly one door: wrong notice type, duplicate, closed, or kept. If
+  // the arithmetic does not close, a record went somewhere this function cannot account for — which
+  // is precisely the condition that made 1,705 → 194 unexplainable, and precisely the condition
+  // under which a silent data-loss bug looks like ordinary filtering.
+  //
+  // Reported rather than thrown. A harvest that fetched real records must not be discarded over an
+  // accounting discrepancy, but the discrepancy must be impossible to miss: it is non-null in the
+  // stats, printed, and the reconciliation script treats it as a failure.
+  const accounted = stats.wrongNoticeType + stats.duplicates + stats.closedSkipped + stats.biddable;
+  stats.unaccounted = stats.recordsSeen - accounted;
+  if (stats.unaccounted !== 0) {
+    log(`  WARNING: the funnel does not reconcile — ${stats.recordsSeen} seen but ${accounted} `
+      + `accounted for (${stats.unaccounted} unexplained). A record left by a door this function `
+      + 'does not count.');
+  }
+
   rows.sort((a, b) => String(a.ResponseDeadLine).localeCompare(String(b.ResponseDeadLine)));
   return { rows, stats };
 }

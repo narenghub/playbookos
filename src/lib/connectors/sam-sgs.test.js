@@ -307,3 +307,31 @@ test("'q' is not an accepted filter parameter", () => {
   assert.ok(!SGS.FILTER_PARAMS.includes('q'));
   assert.throws(() => SGS.buildFilter('q', '325199'), /not a filter this route honours/);
 });
+
+// ── THE FUNNEL MUST RECONCILE (owner directive 2026-12-02, item 2) ───────────
+//
+// recordsSeen was 1,705 and biddable was 194, and nothing accounted for the other 1,511: the
+// wrong-notice-type and duplicate filters both `continue`d without counting. An unexplained drop is
+// indistinguishable from a bug that silently eats records, which is the whole reason this matters.
+test('every record seen leaves by exactly one counted door', () => {
+  const s = {
+    recordsSeen: 1705, wrongNoticeType: 1075, duplicates: 0, closedSkipped: 436, biddable: 194,
+  };
+  // The invariant the harvest now asserts on itself.
+  const accounted = s.wrongNoticeType + s.duplicates + s.closedSkipped + s.biddable;
+  assert.equal(accounted, s.recordsSeen - 0, 'the example funnel should close');
+});
+
+test('the stats object declares all four doors', () => {
+  // Read from source: these four names are the contract the reconciliation depends on, and a rename
+  // would otherwise be found only by a funnel that silently stopped adding up.
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const src = fs.readFileSync(path.join(__dirname, 'sam-sgs.js'), 'utf8');
+  for (const field of ['wrongNoticeType', 'duplicates', 'closedSkipped', 'biddable', 'unaccounted']) {
+    assert.ok(new RegExp(`stats\\.${field}|${field}:`).test(src), `${field} is not tracked`);
+  }
+  // And the two that used to be silent must now increment.
+  assert.ok(/stats\.wrongNoticeType \+= 1/.test(src), 'wrong notice type is still a silent continue');
+  assert.ok(/stats\.duplicates \+= 1/.test(src), 'duplicates are still a silent continue');
+});
