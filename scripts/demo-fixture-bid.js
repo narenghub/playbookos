@@ -80,8 +80,11 @@ async function companyId() {
 
 /** A live actor, because the assignment guard requires one and inventing a user would defeat it. */
 async function liveActors(co) {
+  // The SAME predicate the guard uses — `is_active = 1`, from prpa_assignment_guard. A demo that
+  // selected actors by a different rule would pick someone the guard then rejects, and the failure
+  // would look like a bug in the workflow rather than a disagreement about who is active.
   const r = await query(
-    `SELECT email FROM users WHERE COALESCE(status,'active') = 'active' ORDER BY email LIMIT 2`);
+    `SELECT email FROM users WHERE is_active = 1 ORDER BY email LIMIT 2`);
   if (!r.rows.length) throw new Error('no active users; the assignment guard requires a real assignee');
   const a = r.rows[0].email;
   return { assignee: a, assigner: (r.rows[1] && r.rows[1].email) || a, co };
