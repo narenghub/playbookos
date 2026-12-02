@@ -1,0 +1,931 @@
+// ── THE WORKFLOW HALF OF THE FEDERAL SURFACE ─────────────────────────────────
+//
+// Owner directive 2026-12-02 items 3 and 4:
+//
+//   "I must be able to operate the entire workflow through the dashboard rather than through
+//    console scripts."
+//
+//   "Complete evidence-based capability registration, durable employee assignments,
+//    acknowledgment, completion, escalation, proposal assembly, owner approval and
+//    submission/award/outcome tracking."
+//
+// ── WHAT WAS ALREADY THERE, AND WHAT WAS NOT ─────────────────────────────────
+//
+// prpa.routes.js already served the READ side and the intake side: the board, a notice's detail,
+// its documents, CSV and URL import, deadline confirmation, the bid review, the duplicate queue,
+// the harvest button, assessment, the CSV export, the audit log, and capabilities READ.
+//
+// Everything the owner listed in item 4 existed only as a library and a console script. Measured
+// before writing this file: capability WRITE (propose/activate) had no route; assignments,
+// acknowledgment, resolution, escalation, verification-task settlement, proposal assembly, owner
+// approval, submission and outcome had no routes at all. The schema and the decision logic were
+// finished and unreachable — which is this project's recurring second defect class, A CONTROL
+// THAT IS PRESENT AND NOT CONNECTED TO THE THING IT GOVERNS, in its mildest form: a capability
+// present and connected to nothing a person can press.
+//
+// ── WHY A SEPARATE FILE AND A SEPARATE PREFIX ────────────────────────────────
+//
+// routes.js is mounted FIRST and already owns /prpa/*; prpa.routes.js took /prpa/tracker/* for
+// that reason, and check-prpa-route-collisions.js fails the build if the two ever collide. This
+// file takes /federal/* — a third, non-overlapping prefix — so the collision check stays a
+// two-file question and nothing here can shadow a path that already works.
+//
+// ── WHAT THIS ROUTER WILL NOT DO ─────────────────────────────────────────────
+//
+// NOTHING HERE SUBMITS A BID. POST /federal/submissions RECORDS that a person submitted one. The
+// distinction is the owner's standing instruction on every day of this project, and it is enforced
+// three ways that do not depend on each other: bid-workflow.js exports no function whose name
+// could be mistaken for a transmission (a test asserts it), this file contains no outbound HTTP
+// client at all, and the submission row requires a named human submitter at the database level.
+//
+// ── THE RULES ARE IN POSTGRES; THIS FILE TURNS THEM INTO SENTENCES ───────────
+//
+// Every refusal below is also a CHECK or a trigger. The duplication is deliberate and the
+// direction matters: the DATABASE is what makes the rule true — including when a second writer
+// skips this code — and these handlers exist so a person sees "2 verification tasks are still
+// open" instead of "violates check constraint opportunity_proposals_no_approval_over_gaps".
+//
+// So a 409 here means the pre-check caught it. A 409 carrying `constraint` means the pre-check
+// MISSED it and the database caught it anyway, which is a bug in this file worth seeing.
+
+'use strict';
+
+const express = require('express');
+const { query } = require('../lib/db');
+const {
+  authMiddleware, staffOnly, adminOnly, requireTier,
+} = require('../lib/core');
+const REG = require('../lib/office/capability-registry');
+const ASSIGN = require('../lib/office/assignment-workflow');
+const BID = require('../lib/office/bid-workflow');
+const AUDIT = require('../lib/office/opportunity-audit');
+const SCOPE = require('../lib/office/scope');
+const { resolveCompanyForReadSession } = require('../lib/office/context');
+
+const router = express.Router();
+
+// ── COMPANY RESOLUTION ───────────────────────────────────────────────────────
+//
+// From the database, never from the request. A company_id in a body or a query string would let
+// any staff account read and write another company's pipeline by changing one parameter.
+//
+// resolveCompanyForReadSession refuses when more than one active company exists, because this
+// system has no user-to-company mapping and "the first row" is not a tenancy model. The refusal is
+// the feature: it keeps today's single-tenant deployment working and turns the day a second
+// company appears into a loud failure rather than a silent cross-tenant write.
+async function resolveCompany(req, res, next) {
+  try {
+    req.ctx = await resolveCompanyForReadSession({ userId: req.user && req.user.id }, { query });
+    return next();
+  } catch (e) {
+    return res.status(503).json({
+      error: 'the federal pipeline could not resolve which company you are looking at',
+      code: 'company_unresolved',
+      detail: e.message,
+    });
+  }
+}
+
+const actorOf = (req) => (req.user && (req.user.email || req.user.id)) || 'unknown';
+const roleOf = (req) => (req.user && req.user.role) || null;
+
+/** Audit failures are reported, never swallowed and never fatal. */
+async function audit(req, fields) {
+  try {
+    const r = await AUDIT.record(query, {
+      companyId: req.ctx.companyId, actor: actorOf(req), actorRole: roleOf(req), ...fields,
+    });
+    if (!r.ok) console.error(`[federal] AUDIT WRITE FAILED action=${fields.action}: ${r.error}`);
+  } catch (e) {
+    console.error(`[federal] AUDIT THREW action=${fields.action}: ${e.message}`);
+  }
+}
+
+// authMiddleware IS LISTED EXPLICITLY AND MUST STAY. server.js mounts it nowhere globally; a
+// comment claiming it is mounted elsewhere is what hid a total outage of prpa.routes.js for the
+// life of that feature. See the long note at `const read` in prpa.routes.js.
+const read = [authMiddleware, staffOnly, requireTier('procurement'), resolveCompany];
+const write = [authMiddleware, staffOnly, requireTier('procurement'), resolveCompany];
+// Capability activation and proposal approval are the two acts that let the company ASSERT
+// something to a federal agency. Stricter than the tier on purpose.
+const owner = [authMiddleware, staffOnly, adminOnly, resolveCompany];
+
+const newId = (p) => `${p}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+const bad = (res, e, code = 400) => res.status(code).json({ error: e.message || String(e) });
+
+/**
+ * A refusal from the decision modules, as HTTP.
+ *
+ * 409 rather than 400: the request was well-formed and the STATE refused it. A client that
+ * retries a 400 after fixing its body is right to; retrying this one changes nothing until the
+ * pipeline moves.
+ */
+const refuse = (res, r) => res.status(409).json({
+  error: r.because,
+  // assignment-workflow's refusals carry `because` and no `code`; bid-workflow's carry both.
+  // Without the fallback a screen branching on `code` would see undefined and fall through to a
+  // generic message, throwing away the specific reason the module took trouble to produce.
+  code: r.code || 'REFUSED',
+  next_action: r.next_action || null,
+});
+
+/**
+ * A database constraint that fired anyway.
+ *
+ * Reported with its constraint name and marked, because reaching here means a pre-check above
+ * missed a case the database caught. That is a bug in this file, and it should be visible rather
+ * than presented to the user as an ordinary refusal.
+ */
+/**
+ * A table this router needs that the database does not have.
+ *
+ * The v8 tables (opportunity_proposals, opportunity_submissions) are NOT in schema-ready's
+ * REQUIRED_TABLES, deliberately: putting them there would make /health 503 on a database that has
+ * not been migrated, Railway's healthcheck would fail, and the deploy carrying the migration would
+ * roll back before it could apply it. A readiness gate that prevents its own fix is worse than no
+ * gate.
+ *
+ * So the cost is that these routes can meet a missing table at runtime. 42P01 undefined_table is
+ * answered with what is actually wrong and the command that fixes it — because "relation
+ * opportunity_proposals does not exist" reaching a browser as a 500 reads as a broken feature
+ * rather than an unapplied migration, and somebody then goes looking at the code.
+ */
+function schemaMissing(res, e) {
+  if (!e || e.code !== '42P01') return null;
+  return res.status(503).json({
+    error: 'this part of the federal workflow needs a schema migration that has not been applied '
+      + 'to this database',
+    code: 'schema_missing',
+    detail: e.message,
+    remedy: 'node scripts/migrate.js --no-seeds   (or scripts/migrate-opportunities.js --apply)',
+  });
+}
+
+function constraintFell(res, e) {
+  if (!e || !e.constraint) return null;
+  console.error(`[federal] PRE-CHECK MISSED a case the database caught: ${e.constraint}`);
+  return res.status(409).json({
+    error: 'the database refused this, and the check above it did not catch the case first',
+    code: 'constraint_violation',
+    constraint: e.constraint,
+    detail: e.message,
+    note: 'the record is unchanged. This is a gap in the pre-check, not in the rule.',
+  });
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// 1. CAPABILITY REGISTRATION (owner item 4: "evidence-based capability registration")
+// ════════════════════════════════════════════════════════════════════════════
+
+// ── PENDING ROWS ARE QUERIED SEPARATELY, AND THAT IS NOT A STYLE CHOICE ──────
+//
+// activeCapabilities() is `WHERE verification_status = 'verified'`, correctly — it answers "what may
+// we assert", and a pending row may not be asserted. But the first version of this route returned
+// ONLY that list, and the page filtered it for pending rows to offer the Activate button. The
+// filter could never match. So a person could propose a capability and then have no way to activate
+// it: POST /federal/capabilities/:id/activate existed with nothing able to call it.
+//
+// That is the same defect as the one this whole file was written to fix — a finished capability
+// with no door — reintroduced one layer up. Caught by measuring which routes the page can actually
+// reach, not by anything failing.
+const PENDING_SQL = `
+  SELECT id, kind, code, name, responsible_entity, business_line, notes, created_at
+    FROM verified_capabilities
+   WHERE company_id = $1 AND verification_status = 'pending'
+   ORDER BY created_at DESC`;
+
+router.get('/federal/capabilities', read, async (req, res) => {
+  try {
+    const [active, gaps, pending] = await Promise.all([
+      // POSITIONAL companyId, not an options object. Both are
+      // `(q, companyId, { today, biddingEntity })`, and my first version passed
+      // `{ companyId }` as the second argument — so the SQL compared company_id against an
+      // object and the tab would have been empty for a second, independent reason.
+      REG.activeCapabilities(query, req.ctx.companyId),
+      REG.gapReport(query, req.ctx.companyId),
+      query(PENDING_SQL, [req.ctx.companyId]),
+    ]);
+    res.json({
+      areas: REG.CAPABILITY_AREAS,
+      authorizing_roles: REG.AUTHORIZING_ROLES,
+      active,
+      gaps,
+      pending: pending.rows,
+      // Said on the response rather than left to the reader. The owner's standing instruction is
+      // that an absent capability must generate a verification task, never an invented positive.
+      note: 'A capability is ACTIVE only on sufficient evidence. An indicative signal — a catalogue '
+        + 'listing, a supplier relationship, a synthesis prediction — is a reason to look, not a '
+        + 'reason to commit, and cannot activate anything.',
+    });
+  } catch (e) { schemaMissing(res, e) || bad(res, e, 500); }
+});
+
+// Proposing is not claiming. A proposed capability is PENDING and qualifies nothing.
+router.post('/federal/capabilities', write, async (req, res) => {
+  const b = req.body || {};
+  try {
+    const r = await REG.propose(query, {
+      companyId: req.ctx.companyId,
+      areaKey: b.area_key,
+      code: b.code,
+      name: b.name,
+      responsibleEntity: b.responsible_entity,
+      notes: b.notes,
+      proposedBy: actorOf(req),
+    });
+    await audit(req, {
+      action: 'capability.proposed',
+      detail: { capability_id: r.id, area: b.area_key, name: b.name },
+    });
+    res.status(201).json({
+      capability: r,
+      status: 'pending',
+      note: 'PENDING. This does not qualify the company for anything. Activation needs evidence '
+        + 'of a sufficient class and an owner decision.',
+    });
+  } catch (e) {
+    schemaMissing(res, e) || bad(res, e, e instanceof REG.RegistryRefused ? 422 : 500);
+  }
+});
+
+// ── ACTIVATION IS THE MOMENT THE COMPANY STARTS ASSERTING SOMETHING ──────────
+//
+// Hence adminOnly, hence an approval record, and hence the evidence class check inside the
+// registry rather than here. The owner's instruction is that capabilities must never be
+// fabricated; the control that makes it true is that this route cannot succeed without naming a
+// document, from whom, dated when.
+router.post('/federal/capabilities/:id/activate', owner, async (req, res) => {
+  const b = req.body || {};
+  try {
+    if (!b.resolution || !String(b.resolution).trim()) {
+      return res.status(400).json({
+        error: 'a resolution is required: it is the record of WHY this capability was activated, '
+          + 'and it is what an audit reads',
+      });
+    }
+    // The approval exists FIRST, so the capability row can point at it and a reader can always get
+    // from "we claimed this" back to "this person decided it, for this reason, on this date".
+    const approvalId = newId('appr');
+    await SCOPE.requestApproval(req.ctx, {
+      id: approvalId,
+      runId: null,
+      actionKind: 'federal_capability_activation',
+      actionPayload: {
+        capability_id: req.params.id,
+        evidence_class: b.evidence_class,
+        evidence_source: b.evidence_source,
+      },
+      reason: `activate federal capability ${req.params.id}`,
+      ownerUserId: req.user && req.user.id,
+    }, { query });
+    const decided = await SCOPE.decideApproval(req.ctx, {
+      id: approvalId,
+      decision: 'approved',
+      resolvedBy: actorOf(req),
+      resolution: String(b.resolution).trim(),
+    }, { query });
+    if (!decided) return bad(res, new Error('the approval could not be recorded'), 500);
+
+    const r = await REG.activate(query, {
+      companyId: req.ctx.companyId,
+      capabilityId: req.params.id,
+      evidenceClass: b.evidence_class,
+      evidenceSource: b.evidence_source,
+      evidenceUrl: b.evidence_url,
+      evidenceSha256: b.evidence_sha256,
+      verifiedBy: actorOf(req),
+      approvalId,
+      validFrom: b.valid_from,
+      validTo: b.valid_to,
+    });
+    await audit(req, {
+      action: 'capability.activated',
+      detail: { capability_id: req.params.id, approval_id: approvalId, evidence_class: b.evidence_class },
+    });
+    return res.json({ capability: r, approval_id: approvalId });
+  } catch (e) {
+    return schemaMissing(res, e) || constraintFell(res, e)
+      || bad(res, e, e instanceof REG.RegistryRefused ? 422 : 500);
+  }
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// 2. ASSIGNMENTS (owner item 4: "durable employee assignments, acknowledgment,
+//    completion, escalation")
+// ════════════════════════════════════════════════════════════════════════════
+
+const ASSIGNMENT_SELECT = `
+  SELECT a.*, o.title, o.solicitation_number, o.response_deadline, o.agency,
+         u.name AS assignee_name, u.email AS assignee_email
+    FROM opportunity_assignments a
+    JOIN federal_opportunities o ON o.id = a.opportunity_id AND o.company_id = a.company_id
+    LEFT JOIN users u ON u.id = a.assigned_to
+   WHERE a.company_id = $1`;
+
+/** The board, ordered by what needs a person first, with the reason attached to each row. */
+router.get('/federal/assignments', read, async (req, res) => {
+  try {
+    const live = req.query.closed === '1' ? '' : ` AND a.status = ANY($2)`;
+    const values = req.query.closed === '1'
+      ? [req.ctx.companyId] : [req.ctx.companyId, ASSIGN.LIVE_STATUSES];
+    const { rows } = await query(`${ASSIGNMENT_SELECT}${live} ORDER BY a.due_on NULLS LAST, a.assigned_at`, values);
+    // Derived HERE, once, from the stored facts — never stored, and never recomputed in the
+    // browser where it could drift from the server's answer.
+    const now = new Date();
+    const out = ASSIGN.boardOrder(
+      rows.map((r) => ({ ...r, attention: ASSIGN.attention(r, { now }) })), { now });
+    res.json({
+      as_of: now.toISOString(),
+      assignments: out,
+      ack_grace_hours: ASSIGN.ACK_GRACE_HOURS,
+    });
+  } catch (e) { schemaMissing(res, e) || bad(res, e, 500); }
+});
+
+// Assigning work to a named person, with a date. "Somebody should look at this" is not an
+// assignment, which is why assigned_to and due_on are both required by the schema.
+router.post('/federal/assignments', write, async (req, res) => {
+  const b = req.body || {};
+  try {
+    if (!b.opportunity_id || !b.assigned_to || !b.responsibility) {
+      return res.status(400).json({
+        error: 'opportunity_id, assigned_to and responsibility are all required — an assignment '
+          + 'with no named person is a note',
+      });
+    }
+    const id = newId('asg');
+    const { rows } = await query(
+      `INSERT INTO opportunity_assignments
+         (id, company_id, opportunity_id, responsibility, assigned_to, assigned_by, due_on, status)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,'open')
+       RETURNING *`,
+      [id, req.ctx.companyId, b.opportunity_id, b.responsibility, b.assigned_to,
+        actorOf(req), b.due_on || null]);
+    await audit(req, {
+      action: 'assignment.opened',
+      opportunityId: b.opportunity_id,
+      detail: { assignment_id: id, assigned_to: b.assigned_to, due_on: b.due_on || null },
+    });
+    return res.status(201).json({ assignment: rows[0] });
+  } catch (e) {
+    // prpa_assignment_guard: refuses a departed assignee, and refuses a due date that falls after
+    // the bid closes. Both are the kind of thing a UI should never have offered.
+    return schemaMissing(res, e) || constraintFell(res, e) || bad(res, e, 500);
+  }
+});
+
+/** One row, with its own decision context, for every handler below. */
+async function loadAssignment(ctx, id) {
+  const { rows } = await query(`${ASSIGNMENT_SELECT} AND a.id = $2`, [ctx.companyId, id]);
+  return rows[0] || null;
+}
+
+// ── ACKNOWLEDGMENT: THE ASSIGNEE, AND NOBODY ELSE ────────────────────────────
+//
+// An acknowledgment by a third party records that somebody else noticed the work, which is the
+// opposite of what it is for.
+router.post('/federal/assignments/:id/acknowledge', write, async (req, res) => {
+  try {
+    const a = await loadAssignment(req.ctx, req.params.id);
+    if (!a) return res.status(404).json({ error: 'no such assignment for this company' });
+
+    const can = ASSIGN.canAcknowledge(a, req.user && req.user.id);
+    if (!can.ok) return refuse(res, can);
+
+    const { rows } = await query(
+      `UPDATE opportunity_assignments
+          SET acknowledged_at = NOW(), acknowledged_by = $3
+        WHERE company_id = $1 AND id = $2 AND acknowledged_at IS NULL
+        RETURNING *`,
+      [req.ctx.companyId, req.params.id, actorOf(req)]);
+    if (!rows[0]) return res.status(409).json({ error: 'this assignment is already acknowledged' });
+    await audit(req, {
+      action: 'assignment.acknowledged', opportunityId: a.opportunity_id,
+      detail: { assignment_id: req.params.id },
+    });
+    return res.json({ assignment: rows[0] });
+  } catch (e) { return schemaMissing(res, e) || constraintFell(res, e) || bad(res, e, 500); }
+});
+
+// ── COMPLETION: A RESOLUTION IS REQUIRED ─────────────────────────────────────
+//
+// "Done" with no account of what was found is the state this pipeline exists to prevent: it is
+// indistinguishable from "nothing was done", and three weeks later nobody can tell which it was.
+router.post('/federal/assignments/:id/resolve', write, async (req, res) => {
+  const b = req.body || {};
+  try {
+    const a = await loadAssignment(req.ctx, req.params.id);
+    if (!a) return res.status(404).json({ error: 'no such assignment for this company' });
+
+    // (row, ACTOR, { status, resolution }) — three arguments. My first version passed the options
+    // object where `actor` belongs, so `status` was undefined and this route ALWAYS refused with
+    // "resolution status must be one of done, cancelled" — while the named-actor guard silently
+    // never fired, because an options object is truthy.
+    const can = ASSIGN.canResolve(a, actorOf(req), { status: b.status, resolution: b.resolution });
+    if (!can.ok) return refuse(res, can);
+
+    const { rows } = await query(
+      `UPDATE opportunity_assignments
+          SET status = $3, resolution = $4, resolved_at = NOW()
+        WHERE company_id = $1 AND id = $2 AND status = ANY($5)
+        RETURNING *`,
+      [req.ctx.companyId, req.params.id, b.status, String(b.resolution).trim(),
+        ASSIGN.LIVE_STATUSES]);
+    if (!rows[0]) {
+      return res.status(409).json({ error: 'this assignment is already closed', code: 'ALREADY' });
+    }
+    await audit(req, {
+      action: 'assignment.resolved', opportunityId: a.opportunity_id,
+      detail: { assignment_id: req.params.id, status: b.status },
+    });
+    return res.json({ assignment: rows[0] });
+  } catch (e) { return schemaMissing(res, e) || constraintFell(res, e) || bad(res, e, 500); }
+});
+
+// ── ESCALATION ───────────────────────────────────────────────────────────────
+//
+// `escalationDue` decides WHETHER and names the cause; it re-escalates only for a strictly worse
+// cause, so a silent assignment that later goes overdue escalates again while an already-escalated
+// one does not re-fire on the same ground every time somebody opens the page.
+router.post('/federal/assignments/:id/escalate', write, async (req, res) => {
+  const b = req.body || {};
+  try {
+    const a = await loadAssignment(req.ctx, req.params.id);
+    if (!a) return res.status(404).json({ error: 'no such assignment for this company' });
+
+    // ── escalationDue RETURNS null OR { to, cause, reason } ────────────────────
+    //
+    // NOT `{ due: boolean }`. My first version tested `due.due`, which is always undefined — so
+    // every escalation read as not-due and the route demanded `force` for all of them, including
+    // the ones the rules genuinely called for. It also read `due.because`, which does not exist;
+    // the field is `reason`.
+    const due = ASSIGN.escalationDue(a, { now: new Date() });
+
+    // The module's own answer for WHO: the person who assigned it. Used when the caller does not
+    // name someone, rather than refusing a request the module could already answer.
+    const to = (b.escalate_to && String(b.escalate_to).trim()) || (due && due.to);
+    if (!to) {
+      return res.status(400).json({
+        error: 'escalate_to is required — this assignment records no assigner to fall back to, '
+          + 'and an escalation with no recipient is a status change',
+      });
+    }
+
+    // A forced escalation is allowed and is RECORDED AS FORCED, rather than being silently
+    // indistinguishable from one the rules called for.
+    if (!due && !b.force) {
+      return res.status(409).json({
+        error: 'nothing about this assignment calls for escalation yet: it is not overdue and '
+          + 'either acknowledged or still inside the acknowledgment grace window',
+        code: 'NOT_DUE',
+        ack_grace_hours: ASSIGN.ACK_GRACE_HOURS,
+      });
+    }
+    const reason = (b.reason && String(b.reason).trim())
+      || (due ? `${due.cause}: ${due.reason}` : `escalated by ${actorOf(req)}`);
+    const { rows } = await query(
+      `UPDATE opportunity_assignments
+          SET escalated_at = NOW(), escalated_to = $3, escalation_reason = $4
+        WHERE company_id = $1 AND id = $2
+        RETURNING *`,
+      [req.ctx.companyId, req.params.id, to,
+        !due ? `[FORCED by ${actorOf(req)}] ${reason}` : reason]);
+    await audit(req, {
+      action: 'assignment.escalated', opportunityId: a.opportunity_id,
+      detail: { assignment_id: req.params.id, to, cause: (due && due.cause) || 'forced' },
+    });
+    return res.json({ assignment: rows[0], escalation: due, escalated_to: to });
+  } catch (e) { return schemaMissing(res, e) || constraintFell(res, e) || bad(res, e, 500); }
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// 3. VERIFICATION TASKS — THE GAP LEDGER
+// ════════════════════════════════════════════════════════════════════════════
+//
+// The owner's instruction: "Missing evidence must generate a verification task, not an invented
+// positive result." These are those tasks. An OPEN one blocks proposal assembly, which is the rule
+// that makes the rest mean something — without it, "we raised a task" and "we proceeded anyway"
+// are the same state.
+
+router.get('/federal/verification-tasks', read, async (req, res) => {
+  try {
+    const openOnly = req.query.closed === '1' ? '' : " AND t.state = 'open'";
+    const { rows } = await query(
+      `SELECT t.*, o.title, o.solicitation_number
+         FROM opportunity_verification_tasks t
+         JOIN federal_opportunities o
+           ON o.id = t.opportunity_id AND o.company_id = t.company_id
+        WHERE t.company_id = $1${openOnly}
+        ORDER BY t.raised_at DESC`, [req.ctx.companyId]);
+    res.json({ tasks: rows });
+  } catch (e) { schemaMissing(res, e) || bad(res, e, 500); }
+});
+
+// ── SETTLING A GAP HAS EXACTLY TWO HONEST ENDINGS ────────────────────────────
+//
+//   satisfied        — evidence was found. It must be named, and its class must be sufficient.
+//   not_satisfiable  — it was not found. This is a RESULT, not a failure to report.
+//
+// There is no third ending, and in particular there is no way to close one by deciding it does not
+// matter. The constraint opportunity_verification_tasks_settlement enforces the evidence
+// requirement; this handler is what turns it into a sentence.
+router.post('/federal/verification-tasks/:id/settle', write, async (req, res) => {
+  const b = req.body || {};
+  try {
+    const { rows: found } = await query(
+      `SELECT * FROM opportunity_verification_tasks WHERE company_id = $1 AND id = $2`,
+      [req.ctx.companyId, req.params.id]);
+    const t = found[0];
+    if (!t) return res.status(404).json({ error: 'no such verification task for this company' });
+    if (t.state !== 'open') {
+      return res.status(409).json({ error: `this task is already ${t.state}`, code: 'ALREADY' });
+    }
+    if (!['satisfied', 'not_satisfiable'].includes(b.state)) {
+      return res.status(400).json({
+        error: "state must be 'satisfied' or 'not_satisfiable'",
+        detail: 'A gap that was not closed is NOT_SATISFIABLE, which is a finding worth recording. '
+          + 'There is deliberately no way to close one by deciding it does not matter.',
+      });
+    }
+    if (b.state === 'satisfied' && !(b.evidence_source && String(b.evidence_source).trim())) {
+      return res.status(400).json({
+        error: 'evidence_source is required to mark a gap satisfied — what document, from whom, '
+          + 'dated when',
+      });
+    }
+    const { rows } = await query(
+      `UPDATE opportunity_verification_tasks
+          SET state = $3, evidence_source = $4, evidence_class = $5,
+              settled_by = $6, settled_at = NOW()
+        WHERE company_id = $1 AND id = $2 AND state = 'open'
+        RETURNING *`,
+      [req.ctx.companyId, req.params.id, b.state,
+        b.evidence_source ? String(b.evidence_source).trim() : null,
+        b.evidence_class || null, actorOf(req)]);
+    if (!rows[0]) return res.status(409).json({ error: 'this task was settled by somebody else first' });
+    await audit(req, {
+      action: 'verification.settled', opportunityId: t.opportunity_id,
+      detail: { task_id: req.params.id, state: b.state },
+    });
+    return res.json({ task: rows[0] });
+  } catch (e) { return schemaMissing(res, e) || constraintFell(res, e) || bad(res, e, 500); }
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// 4. PROPOSALS — ASSEMBLY, THEN OWNER APPROVAL
+// ════════════════════════════════════════════════════════════════════════════
+
+/** Everything the decision modules need about one opportunity, in one round trip. */
+async function bidContext(ctx, opportunityId) {
+  const [opp, tasks, proposals, submissions, assessments] = await Promise.all([
+    query(`SELECT * FROM federal_opportunities WHERE company_id = $1 AND id = $2`,
+      [ctx.companyId, opportunityId]),
+    query(`SELECT COUNT(*)::int n FROM opportunity_verification_tasks
+            WHERE company_id = $1 AND opportunity_id = $2 AND state = 'open'`,
+      [ctx.companyId, opportunityId]),
+    query(`SELECT * FROM opportunity_proposals
+            WHERE company_id = $1 AND opportunity_id = $2 ORDER BY assembled_at`,
+      [ctx.companyId, opportunityId]),
+    query(`SELECT * FROM opportunity_submissions
+            WHERE company_id = $1 AND opportunity_id = $2 ORDER BY submitted_at`,
+      [ctx.companyId, opportunityId]),
+    query(`SELECT * FROM opportunity_assessments
+            WHERE company_id = $1 AND opportunity_id = $2 ORDER BY assessed_at DESC LIMIT 1`,
+      [ctx.companyId, opportunityId]),
+  ]);
+  if (!opp.rows[0]) return null;
+  const o = opp.rows[0];
+  const deadline = o.response_deadline ? new Date(o.response_deadline) : null;
+  return {
+    opportunity: o,
+    assessed: assessments.rows.length > 0,
+    assessment: assessments.rows[0] || null,
+    openVerificationTasks: tasks.rows[0].n,
+    // Measured against the clock, not against a stored flag. The Propylene Glycol notice on
+    // 2026-12-02 looked workable and had shut seven hours earlier.
+    deadlinePassed: !!(deadline && deadline.getTime() < Date.now()),
+    proposals: proposals.rows,
+    submissions: submissions.rows,
+  };
+}
+
+/** The pipeline view for one opportunity: where it is, what blocks it, who moves it next. */
+router.get('/federal/opportunities/:id/pipeline', read, async (req, res) => {
+  try {
+    const ctx = await bidContext(req.ctx, req.params.id);
+    if (!ctx) return res.status(404).json({ error: 'no such opportunity for this company' });
+    return res.json({
+      opportunity: ctx.opportunity,
+      stage: BID.stage(ctx),
+      attention: BID.attention(ctx),
+      gates: {
+        assemble: BID.canAssemble(ctx),
+        // Reported per proposal, because "may this be approved" is a question about a package and
+        // not about the opportunity.
+        approve: ctx.proposals.map((p) => ({
+          proposal_id: p.id,
+          ...BID.canApprove(p, actorOf(req), { approvalId: 'preflight' }),
+        })),
+      },
+      open_verification_tasks: ctx.openVerificationTasks,
+      assessment: ctx.assessment,
+      proposals: ctx.proposals,
+      submissions: ctx.submissions,
+    });
+  } catch (e) { return schemaMissing(res, e) || bad(res, e, 500); }
+});
+
+// ── ASSEMBLY ─────────────────────────────────────────────────────────────────
+//
+// `unmet_requirements` is written at assembly time and is what blocks approval later. It is stored
+// rather than recomputed so that the package a person approves is demonstrably the package that
+// was checked — recomputing at approval time would let a gap close and reopen without the approval
+// noticing either.
+router.post('/federal/opportunities/:id/proposals', write, async (req, res) => {
+  const b = req.body || {};
+  try {
+    const ctx = await bidContext(req.ctx, req.params.id);
+    if (!ctx) return res.status(404).json({ error: 'no such opportunity for this company' });
+
+    const can = BID.canAssemble(ctx);
+    if (!can.ok) return refuse(res, can);
+
+    const summary = String(b.content_summary || '').trim();
+    if (summary.length < 20) {
+      return res.status(400).json({
+        error: 'content_summary must say what is actually being offered (at least 20 characters). '
+          + 'A proposal nobody can read back is not a record of a decision.',
+      });
+    }
+    // The basis comes from the OPPORTUNITY's provenance, never from the request. A fixture cannot
+    // be relabelled as real by a caller, and the database agrees:
+    // opportunity_proposals_fixture_can_never_be_approved.
+    const basis = ctx.assessment && ctx.assessment.evidence_basis
+      ? ctx.assessment.evidence_basis
+      : 'real_registry';
+    const id = newId('prop');
+    const { rows } = await query(
+      `INSERT INTO opportunity_proposals
+         (id, company_id, opportunity_id, state, assembled_by, content_summary,
+          unmet_requirements, evidence_capability_ids, evidence_basis)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+       RETURNING *`,
+      [id, req.ctx.companyId, req.params.id,
+        b.ready_for_approval ? 'ready_for_approval' : 'draft',
+        actorOf(req), summary,
+        Array.isArray(b.unmet_requirements) ? b.unmet_requirements : [],
+        Array.isArray(b.evidence_capability_ids) ? b.evidence_capability_ids : [],
+        basis]);
+    await audit(req, {
+      action: 'proposal.assembled', opportunityId: req.params.id,
+      detail: { proposal_id: id, basis, unmet: (b.unmet_requirements || []).length },
+    });
+    return res.status(201).json({ proposal: rows[0] });
+  } catch (e) { return schemaMissing(res, e) || constraintFell(res, e) || bad(res, e, 500); }
+});
+
+router.post('/federal/proposals/:id/ready', write, async (req, res) => {
+  try {
+    const { rows } = await query(
+      `UPDATE opportunity_proposals SET state = 'ready_for_approval'
+        WHERE company_id = $1 AND id = $2 AND state = 'draft'
+        RETURNING *`, [req.ctx.companyId, req.params.id]);
+    if (!rows[0]) {
+      return res.status(409).json({ error: 'only a draft proposal can be sent for approval' });
+    }
+    await audit(req, {
+      action: 'proposal.ready', opportunityId: rows[0].opportunity_id,
+      detail: { proposal_id: req.params.id },
+    });
+    return res.json({ proposal: rows[0] });
+  } catch (e) { return schemaMissing(res, e) || constraintFell(res, e) || bad(res, e, 500); }
+});
+
+// ── OWNER APPROVAL ───────────────────────────────────────────────────────────
+//
+// adminOnly, and it rests on a real office_approval rather than a column flip. An approval with no
+// record behind it is a checkbox: nothing later can say who decided, when, or why.
+//
+// A FIXTURE CAN NEVER BE APPROVED. Checked here for the sentence and enforced by
+// opportunity_proposals_fixture_can_never_be_approved for the fact. A demonstration may run the
+// whole workflow; it may not produce an authorization.
+router.post('/federal/proposals/:id/approve', owner, async (req, res) => {
+  const b = req.body || {};
+  try {
+    const { rows: found } = await query(
+      `SELECT * FROM opportunity_proposals WHERE company_id = $1 AND id = $2`,
+      [req.ctx.companyId, req.params.id]);
+    const p = found[0];
+    if (!p) return res.status(404).json({ error: 'no such proposal for this company' });
+
+    const resolution = String(b.resolution || '').trim();
+    if (!resolution) {
+      return res.status(400).json({
+        error: 'a resolution is required: it is the record of WHY this was approved, and it is '
+          + 'what an audit reads',
+      });
+    }
+    // Pre-checked WITHOUT an approval id, so a fixture or a gap is reported before an approval
+    // record is created for a decision that cannot be made.
+    const dry = BID.canApprove(p, actorOf(req), { approvalId: 'preflight' });
+    if (!dry.ok) return refuse(res, dry);
+
+    const approvalId = newId('appr');
+    await SCOPE.requestApproval(req.ctx, {
+      id: approvalId,
+      runId: null,
+      actionKind: 'federal_proposal_approval',
+      actionPayload: { proposal_id: p.id, opportunity_id: p.opportunity_id },
+      reason: `approve federal proposal ${p.id}`,
+      ownerUserId: req.user && req.user.id,
+    }, { query });
+    const decided = await SCOPE.decideApproval(req.ctx, {
+      id: approvalId, decision: 'approved', resolvedBy: actorOf(req), resolution,
+    }, { query });
+    if (!decided) return bad(res, new Error('the approval could not be recorded'), 500);
+
+    // Arbitrated in ONE statement on the states that may be approved. A prior SELECT the caller is
+    // trusted to have done is not arbitration: two reviewers clicking at once would both see
+    // 'ready_for_approval' and both proceed.
+    const { rows } = await query(
+      `UPDATE opportunity_proposals
+          SET state = 'approved', approval_id = $3, approved_by = $4, approved_at = NOW()
+        WHERE company_id = $1 AND id = $2 AND state IN ('draft','ready_for_approval')
+        RETURNING *`,
+      [req.ctx.companyId, req.params.id, approvalId, actorOf(req)]);
+    if (!rows[0]) {
+      return res.status(409).json({
+        error: 'somebody else decided this proposal first', code: 'ALREADY',
+        note: `approval ${approvalId} was recorded and is now unattached — it is kept, not deleted, `
+          + 'because an approval a person really gave is a fact even when it lost a race.',
+      });
+    }
+    await audit(req, {
+      action: 'proposal.approved', opportunityId: p.opportunity_id,
+      detail: { proposal_id: p.id, approval_id: approvalId },
+    });
+    return res.json({ proposal: rows[0], approval_id: approvalId });
+  } catch (e) { return schemaMissing(res, e) || constraintFell(res, e) || bad(res, e, 500); }
+});
+
+router.post('/federal/proposals/:id/close', write, async (req, res) => {
+  const b = req.body || {};
+  try {
+    const reason = String(b.closed_reason || '').trim();
+    if (!['rejected', 'withdrawn'].includes(b.state)) {
+      return res.status(400).json({ error: "state must be 'rejected' or 'withdrawn'" });
+    }
+    if (!reason) return res.status(400).json({ error: 'closed_reason is required' });
+    const { rows } = await query(
+      `UPDATE opportunity_proposals SET state = $3, closed_reason = $4
+        WHERE company_id = $1 AND id = $2 AND state IN ('draft','ready_for_approval')
+        RETURNING *`, [req.ctx.companyId, req.params.id, b.state, reason]);
+    if (!rows[0]) return res.status(409).json({ error: 'this proposal is not open' });
+    await audit(req, {
+      action: 'proposal.closed', opportunityId: rows[0].opportunity_id,
+      detail: { proposal_id: req.params.id, state: b.state },
+    });
+    return res.json({ proposal: rows[0] });
+  } catch (e) { return schemaMissing(res, e) || constraintFell(res, e) || bad(res, e, 500); }
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// 5. SUBMISSION AND OUTCOME — RECORDED, NEVER PERFORMED
+// ════════════════════════════════════════════════════════════════════════════
+//
+// READ THE VERB. This endpoint writes down that a PERSON submitted a bid. It does not submit one,
+// there is no outbound HTTP client in this file, and prpa_submission_guard requires an active named
+// human submitter at the database level.
+//
+// "The system submitted it" is the sentence this design exists to make impossible to write.
+
+router.post('/federal/opportunities/:id/submissions', owner, async (req, res) => {
+  const b = req.body || {};
+  try {
+    const { rows: found } = await query(
+      `SELECT * FROM opportunity_proposals WHERE company_id = $1 AND id = $2 AND opportunity_id = $3`,
+      [req.ctx.companyId, b.proposal_id, req.params.id]);
+    const p = found[0];
+    if (!p) {
+      return res.status(404).json({ error: 'no such proposal for this opportunity and company' });
+    }
+    const can = BID.canSubmit(p, { submittedBy: b.submitted_by || actorOf(req), method: b.method });
+    if (!can.ok) return refuse(res, can);
+
+    const id = newId('sub');
+    const { rows } = await query(
+      `INSERT INTO opportunity_submissions
+         (id, company_id, opportunity_id, proposal_id, submitted_by, method,
+          confirmation_reference, outcome)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,'pending')
+       RETURNING *`,
+      [id, req.ctx.companyId, req.params.id, p.id, b.submitted_by || actorOf(req),
+        b.method, b.confirmation_reference || null]);
+    await audit(req, {
+      action: 'submission.recorded', opportunityId: req.params.id,
+      detail: { submission_id: id, proposal_id: p.id, method: b.method },
+    });
+    return res.status(201).json({
+      submission: rows[0],
+      note: 'RECORDED. This system did not transmit anything; it has written down that a person did.',
+    });
+  } catch (e) { return schemaMissing(res, e) || constraintFell(res, e) || bad(res, e, 500); }
+});
+
+// An outcome is recorded once, with an account. An award amount belongs only to a win — a number
+// on a loss is a typo somebody later reads as revenue.
+router.post('/federal/submissions/:id/outcome', owner, async (req, res) => {
+  const b = req.body || {};
+  try {
+    const { rows: found } = await query(
+      `SELECT * FROM opportunity_submissions WHERE company_id = $1 AND id = $2`,
+      [req.ctx.companyId, req.params.id]);
+    const s = found[0];
+    if (!s) return res.status(404).json({ error: 'no such submission for this company' });
+
+    const can = BID.canRecordOutcome(s, {
+      outcome: b.outcome, actor: actorOf(req), awardAmountUsd: b.award_amount_usd,
+    });
+    if (!can.ok) return refuse(res, can);
+
+    const { rows } = await query(
+      `UPDATE opportunity_submissions
+          SET outcome = $3, outcome_recorded_by = $4, outcome_recorded_at = NOW(),
+              award_amount_usd = $5, outcome_notes = $6
+        WHERE company_id = $1 AND id = $2 AND outcome = 'pending'
+        RETURNING *`,
+      [req.ctx.companyId, req.params.id, b.outcome, actorOf(req),
+        b.award_amount_usd == null ? null : Number(b.award_amount_usd),
+        b.outcome_notes || null]);
+    if (!rows[0]) {
+      return res.status(409).json({ error: 'an outcome was already recorded', code: 'ALREADY' });
+    }
+    await audit(req, {
+      action: 'outcome.recorded', opportunityId: s.opportunity_id,
+      detail: { submission_id: req.params.id, outcome: b.outcome },
+    });
+    return res.json({ submission: rows[0] });
+  } catch (e) { return schemaMissing(res, e) || constraintFell(res, e) || bad(res, e, 500); }
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// 6. THE PIPELINE BOARD
+// ════════════════════════════════════════════════════════════════════════════
+//
+// One query per stage-bearing table and one pass of pure functions, so the board a person reads is
+// computed from the same code as every gate above it. A second implementation for display is how a
+// screen comes to disagree with what the buttons will actually allow.
+router.get('/federal/pipeline', read, async (req, res) => {
+  try {
+    const cid = req.ctx.companyId;
+    const [opps, tasks, props, subs, asses] = await Promise.all([
+      query(`SELECT id, title, solicitation_number, agency, notice_type, response_deadline,
+                    deadline_confirmed_at, is_biddable, source_detail
+               FROM federal_opportunities WHERE company_id = $1
+              ORDER BY response_deadline NULLS LAST LIMIT 500`, [cid]),
+      query(`SELECT opportunity_id, COUNT(*)::int n FROM opportunity_verification_tasks
+              WHERE company_id = $1 AND state = 'open' GROUP BY opportunity_id`, [cid]),
+      query(`SELECT * FROM opportunity_proposals WHERE company_id = $1`, [cid]),
+      query(`SELECT * FROM opportunity_submissions WHERE company_id = $1`, [cid]),
+      query(`SELECT DISTINCT opportunity_id, verdict, evidence_basis
+               FROM opportunity_assessments WHERE company_id = $1`, [cid]),
+    ]);
+    const byOpp = (rows) => rows.reduce((m, r) => {
+      (m[r.opportunity_id] = m[r.opportunity_id] || []).push(r); return m;
+    }, {});
+    const taskN = tasks.rows.reduce((m, r) => { m[r.opportunity_id] = r.n; return m; }, {});
+    const P = byOpp(props.rows); const S = byOpp(subs.rows); const A = byOpp(asses.rows);
+
+    const counts = {};
+    const rows = opps.rows.map((o) => {
+      const ctx = {
+        assessed: !!A[o.id],
+        openVerificationTasks: taskN[o.id] || 0,
+        proposals: P[o.id] || [],
+        submissions: S[o.id] || [],
+      };
+      const st = BID.stage(ctx);
+      counts[st.stage] = (counts[st.stage] || 0) + 1;
+      return {
+        ...o,
+        stage: st.stage,
+        because: st.because,
+        next_action: st.next_action,
+        open_verification_tasks: ctx.openVerificationTasks,
+        // Surfaced on every row, because a fixture appearing on a live board is the thing the
+        // owner asked to be made impossible, and the honest way to show it is to label it.
+        evidence_basis: (A[o.id] && A[o.id][0] && A[o.id][0].evidence_basis) || null,
+        is_fixture: String(o.source_detail || '').startsWith('FIXTURE:'),
+      };
+    });
+    return res.json({
+      as_of: new Date().toISOString(),
+      counts,
+      stages: ['discovered', 'verifying', 'assemblable', 'assembling', 'awaiting_approval',
+        'approved', 'submitted', 'decided'],
+      opportunities: rows,
+    });
+  } catch (e) { return schemaMissing(res, e) || bad(res, e, 500); }
+});
+
+module.exports = router;

@@ -154,9 +154,26 @@ async function resolveCompanyForReadSession({ userId }, deps = {}) {
   return Object.freeze({
     companyId: rows[0].id,
     objectiveId: null,
-    // Named so a reader of a log or a stack can tell this apart from a run-derived context. A
-    // read session must never be handed to a kernel WRITER; assertContext guards the write path
-    // and this object is deliberately not produced by resolveCompanyContext.
+    // Named so a reader of a log or a stack can tell this apart from a run-derived context.
+    //
+    // ── CORRECTION 2026-12-02: THE RULE STATED HERE WAS WRONG ─────────────
+    //
+    // This said "a read session must never be handed to a kernel WRITER; assertContext guards the
+    // write path". Neither half held. assertContext checks frozen + companyId, both of which this
+    // object has, so it does not distinguish a read session at all — and POST /api/approvals/:id/
+    // decide has been handing one to SCOPE.decideApproval in production, deliberately and
+    // correctly, because the owner deciding an approval at a keyboard has no run and needs none.
+    //
+    // The real rule is narrower and is about WHO, not about reads: a read session is the OWNER at
+    // a keyboard, which is the highest authority here, so it may drive an explicitly human kernel
+    // transition — deciding an approval, setting an objective's status. What it may NOT do is
+    // stand in for a run so that AGENT work can proceed without one, because the run is what
+    // carries the kill switch, the cost ledger and the audit trail.
+    //
+    // Left as a comment rather than enforced in assertContext: making it a control means marking
+    // every kernel writer human-permitted or not, which is a ruling on the context model and not
+    // a patch to make while finishing a dashboard. Recorded so the next reader is not misled by a
+    // guarantee that was never implemented.
     source: 'read_session',
     userId,
   });

@@ -310,9 +310,23 @@ function toCsv(rows) {
   return `${lines.join('\n')}\n`;
 }
 
-async function getJson(url, { fetchImpl = fetch, timeoutMs = 30000 } = {}) {
+/**
+ * The ONE place this module performs an HTTP request, and therefore the only honest place to
+ * count them.
+ *
+ * `meter` is incremented BEFORE the request, not after, because a request that fails or times out
+ * still consumed quota at the far end. Counting successes would under-report exactly when the
+ * number matters — during an incident.
+ *
+ * Owner directive 2026-12-02: "Do not count a logical harvest as one HTTP request if it makes
+ * multiple requests." It made up to 65 search requests plus one per description, and charged 1.
+ * Deriving the total from pagesFetched + descriptionsFetched would have been a second count that
+ * drifts from the first; incrementing at the call site cannot.
+ */
+async function getJson(url, { fetchImpl = fetch, timeoutMs = 30000, meter = null } = {}) {
   const ctl = new AbortController();
   const t = setTimeout(() => ctl.abort(), timeoutMs);
+  if (meter) meter.requests += 1;
   try {
     const res = await fetchImpl(url, { headers: HEADERS, signal: ctl.signal });
     if (!res.ok) {
@@ -362,17 +376,22 @@ function htmlToText(html) {
  * @param rows      harvested rows, mutated in place with a Description
  * @param have      Set of notice ids we already hold a description for — skipped
  * @param max       hard ceiling on requests for one run, so a backlog cannot become a stampede
- * @returns {{fetched:number, skipped:number, empty:number, failed:number}}
+ * @param meter     optional shared request counter; this function's own count is added to it
+ * @returns {{fetched:number, skipped:number, empty:number, failed:number, httpRequests:number}}
  */
 async function fetchDescriptions(rows, {
-  have = new Set(), fetchImpl = fetch, max = 200, pauseMs = 250, log = () => {},
+  have = new Set(), fetchImpl = fetch, max = 200, pauseMs = 250, log = () => {}, meter = null,
 } = {}) {
+  // A local count so this function's own stats are about this function, and a push to the shared
+  // meter so the caller's quota charge covers both halves of the harvest. One place increments
+  // each; the shared total is the sum, never a second independent tally.
+  const local = { requests: 0 };
   const stats = { fetched: 0, skipped: 0, empty: 0, failed: 0 };
   for (const row of rows) {
     if (stats.fetched >= max) { stats.skipped += 1; continue; }
     if (have.has(row.NoticeId)) { stats.skipped += 1; continue; }
     try {
-      const d = await getJson(SGS_DETAIL + encodeURIComponent(row.NoticeId), { fetchImpl });
+      const d = await getJson(SGS_DETAIL + encodeURIComponent(row.NoticeId), { fetchImpl, meter: local });
       // TWO SHAPES, BOTH REAL. Some notices carry the text at the TOP level as
       // description[].body; others under data2.descriptions[].content. Reading only the second
       // returned "none published" for all 149 notices on 2026-11-09 while the text sat one level
@@ -393,6 +412,8 @@ async function fetchDescriptions(rows, {
     }
     if (pauseMs) await new Promise((r) => setTimeout(r, pauseMs));
   }
+  stats.httpRequests = local.requests;
+  if (meter) meter.requests += local.requests;
   return stats;
 }
 
@@ -415,7 +436,15 @@ async function harvest({
   now = new Date(),
   fetchImpl = fetch,
   log = () => {},
+  // Shared with fetchDescriptions by the caller when both run under one quota charge, so the
+  // charge covers every request the logical harvest actually made.
+  //
+  // Tolerates null as well as undefined on purpose. A caller reaching for a meter it does not have
+  // (`rec && rec.meter`) passes null, and request ACCOUNTING must never be the thing that breaks a
+  // harvest — the whole point of it is to make the harvest safe to run.
+  meter: meterIn = null,
 } = {}) {
+  const meter = meterIn || { requests: 0 };
   const seen = new Set();
   const rows = [];
   const queries = [
@@ -425,6 +454,19 @@ async function harvest({
   const stats = {
     naicsQueried: naics.length, pscQueried: psc.length, filtersQueried: queries.length,
     pagesFetched: 0, recordsSeen: 0,
+    // ── WHAT WE ACTUALLY ASKED SAM.GOV FOR ────────────────────────────────
+    //
+    // Owner directive 2026-12-02 item 6: "Do not count a logical harvest as one HTTP request if
+    // it makes multiple requests." The job charged a literal 1 against a 900/day ceiling while
+    // this function made up to 65 search requests — 13 filters x 5 pages — so the ledger read
+    // calls=1/900 after spending 65. A quota reading 1.4% of a ceiling it had actually spent 7%
+    // of is not a safety control; it is a number that will permit the request that gets the key
+    // throttled.
+    //
+    // This is NOT pagesFetched. pagesFetched increments after the response parses, so a timeout
+    // or a 500 is not a page — but it IS a request, and the far end counted it. The gap between
+    // the two is the failure rate, and it belongs in the ledger on the expensive side.
+    httpRequests: 0,
     biddable: 0, withDeadline: 0, withoutDeadline: 0, closedSkipped: 0,
     // ── THE STAGES THAT USED TO VANISH ────────────────────────────────────
     //
@@ -450,7 +492,7 @@ async function harvest({
     for (let page = 0; page < maxPagesPerNaics; page += 1) {
       const url = `${SGS_SEARCH}?index=opp&page=${page}&size=${pageSize}`
         + `&is_active=true&${buildFilter(param, code)}&sort=-modifiedDate`;
-      const payload = await getJson(url, { fetchImpl });
+      const payload = await getJson(url, { fetchImpl, meter });
       const { results, total } = assertShape(payload, `${param}=${code} page=${page}`);
       stats.pagesFetched += 1;
 
@@ -516,6 +558,7 @@ async function harvest({
   }
 
   stats.biddable = rows.length;
+  stats.httpRequests = meter.requests;
 
   // ── THE FUNNEL MUST ADD UP ────────────────────────────────────────────────
   //

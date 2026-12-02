@@ -41,6 +41,11 @@ async function main() {
   const { stats } = res;
 
   log('');
+  // Requests first, because it is what the quota ledger charges and what a rate limit counts.
+  // pages fetched is the subset that parsed; the gap between them is the failure rate.
+  const descReqs = (stats.descriptions && stats.descriptions.httpRequests) || 0;
+  log(`  HTTP requests      : ${(stats.httpRequests || 0) + descReqs}`
+    + ` (${stats.httpRequests || 0} search + ${descReqs} description)`);
   log(`  pages fetched      : ${stats.pagesFetched}`);
   log(`  records seen       : ${stats.recordsSeen}`);
   log(`  biddable harvested : ${stats.biddable}`);

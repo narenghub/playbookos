@@ -288,6 +288,14 @@ app.use('/api', require('./src/api/spend.routes'));
 // The one door a human decides through (CEO decision 2026-11-11, priority 2). It approves and
 // rejects; it cannot send. A released approval must still pass every STOP at the transport.
 app.use('/api', require('./src/api/approvals.routes'));
+// The workflow half of the federal surface: capability registration, assignments and their
+// acknowledgment/completion/escalation, verification-task settlement, proposal assembly, owner
+// approval, and submission/outcome RECORDING. Mounted after prpa.routes so a collision would be
+// caught by check-prpa-route-collisions.js rather than silently shadowing a working path; it takes
+// the /federal/* prefix precisely so there is nothing to collide with.
+//
+// NOTHING IN IT TRANSMITS A BID. See the header of that file.
+app.use('/api', require('./src/api/federal-workflow.routes'));
 
 // SPA fallback ('/' now routes here too, since express.static has index:false)
 app.get('*', (req, res) => {

@@ -141,6 +141,71 @@ async function chargeCalls(ctx, syncId, n = 1, deps = {}) {
   };
 }
 
+// ── THE DAILY BUDGET, WHICH WAS NEVER DAILY ─────────────────────────────────
+//
+// Owner directive 2026-12-02 item 6: "actual HTTP request accounting, rate limits".
+//
+// THE DEFECT. `source_connectors.daily_call_ceiling` is copied onto EVERY run as
+// `source_sync_runs.call_ceiling`, and chargeCalls compares against that one run's own
+// `calls_made`. Nothing anywhere aggregated per day — measured by grep across src/ and scripts/
+// before writing this. So a "900/day" ceiling was 900 PER RUN, and at the three-hourly cadence the
+// effective allowance was eight times the number anyone had agreed to.
+//
+// It is the same defect class as the request count it sits next to: a measurement standing in for
+// the property. `calls_made <= call_ceiling` measured one run and stood in for a day.
+//
+// WHY THIS IS A SEPARATE FUNCTION AND NOT A WIDER chargeCalls. chargeCalls is a single arbitrated
+// UPDATE, and that is what makes a concurrent double-charge impossible. Summing a day inside it
+// would make it a read-then-write. So the day is checked BEFORE the work starts, where a refusal
+// costs nothing, and chargeCalls keeps arbitrating the run.
+//
+// ── WHAT THIS DOES AND DOES NOT PROTECT ─────────────────────────────────────
+//
+// It is PREVENTIVE ACROSS RUNS and NOT protective WITHIN one. A run that begins under budget and
+// then makes 5,000 requests is not stopped mid-flight, because the honest request count is only
+// known once the requests have been made. Stated plainly rather than implied, because the gap is
+// real: closing it needs the connector to charge incrementally as it fetches, which couples a pure
+// HTTP module to the database and is a larger change than this one.
+//
+// What it does buy: a source that burned its day cannot start again three hours later, and the
+// refusal is a visible row rather than a silent success.
+//
+// ── UTC, DELIBERATELY AND STATED ────────────────────────────────────────────
+//
+// The quota belongs to SAM.gov and resets on their clock, which is not published. UTC is the
+// defensible default and is PINNED here with `AT TIME ZONE 'UTC'` rather than left to the session
+// timezone — a sibling project spent a day on a cost dashboard reading zero every evening because
+// one side of a comparison used UTC and the other used the session's America/Chicago.
+async function dayBudget(ctx, sourceKey, deps = {}) {
+  assertContext(ctx);
+  const conn = await getConnector(sourceKey, deps);
+  if (!conn) throw new Error(`dayBudget: unknown source_key "${sourceKey}"`);
+  const ceiling = conn.daily_call_ceiling;
+
+  const { rows } = await q(deps)(
+    `SELECT COALESCE(SUM(calls_made), 0)::int AS spent, COUNT(*)::int AS runs
+       FROM source_sync_runs
+      WHERE company_id = $1 AND source_key = $2
+        AND date_trunc('day', started_at AT TIME ZONE 'UTC')
+            = date_trunc('day', NOW() AT TIME ZONE 'UTC')`,
+    [ctx.companyId, sourceKey]);
+
+  const spent = rows[0].spent;
+  // A NULL ceiling means no published limit. The seed's own rule is that an unpublished limit is
+  // NULL because an invented number looks like knowledge — so it is unlimited here too, rather
+  // than silently defaulting to something.
+  if (ceiling == null) {
+    return { ceiling: null, spent, runs: rows[0].runs, remaining: null, exhausted: false };
+  }
+  return {
+    ceiling,
+    spent,
+    runs: rows[0].runs,
+    remaining: Math.max(0, ceiling - spent),
+    exhausted: spent >= ceiling,
+  };
+}
+
 /**
  * Upsert normalised awards. Idempotent by the unique index on
  * (company_id, source_key, award_key) — enforced by the database, not by a read-then-write that
@@ -362,6 +427,7 @@ module.exports = {
   getConnector,
   beginSync,
   chargeCalls,
+  dayBudget,
   upsertAwards,
   upsertFundingOpportunities,
   completeSync,

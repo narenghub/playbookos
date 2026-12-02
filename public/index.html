@@ -1036,6 +1036,7 @@ const NAV_SECTIONS = [
     {id:'prpa-command', label:'Federal Pipeline', icon:'🏛️'},
     // The tracker: the opportunity board, its evidence and the human bid/no-bid record.
     {id:'prpa-tracker', label:'Federal Contracts', icon:'📋'},
+    {id:'federal-workflow', label:'Federal Workflow', icon:'🧭'},
   ]},
   {title:'EVENT AGENT', access:['admin','procurement','business_dev','events'], items:[
     {id:'cphi-milan', label:'CPHI Milan 2026', icon:'🧪'},
@@ -1133,7 +1134,7 @@ function navSectionVisible(access, role) {
 // tier-gated implied read, listing the tiers that satisfy it (any-of). Auth/none reads carry
 // no requirement and are omitted; adminOnly/spend reads are excluded from implies upstream.
 // Regenerate alongside the registry — do not hand-edit.
-const NAV_PAGE_REQS = {"command-center":[["intelligence"],["goals"],["sales"],["sales"],["intelligence"]],"revenue":[["revenue"]],"sales-pipeline":[["sales","revenue"],["sales","revenue"]],"reorder-agent":[["sales","revenue"],["sales","revenue"],["sales","revenue"],["sales","revenue"]],"inquiry-agent":[["sales","revenue"],["sales","revenue"],["sales","revenue"],["sales","revenue"]],"email-engine":[["sales","intelligence"]],"market-intelligence":[["procurement","intelligence"]],"procurement-agent":[["procurement"],["procurement"],["procurement"]],"meet-agent":[["intelligence","goals"],["intelligence","goals"],["intelligence","goals"]],"research-agent":[["intelligence","goals"],["intelligence","goals"],["intelligence","goals"],["intelligence","goals"]],"prospects":[["sales"]],"clinical-demand-intelligence":[["intelligence"]],"research-institutions":[["intelligence"]],"lab-connect":[["intelligence"]],"lab-connect-agent":[["intelligence"]],"content-studio":[["intelligence"]],"seo-intelligence":[["intelligence"],["intelligence"],["intelligence"]],"seo-content":[["intelligence"]],"linkedin-content":[["intelligence"],["intelligence"],["intelligence"]],"prpa-command":[["intelligence","procurement"]],"prpa-tracker":[["intelligence","procurement"],["intelligence","procurement"],["intelligence","procurement"]],"cphi-milan":[["intelligence","procurement"],["intelligence","procurement"]],"scope-europe":[["intelligence","procurement"]],"aros-establishments":[["intelligence"]],"agent-control":[["intelligence"]],"sku-economics":[["procurement"]],"sitenex-prospects":[["sitenex"]],"sitenex-deals":[["sitenex"]],"sitenex-packages":[["sitenex"]],"sitenex-contracts":[["sitenex"]],"sitenex-partners":[["intelligence"]]};
+const NAV_PAGE_REQS = {"command-center":[["intelligence"],["goals"],["sales"],["sales"],["intelligence"]],"revenue":[["revenue"]],"sales-pipeline":[["sales","revenue"],["sales","revenue"]],"reorder-agent":[["sales","revenue"],["sales","revenue"],["sales","revenue"],["sales","revenue"]],"inquiry-agent":[["sales","revenue"],["sales","revenue"],["sales","revenue"],["sales","revenue"]],"email-engine":[["sales","intelligence"]],"market-intelligence":[["procurement","intelligence"]],"procurement-agent":[["procurement"],["procurement"],["procurement"]],"meet-agent":[["intelligence","goals"],["intelligence","goals"],["intelligence","goals"]],"research-agent":[["intelligence","goals"],["intelligence","goals"],["intelligence","goals"],["intelligence","goals"]],"prospects":[["sales"]],"clinical-demand-intelligence":[["intelligence"]],"research-institutions":[["intelligence"]],"lab-connect":[["intelligence"]],"lab-connect-agent":[["intelligence"]],"content-studio":[["intelligence"]],"seo-intelligence":[["intelligence"],["intelligence"],["intelligence"]],"seo-content":[["intelligence"]],"linkedin-content":[["intelligence"],["intelligence"],["intelligence"]],"prpa-command":[["intelligence","procurement"]],"prpa-tracker":[["intelligence","procurement"],["intelligence","procurement"],["intelligence","procurement"]],"federal-workflow":[["intelligence","procurement"]],"cphi-milan":[["intelligence","procurement"],["intelligence","procurement"]],"scope-europe":[["intelligence","procurement"]],"aros-establishments":[["intelligence"]],"agent-control":[["intelligence"]],"sku-economics":[["procurement"]],"sitenex-prospects":[["sitenex"]],"sitenex-deals":[["sitenex"]],"sitenex-packages":[["sitenex"]],"sitenex-contracts":[["sitenex"]],"sitenex-partners":[["intelligence"]]};
 // The caller's tiers. They arrive on /auth/me and /auth/login WITH the identity, so this needs no
 // fetch of its own and cannot be left unknown by a failed request — a failed /auth/me logs you out
 // rather than showing you a nav computed from nothing.
@@ -1205,7 +1206,7 @@ function passesPageReads(pageId, role, tiers) {
 // platform + me are NOT products: they render to the right of the product tabs, separated.
 const PRODUCTS = [
   { key:'abiozen',  label:'Abiozen',  icon:'🧪', kind:'product',
-    pages:['command-center','dashboard','decisions','approvals','spend','performance','revenue','sales-pipeline','reorder-agent','inquiry-agent','apollo-outreach','email-engine','market-intelligence','procurement-agent','meet-agent','research-agent','clinical-demand-intelligence','research-institutions','lab-connect','lab-connect-agent','seo-intelligence','seo-content','linkedin-content','cphi-milan','scope-europe','prpa-command','prpa-tracker'] },
+    pages:['command-center','dashboard','decisions','approvals','spend','performance','revenue','sales-pipeline','reorder-agent','inquiry-agent','apollo-outreach','email-engine','market-intelligence','procurement-agent','meet-agent','research-agent','clinical-demand-intelligence','research-institutions','lab-connect','lab-connect-agent','seo-intelligence','seo-content','linkedin-content','cphi-milan','scope-europe','prpa-command','prpa-tracker','federal-workflow'] },
   { key:'golfnex',  label:'GolfNex',  icon:'⛳', kind:'product', pages:['content-studio','prospects'] },
   { key:'favly',    label:'Favly',    icon:'💇', kind:'product', pages:['prospects'] },
   { key:'linkabl',  label:'Linkabl',  icon:'🧑‍💼', kind:'product', pages:['prospects'] },
@@ -1942,7 +1943,7 @@ function navigate(page) {
   document.querySelectorAll('#nav-links a').forEach(a => a.classList.remove('active'));
   const el = document.getElementById('nav-'+page);
   if (el) el.classList.add('active');
-  const titles = {decisions:'Decision Queue',approvals:'Approvals',spend:'AI Spend',dashboard:'Dashboard','command-center':'Command Center','agent-control':'Agent Control','ai-insights':'AI Insights','seo-intelligence':'SEO Intelligence','seo-content':'SEO Content','linkedin-content':'LinkedIn Content','my-tasks':'My Tasks','performance':'Performance','my-performance':'My Performance','my-kpis':'My KPIs','my-activity':'My Activity',outreach:'Outreach',playbook:'Playbook',milestones:'Milestones',revenue:'Revenue & Orders','sales-pipeline':'Sales Pipeline','reorder-agent':'Reorder Agent','inquiry-agent':'Inquiry Agent','apollo-outreach':'Apollo Outreach',prospects:'Prospects','market-intelligence':'Market Intelligence','procurement-agent':'Procurement Agent','meet-agent':'Google Meet Agent','research-agent':'Research Agent','clinical-demand-intelligence':'Clinical Demand Intelligence','research-institutions':'Research Institutions','lab-connect':'LabConnect','lab-connect-agent':'LabConnect Agent','content-studio':'Content Studio','prpa-command':'Federal Pipeline','prpa-tracker':'Federal Contracts','cphi-milan':'CPHI Milan 2026','scope-europe':'SCOPE Europe 2026','aros-establishments':'FDA Establishments','sitenex-prospects':'SiteNex Prospects','sitenex-deals':'SiteNex Deals','sitenex-contracts':'SiteNex Contracts','sitenex-partners':'SiteNex Partners','sitenex-packages':'SiteNex Packages','email-engine':'Email Engine',team:'Team Management','decision-engine':'Automation Rules','employee-activity':'Employee Activity','sku-economics':'SKU Economics','data-pipeline':'Data Pipeline','execution-graph':'Execution Graph',settings:'Settings'};
+  const titles = {decisions:'Decision Queue',approvals:'Approvals',spend:'AI Spend',dashboard:'Dashboard','command-center':'Command Center','agent-control':'Agent Control','ai-insights':'AI Insights','seo-intelligence':'SEO Intelligence','seo-content':'SEO Content','linkedin-content':'LinkedIn Content','my-tasks':'My Tasks','performance':'Performance','my-performance':'My Performance','my-kpis':'My KPIs','my-activity':'My Activity',outreach:'Outreach',playbook:'Playbook',milestones:'Milestones',revenue:'Revenue & Orders','sales-pipeline':'Sales Pipeline','reorder-agent':'Reorder Agent','inquiry-agent':'Inquiry Agent','apollo-outreach':'Apollo Outreach',prospects:'Prospects','market-intelligence':'Market Intelligence','procurement-agent':'Procurement Agent','meet-agent':'Google Meet Agent','research-agent':'Research Agent','clinical-demand-intelligence':'Clinical Demand Intelligence','research-institutions':'Research Institutions','lab-connect':'LabConnect','lab-connect-agent':'LabConnect Agent','content-studio':'Content Studio','prpa-command':'Federal Pipeline','prpa-tracker':'Federal Contracts','federal-workflow':'Federal Workflow','cphi-milan':'CPHI Milan 2026','scope-europe':'SCOPE Europe 2026','aros-establishments':'FDA Establishments','sitenex-prospects':'SiteNex Prospects','sitenex-deals':'SiteNex Deals','sitenex-contracts':'SiteNex Contracts','sitenex-partners':'SiteNex Partners','sitenex-packages':'SiteNex Packages','email-engine':'Email Engine',team:'Team Management','decision-engine':'Automation Rules','employee-activity':'Employee Activity','sku-economics':'SKU Economics','data-pipeline':'Data Pipeline','execution-graph':'Execution Graph',settings:'Settings'};
   document.getElementById('page-title').textContent = titles[page] || page;
   if (productNavEnabled()) updateBreadcrumb(page);   // presentation-only chrome hook; no-op when flag OFF
   // keep the help panel's facts true rather than stale
@@ -2462,7 +2463,7 @@ window.prpaCommandPage = async function prpaCommandPage() {
         '</div>'
       : ''));
 
-  el.innerHTML = banner +
+  el.innerHTML = banner + fwLinkBanner('pipeline') +
     '<style>' +
     // Stacked cards on a phone, a table on a desktop. Both are rendered and one is hidden,
     // because a table squeezed into 390px is not a smaller table — it is an unreadable one, and
@@ -2810,6 +2811,16 @@ function prpaWhyPanel(b) {
     + '</div>';
 }
 
+function fwLinkBanner(from) {
+  return '<div style="margin-bottom:12px;padding:8px 12px;border-left:4px solid var(--teal);'
+    + 'background:rgba(0,180,160,.06);font-size:12px">'
+    + 'This page is for reading the board. To ASSIGN work, settle a verification gap, '
+    + 'assemble a proposal, approve one or record a submission, open '
+    + '<a href="#" onclick="navigate(\'federal-workflow\');return false" '
+    + 'style="color:var(--teal);font-weight:700">Federal Workflow</a>.'
+    + '</div>';
+}
+
 function prpaTrackerShell() {
   var s = window._prpaState;
   var q = s.queue || {};
@@ -2836,6 +2847,7 @@ function prpaTrackerShell() {
     + prpaWhyPanel(s.board)
     + '<div class="card">'
     + '<div class="card-title">Federal contracts</div>'
+    + fwLinkBanner('tracker')
     + '<div style="margin-bottom:14px">'
     + tab('work', 'Worth working', counts.work)
     + tab('deadline', 'Confirm deadline', counts.deadline)
@@ -4129,6 +4141,710 @@ pm2 startup</pre>
 pages['outreach'] = outreachPage;
 pages['prpa-command'] = window.prpaCommandPage;
 pages['prpa-tracker'] = window.prpaTrackerPage;
+
+// ── FEDERAL WORKFLOW — THE OPERATING SURFACE ─────────────────────────────────
+//
+// Owner directive 2026-12-02 item 3: "I must be able to operate the entire workflow through the
+// dashboard rather than through console scripts."
+//
+// Everything item 4 lists is reachable here: capability registration, assignment with
+// acknowledgment / completion / escalation, verification-task settlement, proposal assembly, owner
+// approval, and submission/outcome RECORDING. There is no console step in any of those paths.
+//
+// ── WHY A THIRD PAGE RATHER THAN EDITS TO THE OTHER TWO ──────────────────────
+//
+// Federal Pipeline and Federal Contracts both work today and are read surfaces: a funnel and a
+// board. This is the write surface, and it is linked from both. Spreading eighteen new actions
+// through two 500-line page functions in an 11,900-line file with no build step is how a parse
+// error takes the whole SPA down — which is the September outage this repo's release discipline was
+// written for.
+//
+// ── NO window.prompt / confirm / alert ANYWHERE IN HERE ──────────────────────
+//
+// Inline forms instead, for two reasons. A browser modal blocks the automation that has to validate
+// these flows, and a prompt() gives a person one unlabelled box for a decision that needs a
+// resolution, an evidence class and a source.
+//
+// ── NOTHING ON THIS PAGE SUBMITS A BID ───────────────────────────────────────
+//
+// "Record submission" writes down that a person submitted one. The button says so, the server says
+// so in its response, and there is no code path from here to a contracting officer.
+
+var FW_STAGES = ['discovered', 'verifying', 'assemblable', 'assembling', 'awaiting_approval',
+  'approved', 'submitted', 'decided'];
+
+var FW_STAGE_LABEL = {
+  discovered: 'Discovered', verifying: 'Verifying', assemblable: 'Ready to assemble',
+  assembling: 'Assembling', awaiting_approval: 'Awaiting approval', approved: 'Approved',
+  submitted: 'Submitted', decided: 'Decided',
+};
+
+// Amber for anything waiting on a person, navy for anything moving, grey for done. A stage colour
+// that does not mean "someone must act" is decoration.
+var FW_STAGE_COLOUR = {
+  discovered: 'var(--gray)', verifying: 'var(--warn)', assemblable: 'var(--navy)',
+  assembling: 'var(--navy)', awaiting_approval: 'var(--warn)', approved: 'var(--teal)',
+  submitted: 'var(--teal)', decided: 'var(--gray)',
+};
+
+window._fwState = { tab: 'pipeline', open: null, data: {} };
+
+function fwEsc(s) {
+  return String(s === null || s === undefined ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+/** A server refusal, shown with its reason and the next action rather than as "failed". */
+function fwErr(res, what) {
+  var msg = (res && (res.error || res.detail)) || 'no response';
+  var next = res && res.next_action ? ' → next: ' + res.next_action : '';
+  var cons = res && res.constraint
+    ? '<div style="font-size:11px;color:var(--danger);margin-top:6px">database constraint '
+      + fwEsc(res.constraint) + ' — the pre-check above it missed this case, which is a bug worth '
+      + 'reporting</div>'
+    : '';
+  return '<div class="card" style="border-left:4px solid var(--danger)">'
+    + '<div class="card-title" style="color:var(--danger)">' + fwEsc(what) + '</div>'
+    + '<p style="color:var(--gray)">' + fwEsc(msg) + fwEsc(next) + '</p>' + cons + '</div>';
+}
+
+function fwToast(res, ok) {
+  if (res && res.error) { showToast(res.error, 'error', 6000); return false; }
+  showToast(ok, 'success');
+  return true;
+}
+
+var fwVal = function fwVal(id) {
+  var e = document.getElementById(id);
+  return e ? String(e.value || '').trim() : '';
+};
+
+// ── THE PAGE ─────────────────────────────────────────────────────────────────
+
+window.federalWorkflowPage = async function federalWorkflowPage() {
+  var el = document.getElementById('content');
+  el.innerHTML = '<p style="color:var(--gray);padding:20px">Loading the federal workflow…</p>';
+
+  var r = await Promise.all([
+    API('/federal/pipeline').catch(function (e) { return { error: e.message }; }),
+    API('/federal/assignments').catch(function (e) { return { error: e.message }; }),
+    API('/federal/verification-tasks').catch(function (e) { return { error: e.message }; }),
+    API('/federal/capabilities').catch(function (e) { return { error: e.message }; }),
+  ]);
+  window._fwState.data = { pipeline: r[0], assignments: r[1], tasks: r[2], caps: r[3] };
+
+  if (r[0] && r[0].error) {
+    // Shown empty with the reason rather than filled with assumptions. If this says the schema is
+    // not applied, the migration has not been run against this database.
+    el.innerHTML = fwErr(r[0], 'The pipeline could not load');
+    return;
+  }
+  el.innerHTML = fwShell();
+  window.fwRenderTab();
+};
+
+function fwShell() {
+  var d = window._fwState.data;
+  var p = d.pipeline || {};
+  var counts = p.counts || {};
+  var fixtures = (p.opportunities || []).filter(function (o) { return o.is_fixture; }).length;
+
+  var chips = FW_STAGES.map(function (s) {
+    var n = counts[s] || 0;
+    return '<span style="display:inline-block;margin:0 10px 8px 0;padding:4px 10px;border-radius:12px;'
+      + 'background:rgba(255,255,255,.04);border:1px solid ' + FW_STAGE_COLOUR[s] + ';font-size:12px">'
+      + '<b style="color:' + FW_STAGE_COLOUR[s] + '">' + n + '</b> ' + FW_STAGE_LABEL[s] + '</span>';
+  }).join('');
+
+  var tabs = [['pipeline', 'Pipeline'], ['assignments', 'Assignments'],
+    ['gaps', 'Verification gaps'], ['capabilities', 'Capabilities']];
+  var tabBar = tabs.map(function (t) {
+    var on = window._fwState.tab === t[0];
+    return '<button onclick="fwTab(\'' + t[0] + '\')" style="margin-right:8px;padding:6px 14px;'
+      + 'border-radius:6px;cursor:pointer;border:1px solid ' + (on ? 'var(--teal)' : 'var(--border)')
+      + ';background:' + (on ? 'rgba(0,180,160,.12)' : 'transparent')
+      + ';color:' + (on ? 'var(--teal)' : 'var(--gray)') + ';font-weight:' + (on ? '700' : '400')
+      + '">' + t[1] + '</button>';
+  }).join('');
+
+  // ── THE FIXTURE LINE IS NOT DECORATION ─────────────────────────────────────
+  // The owner asked for proof that fixture records cannot enter live business workflows. The proof
+  // is in the database constraints; this line is how a person SEES which rows are demonstration
+  // data, so a labelled fixture on a board is never mistaken for a live opportunity.
+  var fixLine = fixtures
+    ? '<div style="margin-top:10px;padding:8px 12px;border-left:4px solid var(--warn);'
+      + 'background:rgba(255,180,0,.06);font-size:12px;color:var(--warn)">'
+      + '<b>' + fixtures + ' FIXTURE record(s)</b> are on this board and are labelled on every row. '
+      + 'A fixture can be assembled into a proposal and can never be approved or submitted — the '
+      + 'database refuses it, not the screen.</div>'
+    : '';
+
+  return '<div class="card">'
+    + '<div class="card-title">Federal workflow</div>'
+    + '<p style="color:var(--gray);font-size:12px;margin:0 0 12px">'
+    + 'Every step from a discovered notice to a recorded outcome. Nothing here transmits a bid: '
+    + '&ldquo;Record submission&rdquo; writes down that a person submitted one.</p>'
+    + '<div>' + chips + '</div>' + fixLine + '</div>'
+    + '<div style="margin:14px 0">' + tabBar + '</div>'
+    + '<div id="fw-tab"></div>';
+}
+
+window.fwTab = function fwTab(t) {
+  window._fwState.tab = t;
+  document.getElementById('content').innerHTML = fwShell();
+  window.fwRenderTab();
+};
+
+window.fwRenderTab = function fwRenderTab() {
+  var host = document.getElementById('fw-tab');
+  if (!host) return;
+  var t = window._fwState.tab;
+  if (t === 'assignments') host.innerHTML = fwAssignments();
+  else if (t === 'gaps') host.innerHTML = fwGaps();
+  else if (t === 'capabilities') host.innerHTML = fwCapabilities();
+  else host.innerHTML = fwPipeline();
+};
+
+// ── TAB 1: PIPELINE ──────────────────────────────────────────────────────────
+
+function fwDeadline(o) {
+  if (!o.response_deadline) {
+    return '<span style="color:var(--warn)">no confirmed deadline</span>';
+  }
+  var d = new Date(o.response_deadline);
+  var days = Math.floor((d.getTime() - Date.now()) / 86400000);
+  var colour = days < 0 ? 'var(--danger)' : (days <= 2 ? 'var(--warn)' : 'var(--gray)');
+  var note = days < 0 ? ' (CLOSED)' : (days === 0 ? ' (today)' : ' (' + days + 'd)');
+  return '<span style="color:' + colour + '">' + d.toISOString().slice(0, 10) + note + '</span>';
+}
+
+function fwPipeline() {
+  var rows = (window._fwState.data.pipeline || {}).opportunities || [];
+  if (!rows.length) {
+    return '<div class="card"><p style="color:var(--gray)">No opportunities on the board. '
+      + 'Harvest or import on Federal Contracts first.</p></div>';
+  }
+  // Ordered by stage so the ones needing a person are together, then by deadline inside a stage.
+  var order = {};
+  FW_STAGES.forEach(function (s, i) { order[s] = i; });
+  rows = rows.slice().sort(function (a, b) {
+    var d = (order[a.stage] || 0) - (order[b.stage] || 0);
+    if (d) return d;
+    return String(a.response_deadline || '9999').localeCompare(String(b.response_deadline || '9999'));
+  });
+
+  var body = rows.map(function (o) {
+    var fix = o.is_fixture
+      ? ' <span style="padding:1px 6px;border-radius:4px;background:var(--warn);color:#111;'
+        + 'font-size:10px;font-weight:700">FIXTURE</span>'
+      : '';
+    var gaps = o.open_verification_tasks
+      ? '<span style="color:var(--warn)">' + o.open_verification_tasks + ' open</span>' : '—';
+    return '<tr style="border-top:1px solid var(--border)">'
+      + '<td style="padding:8px"><a href="#" onclick="fwOpen(\'' + fwEsc(o.id)
+      + '\');return false" style="color:var(--teal)">' + fwEsc(o.title || o.id) + '</a>' + fix
+      + '<div style="font-size:11px;color:var(--gray)">' + fwEsc(o.solicitation_number || '—')
+      + ' · ' + fwEsc(o.agency || '—') + '</div></td>'
+      + '<td style="padding:8px"><span style="color:' + (FW_STAGE_COLOUR[o.stage] || 'var(--gray)')
+      + ';font-weight:600">' + fwEsc(FW_STAGE_LABEL[o.stage] || o.stage) + '</span>'
+      + '<div style="font-size:11px;color:var(--gray);max-width:380px">' + fwEsc(o.because || '')
+      + '</div></td>'
+      + '<td style="padding:8px;font-size:12px">' + fwDeadline(o) + '</td>'
+      + '<td style="padding:8px;font-size:12px">' + gaps + '</td>'
+      + '<td style="padding:8px;font-size:12px">' + fwEsc(o.next_action || '—') + '</td>'
+      + '</tr>';
+  }).join('');
+
+  return '<div class="card"><div class="card-title">Opportunities</div>'
+    + '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:13px">'
+    + '<tr style="text-align:left;color:var(--gray);font-size:11px">'
+    + '<th style="padding:8px">Notice</th><th style="padding:8px">Stage</th>'
+    + '<th style="padding:8px">Deadline</th><th style="padding:8px">Gaps</th>'
+    + '<th style="padding:8px">Next action</th></tr>'
+    + body + '</table></div>'
+    + '<div id="fw-detail" style="margin-top:16px"></div></div>';
+}
+
+// ── THE PER-OPPORTUNITY PANEL: every write for one notice, in one place ──────
+
+window.fwOpen = async function fwOpen(id) {
+  var host = document.getElementById('fw-detail');
+  if (!host) return;
+  host.innerHTML = '<p style="color:var(--gray)">Loading…</p>';
+  var p = await API('/federal/opportunities/' + encodeURIComponent(id) + '/pipeline')
+    .catch(function (e) { return { error: e.message }; });
+  if (p && p.error) { host.innerHTML = fwErr(p, 'That opportunity could not load'); return; }
+  window._fwState.open = p;
+  host.innerHTML = fwDetail(p);
+};
+
+function fwDetail(p) {
+  var o = p.opportunity || {};
+  var g = p.gates || {};
+  var asm = g.assemble || {};
+
+  var gate = asm.ok
+    ? '<div style="color:var(--teal);font-size:12px">Ready to assemble.</div>'
+    : '<div style="color:var(--warn);font-size:12px"><b>Blocked:</b> ' + fwEsc(asm.because || '')
+      + '</div>';
+
+  var props = (p.proposals || []).map(function (pr) {
+    var unmet = (pr.unmet_requirements || []);
+    var fixture = pr.evidence_basis === 'fixture';
+    var acts = '';
+    if (pr.state === 'draft') {
+      acts += '<button onclick="fwReady(\'' + fwEsc(pr.id) + '\')" style="margin-right:6px">'
+        + 'Send for approval</button>';
+    }
+    if (pr.state === 'draft' || pr.state === 'ready_for_approval') {
+      acts += '<button onclick="fwApproveForm(\'' + fwEsc(pr.id) + '\')" style="margin-right:6px">'
+        + 'Owner approval…</button>';
+      acts += '<button onclick="fwCloseForm(\'' + fwEsc(pr.id) + '\')" style="margin-right:6px">'
+        + 'Withdraw…</button>';
+    }
+    if (pr.state === 'approved' && !fixture) {
+      acts += '<button onclick="fwSubmitForm(\'' + fwEsc(o.id) + '\',\'' + fwEsc(pr.id) + '\')">'
+        + 'Record submission…</button>';
+    }
+    return '<div style="border-top:1px solid var(--border);padding:8px 0">'
+      + '<b>' + fwEsc(pr.state) + '</b>'
+      + (fixture ? ' <span style="color:var(--warn);font-size:11px">FIXTURE BASIS — can never be '
+        + 'approved</span>' : '')
+      + '<div style="font-size:12px;color:var(--gray);margin:4px 0">' + fwEsc(pr.content_summary)
+      + '</div>'
+      + (unmet.length ? '<div style="font-size:12px;color:var(--warn)">unmet: '
+        + fwEsc(unmet.join('; ')) + '</div>' : '')
+      + (pr.approval_id ? '<div style="font-size:11px;color:var(--gray)">approval '
+        + fwEsc(pr.approval_id) + ' · ' + fwEsc(pr.approved_by || '') + '</div>' : '')
+      + '<div style="margin-top:6px">' + acts + '</div>'
+      + '<div id="fw-form-' + fwEsc(pr.id) + '"></div>'
+      + '</div>';
+  }).join('') || '<p style="color:var(--gray);font-size:12px">No proposal yet.</p>';
+
+  var subs = (p.submissions || []).map(function (s) {
+    var act = s.outcome === 'pending'
+      ? '<button onclick="fwOutcomeForm(\'' + fwEsc(s.id) + '\')">Record outcome…</button>' : '';
+    return '<div style="border-top:1px solid var(--border);padding:8px 0;font-size:12px">'
+      + fwEsc(s.method) + ' · by ' + fwEsc(s.submitted_by)
+      + ' · outcome <b>' + fwEsc(s.outcome) + '</b>'
+      + (s.award_amount_usd ? ' · award ' + fwEsc(s.award_amount_usd) : '')
+      + '<div style="margin-top:6px">' + act + '</div>'
+      + '<div id="fw-form-' + fwEsc(s.id) + '"></div></div>';
+  }).join('') || '<p style="color:var(--gray);font-size:12px">Nothing recorded.</p>';
+
+  return '<div class="card" style="border-left:4px solid var(--teal)">'
+    + '<div class="card-title">' + fwEsc(o.title || o.id) + '</div>'
+    + '<div style="font-size:12px;color:var(--gray);margin-bottom:10px">'
+    + fwEsc(o.solicitation_number || '—') + ' · ' + fwEsc(o.agency || '—')
+    + ' · ' + fwDeadline(o) + ' · stage <b>' + fwEsc((p.stage || {}).stage || '') + '</b></div>'
+    + '<div style="margin-bottom:12px">' + gate + '</div>'
+
+    + '<h4 style="margin:12px 0 4px">Assign work</h4>'
+    + '<div style="font-size:12px;color:var(--gray)">An assignment names a person and a date. '
+    + 'A due date after the bid closes is refused by the database, not by this form.</div>'
+    + '<div style="margin:8px 0">'
+    + '<input id="fw-asg-who" placeholder="assignee user id" style="margin-right:6px">'
+    + '<input id="fw-asg-what" placeholder="responsibility" style="margin-right:6px">'
+    + '<input id="fw-asg-due" type="date" style="margin-right:6px">'
+    + '<button onclick="fwAssign(\'' + fwEsc(o.id) + '\')">Assign</button></div>'
+
+    + '<h4 style="margin:16px 0 4px">Proposal</h4>'
+    + (asm.ok
+      ? '<div style="margin:8px 0">'
+        + '<textarea id="fw-prop-summary" rows="3" style="width:100%" '
+        + 'placeholder="What is actually being offered (at least 20 characters)"></textarea>'
+        + '<input id="fw-prop-unmet" placeholder="unmet requirements, semicolon separated" '
+        + 'style="width:100%;margin:6px 0">'
+        + '<button onclick="fwAssemble(\'' + fwEsc(o.id) + '\')">Assemble proposal</button></div>'
+      : '')
+    + props
+
+    + '<h4 style="margin:16px 0 4px">Submission &amp; outcome</h4>'
+    + '<div style="font-size:12px;color:var(--gray)">Recorded, never performed. This system does '
+    + 'not transmit anything to a contracting officer.</div>'
+    + subs
+    + '</div>';
+}
+
+window.fwAssign = async function fwAssign(oppId) {
+  var res = await API('/federal/assignments', {
+    method: 'POST',
+    body: JSON.stringify({
+      opportunity_id: oppId, assigned_to: fwVal('fw-asg-who'),
+      responsibility: fwVal('fw-asg-what'), due_on: fwVal('fw-asg-due') || null,
+    }),
+  }).catch(function (e) { return { error: e.message }; });
+  if (fwToast(res, 'Assigned.')) await window.fwOpen(oppId);
+};
+
+window.fwAssemble = async function fwAssemble(oppId) {
+  var unmet = fwVal('fw-prop-unmet');
+  var res = await API('/federal/opportunities/' + encodeURIComponent(oppId) + '/proposals', {
+    method: 'POST',
+    body: JSON.stringify({
+      content_summary: fwVal('fw-prop-summary'),
+      unmet_requirements: unmet ? unmet.split(';').map(function (s) { return s.trim(); })
+        .filter(Boolean) : [],
+      ready_for_approval: true,
+    }),
+  }).catch(function (e) { return { error: e.message }; });
+  if (fwToast(res, 'Proposal assembled.')) await window.fwOpen(oppId);
+};
+
+window.fwReady = async function fwReady(propId) {
+  var res = await API('/federal/proposals/' + encodeURIComponent(propId) + '/ready',
+    { method: 'POST' }).catch(function (e) { return { error: e.message }; });
+  if (fwToast(res, 'Sent for approval.')) {
+    await window.fwOpen((window._fwState.open.opportunity || {}).id);
+  }
+};
+
+// Owner approval needs a resolution, so it gets a form rather than a bare button. An approval
+// nobody can account for later is worth little more than no approval.
+window.fwApproveForm = function fwApproveForm(propId) {
+  var h = document.getElementById('fw-form-' + propId);
+  if (!h) return;
+  h.innerHTML = '<div style="margin-top:8px;padding:8px;border:1px solid var(--warn);border-radius:6px">'
+    + '<div style="font-size:12px;color:var(--warn);margin-bottom:6px">Owner approval. The '
+    + 'resolution is the record of WHY, and it is what an audit reads.</div>'
+    + '<textarea id="fw-appr-' + propId + '" rows="2" style="width:100%" '
+    + 'placeholder="Why this is approved"></textarea>'
+    + '<button onclick="fwApprove(\'' + propId + '\')" style="margin-top:6px">Approve</button>'
+    + '</div>';
+};
+
+window.fwApprove = async function fwApprove(propId) {
+  var res = await API('/federal/proposals/' + encodeURIComponent(propId) + '/approve', {
+    method: 'POST',
+    body: JSON.stringify({ resolution: fwVal('fw-appr-' + propId) }),
+  }).catch(function (e) { return { error: e.message }; });
+  if (fwToast(res, 'Approved.')) {
+    await window.fwOpen((window._fwState.open.opportunity || {}).id);
+  }
+};
+
+// Withdrawing or rejecting a proposal needs a reason: a package that vanished with no account of
+// why is indistinguishable from one nobody got round to.
+window.fwCloseForm = function fwCloseForm(propId) {
+  var h = document.getElementById('fw-form-' + propId);
+  if (!h) return;
+  h.innerHTML = '<div style="margin-top:8px;padding:8px;border:1px solid var(--border);border-radius:6px">'
+    + '<select id="fw-close-state-' + propId + '" style="margin-right:6px">'
+    + '<option value="withdrawn">Withdraw</option>'
+    + '<option value="rejected">Reject</option></select>'
+    + '<input id="fw-close-why-' + propId + '" placeholder="reason" style="margin-right:6px">'
+    + '<button onclick="fwClose(\'' + propId + '\')">Close proposal</button></div>';
+};
+
+window.fwClose = async function fwClose(propId) {
+  var res = await API('/federal/proposals/' + encodeURIComponent(propId) + '/close', {
+    method: 'POST',
+    body: JSON.stringify({
+      state: fwVal('fw-close-state-' + propId),
+      closed_reason: fwVal('fw-close-why-' + propId),
+    }),
+  }).catch(function (e) { return { error: e.message }; });
+  if (fwToast(res, 'Proposal closed.')) {
+    await window.fwOpen((window._fwState.open.opportunity || {}).id);
+  }
+};
+
+window.fwSubmitForm = function fwSubmitForm(oppId, propId) {
+  var h = document.getElementById('fw-form-' + propId);
+  if (!h) return;
+  h.innerHTML = '<div style="margin-top:8px;padding:8px;border:1px solid var(--border);border-radius:6px">'
+    + '<div style="font-size:12px;color:var(--gray);margin-bottom:6px">This RECORDS that a person '
+    + 'submitted the bid. It does not submit one.</div>'
+    + '<select id="fw-sub-method-' + propId + '" style="margin-right:6px">'
+    + '<option value="sam_gov_portal">SAM.gov portal</option><option value="piee">PIEE</option>'
+    + '<option value="email">Email</option><option value="agency_portal">Agency portal</option>'
+    + '<option value="mail">Mail</option><option value="other">Other</option></select>'
+    + '<input id="fw-sub-ref-' + propId + '" placeholder="confirmation reference" '
+    + 'style="margin-right:6px">'
+    + '<button onclick="fwSubmit(\'' + oppId + '\',\'' + propId + '\')">Record submission</button>'
+    + '</div>';
+};
+
+window.fwSubmit = async function fwSubmit(oppId, propId) {
+  var res = await API('/federal/opportunities/' + encodeURIComponent(oppId) + '/submissions', {
+    method: 'POST',
+    body: JSON.stringify({
+      proposal_id: propId,
+      method: fwVal('fw-sub-method-' + propId),
+      confirmation_reference: fwVal('fw-sub-ref-' + propId) || null,
+    }),
+  }).catch(function (e) { return { error: e.message }; });
+  if (fwToast(res, 'Submission recorded.')) await window.fwOpen(oppId);
+};
+
+window.fwOutcomeForm = function fwOutcomeForm(subId) {
+  var h = document.getElementById('fw-form-' + subId);
+  if (!h) return;
+  h.innerHTML = '<div style="margin-top:8px;padding:8px;border:1px solid var(--border);border-radius:6px">'
+    + '<select id="fw-out-' + subId + '" style="margin-right:6px">'
+    + '<option value="won">Won</option><option value="lost">Lost</option>'
+    + '<option value="no_award">No award</option><option value="withdrawn">Withdrawn</option>'
+    + '</select>'
+    + '<input id="fw-award-' + subId + '" placeholder="award USD (wins only)" '
+    + 'style="margin-right:6px">'
+    + '<input id="fw-note-' + subId + '" placeholder="notes" style="margin-right:6px">'
+    + '<button onclick="fwOutcome(\'' + subId + '\')">Record</button>'
+    + '<div style="font-size:11px;color:var(--gray);margin-top:6px">An award amount belongs only '
+    + 'to a win — a number on a loss is a typo somebody later reads as revenue.</div></div>';
+};
+
+window.fwOutcome = async function fwOutcome(subId) {
+  var award = fwVal('fw-award-' + subId);
+  var res = await API('/federal/submissions/' + encodeURIComponent(subId) + '/outcome', {
+    method: 'POST',
+    body: JSON.stringify({
+      outcome: fwVal('fw-out-' + subId),
+      award_amount_usd: award === '' ? null : Number(award),
+      outcome_notes: fwVal('fw-note-' + subId) || null,
+    }),
+  }).catch(function (e) { return { error: e.message }; });
+  if (fwToast(res, 'Outcome recorded.')) {
+    await window.fwOpen((window._fwState.open.opportunity || {}).id);
+  }
+};
+
+// ── TAB 2: ASSIGNMENTS ───────────────────────────────────────────────────────
+
+function fwAssignments() {
+  var a = window._fwState.data.assignments || {};
+  if (a.error) return fwErr(a, 'Assignments could not load');
+  var rows = a.assignments || [];
+  if (!rows.length) {
+    return '<div class="card"><p style="color:var(--gray)">No live assignments. Assign work from '
+      + 'an opportunity on the Pipeline tab.</p></div>';
+  }
+  var body = rows.map(function (r) {
+    var at = r.attention || {};
+    var colour = at.severity >= 4 ? 'var(--danger)'
+      : (at.severity === 3 ? 'var(--warn)' : 'var(--gray)');
+    var acts = '';
+    if (!r.acknowledged_at) {
+      acts += '<button onclick="fwAck(\'' + fwEsc(r.id) + '\')" style="margin-right:6px">'
+        + 'Acknowledge</button>';
+    }
+    acts += '<button onclick="fwResolveForm(\'' + fwEsc(r.id) + '\')" style="margin-right:6px">'
+      + 'Resolve…</button>';
+    acts += '<button onclick="fwEscalateForm(\'' + fwEsc(r.id) + '\')">Escalate…</button>';
+    return '<tr style="border-top:1px solid var(--border)">'
+      + '<td style="padding:8px;font-size:13px">' + fwEsc(r.responsibility)
+      + '<div style="font-size:11px;color:var(--gray)">' + fwEsc(r.title || r.opportunity_id)
+      + '</div></td>'
+      + '<td style="padding:8px;font-size:12px">' + fwEsc(r.assignee_name || r.assigned_to) + '</td>'
+      + '<td style="padding:8px;font-size:12px">' + fwEsc(r.due_on || '—') + '</td>'
+      + '<td style="padding:8px;font-size:12px;color:' + colour + '"><b>' + fwEsc(at.state || r.status)
+      + '</b><div style="font-size:11px;max-width:320px">' + fwEsc(at.because || '') + '</div></td>'
+      + '<td style="padding:8px">' + acts + '<div id="fw-form-' + fwEsc(r.id) + '"></div></td>'
+      + '</tr>';
+  }).join('');
+  return '<div class="card"><div class="card-title">Assignments</div>'
+    + '<p style="font-size:12px;color:var(--gray)">Ordered by what needs a person first. '
+    + 'Acknowledgment is the assignee&rsquo;s own act — a third party acknowledging records that '
+    + 'somebody else noticed the work, which is the opposite of what it is for.</p>'
+    + '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse">'
+    + '<tr style="text-align:left;color:var(--gray);font-size:11px"><th style="padding:8px">Work</th>'
+    + '<th style="padding:8px">Assignee</th><th style="padding:8px">Due</th>'
+    + '<th style="padding:8px">Attention</th><th style="padding:8px">Actions</th></tr>'
+    + body + '</table></div></div>';
+}
+
+window.fwAck = async function fwAck(id) {
+  var res = await API('/federal/assignments/' + encodeURIComponent(id) + '/acknowledge',
+    { method: 'POST' }).catch(function (e) { return { error: e.message }; });
+  if (fwToast(res, 'Acknowledged.')) await window.federalWorkflowPage();
+};
+
+window.fwResolveForm = function fwResolveForm(id) {
+  var h = document.getElementById('fw-form-' + id);
+  if (!h) return;
+  h.innerHTML = '<div style="margin-top:8px;padding:8px;border:1px solid var(--border);border-radius:6px">'
+    + '<select id="fw-res-state-' + id + '" style="margin-right:6px">'
+    + '<option value="done">Done</option>'
+    + '<option value="cancelled">Cancelled</option></select>'
+    + '<input id="fw-res-text-' + id + '" placeholder="what was found" style="margin-right:6px">'
+    + '<button onclick="fwResolve(\'' + id + '\')">Resolve</button>'
+    + '<div style="font-size:11px;color:var(--gray);margin-top:6px">&ldquo;Done&rdquo; with no '
+    + 'account of what was found is indistinguishable from nothing having been done.</div></div>';
+};
+
+window.fwResolve = async function fwResolve(id) {
+  var res = await API('/federal/assignments/' + encodeURIComponent(id) + '/resolve', {
+    method: 'POST',
+    body: JSON.stringify({
+      status: fwVal('fw-res-state-' + id), resolution: fwVal('fw-res-text-' + id),
+    }),
+  }).catch(function (e) { return { error: e.message }; });
+  if (fwToast(res, 'Resolved.')) await window.federalWorkflowPage();
+};
+
+window.fwEscalateForm = function fwEscalateForm(id) {
+  var h = document.getElementById('fw-form-' + id);
+  if (!h) return;
+  h.innerHTML = '<div style="margin-top:8px;padding:8px;border:1px solid var(--warn);border-radius:6px">'
+    + '<input id="fw-esc-to-' + id + '" placeholder="escalate to (user id)" style="margin-right:6px">'
+    + '<input id="fw-esc-why-' + id + '" placeholder="reason (optional)" style="margin-right:6px">'
+    + '<label style="font-size:11px;color:var(--gray);margin-right:6px">'
+    + '<input type="checkbox" id="fw-esc-force-' + id + '"> force</label>'
+    + '<button onclick="fwEscalate(\'' + id + '\')">Escalate</button>'
+    + '<div style="font-size:11px;color:var(--gray);margin-top:6px">Escalation fires on its own '
+    + 'cause — overdue, or unacknowledged past the grace window. Forcing one is allowed and is '
+    + 'recorded AS forced.</div></div>';
+};
+
+window.fwEscalate = async function fwEscalate(id) {
+  var f = document.getElementById('fw-esc-force-' + id);
+  var res = await API('/federal/assignments/' + encodeURIComponent(id) + '/escalate', {
+    method: 'POST',
+    body: JSON.stringify({
+      escalate_to: fwVal('fw-esc-to-' + id),
+      reason: fwVal('fw-esc-why-' + id) || null,
+      force: !!(f && f.checked),
+    }),
+  }).catch(function (e) { return { error: e.message }; });
+  if (fwToast(res, 'Escalated.')) await window.federalWorkflowPage();
+};
+
+// ── TAB 3: VERIFICATION GAPS ─────────────────────────────────────────────────
+
+function fwGaps() {
+  var t = window._fwState.data.tasks || {};
+  if (t.error) return fwErr(t, 'Verification tasks could not load');
+  var rows = t.tasks || [];
+  if (!rows.length) {
+    return '<div class="card"><p style="color:var(--gray)">No open verification gaps.</p></div>';
+  }
+  var body = rows.map(function (r) {
+    return '<div style="border-top:1px solid var(--border);padding:10px 0">'
+      + '<b style="font-size:13px">' + fwEsc(r.requirement) + '</b>'
+      + ' <span style="font-size:11px;color:var(--gray)">' + fwEsc(r.gap_kind) + '</span>'
+      + '<div style="font-size:11px;color:var(--gray)">' + fwEsc(r.title || r.opportunity_id)
+      + ' · ' + fwEsc(r.solicitation_number || '') + '</div>'
+      + '<div style="margin-top:6px">'
+      + '<select id="fw-gap-state-' + fwEsc(r.id) + '" style="margin-right:6px">'
+      + '<option value="satisfied">Satisfied</option>'
+      + '<option value="not_satisfiable">Not satisfiable</option></select>'
+      + '<input id="fw-gap-src-' + fwEsc(r.id) + '" placeholder="evidence source" '
+      + 'style="margin-right:6px">'
+      + '<select id="fw-gap-class-' + fwEsc(r.id) + '" style="margin-right:6px">'
+      + '<option value="">(class)</option><option value="accreditation">accreditation</option>'
+      + '<option value="method_validated">method_validated</option>'
+      + '<option value="prior_delivery">prior_delivery</option>'
+      + '<option value="stock_on_hand">stock_on_hand</option>'
+      + '<option value="supplier_quote">supplier_quote</option></select>'
+      + '<button onclick="fwSettle(\'' + fwEsc(r.id) + '\')">Settle</button></div>'
+      + '</div>';
+  }).join('');
+  return '<div class="card"><div class="card-title">Verification gaps</div>'
+    + '<p style="font-size:12px;color:var(--gray)">Missing evidence becomes a task, never an '
+    + 'invented positive. A gap has exactly two honest endings: satisfied on named evidence, or '
+    + 'NOT SATISFIABLE &mdash; which is a finding worth recording. There is deliberately no way to '
+    + 'close one by deciding it does not matter, and an open one blocks proposal assembly.</p>'
+    + body + '</div>';
+}
+
+window.fwSettle = async function fwSettle(id) {
+  var res = await API('/federal/verification-tasks/' + encodeURIComponent(id) + '/settle', {
+    method: 'POST',
+    body: JSON.stringify({
+      state: fwVal('fw-gap-state-' + id),
+      evidence_source: fwVal('fw-gap-src-' + id) || null,
+      evidence_class: fwVal('fw-gap-class-' + id) || null,
+    }),
+  }).catch(function (e) { return { error: e.message }; });
+  if (fwToast(res, 'Gap settled.')) await window.federalWorkflowPage();
+};
+
+// ── TAB 4: CAPABILITIES ──────────────────────────────────────────────────────
+
+function fwCapabilities() {
+  var c = window._fwState.data.caps || {};
+  if (c.error) return fwErr(c, 'Capabilities could not load');
+  var active = (c.active || []).map(function (r) {
+    return '<tr style="border-top:1px solid var(--border)">'
+      + '<td style="padding:6px;font-size:13px">' + fwEsc(r.name) + '</td>'
+      + '<td style="padding:6px;font-size:12px">' + fwEsc(r.responsible_entity || '') + '</td>'
+      + '<td style="padding:6px;font-size:12px">' + fwEsc(r.evidence_class || '') + '</td>'
+      + '<td style="padding:6px;font-size:12px">' + fwEsc(r.valid_to || 'no expiry') + '</td></tr>';
+  }).join('') || '<tr><td style="padding:6px;color:var(--gray)" colspan="4">Nothing active.</td></tr>';
+
+  var areas = (c.areas || []).map(function (a) {
+    return '<option value="' + fwEsc(a.key) + '">' + fwEsc(a.label || a.key) + '</option>';
+  }).join('');
+
+  // From its own field. This used to filter c.active for verification_status === 'pending', and
+  // activeCapabilities is `WHERE verification_status = 'verified'` — so the filter could NEVER
+  // match, the section was always empty, and the Activate button was unreachable. A person could
+  // propose a capability and then have no way to activate it.
+  var pending = c.pending || [];
+  var pendRows = pending.map(function (r) {
+    return '<div style="border-top:1px solid var(--border);padding:8px 0">'
+      + '<b>' + fwEsc(r.name) + '</b> <span style="font-size:11px;color:var(--warn)">PENDING — '
+      + 'claims nothing</span>'
+      + '<div style="margin-top:6px">'
+      + '<select id="fw-cap-class-' + fwEsc(r.id) + '" style="margin-right:6px">'
+      + '<option value="accreditation">accreditation</option>'
+      + '<option value="method_validated">method_validated</option>'
+      + '<option value="prior_delivery">prior_delivery</option>'
+      + '<option value="stock_on_hand">stock_on_hand</option>'
+      + '<option value="supplier_quote">supplier_quote</option></select>'
+      + '<input id="fw-cap-src-' + fwEsc(r.id) + '" placeholder="evidence source" '
+      + 'style="margin-right:6px">'
+      + '<input id="fw-cap-why-' + fwEsc(r.id) + '" placeholder="resolution (why)" '
+      + 'style="margin-right:6px">'
+      + '<button onclick="fwActivate(\'' + fwEsc(r.id) + '\')">Activate</button></div></div>';
+  }).join('');
+
+  return '<div class="card"><div class="card-title">Active capabilities</div>'
+    + '<p style="font-size:12px;color:var(--gray)">' + fwEsc(c.note || '') + '</p>'
+    + '<table style="width:100%;border-collapse:collapse">'
+    + '<tr style="text-align:left;color:var(--gray);font-size:11px"><th style="padding:6px">Capability</th>'
+    + '<th style="padding:6px">Entity</th><th style="padding:6px">Evidence</th>'
+    + '<th style="padding:6px">Valid to</th></tr>' + active + '</table></div>'
+
+    + (pendRows ? '<div class="card"><div class="card-title">Pending — activation needs evidence</div>'
+      + pendRows + '</div>' : '')
+
+    + '<div class="card"><div class="card-title">Put a capability on file</div>'
+    + '<p style="font-size:12px;color:var(--gray)">Proposing is not claiming. A proposed capability '
+    + 'is PENDING and qualifies the company for nothing until an owner activates it against '
+    + 'sufficient evidence.</p>'
+    + '<div><select id="fw-newcap-area" style="margin-right:6px">' + areas + '</select>'
+    + '<input id="fw-newcap-name" placeholder="name" style="margin-right:6px">'
+    + '<input id="fw-newcap-entity" placeholder="responsible legal entity" style="margin-right:6px">'
+    + '<button onclick="fwPropose()">Propose</button></div></div>';
+}
+
+window.fwPropose = async function fwPropose() {
+  var res = await API('/federal/capabilities', {
+    method: 'POST',
+    body: JSON.stringify({
+      area_key: fwVal('fw-newcap-area'), name: fwVal('fw-newcap-name'),
+      responsible_entity: fwVal('fw-newcap-entity'),
+    }),
+  }).catch(function (e) { return { error: e.message }; });
+  if (fwToast(res, 'On file as PENDING.')) await window.federalWorkflowPage();
+};
+
+window.fwActivate = async function fwActivate(id) {
+  var res = await API('/federal/capabilities/' + encodeURIComponent(id) + '/activate', {
+    method: 'POST',
+    body: JSON.stringify({
+      evidence_class: fwVal('fw-cap-class-' + id),
+      evidence_source: fwVal('fw-cap-src-' + id),
+      resolution: fwVal('fw-cap-why-' + id),
+    }),
+  }).catch(function (e) { return { error: e.message }; });
+  if (fwToast(res, 'Activated.')) await window.federalWorkflowPage();
+};
+
+pages['federal-workflow'] = window.federalWorkflowPage;
+
+
 
 // ── THE DECISION QUEUE PAGE ───────────────────────────────────────────────────
 //

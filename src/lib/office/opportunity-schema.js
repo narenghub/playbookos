@@ -32,7 +32,7 @@
 // version; genuinely changed content does.
 'use strict';
 
-const VERSION = '2026-12-02.opportunities.v7';
+const VERSION = '2026-12-02.opportunities.v8';
 
 const CREATED_TABLES = Object.freeze([
   'opportunity_import_batches',
@@ -43,10 +43,16 @@ const CREATED_TABLES = Object.freeze([
   'opportunity_documents',
   'opportunity_assignments',
   'opportunity_verification_tasks',
+  'opportunity_proposals',
+  'opportunity_submissions',
 ]);
 
 // Children first.
 const ROLLBACK_ORDER = Object.freeze([
+  // Children first. Submissions reference proposals, proposals reference opportunities, and every
+  // one of those FKs is ON DELETE RESTRICT by design — so the order here is not cosmetic.
+  'opportunity_submissions',
+  'opportunity_proposals',
   'opportunity_verification_tasks',
   'opportunity_assignments',
   'opportunity_documents',
@@ -646,6 +652,169 @@ const DDL = [
      ON opportunity_assignments (company_id, status, due_on)
      WHERE status IN ('open','blocked')`,
 
+  // ── v8 — PROPOSAL ASSEMBLY, OWNER APPROVAL, SUBMISSION AND OUTCOME ────────
+  //
+  // The last stretch of the workflow, and the one where a mistake costs the most: everything
+  // before this is internal, and everything from here is a representation to the government.
+  //
+  // ── WHAT A PROPOSAL IS, AND WHAT IT IS NOT ───────────────────────────────
+  //
+  // It is the ASSEMBLED PACKAGE plus a snapshot of what was unproven at assembly time. It is not
+  // an authorization and it is not a submission. Three states, and the gate between them is the
+  // point:
+  //
+  //   draft              being written
+  //   ready_for_approval assembled, handed to the owner
+  //   approved           the owner said yes, naming an office_approval
+  //   rejected/withdrawn ended, with a reason
+  //
+  // THE CONTROL: a proposal carrying UNMET REQUIREMENTS cannot be approved. Not "should not" —
+  // the CHECK refuses it. That is the owner's rule as a constraint rather than a convention:
+  // "missing evidence must generate a verification task, not an invented positive result."
+  // The snapshot is taken at assembly, so closing a gap afterwards means re-assembling, which is
+  // the honest sequence: the package a person approves is the package that was checked.
+  `CREATE TABLE IF NOT EXISTS opportunity_proposals (
+     id               TEXT PRIMARY KEY,
+     company_id       TEXT NOT NULL REFERENCES companies(id),
+     opportunity_id   TEXT NOT NULL,
+     state            TEXT NOT NULL DEFAULT 'draft',
+     assembled_by     TEXT NOT NULL,
+     assembled_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     -- What the package actually says. A proposal with no content is a status row.
+     content_summary  TEXT NOT NULL,
+     -- Snapshot at assembly. Empty means nothing was outstanding WHEN IT WAS ASSEMBLED.
+     unmet_requirements TEXT[] NOT NULL DEFAULT '{}',
+     evidence_capability_ids TEXT[] NOT NULL DEFAULT '{}',
+     -- Same basis discriminator as an assessment, for the same reason, with the same consequence.
+     evidence_basis   TEXT NOT NULL,
+     approval_id      TEXT,
+     approved_by      TEXT,
+     approved_at      TIMESTAMPTZ,
+     closed_reason    TEXT,
+     CONSTRAINT opportunity_proposals_opp_fk
+       FOREIGN KEY (opportunity_id, company_id)
+       REFERENCES federal_opportunities(id, company_id) MATCH FULL ON DELETE RESTRICT,
+     CONSTRAINT opportunity_proposals_state
+       CHECK (state IN ('draft','ready_for_approval','approved','rejected','withdrawn')),
+     CONSTRAINT opportunity_proposals_basis CHECK (evidence_basis IN ('real_registry','fixture')),
+     CONSTRAINT opportunity_proposals_content CHECK (length(btrim(content_summary)) >= 20),
+     -- THE GATE. An approved proposal names the approval it rests on, the person, and the moment.
+     CONSTRAINT opportunity_proposals_approval_accounted CHECK (
+       (state = 'approved'
+         AND approval_id IS NOT NULL AND approved_by IS NOT NULL AND approved_at IS NOT NULL)
+       OR (state <> 'approved'
+         AND approval_id IS NULL AND approved_by IS NULL AND approved_at IS NULL)),
+     -- THE CONTROL. A package with a known hole cannot be approved, whatever anyone types.
+     CONSTRAINT opportunity_proposals_no_approval_over_gaps CHECK (
+       state <> 'approved' OR COALESCE(array_length(unmet_requirements, 1), 0) = 0),
+     -- A FIXTURE PROPOSAL CAN NEVER BE APPROVED. The same bar as
+     -- opportunity_assessments_fixture_can_never_qualify, extended to the step that authorizes a
+     -- representation to a contracting officer. A demonstration must be able to run the whole
+     -- workflow and must not be able to produce an approval.
+     CONSTRAINT opportunity_proposals_fixture_can_never_be_approved CHECK (
+       state <> 'approved' OR evidence_basis = 'real_registry'),
+     CONSTRAINT opportunity_proposals_closed_has_reason CHECK (
+       state NOT IN ('rejected','withdrawn')
+       OR (closed_reason IS NOT NULL AND length(btrim(closed_reason)) >= 10)),
+     UNIQUE (id, company_id)
+   )`,
+  `CREATE INDEX IF NOT EXISTS opportunity_proposals_by_opp_idx
+     ON opportunity_proposals (company_id, opportunity_id, assembled_at DESC)`,
+
+  // ── SUBMISSION IS RECORDED, NEVER PERFORMED ──────────────────────────────
+  //
+  // Standing owner instruction, every day of this project: no bid submission. So this table does
+  // not submit anything and nothing in this repository can. It RECORDS that a named human
+  // submitted, by what method, with what confirmation — which is the thing a federal file needs
+  // and the thing nobody can reconstruct six months later.
+  //
+  // submitted_by is a person. The column is NOT NULL and the trigger below rejects a value that
+  // is not an active user, because "the system submitted it" is exactly the sentence this design
+  // exists to make impossible to write.
+  `CREATE TABLE IF NOT EXISTS opportunity_submissions (
+     id               TEXT PRIMARY KEY,
+     company_id       TEXT NOT NULL REFERENCES companies(id),
+     opportunity_id   TEXT NOT NULL,
+     proposal_id      TEXT NOT NULL,
+     submitted_by     TEXT NOT NULL,
+     submitted_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     method           TEXT NOT NULL,
+     confirmation_reference TEXT,
+     outcome          TEXT NOT NULL DEFAULT 'pending',
+     outcome_recorded_by TEXT,
+     outcome_recorded_at TIMESTAMPTZ,
+     award_amount_usd NUMERIC(14,2),
+     outcome_notes    TEXT,
+     CONSTRAINT opportunity_submissions_opp_fk
+       FOREIGN KEY (opportunity_id, company_id)
+       REFERENCES federal_opportunities(id, company_id) MATCH FULL ON DELETE RESTRICT,
+     CONSTRAINT opportunity_submissions_proposal_fk
+       FOREIGN KEY (proposal_id, company_id)
+       REFERENCES opportunity_proposals(id, company_id) MATCH FULL ON DELETE RESTRICT,
+     CONSTRAINT opportunity_submissions_method
+       CHECK (method IN ('sam_gov_portal','piee','email','mail','agency_portal','other')),
+     CONSTRAINT opportunity_submissions_outcome
+       CHECK (outcome IN ('pending','won','lost','no_award','withdrawn')),
+     -- An outcome other than pending is an account, with a person and a time behind it.
+     CONSTRAINT opportunity_submissions_outcome_accounted CHECK (
+       (outcome = 'pending' AND outcome_recorded_by IS NULL AND outcome_recorded_at IS NULL)
+       OR (outcome <> 'pending' AND outcome_recorded_by IS NOT NULL AND outcome_recorded_at IS NOT NULL)),
+     -- An award amount belongs only to a win. A number on a loss is a typo somebody will later
+     -- read as revenue.
+     CONSTRAINT opportunity_submissions_award_only_on_win CHECK (
+       award_amount_usd IS NULL OR (outcome = 'won' AND award_amount_usd >= 0)),
+     UNIQUE (id, company_id)
+   )`,
+  `CREATE INDEX IF NOT EXISTS opportunity_submissions_by_opp_idx
+     ON opportunity_submissions (company_id, opportunity_id, submitted_at DESC)`,
+
+  // ── THE CROSS-TABLE GATES, WHICH A CHECK CANNOT EXPRESS ──────────────────
+  //
+  // A CHECK sees one row. These three questions each span tables, so they live in a trigger:
+  //
+  //  1. Does this submission rest on an APPROVED proposal? An unapproved package reaching a
+  //     contracting officer is the failure this whole pipeline exists to prevent.
+  //  2. Is the submitter a real, active person? See the note on submitted_by.
+  //  3. Is the proposal a FIXTURE? A fixture cannot be approved, so rule 1 already stops it —
+  //     but it is checked again, by name, because defence in depth is cheap here and because the
+  //     error message should say "this is a fixture" rather than "not approved", which sends the
+  //     reader somewhere useless.
+  `CREATE OR REPLACE FUNCTION prpa_submission_guard() RETURNS TRIGGER AS $fn$
+     DECLARE
+       p_state  TEXT;
+       p_basis  TEXT;
+       actor_ok INTEGER;
+     BEGIN
+       SELECT state, evidence_basis INTO p_state, p_basis
+         FROM opportunity_proposals
+        WHERE id = NEW.proposal_id AND company_id = NEW.company_id;
+       IF p_state IS NULL THEN
+         RAISE EXCEPTION 'opportunity_submissions: proposal % does not exist for this company',
+           NEW.proposal_id USING ERRCODE = 'check_violation';
+       END IF;
+       IF p_basis = 'fixture' THEN
+         RAISE EXCEPTION 'opportunity_submissions: proposal % is a FIXTURE and can never be submitted',
+           NEW.proposal_id USING ERRCODE = 'check_violation';
+       END IF;
+       IF p_state <> 'approved' THEN
+         RAISE EXCEPTION 'opportunity_submissions: proposal % is %, not approved. A submission records an authorized package only',
+           NEW.proposal_id, p_state USING ERRCODE = 'check_violation';
+       END IF;
+
+       SELECT is_active INTO actor_ok
+         FROM users WHERE email = NEW.submitted_by OR id = NEW.submitted_by;
+       IF actor_ok IS DISTINCT FROM 1 THEN
+         RAISE EXCEPTION 'opportunity_submissions: submitted_by % is not an active user. A submission is made by a person',
+           NEW.submitted_by USING ERRCODE = 'check_violation';
+       END IF;
+       RETURN NEW;
+     END;
+   $fn$ LANGUAGE plpgsql`,
+  `DROP TRIGGER IF EXISTS prpa_submission_guard_trg ON opportunity_submissions`,
+  `CREATE TRIGGER prpa_submission_guard_trg
+     BEFORE INSERT OR UPDATE ON opportunity_submissions
+     FOR EACH ROW EXECUTE FUNCTION prpa_submission_guard()`,
+
   // ── THE VERIFICATION TASKS THEMSELVES, MADE DURABLE ───────────────────────
   //
   // One row per thing that is unproven. The important constraint is the last one: a task cannot be
@@ -738,6 +907,7 @@ const DDL = [
 const ROLLBACK_EXTRA_DDL = [
   `DROP FUNCTION IF EXISTS prpa_capability_activation_guard()`,
   `DROP FUNCTION IF EXISTS prpa_assignment_guard()`,
+  `DROP FUNCTION IF EXISTS prpa_submission_guard()`,
 ];
 
 const PRECONDITIONS = Object.freeze([

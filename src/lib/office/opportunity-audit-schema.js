@@ -23,7 +23,7 @@
 
 'use strict';
 
-const VERSION = '2026-11-06.opportunity-audit.v5';
+const VERSION = '2026-12-02.opportunity-audit.v6';
 
 const CREATED_TABLES = Object.freeze(['opportunity_audit_events']);
 const ROLLBACK_ORDER = Object.freeze(['opportunity_audit_events']);
@@ -46,6 +46,39 @@ const AUDIT_ACTIONS = Object.freeze([
   'review.recorded',         // a human recorded bid / no_bid / undecided
   'export.csv',              // the data left the system as a file
   'documents.inspected',     // a notice's attachment list was retrieved
+
+  // ── FOUND 2026-12-02 BY THE ALLOWLIST DRIFT TEST, NOT BY A FAILURE ─────────
+  //
+  // prpa.routes.js has recorded this action on every manual harvest since the refresh button
+  // shipped, and it was never in this list — so opportunity-audit.js returned { ok: false } every
+  // time, the route logged it and carried on (correctly: an audit failure must not fail the
+  // operation), and THE MANUAL HARVEST BUTTON HAS NEVER WRITTEN AN AUDIT ROW. The harvest worked;
+  // the record of who asked for it did not exist. Nothing failed loudly enough to notice, which is
+  // precisely what a closed enumeration with no drift check buys you.
+  'discovery.refresh',       // a human pressed refresh on a live discovery source
+
+  // ── v6, 2026-12-02: THE WORKFLOW ACTIONS ───────────────────────────────────
+  //
+  // Owner directive item 4 asks for durable assignments, acknowledgment, completion, escalation,
+  // proposal assembly, owner approval and submission/outcome tracking. Each of those is an ACTION
+  // a reviewer will later ask "who did that, and when" about, and none of them had a value here —
+  // so every one of them would have been refused by the CHECK the moment a route tried to record
+  // it. The schema and the routes had to move together, which is what the note above the list
+  // means by "add it to AUDIT_ACTIONS and the CHECK constraint together".
+  'capability.proposed',       // a capability was put on file as PENDING. Claims nothing.
+  'capability.activated',      // sufficient evidence + an owner decision made it assertable
+  'assignment.opened',         // work given to a named person with a date
+  'assignment.acknowledged',   // the assignee said they have it
+  'assignment.resolved',       // done or not-satisfiable, with an account of what was found
+  'assignment.escalated',      // overdue, unacknowledged, or forced — the cause is in the detail
+  'verification.settled',      // a gap closed on named evidence, or recorded as not satisfiable
+  'proposal.assembled',        // a package was built, carrying its unmet requirements
+  'proposal.ready',            // sent for owner approval
+  'proposal.approved',         // the owner authorised it, against a real office_approval
+  'proposal.closed',           // rejected or withdrawn, with a reason
+  // RECORDED, NOT PERFORMED. Nothing in this system transmits a bid; this says a person did.
+  'submission.recorded',
+  'outcome.recorded',          // won / lost / no_award / withdrawn, once, with an account
 ]);
 
 const PRECONDITIONS = Object.freeze([
@@ -105,6 +138,22 @@ const DDL = [
      ON opportunity_audit_events (company_id, at DESC)`,
   `CREATE INDEX IF NOT EXISTS opportunity_audit_events_by_action
      ON opportunity_audit_events (company_id, action, at DESC)`,
+
+  // ── THE CHECK, RE-DECLARED FOR A TABLE THAT ALREADY EXISTS ─────────────────
+  //
+  // CREATE TABLE IF NOT EXISTS is a no-op on an existing table, so the new v6 actions above would
+  // have been in the allowlist in JavaScript and ABSENT from the constraint in Postgres — the
+  // exact shape of defect this project keeps finding: the rule in one place and the enforcement in
+  // another, disagreeing silently until a write fails in production.
+  //
+  // DROP then ADD rather than a second constraint, so there is one source of truth about which
+  // actions are permitted. Named identically to the one in CREATE TABLE so a fresh database and a
+  // migrated one end up indistinguishable.
+  `ALTER TABLE opportunity_audit_events
+     DROP CONSTRAINT IF EXISTS opportunity_audit_events_action`,
+  `ALTER TABLE opportunity_audit_events
+     ADD CONSTRAINT opportunity_audit_events_action
+     CHECK (action IN (${AUDIT_ACTIONS.map((a) => `'${a}'`).join(', ')}))`,
 
   // Append-only. An audit trail that can be edited is a record of what somebody wanted the history
   // to look like.

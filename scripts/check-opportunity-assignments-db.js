@@ -392,11 +392,47 @@ async function main() {
   if (trg.rows[0].n !== 1) bad(`expected exactly 1 assignment trigger after redeploy, found ${trg.rows[0].n}`);
   else ok('the assignee/due-date trigger is still attached exactly once after a redeploy');
 
+  // ── ROLLBACK ORDER, ASSERTED AS A PROPERTY RATHER THAN A POSITION ──────────
+  //
+  // This used to read `order[0] !== 'opportunity_verification_tasks' || order[1] !== ...`, which
+  // was a POSITIONAL PROXY for the property that actually matters: a table must be dropped before
+  // anything it depends on. The proxy held while v6 was the newest layer and went false the moment
+  // v8 added two tables in front of it — reporting a CORRECT order as a failure, which is the same
+  // class of defect this whole project keeps turning up, just pointed the other way: a measurement
+  // standing in for the property, and the measurement moved.
+  //
+  // So the dependency graph is read from the LIVE DATABASE rather than restated here. Every
+  // foreign key among these tables is a real constraint whether or not anyone remembered to update
+  // a test, and an order satisfying all of them is the only thing a rollback needs.
   const order = OPP.ROLLBACK_ORDER;
-  if (order[0] !== 'opportunity_verification_tasks' || order[1] !== 'opportunity_assignments') {
-    bad(`rollback order must drop the v6 children first, got ${order.slice(0, 2).join(', ')}`);
+  const pos = new Map(order.map((t, i) => [t, i]));
+  const fks = await q(
+    `SELECT c.conrelid::regclass::text AS child, c.confrelid::regclass::text AS parent
+       FROM pg_constraint c
+      WHERE c.contype = 'f'
+        AND c.conrelid::regclass::text = ANY($1)
+        AND c.confrelid::regclass::text = ANY($1)
+        AND c.conrelid <> c.confrelid`,
+    [OPP.CREATED_TABLES]);
+
+  const missing = OPP.CREATED_TABLES.filter((t) => !pos.has(t));
+  const wrong = fks.rows.filter((r) => pos.has(r.child) && pos.has(r.parent)
+    && pos.get(r.child) > pos.get(r.parent));
+
+  if (missing.length) {
+    bad(`ROLLBACK_ORDER omits ${missing.join(', ')} — a table the DDL creates and the rollback `
+      + 'would leave behind');
+  } else if (wrong.length) {
+    bad(`rollback order would drop a parent before its child: `
+      + wrong.map((r) => `${r.parent} before ${r.child}`).join('; '));
+  } else if (fks.rows.length === 0) {
+    // A graph with no edges makes the check above vacuous, and a vacuous pass is worse than a
+    // failure because it reads as evidence.
+    bad('no foreign keys were found among the opportunity tables, so the order below proves '
+      + 'nothing — the DDL may not have been applied to this database');
   } else {
-    ok('rollback order drops verification tasks, then assignments, before their parents');
+    ok(`rollback order satisfies all ${fks.rows.length} foreign keys among the ${order.length} `
+      + 'tables: every child is dropped before its parent');
   }
 
   // ── CLEANUP: ONLY WHAT THIS RUN CREATED, BY ID ────────────────────────────

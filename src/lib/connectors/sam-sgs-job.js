@@ -80,16 +80,63 @@ async function openSyncRecord(q, { log, deps }) {
     log('    The run carries the kill switch, the cost ledger and the audit trail. Harvesting');
     log('    without one is automation nothing can stop, which is worse than not harvesting.');
     log('    If the objective is missing: node scripts/seed-federal-objective.js --apply');
-    return { refused: e.message };
+    return { refused: e.message, refusedBecause: 'agent_run could not be opened' };
   }
   if (begun.duplicate) return { declined: true };
 
   const ctx = begun.context;
+
+  // ── THE REQUEST METER ─────────────────────────────────────────────────────
+  //
+  // Owner directive 2026-12-02 item 6: "Do not count a logical harvest as one HTTP request if it
+  // makes multiple requests."
+  //
+  // This used to be `chargeCalls(ctx, syncId, 1)` RIGHT HERE — before a single request had been
+  // made, charging a flat 1 for a harvest that then made one request per NAICS/PSC filter per page
+  // plus one per description. The verified staging row read `calls=1/900` for a run that had seen
+  // 1,714 records across 13 filters.
+  //
+  // Two things were wrong and only one was the number. Charging BEFORE the work means the charge
+  // cannot depend on the work; so the meter travels with the record and is charged at close, where
+  // the real count is known. The counter itself lives at the fetch boundary in sam-sgs.js, which is
+  // the only place that can be right by construction.
+  const meter = { requests: 0 };
+
+  // ── THE DAILY BUDGET, CHECKED BEFORE A SINGLE REQUEST IS MADE ─────────────
+  //
+  // The ceiling used to be compared against ONE run's calls, so a daily limit was really a
+  // per-run limit and the three-hourly cadence multiplied it by eight. Checked here because a
+  // refusal before the work costs nothing, and because the accurate count is only available
+  // after — so across-run prevention is the half that can be made to work.
+  //
+  // Best-effort by design: if the budget cannot be READ, the harvest proceeds. A quota check that
+  // can take the harvest down when the database hiccups is a worse failure than an over-spend,
+  // and the run is still governed by its agent_run either way.
+  try {
+    const budget = await S.dayBudget(ctx, SOURCE_KEY, deps);
+    if (budget.exhausted) {
+      log(`  REFUSING TO HARVEST — today's budget for ${SOURCE_KEY} is spent: `
+        + `${budget.spent}/${budget.ceiling} across ${budget.runs} run(s) (UTC day).`);
+      log('    This is the rate limit doing its job, not an outage. The next UTC day resets it.');
+      return {
+        refused: `${budget.spent}/${budget.ceiling} calls already spent today across `
+          + `${budget.runs} run(s)`,
+        refusedBecause: "today's call budget is spent",
+      };
+    }
+    if (budget.ceiling != null) {
+      log(`  budget      : ${budget.spent}/${budget.ceiling} spent today across `
+        + `${budget.runs} run(s) · ${budget.remaining} remaining`);
+    }
+  } catch (e) {
+    log(`  budget      : NOT CHECKED — ${e.message} (harvest continues; it is still inside its `
+      + 'agent_run)');
+  }
+
   // ── THE RECORD. Losing it costs visibility, not control, so it does not stop the work. ──
   try {
     const { syncId } = await S.beginSync(ctx, { sourceKey: SOURCE_KEY, runId: begun.runId }, deps);
-    await S.chargeCalls(ctx, syncId, 1, deps);
-    return { ctx, syncId, S };
+    return { ctx, syncId, S, meter };
   } catch (e) {
     log(`  sync record: NOT OPENED — ${e.message} (the harvest continues inside its agent_run; `
       + 'this run will not appear in source_sync_runs)');
@@ -100,6 +147,53 @@ async function openSyncRecord(q, { log, deps }) {
 /** Close the record, in whichever direction. Never throws into the caller's result. */
 async function closeSyncRecord(rec, { ok, error, log, deps, watermark, route, freshest, q }) {
   if (!rec || !rec.syncId) return;
+
+  // ── THE QUOTA IS CHARGED HERE, AND ONLY HERE ──────────────────────────────
+  //
+  // Every exit from the job funnels through this function — success, harvest failure, missing
+  // company, dry run. Charging here rather than at each of them means a FAILED run is charged for
+  // what it spent, which matters more than the success case: a run that aborts mid-harvest is
+  // usually the one hammering the API, and under the old code it was free. It also means the next
+  // exit path somebody adds is charged without having to remember to.
+  //
+  // Charged BEFORE the row is completed, so whoever reads source_sync_runs sees the count on a
+  // closed row rather than a count that arrives after.
+  const spent = (rec.meter && rec.meter.requests) || 0;
+  if (spent > 0) {
+    try {
+      const charged = await rec.S.chargeCalls(rec.ctx, rec.syncId, spent, deps);
+
+      // ── AN OVERRUN MUST NOT RECORD ZERO ────────────────────────────────────
+      //
+      // chargeCalls is ONE arbitrated UPDATE with `calls_made + n <= call_ceiling` in its WHERE
+      // clause, and source_sync_runs_calls_check enforces the same thing at the engine. Both are
+      // right. But they make the charge ALL OR NOTHING: a run that made 1,000 requests against a
+      // 900 ceiling is refused wholesale and records **zero**, which reads as a run that made no
+      // requests at all — the most misleading possible row, and worse than the literal 1 this
+      // replaced.
+      //
+      // So the ceiling is filled to its headroom and the TRUE figure is logged. The row then says
+      // "this run reached the ceiling", which is true, and the day's budget check refuses the next
+      // run. Writing the real 1,000 is not available: the column cannot hold it, and widening the
+      // constraint to let it would remove the engine-side guard that C5 proves is load-bearing.
+      if (charged && charged.allowed === false) {
+        const headroom = Number(charged.remaining) || 0;
+        if (headroom > 0) {
+          try { await rec.S.chargeCalls(rec.ctx, rec.syncId, headroom, deps); } catch { /* reported below */ }
+        }
+        log(`  [QUOTA OVERRUN] this run made ${spent} request(s) against a ceiling of `
+          + `${charged.ceiling}. ${headroom} charged to reach the ceiling; the remaining `
+          + `${spent - headroom} are OVER it and cannot be stored in a column the ceiling bounds.`);
+        log('    The daily budget check will refuse the next run. The filter set is wider than '
+          + 'this ceiling allows.');
+      }
+    } catch (e) {
+      // The quota ledger failing must not fail the harvest — but it must be loud, because an
+      // unrecorded charge is the condition under which a ceiling silently stops meaning anything.
+      log(`  [QUOTA FAIL] ${spent} request(s) made and NOT charged: ${e.message}`);
+    }
+  }
+
   try {
     if (ok) await rec.S.completeSync(rec.ctx, rec.syncId, { highWaterMark: watermark }, deps);
     else await rec.S.endSyncUnsuccessfully(rec.ctx, rec.syncId, { status: 'failed', error }, deps);
@@ -153,8 +247,13 @@ async function runHarvestAndImport(q, {
   // one — reporting it as a successful no-op is how this condition stayed invisible for a day,
   // five scheduled runs and roughly two hundred stored opportunities.
   if (rec && rec.refused) {
+    // The reason travels with the refusal. This said "agent_run could not be opened" for EVERY
+    // refusal, which was true when that was the only one — and the moment a second refusal
+    // reason existed (a spent daily budget) the message would have sent somebody to look at the
+    // objective for a quota problem. A wrong diagnosis in an alert costs more than no diagnosis.
+    const because = rec.refusedBecause || 'refused';
     return {
-      ok: false, refused: true, error: `agent_run could not be opened: ${rec.refused}`,
+      ok: false, refused: true, error: `${because}: ${rec.refused}`,
       stats: { recordsSeen: 0 },
     };
   }
@@ -197,7 +296,8 @@ async function runHarvestAndImport(q, {
   let rows;
   let stats;
   try {
-    ({ rows, stats } = await SGS.harvest({ log, ...harvestOpts }));
+    // `meter` last, so a caller's harvestOpts cannot replace the counter the charge rests on.
+    ({ rows, stats } = await SGS.harvest({ log, ...harvestOpts, meter: (rec && rec.meter) || null }));
   } catch (e) {
     await closeSyncRecord(rec, {
       ok: false, error: e.message, log, deps, q, route: ACTUAL_ROUTE,
@@ -265,7 +365,7 @@ async function runHarvestAndImport(q, {
   // — a notice whose text the index omitted — and skips anything already carrying one.
   const needing = rows.filter((r) => !String(r.Description || '').trim() && !have.has(r.NoticeId));
   log(`  descriptions: ${rows.length - needing.length} present · fetching ${needing.length} missing`);
-  stats.descriptions = await SGS.fetchDescriptions(needing, { have, log });
+  stats.descriptions = await SGS.fetchDescriptions(needing, { have, log, meter: (rec && rec.meter) || null });
   log(`    fetched ${stats.descriptions.fetched} · skipped ${stats.descriptions.skipped} `
     + `· none published ${stats.descriptions.empty} · failed ${stats.descriptions.failed}`);
   const c = await q(COMPANY_SQL, [slug]);
