@@ -880,10 +880,19 @@ router.get('/federal/pipeline', read, async (req, res) => {
   try {
     const cid = req.ctx.companyId;
     const [opps, tasks, props, subs, asses] = await Promise.all([
-      query(`SELECT id, title, solicitation_number, agency, notice_type, response_deadline,
-                    deadline_confirmed_at, is_biddable, source_detail
-               FROM federal_opportunities WHERE company_id = $1
-              ORDER BY response_deadline NULLS LAST LIMIT 500`, [cid]),
+      // source_detail and source live on opportunity_import_batches, NOT on
+      // federal_opportunities. Selecting them from the opportunity table returned HTTP 500 from
+      // the deployed build on 2026-12-02 — `column "source_detail" does not exist` — and nothing
+      // caught it because no test executes this SQL. The batch is LEFT JOINed because an
+      // opportunity need not have come from an import batch, and a row with no batch is a live
+      // notice rather than a hidden one.
+      query(`SELECT o.id, o.title, o.solicitation_number, o.agency, o.notice_type,
+                    o.response_deadline, o.deadline_confirmed_at, o.is_biddable,
+                    b.source AS batch_source, b.source_detail
+               FROM federal_opportunities o
+          LEFT JOIN opportunity_import_batches b ON b.id = o.import_batch_id
+              WHERE o.company_id = $1
+              ORDER BY o.response_deadline NULLS LAST LIMIT 500`, [cid]),
       query(`SELECT opportunity_id, COUNT(*)::int n FROM opportunity_verification_tasks
               WHERE company_id = $1 AND state = 'open' GROUP BY opportunity_id`, [cid]),
       query(`SELECT * FROM opportunity_proposals WHERE company_id = $1`, [cid]),
@@ -916,7 +925,12 @@ router.get('/federal/pipeline', read, async (req, res) => {
         // Surfaced on every row, because a fixture appearing on a live board is the thing the
         // owner asked to be made impossible, and the honest way to show it is to label it.
         evidence_basis: (A[o.id] && A[o.id][0] && A[o.id][0].evidence_basis) || null,
-        is_fixture: String(o.source_detail || '').startsWith('FIXTURE:'),
+        // The AUTHORITATIVE marker is the batch's own source, which the database constrains
+        // (opportunity_import_batches_fixture_is_labelled). The source_detail prefix is kept as a
+        // second reading so a row labelled one way and not the other still shows as a fixture —
+        // on this flag, a false positive is harmless and a false negative is the whole problem.
+        is_fixture: o.batch_source === 'fixture'
+          || String(o.source_detail || '').startsWith('FIXTURE:'),
       };
     });
     return res.json({

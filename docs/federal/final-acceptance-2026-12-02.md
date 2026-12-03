@@ -317,6 +317,54 @@ directions.
 
 ---
 
+## 8a. ⚠️ The deployed verification found a defect that 115 checks and 3,013 tests did not
+
+Recorded in full because it is the most useful thing in this document.
+
+`/api/federal/pipeline` returned **HTTP 500** from the deployed build. The query selected
+`source_detail` from `federal_opportunities`; that column is on `opportunity_import_batches`.
+Postgres answered `column "source_detail" does not exist` and the route's catch made it a 500.
+
+**What did not catch it, and why none of them could:**
+
+| | |
+|---|---|
+| `tsc` | has no opinion about the contents of a SQL string |
+| `eslint` | the same |
+| `federal-route-reachability.test.js` | proves the page CALLS the route, not that the route works |
+| `federal-ui-server-agreement.test.js` | proves the dropdowns match the module constants |
+| the full suite — 3,013 subtests | none of them executes this query |
+| preflight — 115 checks | the same |
+
+**The first thing that disagreed was a database, on a deployed build.** That is the defining
+property of the class: it is RUNTIME-ONLY. For a query, compiling is not verification — the only
+check that means anything is whether the columns named exist on the table named.
+
+**Fixed** by LEFT JOINing the batch (an opportunity need not have come from one, and a row with no
+batch is a live notice rather than a hidden one), and the fixture marker now reads
+`opportunity_import_batches.source`, which the database constrains, rather than a string prefix.
+The prefix check is kept as a second reading: on that flag a false positive is harmless and a false
+negative is the whole problem.
+
+**Guarded** by `src/api/federal-sql-columns.test.js`, which parses the SELECTs out of the federal
+route files and checks every column against the schema modules' own DDL. It is conservative on
+purpose — it judges qualified columns, and bare columns only in single-table queries, because a
+scanner that guesses produces false positives and a scanner with false positives gets deleted by
+whoever it obstructs. **Proved red against the exact defect** and green once fixed.
+
+### 8b. And the second failure was also mine
+
+The verification script's fixture passed `psc_code = 'A'`; the CHECK requires `^[0-9A-Z]{4}$`, so
+the database refused the whole fixture. The constraint was right and the fixture was wrong —
+**the third time a hand-written fixture in this repo has been corrected by a CHECK rather than by a
+reader.** Corrected to `6505` (Drugs and Biologicals), a real code of the right shape.
+
+The cleanup still worked while the harness was aborting: *"all 1 fixture row(s) removed by id, none
+leaked."* That is the self-cleaning rule doing its job on the failure path, which is the path that
+matters.
+
+---
+
 ## 9. ⚠️ Not done. Stated plainly rather than softened.
 
 Item 7 moved out of this table when it was finished; it is section 10a.

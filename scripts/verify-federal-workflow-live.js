@@ -192,7 +192,11 @@ const h = (t) => { console.log(`\n${bar()}\n${t}\n${bar()}`); };
          (id, company_id, import_batch_id, solicitation_number, title, agency, naics_code, psc_code,
           content_hash, notice_type, response_deadline, deadline_has_time, deadline_confirmed_at,
           deadline_confirmed_by, posted_date, description, status, source_url)
-       VALUES ($1,$2,$3,$4,$5,'FIXTURE AGENCY (not a real buyer)','541380','A',$6,
+       -- psc_code must match ^[0-9A-Z]{4}$. My first version passed 'A' and the database
+       -- refused the whole fixture: the constraint was right and the fixture was wrong, which
+       -- is the third time a hand-written fixture in this repo has been corrected by a CHECK
+       -- rather than by a reader. 6505 is Drugs and Biologicals, a real code of the right shape.
+       VALUES ($1,$2,$3,$4,$5,'FIXTURE AGENCY (not a real buyer)','541380','6505',$6,
                'combined_synopsis', NOW() + INTERVAL '30 days', true, NOW(),
                'verify-federal-workflow-live.js', CURRENT_DATE - 1, $7, 'open',
                'https://example.invalid/fixture')`,
