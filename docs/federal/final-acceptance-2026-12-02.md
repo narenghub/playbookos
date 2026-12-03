@@ -402,10 +402,16 @@ Item 7 moved out of this table when it was finished; it is section 10a.
 
 | item | state |
 |---|---|
-| **2** — deployed workflow verification against the actual staging commit | **not done.** Requires the deploy below to land first. |
-| **3** — authenticated browser validation | **not done.** |
-| **4** — recording the live dispositions in the application | **not done.** |
-| **10** — staging smoke verification and a naturally scheduled governed harvest after the final build | **not done.** |
+| **2** — deployed workflow verification against the actual staging commit | **done** — section 11. |
+| **3** — authenticated browser validation | **done** — section 12. |
+| **4** — recording the live dispositions in the application | **done** — section 13. |
+| **10** — staging smoke verification, and a naturally scheduled governed harvest after the final build | **smoke done; the governed harvest is NOT yet observed** — section 14. |
+
+The one genuinely open item is the second half of 10, and it is open for a reason that cannot be
+hurried. The reservation control deployed at **00:53Z**; the last scheduled harvest ran at
+**00:20Z**, thirty-three minutes earlier. The next natural fire is **03:20Z**. Running one by hand
+would prove the code path and would **not** prove what item 10 asks — that the harvest the
+*schedule* starts is governed. Section 14 states the measurement to take when it fires.
 
 ---
 
@@ -476,3 +482,181 @@ release document.
 
 *My own first version of that test asserted a 400 and was wrong about the code. The test now says
 what the endpoint actually does.*
+
+---
+
+## 11. Item 2 — the deployed workflow verification. **DONE, exit 0.**
+
+`scripts/verify-federal-workflow-live.js` against the deployed staging build `d42a3ae`.
+**`WORKFLOW_EXIT=0`.** Every stage the directive names was exercised: assignment, acknowledgment,
+verification settlement, proposal assembly, and the approval controls.
+
+The controls, in the order they refused:
+
+| | |
+|---|---|
+| `ok` | **APPROVAL IS REFUSED BECAUSE THE BASIS IS A FIXTURE** |
+| `ok` | direct SQL is refused by `opportunity_proposals_fixture_can_never_be_approved` |
+| `ok` | **NO submission was created anywhere** |
+| `ok` | the fixture rows are retained with their audit trail |
+| `ok` | the audit trail refuses deletion — append-only holds |
+
+The second line is the one worth keeping. The refusal is not the route declining to call the
+engine; it is the **database** refusing a write that reaches it, which is why bypassing the UI
+does not bypass the control.
+
+### 11a. ⚠️ A correction to my own earlier wording about fixtures and `is_biddable`
+
+An earlier note of mine said no fixture is biddable. That is **not** the invariant, and stating it
+as one would have set up the next person to treat a normal state as a defect.
+
+Two fixtures are on staging. They differ because the verification script changed between runs:
+
+| fixture | `deadline_confirmed_at` | `is_biddable` |
+|---|---|---|
+| `FIXTURE-mx6umn2t` (01:01Z) | set | **true** |
+| `FIXTURE-mx6v4rpm` (01:15Z) | null | false |
+
+`is_biddable` is a generated column, so the first is biddable because a human-confirmation column
+is populated — nothing more. **The design permits this, and says so on the screen:**
+
+> *2 FIXTURE record(s) are on this board and are labelled on every row. A fixture can be assembled
+> into a proposal and can never be approved or submitted — the database refuses it, not the screen.*
+
+So assembly is allowed and approval is refused, deliberately. I verified both fixtures render with
+a `FIXTURE` badge, the title *"NOT A REAL SOLICITATION"*, and the agency *"FIXTURE AGENCY (not a
+real buyer)"*; the operator-facing Federal Contracts board shows **0 fixtures in 21 rows**. I
+considered mutating the older row to match the newer one and did not: it would have made the data
+agree with a sentence I wrote rather than with the design.
+
+---
+
+## 12. Item 3 — authenticated browser validation. **DONE.**
+
+**Your password was never requested, typed, displayed or involved.** The directive allowed a
+temporary scoped account, and the safest version of one turned out to be an account that **cannot
+be logged into at all**:
+
+- created with `password_hash = NULL`, which the login path rejects as `no_password_set` — so no
+  credential for it exists anywhere, for me or for anyone else;
+- authenticated instead by a **25-minute server-minted token**;
+- **deleted afterwards**, verified by read-back: `users` 0, `user_products` 0, and the one
+  pre-existing admin account untouched.
+
+### 12a. Least privilege first — and it refused, which is the point
+
+The account was created `procurement_team`. From the real browser session, against the deployed
+build, every federal endpoint refused it:
+
+```
+GET  /api/federal/pipeline                     -> 403
+GET  /api/federal/watch-list                   -> 403
+POST /api/federal/proposals/<nil>/approve      -> 403  Forbidden by product boundary
+POST /api/federal/opportunities/<nil>/submissions -> 403  Forbidden by product boundary
+```
+
+That exposed a **two-gate design I had not appreciated**: role and product are separate, and
+`admin` does **not** bypass the product boundary — only `super_admin` does. Role answers *what
+kind of thing may you do*; product answers *whose data*. A tier granted by mistake therefore
+cannot become a cross-product exposure.
+
+So the surface was reached with the **minimum that reaches it**: role `admin`, and the single
+product `abiozen` — not `super_admin`, not every product.
+
+### 12b. What rendered
+
+| surface | result |
+|---|---|
+| Session identity | *Federal Acceptance Test · federal-acceptance@abiozen.test* |
+| **Federal Contracts** | live board — *last harvest 2026-12-03 00:20Z, 14 harvests on record*; 202 harvested, 21 shown |
+| **Federal Workflow** | 5 Discovered · 1 Verifying · 197 Ready to assemble · 0 Assembling · **0 Awaiting approval · 0 Approved · 0 Submitted · 0 Decided** |
+| **Watch list** tab | *"Early opportunities — not biddable"*, with an empty state that explains itself |
+| `GET /api/federal/pipeline` | **200** — the defect section 8a records as a deployed 500 is fixed, confirmed in a browser |
+| `GET /api/federal/watch-list` | 200 |
+
+**0 Approved and 0 Submitted** is the line that answers the directive: nothing was approved and
+nothing was submitted, by me or by anything else.
+
+The registry banner states the truth plainly rather than hiding it:
+
+> *THE CAPABILITY REGISTRY IS EMPTY. Abiozen holds zero verified capabilities, so nothing on this
+> board can be QUALIFIED and every feasibility verdict is UNPROVEN at best. That is the truthful
+> state of the registry, not a loading error.*
+
+That is item 9 visible in the product: the ISO certificates exist, and until you record them with
+an approval id the board refuses to claim them.
+
+---
+
+## 13. Item 4 — the reviewed dispositions, recorded in the application. **DONE, exit 0.**
+
+Through the deployed review route, read back **from the database** rather than from what the route
+reported:
+
+| decision | solicitation | rationale |
+|---|---|---|
+| `undecided` | W911S227U0219 | 641 chars |
+| `no_bid` | 36C24227R0003 | 540 chars |
+| `no_bid` | SPE4A627T188G | 685 chars |
+| `no_bid` | BSA478026-Solicitation | 710 chars |
+
+```
+ok   no 'bid' decision exists on this board — only no_bid and undecided
+ok   no submission exists anywhere — nothing was sent
+```
+
+Your authorisation covered assessment records only, so the script contains **no `bid` decision and
+no outbound client**. The route enforces the same boundary independently.
+
+`36C25526R0066` is **absent from the board**, which is the earlier correction agreeing with itself:
+it has no active solicitation, so there is nothing to record against.
+
+---
+
+## 14. Item 10 — smoke **done**; the governed harvest is **not yet observed**
+
+The staging-specific smoke passed 5/5 against the deployed build: health reports the expected
+commit with `schema: ready`, the deployed SPA parses, and `/api/auth/me`, `/api/federal/pipeline`
+and `/api/federal/watch-list` all 401 anonymously.
+
+The second half is not done, and the reason is a clock, not a defect:
+
+| time (UTC) | event |
+|---|---|
+| **00:20:03** | scheduled `sam_sgs` harvest — `completed`, `calls=25/900`, `seen=0` |
+| **00:53** | deploy: *reserve request allowance before each attempt* |
+| 01:00 | deploy: *fix the 500 the deployed verification found* |
+| 01:14 | deploy: *the audit trail wins, so the fixture is made unbiddable* |
+| **01:28** | deploy: *record the four reviewed dispositions* — `ab9279f`, **ACTIVE** |
+| **03:20** | **next natural fire — the first governed one** |
+
+`source_call_budget` is empty, and for thirty minutes that looked like the session's recurring
+defect — a control that exists but is not connected to what it governs. It is not. The deployed
+`sam-sgs-job.js` **does** wire the reservation, the deployed schema knows the table, and the
+harvest that ran simply predates both by thirty-three minutes.
+
+⚠️ **I nearly reported the wrong answer here.** I first tried to date the running build from
+`/proc/uptime`, which returned ninety days — the host's uptime, not the deployment's. `CLAUDE.md`
+warns against exactly that, and the deploy history is the authoritative source.
+
+### What to measure when it fires, and why not to force it
+
+A manual harvest would prove the code path and would **not** prove item 10's actual claim: that the
+harvest *the schedule starts* is governed. Nothing was run by hand.
+
+1. a `source_sync_runs` row at ~03:20Z;
+2. a **`source_call_budget` row for that UTC day** whose `reserved` is in the tens and agrees with
+   that run's `calls_made` — the reservation is taken *before* each attempt, so it should equal or
+   lead the count, never trail it;
+3. whether any `presolicitation` / `sources_sought` rows arrive. The watch list is empty today
+   because every harvest so far predates `WATCH_TYPES`. Current holdings are
+   `solicitation 147`, `combined_synopsis 55` — no watch types at all.
+
+### ⚠️ And one observation that is open on its own merits
+
+The 00:20Z run made **25 calls and saw 0 records**. Three earlier runs made 1 call and saw 0. The
+board nonetheless holds 202 notices from earlier harvests. Twenty-five requests returning nothing
+is not obviously healthy, and it is **not** explained by the deploy timing. If the 03:20Z run also
+reports `seen=0` against a double-digit `calls_made`, the harvester is spending allowance for
+nothing and that is the next thing to investigate — the new accounting will make the cost visible,
+which is the point of having it.
