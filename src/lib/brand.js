@@ -6,8 +6,8 @@
 // file changed under us), NOTHING is rewritten and the original shell is served. A half-rebranded
 // page is worse than an unbranded one.
 //
-// The login lockup image (/img/playnexa-lockup.png) is a brand asset and is NOT swapped here — the
-// PLAYNEXA One lockup has to be supplied by the owner. Its alt text is updated.
+// Approved PLAYNEXA One wordmarks (brand/one-wordmark, approved 2 Dec 2026): horizontal is the
+// primary identity (console top bar), stacked the secondary (sign-in card). SVG, served from /brand/.
 
 'use strict';
 
@@ -15,7 +15,12 @@ const ONE = 'PLAYNEXA One';
 
 const REPLACEMENTS = [
   ['<title>PlayNexa</title>', `<title>${ONE}</title>`],
-  ['alt="PlayNexa" width="280"', `alt="${ONE}" width="280"`],
+  // Sign-in card (white): the approved STACKED wordmark, light variant (secondary identity).
+  ['<img class="auth-lockup" src="/img/playnexa-lockup.png" alt="PlayNexa" width="280" height="115">',
+   `<img class="auth-lockup" src="/brand/playnexa-one-stacked-light.svg" alt="${ONE}" width="280" height="70">`],
+  // Console top bar (dark): the approved HORIZONTAL wordmark, dark variant (primary identity).
+  ['`<span class="aws-wordmark"><span class="wm-play">Play</span><span class="wm-nexa">Nexa</span></span>`',
+   '`<img class="aws-wordmark-img" src="/brand/playnexa-one-horizontal-dark.svg" alt="PLAYNEXA One" height="15" style="height:15px;width:auto;display:block">`'],
   ['PlayNexa — the operating console for the whole group', `${ONE} — the operating console for the whole group`],
   ['subject=PlayNexa%20support', 'subject=PLAYNEXA%20One%20support'],
   ['placeholder="Search PlayNexa"', `placeholder="Search ${ONE}"`],

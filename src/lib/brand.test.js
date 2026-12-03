@@ -40,3 +40,15 @@ test('a missing or duplicated anchor rewrites nothing', () => {
   const dup = SHELL.replace('</body>', '<title>PlayNexa</title></body>');
   assert.equal(applyOneBrand(dup).applied, false);
 });
+
+test('the approved wordmarks are applied and every referenced asset exists', () => {
+  const r = applyOneBrand(SHELL);
+  const refs = [...r.html.matchAll(/src="(\/brand\/[^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(refs.sort(), ['/brand/playnexa-one-horizontal-dark.svg', '/brand/playnexa-one-stacked-light.svg']);
+  for (const ref of refs) {
+    const svg = require('fs').readFileSync(require('path').join(__dirname, '..', '..', 'public', ref), 'utf8');
+    assert.match(svg, /^<svg[^>]+aria-label="PLAYNEXA One"/, ref);
+    assert.ok(!/<text|<script|href=/i.test(svg), `${ref} is outlined paths only, no text, script or links`);
+  }
+  assert.ok(!r.html.includes('/img/playnexa-lockup.png'));
+});
