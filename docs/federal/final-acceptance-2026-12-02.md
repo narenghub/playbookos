@@ -652,11 +652,48 @@ harvest *the schedule starts* is governed. Nothing was run by hand.
    because every harvest so far predates `WATCH_TYPES`. Current holdings are
    `solicitation 147`, `combined_synopsis 55` — no watch types at all.
 
-### ⚠️ And one observation that is open on its own merits
+### ⚠️ A separate finding: `source_sync_runs.records_seen` is never written
 
-The 00:20Z run made **25 calls and saw 0 records**. Three earlier runs made 1 call and saw 0. The
-board nonetheless holds 202 notices from earlier harvests. Twenty-five requests returning nothing
-is not obviously healthy, and it is **not** explained by the deploy timing. If the 03:20Z run also
-reports `seen=0` against a double-digit `calls_made`, the harvester is spending allowance for
-nothing and that is the next thing to investigate — the new accounting will make the cost visible,
-which is the point of having it.
+The 00:20Z run reads `calls_made=25, records_seen=0`. I began writing that up as *"twenty-five
+requests returning nothing, which is not obviously healthy"*. **That was wrong, and the import
+batches say so:**
+
+```
+00:20:05Z  url  rows=191  accepted=0      automated harvest
+21:20:03Z  url  rows=193  accepted=0
+18:20:04Z  url  rows=194  accepted=3
+```
+
+The harvest **fetched 191 notices** and accepted none because all 191 were already held. That is
+correct, healthy behaviour. The run row simply does not say so.
+
+**The cause is the defect class this whole session keeps meeting — a capability that exists and is
+not connected to what it governs.** `closeSyncRecord(rec, { ok, error, log, deps, watermark,
+route, freshest, q })` takes **no `stats`** and writes neither `records_seen` nor
+`records_upserted`; both stay at their column DEFAULT of 0. `sync-run.js` *has* the statement that
+would populate them — `SET records_seen = records_seen + $3` — and nothing on this path calls it.
+
+Two things make this worth recording rather than shrugging at:
+
+1. **The module contains a loud guard that reads the right number.** *"ZERO RECORDS SEEN IS A
+   FAILURE, NOT AN EMPTY DAY"* closes the run `ok:false` when `stats.recordsSeen === 0`. The run
+   closed `completed`, so the in-memory figure was 191 and correct. The guard is fine; **the stored
+   row misreports**, and the row is what a human reads later.
+2. **It produced a wrong conclusion in the only trial it has had — mine.** I nearly published
+   "the harvester is spending allowance for nothing."
+
+**Scope and severity, stated honestly.** This does **not** touch the ceiling: budgeting is
+calls-based, and `calls_made=25` is correct and preserved. Item 6's "usage evidence" is request
+accounting, which is intact. This is an adjacent reporting inaccuracy.
+
+**Not fixed, deliberately.** You said not to open another development phase, and this is neither a
+safety nor an accounting fault. The narrow repair is to pass `stats` into `closeSyncRecord` and
+persist the two counters on every exit path, with the interrupted case covered — your call.
+
+### Also open: one run stuck in `running`
+
+`4c6b50dc-9314-48ea-94cb-676889b096fc`, started 2026-12-02T19:36:46Z, `finished_at` null. An
+interrupted run leaves exactly the row the design intends — *"a harvest that dies mid-flight leaves
+a 'running' row somebody can find"* — but nothing ever closes it, and `dayBudget` sums
+`source_sync_runs`, so its single charged call counts against the day forever. One call, so the
+effect is negligible today; a sweep that closes abandoned runs would stop it accumulating.
