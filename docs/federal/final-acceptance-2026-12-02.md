@@ -639,10 +639,49 @@ harvest that ran simply predates both by thirty-three minutes.
 `/proc/uptime`, which returned ninety days — the host's uptime, not the deployment's. `CLAUDE.md`
 warns against exactly that, and the deploy history is the authoritative source.
 
-### What to measure when it fires, and why not to force it
+### ⚠️ 03:20Z arrived, and I could not read the result
 
-A manual harvest would prove the code path and would **not** prove item 10's actual claim: that the
-harvest *the schedule starts* is governed. Nothing was run by hand.
+At **03:29Z** the browser bridge to the Railway console stopped responding — the extension reports
+Chrome unreachable, consistent with the machine having gone to sleep at ~21:30 local. The staging
+database is only reachable through that console: the `railway` CLI in my environment is
+unauthenticated and I will not ask for credentials to change that, and `postgres.railway.internal`
+does not resolve from outside Railway.
+
+What I can still read, from the public endpoint, is that the app was **up across 03:20Z**:
+
+```
+/health  commit 1aa6477b…  schema ready  uptime 3908s  (container started ~02:24Z)
+```
+
+So the cron should have fired. **"Should have" is not "did", so item 10 remains unproven**, and I
+am not going to write it up as satisfied on the strength of an uptime figure — which is precisely
+the kind of substitution that put a ninety-day host uptime in front of me an hour earlier.
+
+### The measurement, as one command
+
+`scripts/verify-governed-harvest.js` now exists so this is not a pasted query at 3am:
+
+```sh
+railway ssh --service playbookos 'node /app/scripts/verify-governed-harvest.js'
+# in the Railway WEB console, node is not on PATH:
+#   /mise/installs/node/22.23.5/bin/node /app/scripts/verify-governed-harvest.js
+```
+
+It is **read-only and starts nothing**. A manual harvest would prove the code path and would
+**not** prove item 10's actual claim — that the harvest *the schedule starts* is governed. Nothing
+was run by hand.
+
+It pairs each number with the one that interprets it, because every mistake tonight came from
+reading one alone: a budget row is required only for runs after 00:53Z; `reserved` must equal or
+lead `calls_made`; `records_seen` is printed beside its import batch; a missing watch type is a
+note rather than a failure.
+
+⚠️ **The preflight caught a real bug in its first draft.** I matched a budget row to a run with
+`String(b.utc_day).slice(0, 10)`, which on a Postgres `Date` yields `"Wed Dec 03"` and can never
+equal an ISO day — so the script would have reported *"no budget row, the control failed to
+engage"* **every time, including when the control worked**. `iso-day.js` opens by documenting two
+earlier defects from that same coercion; mine was the third, and the only one that would have
+accused a working control of being broken.
 
 1. a `source_sync_runs` row at ~03:20Z;
 2. a **`source_call_budget` row for that UTC day** whose `reserved` is in the tens and agrees with
