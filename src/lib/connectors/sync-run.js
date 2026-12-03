@@ -535,6 +535,97 @@ async function lastWatermark(ctx, sourceKey, deps = {}) {
   return rows[0] ? rows[0].high_water_mark : null;
 }
 
+/**
+ * Write what a run actually saw, so the ROW says what the harvest did.
+ *
+ * ── WHY THIS EXISTS ────────────────────────────────────────────────────────
+ *
+ * records_seen and records_upserted sat at their column DEFAULT of 0 on every run the SAM path
+ * ever made, because closeSyncRecord never wrote them. On 2026-12-03 the 00:20Z run read
+ * `calls_made=25, records_seen=0` and I began reporting it as a harvester making requests and
+ * getting nothing back. Its import batch said `fetched=191, accepted=0` — it had fetched 191
+ * notices and accepted none because all were already held, which is the healthiest outcome there
+ * is. A row that reads 0 when the answer is 191 does not fail. It misinforms, and it did.
+ *
+ * GREATEST, NOT ASSIGNMENT. upsertAwards and upsertFundingOpportunities already INCREMENT these
+ * columns on the grants path, so an assignment here could lower a figure another writer had
+ * correctly accumulated. GREATEST can only move a count up, which makes this safe to call from a
+ * path that shares the row with an incrementing one.
+ *
+ * Deliberately NOT restricted to status='running': the stats are the truth about the run whether
+ * it completed, failed or was abandoned, and a failed run that fetched 191 records should say so.
+ */
+async function recordRunStats(ctx, syncId, { recordsSeen = 0, recordsUpserted = 0 } = {}, deps = {}) {
+  assertContext(ctx);
+  if (!syncId) return null;
+  const whole = (v) => (Number.isFinite(Number(v)) ? Math.max(0, Math.trunc(Number(v))) : 0);
+  const { rows } = await q(deps)(
+    `UPDATE source_sync_runs
+        SET records_seen = GREATEST(records_seen, $3),
+            records_upserted = GREATEST(records_upserted, $4)
+      WHERE id = $1 AND company_id = $2
+      RETURNING id, records_seen, records_upserted`,
+    [syncId, ctx.companyId, whole(recordsSeen), whole(recordsUpserted)]);
+  return rows[0] || null;
+}
+
+/**
+ * Close runs left 'running' by a process that died, WITHOUT losing anything.
+ *
+ * ── WHAT IS PRESERVED, AND WHY EACH MATTERS ────────────────────────────────
+ *
+ *   calls_made       untouched. Those requests were really made and really cost quota. Clearing
+ *                    them would make a crashed run a free one — the exact incentive the
+ *                    preventive accounting exists to remove.
+ *   the row          never deleted. It is the audit record that the attempt happened at all.
+ *   high_water_mark  never advanced. 'failed' is a status lastWatermark ignores by design, so a
+ *                    half-finished run cannot become the resume point.
+ *   error_text       says it was recovered and when, so an abandoned run stays distinguishable
+ *                    from one that failed on its own merits. APPENDED, never overwritten.
+ *
+ * ── WHY A THRESHOLD, AND WHY IT IS GENEROUS ────────────────────────────────
+ *
+ * A healthy harvest finishes in about ten seconds. The 60-minute default is far beyond that on
+ * purpose: the cost of waiting an hour to tidy a dead row is nil, and the cost of closing a run
+ * that is actually in flight is a LIVE harvest recorded as failed. When the two errors are that
+ * asymmetric, the threshold belongs nowhere near the real duration.
+ */
+async function recoverStaleRuns(
+  ctx, { sourceKey = null, olderThanMinutes = 60, dryRun = false } = {}, deps = {},
+) {
+  assertContext(ctx);
+  const mins = Math.max(5, Math.trunc(Number(olderThanMinutes) || 60));
+
+  const { rows: candidates } = await q(deps)(
+    `SELECT id, source_key, started_at, calls_made, records_seen
+       FROM source_sync_runs
+      WHERE company_id = $1 AND status = 'running'
+        AND started_at < NOW() - ($2 * INTERVAL '1 minute')
+        AND ($3::text IS NULL OR source_key = $3)
+      ORDER BY started_at`,
+    [ctx.companyId, mins, sourceKey]);
+
+  if (dryRun || !candidates.length) return { recovered: [], candidates, dryRun: Boolean(dryRun) };
+
+  const note = 'recovered: no completion was recorded; closed by the stale-run sweep at '
+    + `${new Date().toISOString()}. calls_made and this row are preserved; the watermark was not advanced.`;
+
+  const { rows: recovered } = await q(deps)(
+    `UPDATE source_sync_runs
+        SET status = 'failed',
+            finished_at = NOW(),
+            error_text = CASE
+              WHEN error_text IS NULL OR btrim(error_text) = '' THEN $4
+              ELSE left(error_text || ' | ' || $4, 2000) END
+      WHERE company_id = $1 AND status = 'running'
+        AND started_at < NOW() - ($2 * INTERVAL '1 minute')
+        AND ($3::text IS NULL OR source_key = $3)
+      RETURNING id, source_key, started_at, finished_at, calls_made, records_seen, status`,
+    [ctx.companyId, mins, sourceKey, note]);
+
+  return { recovered, candidates, dryRun: false };
+}
+
 module.exports = {
   SyncRefused,
   getConnector,
@@ -543,6 +634,8 @@ module.exports = {
   dayBudget,
   reserveCalls,
   reservedToday,
+  recordRunStats,
+  recoverStaleRuns,
   upsertAwards,
   upsertFundingOpportunities,
   completeSync,

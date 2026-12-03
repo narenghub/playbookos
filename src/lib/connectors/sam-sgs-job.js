@@ -179,8 +179,26 @@ async function openSyncRecord(q, { log, deps }) {
 }
 
 /** Close the record, in whichever direction. Never throws into the caller's result. */
-async function closeSyncRecord(rec, { ok, error, log, deps, watermark, route, freshest, q }) {
+async function closeSyncRecord(rec, { ok, error, log, deps, watermark, route, freshest, q, stats }) {
   if (!rec || !rec.syncId) return;
+
+  // ── WHAT THE RUN SAW IS WRITTEN HERE, BEFORE THE ROW IS CLOSED ────────────
+  //
+  // It was written NOWHERE until 2026-12-03, so every row this path ever produced reported
+  // records_seen = 0 — including a run that had just fetched 191 notices. Recorded on EVERY exit
+  // for the same reason the quota is charged on every exit: a failed run's figures are the ones
+  // somebody reads when they are trying to work out what went wrong.
+  if (stats && rec.S && typeof rec.S.recordRunStats === 'function') {
+    try {
+      await rec.S.recordRunStats(rec.ctx, rec.syncId, {
+        recordsSeen: stats.recordsSeen, recordsUpserted: stats.recordsUpserted,
+      }, deps);
+    } catch (e) {
+      // Never throw into the caller's result: a stats write failing must not turn a successful
+      // harvest into a failed one. It is reporting, and the harvest is the work.
+      try { log(`  stats not recorded: ${e.message}`); } catch (_) {}
+    }
+  }
 
   // ── THE QUOTA IS CHARGED HERE, AND ONLY HERE ──────────────────────────────
   //
@@ -346,7 +364,7 @@ async function runHarvestAndImport(q, {
     }));
   } catch (e) {
     await closeSyncRecord(rec, {
-      ok: false, error: e.message, log, deps, q, route: ACTUAL_ROUTE,
+      ok: false, error: e.message, log, deps, q, route: ACTUAL_ROUTE, stats,
     });
     throw e;
   }
@@ -378,7 +396,7 @@ async function runHarvestAndImport(q, {
     const error = 'harvest saw ZERO records across every NAICS code — the route or its response '
       + `shape has changed. Verify ${SGS.SGS_SEARCH} by hand before trusting the board.`;
     await closeSyncRecord(rec, {
-      ok: false, error, log, deps, q, route: ACTUAL_ROUTE, freshest,
+      ok: false, error, log, deps, q, route: ACTUAL_ROUTE, freshest, stats,
     });
     return { ok: false, stats, error, route: ACTUAL_ROUTE, preferred_route: routeChoice, freshness };
   }
@@ -422,7 +440,7 @@ async function runHarvestAndImport(q, {
   if (!c.rows.length) {
     const error = `no active company with slug "${slug}"`;
     await closeSyncRecord(rec, {
-      ok: false, error, log, deps, q, route: ACTUAL_ROUTE, freshest,
+      ok: false, error, log, deps, q, route: ACTUAL_ROUTE, freshest, stats,
     });
     return { ok: false, stats, error };
   }
@@ -476,7 +494,7 @@ async function runHarvestAndImport(q, {
   // index offered at this time" is the only claim the run can honestly make.
   await closeSyncRecord(rec, {
     ok: true, log, deps, q, watermark: new Date().toISOString().slice(0, 10),
-    route: ACTUAL_ROUTE, freshest,
+    route: ACTUAL_ROUTE, freshest, stats,
   });
 
   return {

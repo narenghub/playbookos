@@ -646,6 +646,14 @@ pf_step "the migrator creates every table a migration script creates" node scrip
 # total, both find room, both proceed. Only real Postgres shows the row lock arbitrating — a stub
 # test of the same function passes against the broken version, so this has to be a cluster check.
 pf_step "the daily call ceiling holds across concurrent harvests" node scripts/check-call-budget-concurrency.js
+# A run that fetched 191 notices reported records_seen=0 for as long as this path has existed, and
+# the figure was confidently wrong rather than absent. Closing an abandoned run is easy; doing it
+# without discarding calls_made, the row, or the watermark rule is the part worth a check.
+pf_step "a run records what it saw, and an abandoned run closes without losing accounting" node scripts/check-stale-sync-recovery-db.js
+# Every other federal check proves the engine REFUSES. A constraint written a shade too wide
+# refuses the legitimate case just as firmly, and a suite made only of refusal tests passes while
+# the product cannot do its job. This is the only one that proves it ever says yes.
+pf_step "the engine APPROVES a real package and still refuses a fixture one" node scripts/check-approval-positive-path-db.js
 # ENG-003: boot no longer applies DDL, so the app must start and work as a restricted role.
 pf_step "the app starts and works with no superuser and no DDL (ENG-003)" node scripts/check-startup-without-ddl.js
 # The product, end to end over HTTP: import, documents, feasibility, deadline, decision, export.
