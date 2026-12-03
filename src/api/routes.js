@@ -1,3 +1,4 @@
+const { publicBaseUrl } = require('../lib/public-host');
 const express = require('express');
 const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
@@ -600,7 +601,7 @@ router.post('/users/invite', authMiddleware, superAdminOnly, async (req, res) =>
     // Logged plainly, because granting 'internal' to an outside account is the one mistake here that
     // does not announce itself.
     console.log(`[invite] ${req.user.email} invited ${email.toLowerCase()} as ${role} with products [${chosen.join(', ') || 'NONE'}]${chosen.includes('internal') ? ' ⚠ INCLUDES internal' : ''}`);
-    const baseUrl = process.env.BASE_URL || 'https://playbookos-production.up.railway.app';
+    const baseUrl = publicBaseUrl('https://playbookos-production.up.railway.app');
     const inviteUrl = `${baseUrl}/#/accept-invite?token=${inviteToken}`;
     sendEmail({ to: email, subject: `You've been invited to PlayNexa`, triggerType: 'invite',
       html: `<div style="font-family:Arial;max-width:600px"><h2 style="color:#232f3e;font-weight:400">Play<strong style="font-weight:700">Nexa</strong></h2><p>You've been invited as <strong>${role}</strong>.</p><a href="${inviteUrl}" style="background:#0D7377;color:#fff;padding:12px 24px;border-radius:6px;text-decoration:none;display:inline-block;margin:16px 0">Accept Invite</a><p style="color:#666;font-size:13px">Or copy: ${inviteUrl}</p></div>` });
@@ -853,7 +854,7 @@ router.post('/users/send-onboarding', authMiddleware, adminOnly, async (req, res
         recipients: recips.map(r => ({ name: r.name, email: r.email, role: r.role, score: r.score })) });
     }
 
-    const base = process.env.BASE_URL || 'https://playbook.abiozen.com';
+    const base = publicBaseUrl('https://playbook.abiozen.com');
     const esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     let sent = 0; const results = [];
     for (const u of recips) {
@@ -911,7 +912,7 @@ router.post('/users/send-task-nudge', authMiddleware, adminOnly, async (req, res
         recipients: recips.map(r => ({ name: r.name, email: r.email, role: r.role })) });
     }
 
-    const base = process.env.BASE_URL || 'https://playbook.abiozen.com';
+    const base = publicBaseUrl('https://playbook.abiozen.com');
     const esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     let sent = 0; const results = [];
     for (const u of recips) {

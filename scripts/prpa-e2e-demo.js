@@ -199,7 +199,13 @@ async function main() {
       else bad(`${q} opportunity(ies) came back QUALIFIED with an empty registry`);
     } else bad(`assessment failed (${asmt.status})`, JSON.stringify(asmt.json).slice(0, 200));
 
-    const board = await request('GET', '/api/prpa/tracker/opportunities', { token });
+    // scope=all: these assertions are about whether the FEASIBILITY GATE discriminates, which must
+    // not depend on the wall clock. The fixture is a frozen SAM.gov snapshot (2026-11-06); the
+    // default 'actionable' scope drops notices whose response deadline has passed, so as days go by
+    // the notices that exercise the gate (Roche Ventana among them) silently left the board and this
+    // check failed with "nothing was NOT_FEASIBLE" although the gate was intact. The actionable
+    // board itself is still exercised below (board2) and by the anonymous-access check above.
+    const board = await request('GET', '/api/prpa/tracker/opportunities?scope=all', { token });
     if (board.status !== 200 || !board.json.opportunities) {
       bad(`the board failed (${board.status})`, JSON.stringify(board.json).slice(0, 200));
       throw new Error('cannot continue');

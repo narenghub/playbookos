@@ -1,3 +1,4 @@
+const { publicBaseUrl } = require('../public-host');
 // Research Agent — nightly scan of PubMed, FDA (OpenFDA), patent expiries, and
 // ClinicalTrials.gov for molecule opportunities, patent cliffs, and regulatory
 // changes relevant to Abiozen's API marketplace. Every external call degrades
@@ -11,7 +12,7 @@ const { logAgentActivity, enqueueApproval, parseClaudeJSON, extractClaudeText } 
 const AGENT = 'research-agent';
 const RESEARCH_MODEL = 'claude-opus-4-8';
 const UA = { 'User-Agent': 'PlaybookOS-Research/1.0 (naren@abiozen.com)' };
-const BASE_URL = () => process.env.BASE_URL || 'https://playbook.abiozen.com';
+const BASE_URL = () => publicBaseUrl('https://playbook.abiozen.com');
 const esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const norm = s => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 

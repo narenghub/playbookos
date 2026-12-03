@@ -1,3 +1,4 @@
+const { publicBaseUrl } = require('../public-host');
 const crypto = require('crypto');
 const { Pool } = require('pg');
 const { query } = require('../db');
@@ -100,7 +101,7 @@ function renderSEOTasksEmail(tasks) {
       </tr>`).join('')}
     </table>
     <hr style="border:none;border-top:1px solid #eee;margin:20px 0">
-    <p style="font-size:11px;color:#888;margin:0">View SEO Intelligence dashboard: ${process.env.BASE_URL || 'http://localhost:3000'}</p>
+    <p style="font-size:11px;color:#888;margin:0">View SEO Intelligence dashboard: ${publicBaseUrl('http://localhost:3000')}</p>
   </div>
 </div>`;
 }

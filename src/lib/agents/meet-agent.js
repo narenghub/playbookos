@@ -1,3 +1,4 @@
+const { publicBaseUrl } = require('../public-host');
 // Google Meet Agent — transcribes/ingests standup recordings, extracts action items
 // with Claude, and assigns tasks in PlaybookOS.
 //
@@ -20,7 +21,7 @@ const workspace = require('./workspace-activity');
 
 const AGENT = 'meet-agent';
 const MEET_MODEL = 'claude-opus-4-8';
-const BASE_URL = () => process.env.BASE_URL || 'https://playbook.abiozen.com';
+const BASE_URL = () => publicBaseUrl('https://playbook.abiozen.com');
 const esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const isoDate = d => new Date(d).toISOString().slice(0, 10);
 

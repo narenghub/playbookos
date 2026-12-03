@@ -1,3 +1,4 @@
+const { publicBaseUrl } = require('../public-host');
 const crypto = require('crypto');
 const { meteredCall } = require('../llm-spend');
 const { query } = require('../db');
@@ -512,7 +513,7 @@ async function runMarketIntelligence({ dryRun = false, weekStart } = {}) {
         .sort((a, b) => (parseMoney(b.market_size_usd_millions) || 0) - (parseMoney(a.market_size_usd_millions) || 0))
         .slice(0, 5)
         .map((m, i) => `<li>${i + 1}. <b>${m.name}</b> (${m.therapeutic_area || ''}) — $${m.market_size_usd_millions || '?'}M market</li>`).join('');
-      const base = process.env.BASE_URL || 'https://playbook.abiozen.com';
+      const base = publicBaseUrl('https://playbook.abiozen.com');
       await sendEmailOrReport({
         to,
         subject: `Market Intelligence — Week of ${week} — ${rows.length} Molecules Identified`,

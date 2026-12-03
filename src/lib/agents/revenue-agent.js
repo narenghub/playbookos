@@ -1,3 +1,4 @@
+const { publicBaseUrl } = require('../public-host');
 const crypto = require('crypto');
 const { query } = require('../db');
 const { runClaudeAnalysis } = require('../core');
@@ -223,7 +224,7 @@ function renderRevenueReport(data, recommendations) {
     <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;padding:16px;line-height:1.7;font-size:13px;white-space:pre-wrap">${recHtml}</div>
 
     <hr style="border:none;border-top:1px solid #eee;margin:20px 0">
-    <p style="font-size:11px;color:#888;margin:0">View full dashboard: ${process.env.BASE_URL || 'http://localhost:3000'}</p>
+    <p style="font-size:11px;color:#888;margin:0">View full dashboard: ${publicBaseUrl('http://localhost:3000')}</p>
   </div>
 </div>`;
 }
@@ -286,7 +287,7 @@ function renderProcurementList(items, context) {
       <strong>Action:</strong> Confirm supplier quotes by end of week. Upload COA + SDS to PlaybookOS SKU Economics for each restocked item.
     </div>
     <hr style="border:none;border-top:1px solid #eee;margin:20px 0">
-    <p style="font-size:11px;color:#888;margin:0">View SKU Economics dashboard: ${process.env.BASE_URL || 'http://localhost:3000'}</p>
+    <p style="font-size:11px;color:#888;margin:0">View SKU Economics dashboard: ${publicBaseUrl('http://localhost:3000')}</p>
   </div>
 </div>`;
 }

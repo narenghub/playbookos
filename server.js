@@ -23,6 +23,9 @@ schemaReady.assertReadyOrExit(query).catch((e) => {
 });
 const express = require('express');
 const cors = require('cors');
+const { corsOptionsFromEnv, hostRedirect } = require('./src/lib/public-host');
+const { applyOneBrand, brandEnabled } = require('./src/lib/brand');
+const BRAND_ONE = brandEnabled();
 const path = require('path');
 const fs = require('fs');
 const cron = require('node-cron');
@@ -60,7 +63,12 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 
 app.set('trust proxy', 1);
-app.use(cors());
+// PLAYNEXA One migration (src/lib/public-host.js). Both are no-ops until their variables are set:
+// with ALLOWED_ORIGINS unset, cors() behaves exactly as before; with ONE_REDIRECT_MODE unset, no
+// request is redirected. The redirect sits before static files so a browser page load on an old
+// hostname is sent to the canonical one; API, webhooks, /health, /bot and /intake are never touched.
+app.use(hostRedirect());
+app.use(cors(corsOptionsFromEnv()));
 // Keep the raw request bytes so webhook routes (e.g. Stripe) can verify signatures;
 // harmless for every other route, which still receive the parsed JSON body.
 app.use(express.json({ verify: (req, res, buf) => { req.rawBody = buf; } }));
@@ -106,10 +114,18 @@ const SHELL_PATH = path.join(__dirname, 'public', 'index.html');
 let _shellInjected = null;
 function serveShell(res) {
   res.set('Cache-Control', 'no-store');
-  if (!PRODUCT_NAV_DEFAULT) return res.sendFile(SHELL_PATH);            // default OFF → byte-identical static shell
+  // Both flags default OFF → byte-identical static shell. BRAND=one applies the PLAYNEXA One rebrand
+  // (src/lib/brand.js), which serves the original page unchanged if any of its anchors is not unique.
+  if (!PRODUCT_NAV_DEFAULT && !BRAND_ONE) return res.sendFile(SHELL_PATH);
   if (_shellInjected == null) {
-    const raw = fs.readFileSync(SHELL_PATH, 'utf8');
-    _shellInjected = raw.replace('</head>', '<script>window.PRODUCT_NAV_ENABLED=true;</script></head>');
+    let raw = fs.readFileSync(SHELL_PATH, 'utf8');
+    if (PRODUCT_NAV_DEFAULT) raw = raw.replace('</head>', '<script>window.PRODUCT_NAV_ENABLED=true;</script></head>');
+    if (BRAND_ONE) {
+      const b = applyOneBrand(raw);
+      if (!b.applied) console.warn('[brand] BRAND=one requested but not applied:', b.problems.join('; '));
+      raw = b.html;
+    }
+    _shellInjected = raw;
   }
   res.set('Content-Type', 'text/html; charset=utf-8').send(_shellInjected);
 }
