@@ -1,3 +1,4 @@
+const { publicBaseUrl } = require('../lib/public-host');
 // ── SiteNex Phase 3 routes: the deal WRITE path, payment schedules, contracts ──
 //
 // A SEPARATE ROUTER FILE, mounted with one line in server.js after the existing app.use('/api',
@@ -973,7 +974,7 @@ const { newToken, expiryFrom, LIFETIME_DAYS, MAX_FILE_BYTES, MAX_DEAL_BYTES } =
 const { completeIntake } = require('../lib/sitenex/intake-complete');
 const { generateBrief } = require('../lib/sitenex/intake-brief');
 
-const INTAKE_BASE = () => process.env.BASE_URL || 'https://playbook.abiozen.com';
+const INTAKE_BASE = () => publicBaseUrl('https://playbook.abiozen.com');
 // The fragment is the point: a token after '#' is never sent to a server, so it is absent from access
 // logs and from Referer. public/intake.html reads it and sends it as X-Intake-Token.
 const intakeUrl = (token) => `${INTAKE_BASE()}/intake#${token}`;

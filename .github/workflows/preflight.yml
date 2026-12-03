@@ -57,6 +57,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # check-previous-release-compat.js boots the DEPLOYED release (origin/main) against the new
+      # schema. A default checkout is shallow and has no origin/main ref on a branch or PR, so that
+      # check reported "did not execute" and the whole run failed — on every branch, regardless of
+      # the change. Fetch main explicitly so the rollback check actually runs.
+      - name: Fetch origin/main for the previous-release compatibility check
+        run: git fetch --no-tags --depth=50 origin +refs/heads/main:refs/remotes/origin/main
+
       - uses: actions/setup-node@v4
         with:
           node-version: '22'

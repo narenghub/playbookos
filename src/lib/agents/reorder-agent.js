@@ -1,3 +1,4 @@
+const { publicBaseUrl } = require('../public-host');
 // Reorder Agent — finds past buyers likely ready to reorder, writes personalized
 // reorder campaigns, and pushes them to Apollo as (inactive) sequences for Naresh
 // to approve — recurring revenue from existing customers.
@@ -17,7 +18,7 @@ const { publishSequenceToApollo } = require('./email-engine');
 
 const AGENT = 'reorder-agent';
 const MODEL = 'claude-opus-4-8';
-const BASE_URL = () => process.env.BASE_URL || 'https://playbook.abiozen.com';
+const BASE_URL = () => publicBaseUrl('https://playbook.abiozen.com');
 const esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const norm = s => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 const jarr = v => { try { return JSON.parse(v || '[]'); } catch { return []; } };

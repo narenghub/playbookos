@@ -1,3 +1,4 @@
+const { publicBaseUrl } = require('../public-host');
 // Orchestrator — routes the morning briefing to specialized agents based on
 // team segment and user timezone. Each cron fires one segment at the local
 // time that matches that team's morning.
@@ -341,7 +342,7 @@ async function runEscalationCheck({ dryRun = false, date } = {}) {
     if (!dryRun) {
       if (level === 1) {
         // Reminder to the user
-        if (r.email) await sendEmailOrReport({ to: r.email, subject: `Performance reminder — ${score}/100 today`, html: `<p>${userMsg}</p><p style="color:#666;font-size:12px">View your tasks at ${process.env.BASE_URL || 'https://playbookos-production.up.railway.app'}/#my-tasks</p>` }, 'orchestrator: Performance reminder — score/100 today');
+        if (r.email) await sendEmailOrReport({ to: r.email, subject: `Performance reminder — ${score}/100 today`, html: `<p>${userMsg}</p><p style="color:#666;font-size:12px">View your tasks at ${publicBaseUrl('https://playbookos-production.up.railway.app')}/#my-tasks</p>` }, 'orchestrator: Performance reminder — score/100 today');
         if (r.whatsapp_number) await sendWhatsApp(r.whatsapp_number, userMsg, { user_id: r.user_id, message_type: 'reminder' });
       } else if (level === 2) {
         // Warning to user + notify their director

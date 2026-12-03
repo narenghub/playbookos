@@ -1,3 +1,4 @@
+const { publicBaseUrl } = require('../public-host');
 // GMP Inquiry Agent — handles the full B2B inquiry-to-order conversation for GMP
 // API molecules autonomously via email: acknowledges the inquiry, answers pricing/
 // documentation/compliance/lead-time questions, sends formal quotes, and escalates
@@ -80,7 +81,7 @@ async function createStripePaymentLink({ amountCents, productName, metadata = {}
     return { url: data.url, id: data.id };
   } catch (e) { return { error: e.message }; }
 }
-const BASE_URL = () => process.env.BASE_URL || 'https://playbook.abiozen.com';
+const BASE_URL = () => publicBaseUrl('https://playbook.abiozen.com');
 const esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const htmlWrap = body => `<div style="font-family:Arial;font-size:14px;line-height:1.6;color:#222;white-space:pre-wrap">${esc(body)}</div>`;
 
