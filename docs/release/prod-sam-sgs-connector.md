@@ -114,8 +114,43 @@ per NAICS/PSC filter per page plus one per description — so a verified staging
 ceiling that under-counts by more than an order of magnitude, which is worse than no ceiling: it
 reads green while the real spend approaches the real limit.
 
-The fix meters at the single `getJson` call site and charges the true total at close, on every exit
-path including failure. It is in the same change set as this document.
+The fix meters at the single `getJson` call site and **reserves allowance before each attempt**
+rather than charging after the run. It is in the same change set as this document.
+
+### 4a. ⚠️ This release now REQUIRES a schema change. It did not before.
+
+Correcting what section 6 used to say. The accounting fix introduced
+**`source_call_budget`** — one row per company, source and UTC day — because a daily ceiling
+enforced by `SUM`ming `source_sync_runs` cannot be enforced at all: two overlapping harvests read
+the same total, both find room, and both proceed. The ceiling is now arbitrated by
+`ON CONFLICT DO UPDATE … WHERE`, which takes a row lock, and that needs a row to lock.
+
+So the ordering below is not optional:
+
+1. `node scripts/migrate.js --check` — read-only, answers whether prod's schema matches the code.
+2. Deploy. `migrateConnectors` creates `source_call_budget` and seeds `sam_sgs` in the same step.
+3. Verify both, per section 7.
+
+**Deploying the code without the table does not fail quietly.** `reserveCalls` throws, the job
+treats an unavailable ledger as a refusal, and the harvest **stops**. That is the designed
+direction — no accounting, no requests — but it means a half-applied release is a stopped harvest
+rather than a silently unmetered one. Know which you are looking at before concluding there is an
+outage.
+
+### 4b. The behaviour change, stated plainly
+
+| | before | after |
+|---|---|---|
+| requests counted per harvest | literal `1` | every request, at the one call site that makes them |
+| when allowance is taken | charged at close | **reserved before each attempt** |
+| a failed or timed-out request | free | **costs allowance** — the far end counted it |
+| a run killed mid-harvest | cost nothing | **keeps what it drew**, so it cannot be spent twice |
+| two overlapping harvests | both proceed | the second is refused once the day is spent |
+| connector row missing | harvest continues **unmetered** | **harvest refuses** |
+| ceiling NULL (unpublished) | unmetered | **metered, uncapped** — every request recorded |
+
+The last two rows are the ones to read before authorising. Production's harvest **will stop** if
+the connector row is absent after this release, where today it runs on.
 
 ## 5. Preconditions to check before applying
 
@@ -146,7 +181,15 @@ manual statement.** Do not hand-apply this with `psql`: the project's rule is th
 by being committed and letting the deploy apply it, and a hand-applied change the ledger does not
 see collides on the next deploy.
 
-If a deploy is not wanted, the same seed can be run alone:
+⚠️ **Reconciled with the migration policy, 2026-12-02.** This section used to offer the seed as a
+standalone alternative "if a deploy is not wanted", which contradicted that rule in the paragraph
+directly above it. It is no longer an alternative. `migrateConnectors` now also creates
+`source_call_budget` (section 4a), so running the seed alone would insert the connector row while
+leaving the table the new code requires absent — and the code would then refuse to harvest,
+correctly, for a reason nobody would connect to having skipped a deploy.
+
+The one-line form below is therefore kept **for recovery only** — a deploy that applied the code
+but not the schema — and it is the same idempotent function the deploy runs, not a second path:
 
 ```sh
 railway ssh --service playbookos 'node -e "
@@ -170,8 +213,21 @@ SELECT id, status, calls_made, call_ceiling, route, freshest_record_at, started_
  ORDER BY started_at DESC LIMIT 3;
 ```
 
+```sql
+-- The gate itself. This is the row the ceiling is enforced against; without it, nothing harvests.
+SELECT utc_day, reserved, ceiling, first_reserved_at, last_reserved_at
+  FROM source_call_budget
+ WHERE source_key = 'sam_sgs'
+ ORDER BY utc_day DESC LIMIT 3;
+```
+
 **What to look at, and what it means:**
 
+- `source_call_budget` must have a row for today after the first harvest. **No row and no harvest
+  means the table is missing** — not that nothing ran.
+- `reserved` ≥ `calls_made` always. Reservation is taken before the attempt and is never refunded,
+  so a killed run shows up as the difference. `reserved` BELOW `calls_made` would mean requests
+  were made without allowance, which should be impossible and is worth stopping for.
 - `calls_made` should be in the **tens**, not 1. A 1 means the accounting fix did not ship with
   this; a 0 means the charge failed and the log will carry `[QUOTA FAIL]`.
 - `calls_made` close to 900 on a single run means the filter set is wider than the ceiling allows,
@@ -180,16 +236,52 @@ SELECT id, status, calls_made, call_ceiling, route, freshest_record_at, started_
 
 ## 8. Rollback
 
-Deactivating is enough and is the right rollback: it stops the metering from refusing work without
-deleting the accounting history.
+**CORRECTED 2026-12-02.** What this section used to say was wrong in the one way that matters.
+
+It said deactivating the connector was "the right rollback", because it "stops the metering from
+refusing work". That sentence describes the ceiling as the thing to be rolled back — and under the
+old code it was approximately true, because a deactivated connector meant no sync row and the
+harvest carried on regardless. **So the rollback restored unmetered harvesting**, which is the
+precise state this release exists to end, and it did it while reading like a safe undo.
+
+Owner directive 2026-12-02 item 8: *"provide a rollback that stops or safely limits discovery
+rather than restoring unmetered harvesting."*
+
+### 8a. The rollback is to STOP, not to loosen
+
+The objective is the switch. Deactivating it halts discovery entirely and leaves every ledger,
+every sync row and every harvested notice in place:
 
 ```sql
-UPDATE source_connectors SET activated = false WHERE source_key = 'sam_sgs';
+UPDATE objectives SET status = 'paused' WHERE id = 'obj-abiozen-federal-contracts';
 ```
 
-The harvest then returns to today's behaviour — it runs inside its `agent_run` and writes no sync
-record. Do **not** delete the row: `source_sync_runs` references it, so deleting it would either
-fail on the foreign key or, if forced, take the accounting history with it.
+Nothing is deleted and nothing is unmetered. The harvest simply does not run, and the reason is
+visible in a column rather than inferable from an absence.
+
+### 8b. To slow it rather than stop it
+
+Lower the ceiling. This is the "safely limits" half, and it limits by making the gate tighter —
+never by removing it:
+
+```sql
+UPDATE source_connectors SET daily_call_ceiling = 100 WHERE source_key = 'sam_sgs';
+```
+
+Takes effect on the next reservation. Already-reserved allowance for the current UTC day is not
+refunded, and should not be: it was spent.
+
+### 8c. ⚠️ What NOT to do, and why each one is worse than the problem
+
+| Tempting | What actually happens |
+|---|---|
+| `UPDATE source_connectors SET activated = false` | Under the new code `beginSync` refuses, so the sync record is lost — but `reserveCalls` still meters, because the budget is keyed on company, source and day rather than on a run. You lose the per-run evidence and keep the gate. It no longer restores the old behaviour, so it is not a rollback of anything; it is just a blind spot. |
+| `UPDATE source_connectors SET daily_call_ceiling = NULL` | Reads like "remove the limit", and it is the single most dangerous statement on this page. It uncaps discovery against a public API with no published limit. Requests are still RECORDED, so it is not unmetered — but nothing refuses, and the first sign of trouble is SAM.gov's. |
+| `DROP TABLE source_call_budget` | Discovery stops dead: `reserveCalls` throws, the job reads that as "accounting unavailable" and refuses. Then the next deploy recreates the table with the day's count at zero, which silently restores a full day's allowance that was already spent. |
+| `DELETE FROM source_connectors WHERE source_key = 'sam_sgs'` | Fails on the foreign keys from `source_sync_runs` and `source_call_budget`, or, if forced, takes the entire accounting history with it. |
+
+**The through-line: every one of these rolls back the ACCOUNTING. The thing to roll back is the
+DISCOVERY.** Pausing the objective does that and costs nothing to reverse.
 
 ## 9. What this release does NOT do
 

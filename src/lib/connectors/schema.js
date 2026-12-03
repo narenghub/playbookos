@@ -18,8 +18,13 @@
 //   DROP TABLE IF EXISTS federal_awards;
 //   DROP TABLE IF EXISTS llm_spend_log;
 //   DROP TABLE IF EXISTS psc_award_benchmarks;
+//   DROP TABLE IF EXISTS source_call_budget;
 //   DROP TABLE IF EXISTS source_sync_runs;
 //   DROP TABLE IF EXISTS source_connectors;
+//
+// source_call_budget drops before source_connectors, which it references. Dropping it also
+// discards the record of what was reserved — which is the point of a rollback, but means the
+// day's ceiling restarts from zero rather than from what has already been spent.
 //
 // ── WHY TENANT ISOLATION IS SHAPED THE WAY IT IS ─────────────────────────────
 //
@@ -142,6 +147,43 @@ const DDL = [
   `CREATE INDEX IF NOT EXISTS idx_ssr_completed
      ON source_sync_runs (company_id, source_key, finished_at DESC)
      WHERE status = 'completed'`,
+
+  // ---------------------------------------------------------------------------------------
+  // THE DAILY CALL BUDGET. One row per company, source and UTC day.
+  //
+  // WHY A TABLE AND NOT A SUM OVER source_sync_runs. The ceiling has to hold across runs that
+  // overlap in time — a manual harvest the operator starts while the three-hourly one is still
+  // going. A SUM cannot be gated atomically: two sessions compute the same total, both find room,
+  // and both proceed. Here the ceiling is enforced by ON CONFLICT DO UPDATE ... WHERE, which takes
+  // a row lock, so a second reservation waits for the first to commit and is then judged against
+  // the committed number. One row is the only thing a database can arbitrate cheaply.
+  //
+  // reserved IS NOT A RECORD OF REQUESTS MADE. It is allowance taken BEFORE each attempt, so a run
+  // killed mid-flight has already spent what it drew. That is deliberately conservative: the
+  // failure direction is over-counting, which costs a few requests, rather than under-counting,
+  // which is how a key gets suspended. source_sync_runs.calls_made stays the per-run evidence of
+  // what was actually attempted. The two answer different questions and are allowed to differ.
+  //
+  // ceiling is recorded as it stood when the day's first reservation was made, so editing
+  // source_connectors.daily_call_ceiling cannot retroactively rewrite the budget a past day was
+  // judged against.
+  // ---------------------------------------------------------------------------------------
+  `CREATE TABLE IF NOT EXISTS source_call_budget (
+     company_id          TEXT NOT NULL REFERENCES companies(id),
+     source_key          TEXT        NOT NULL REFERENCES source_connectors(source_key),
+     utc_day             DATE        NOT NULL,
+     reserved            INTEGER     NOT NULL DEFAULT 0,
+     ceiling             INTEGER,
+     first_reserved_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     last_reserved_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     PRIMARY KEY (company_id, source_key, utc_day),
+     CONSTRAINT source_call_budget_reserved_sane CHECK (reserved >= 0),
+     CONSTRAINT source_call_budget_within_ceiling CHECK (ceiling IS NULL OR reserved <= ceiling)
+   )`,
+
+  // Reading today's budget must not scan every day that came before it.
+  `CREATE INDEX IF NOT EXISTS idx_source_call_budget_day
+     ON source_call_budget (utc_day DESC, company_id, source_key)`,
 
   // ---------------------------------------------------------------------------------------
   // USAspending award history. Read-only intelligence: this table is never a source of truth about
@@ -1094,6 +1136,7 @@ async function migrateConnectors(query) {
 // it under the tenant-scope check automatically instead of requiring somebody to list it twice.
 const CONNECTOR_TABLES = Object.freeze([
   'source_sync_runs',
+  'source_call_budget',
   'federal_awards',
   'funding_opportunities',
   'funding_opportunity_versions',

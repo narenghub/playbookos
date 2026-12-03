@@ -102,45 +102,79 @@ async function openSyncRecord(q, { log, deps }) {
   // the only place that can be right by construction.
   const meter = { requests: 0 };
 
-  // ── THE DAILY BUDGET, CHECKED BEFORE A SINGLE REQUEST IS MADE ─────────────
+  // ── THE RESERVATION, WHICH IS THE GATE ────────────────────────────────────
   //
-  // The ceiling used to be compared against ONE run's calls, so a daily limit was really a
-  // per-run limit and the three-hourly cadence multiplied it by eight. Checked here because a
-  // refusal before the work costs nothing, and because the accurate count is only available
-  // after — so across-run prevention is the half that can be made to work.
+  // Owner directive 2026-12-02: "Reserve or charge request allowance before each network attempt,
+  // including retries and document retrieval. Enforce the shared daily ceiling across concurrent
+  // manual and scheduled harvests. Missing or unavailable quota accounting must not silently
+  // permit unmetered requests."
   //
-  // Best-effort by design: if the budget cannot be READ, the harvest proceeds. A quota check that
-  // can take the harvest down when the database hiccups is a worse failure than an over-spend,
-  // and the run is still governed by its agent_run either way.
+  // Three separate things, and the previous version got one of them.
+  //
+  //   BEFORE EACH ATTEMPT — the charge used to land at close, so a run that overran the day only
+  //   said so once it was over, and a run that was killed said nothing at all. This closure is
+  //   awaited inside getJson, before the fetch, for search pages and descriptions alike.
+  //
+  //   ACROSS CONCURRENT HARVESTS — dayBudget SUMs source_sync_runs, and a SUM cannot be gated:
+  //   the operator's manual harvest and the three-hourly one both read the same total, both find
+  //   room, both proceed. reserveCalls contends for one row in source_call_budget, so the second
+  //   one waits and is then judged against the committed number.
+  //
+  //   NOT SILENTLY UNMETERED — reserveCalls REFUSES when there is no connector row to account
+  //   against, and throws if the database cannot be reached. Both end the harvest. That reverses
+  //   the old posture here, and reversing it is the point: production has 193 import batches and
+  //   0 sync runs precisely because an accounting failure was treated as cosmetic.
+  const reserve = async (n = 1) => S.reserveCalls(ctx, SOURCE_KEY, n, deps);
+
+  // A READ, not a reservation, so the common refusal is one line in the log instead of a stack
+  // trace from the middle of page three. Deliberately not reserveCalls: a probe that reserved
+  // would spend one call per run whether or not the run went on to use it, and a ledger that
+  // drifts by one per run is a ledger somebody eventually stops trusting.
+  //
+  // Being a read, it is stale the moment it returns — which is fine, because it is NOT the gate.
+  // The gate is the per-request reservation above, which arbitrates every single attempt.
   try {
-    const budget = await S.dayBudget(ctx, SOURCE_KEY, deps);
-    if (budget.exhausted) {
+    const conn = await S.getConnector(SOURCE_KEY, deps);
+    if (!conn) {
+      log(`  REFUSING TO HARVEST — no connector row for ${SOURCE_KEY}, so nothing can account `
+        + 'for these requests.');
+      return { refused: `no connector row for ${SOURCE_KEY}`, refusedBecause: 'request accounting is unavailable' };
+    }
+    const today = await S.reservedToday(ctx, SOURCE_KEY, deps);
+    const ceiling = conn.daily_call_ceiling;
+    if (ceiling != null && today.reserved >= ceiling) {
       log(`  REFUSING TO HARVEST — today's budget for ${SOURCE_KEY} is spent: `
-        + `${budget.spent}/${budget.ceiling} across ${budget.runs} run(s) (UTC day).`);
+        + `${today.reserved}/${ceiling} reserved (UTC day).`);
       log('    This is the rate limit doing its job, not an outage. The next UTC day resets it.');
       return {
-        refused: `${budget.spent}/${budget.ceiling} calls already spent today across `
-          + `${budget.runs} run(s)`,
+        refused: `${today.reserved}/${ceiling} calls already reserved today`,
         refusedBecause: "today's call budget is spent",
       };
     }
-    if (budget.ceiling != null) {
-      log(`  budget      : ${budget.spent}/${budget.ceiling} spent today across `
-        + `${budget.runs} run(s) · ${budget.remaining} remaining`);
-    }
+    log(`  budget      : ${today.reserved}`
+      + `${ceiling == null ? ' reserved today (no published ceiling — metered, uncapped)'
+        : `/${ceiling} reserved today · ${ceiling - today.reserved} remaining`}`);
   } catch (e) {
-    log(`  budget      : NOT CHECKED — ${e.message} (harvest continues; it is still inside its `
-      + 'agent_run)');
+    // Fail CLOSED. The old comment here argued that a quota check which can take the harvest down
+    // is worse than an over-spend. That argument holds for a check; it does not hold for the
+    // ledger itself. If nothing can record what we spend, we do not spend it.
+    log(`  REFUSING TO HARVEST — request accounting is unavailable: ${e.message}`);
+    return { refused: e.message, refusedBecause: 'request accounting is unavailable' };
   }
 
   // ── THE RECORD. Losing it costs visibility, not control, so it does not stop the work. ──
+  //
+  // This is now true in a way it was not before. The sync record carries per-run EVIDENCE —
+  // calls_made, route, watermark. The GATE lives in source_call_budget, which is keyed on company,
+  // source and day and does not need this record to exist. So a harvest that loses its sync row is
+  // genuinely still metered, where previously that sentence was aspirational.
   try {
     const { syncId } = await S.beginSync(ctx, { sourceKey: SOURCE_KEY, runId: begun.runId }, deps);
-    return { ctx, syncId, S, meter };
+    return { ctx, syncId, S, meter, reserve };
   } catch (e) {
-    log(`  sync record: NOT OPENED — ${e.message} (the harvest continues inside its agent_run; `
-      + 'this run will not appear in source_sync_runs)');
-    return { ctx, unrecorded: e.message };
+    log(`  sync record: NOT OPENED — ${e.message} (the harvest continues inside its agent_run and `
+      + 'remains metered by source_call_budget; it will not appear in source_sync_runs)');
+    return { ctx, unrecorded: e.message, meter, reserve };
   }
 }
 
@@ -296,8 +330,20 @@ async function runHarvestAndImport(q, {
   let rows;
   let stats;
   try {
-    // `meter` last, so a caller's harvestOpts cannot replace the counter the charge rests on.
-    ({ rows, stats } = await SGS.harvest({ log, ...harvestOpts, meter: (rec && rec.meter) || null }));
+    ({ rows, stats } = await SGS.harvest({
+      log,
+      // The governed harvest ingests the watch list as well as the bid board. These notices were
+      // already being fetched and discarded as `wrongNoticeType` — `types` is a client-side test,
+      // not a query parameter — so this costs no additional request. They stay off the bid board
+      // because is_biddable is a generated column that excludes their notice types.
+      // Before ...harvestOpts, so a caller can still narrow it.
+      types: SGS.HARVEST_TYPES,
+      ...harvestOpts,
+      // `meter` and `reserve` last, so a caller's harvestOpts cannot replace the counter the
+      // evidence rests on — nor, more importantly, hand in a reserve that always says yes.
+      meter: (rec && rec.meter) || null,
+      reserve: (rec && rec.reserve) || null,
+    }));
   } catch (e) {
     await closeSyncRecord(rec, {
       ok: false, error: e.message, log, deps, q, route: ACTUAL_ROUTE,
@@ -365,7 +411,11 @@ async function runHarvestAndImport(q, {
   // — a notice whose text the index omitted — and skips anything already carrying one.
   const needing = rows.filter((r) => !String(r.Description || '').trim() && !have.has(r.NoticeId));
   log(`  descriptions: ${rows.length - needing.length} present · fetching ${needing.length} missing`);
-  stats.descriptions = await SGS.fetchDescriptions(needing, { have, log, meter: (rec && rec.meter) || null });
+  stats.descriptions = await SGS.fetchDescriptions(needing, {
+    have, log,
+    meter: (rec && rec.meter) || null,
+    reserve: (rec && rec.reserve) || null,
+  });
   log(`    fetched ${stats.descriptions.fetched} · skipped ${stats.descriptions.skipped} `
     + `· none published ${stats.descriptions.empty} · failed ${stats.descriptions.failed}`);
   const c = await q(COMPANY_SQL, [slug]);

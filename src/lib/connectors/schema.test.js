@@ -322,3 +322,55 @@ test('the rollback is documented in the file, and drops in dependency order', ()
   assert.ok(rb.indexOf('funding_opportunity_versions') < rb.indexOf('funding_opportunities'),
     'the version chain drops before the opportunity it belongs to');
 });
+
+test('the migration runner\'s ROLLBACK_ORDER covers every table it creates', () => {
+  // THE THIRD COPY. The rollback order exists as a prose comment in schema.js, as CONNECTOR_TABLES
+  // + GLOBAL_TABLES, and again as ROLLBACK_ORDER in scripts/migrate-connectors.js. On 2026-12-02 a
+  // new table was added to the first two and not the third, and the only thing that noticed was
+  // Postgres — `cannot drop table source_connectors because other objects depend on it`, from a
+  // check that has to start a cluster and apply the whole schema to find out.
+  //
+  // This asks the same question in milliseconds. It does not merge the copies, because the ORDER
+  // is real knowledge the list carries and a set cannot express it; it only asserts that nothing
+  // is missing from it.
+  const src = require('node:fs').readFileSync(
+    require('node:path').join(__dirname, '..', '..', '..', 'scripts', 'migrate-connectors.js'), 'utf8');
+  const m = src.match(/const ROLLBACK_ORDER = \[([\s\S]*?)\];/);
+  assert.ok(m, 'ROLLBACK_ORDER is gone from migrate-connectors.js');
+  const listed = new Set([...m[1].matchAll(/'([a-z_][a-z0-9_]*)'/g)].map((x) => x[1]));
+
+  for (const t of [...CONNECTOR_TABLES, ...GLOBAL_TABLES]) {
+    assert.ok(listed.has(t),
+      `${t} is created by this schema and is NOT in migrate-connectors.js ROLLBACK_ORDER — `
+      + 'the rollback will stop partway when something still references it');
+  }
+  // And nothing in the order that no longer exists, which would drop a table owned elsewhere.
+  for (const t of listed) {
+    assert.ok([...CONNECTOR_TABLES, ...GLOBAL_TABLES].includes(t),
+      `ROLLBACK_ORDER drops "${t}", which this schema does not create`);
+  }
+});
+
+test('a child is ordered before the table it references', () => {
+  // Derived from the DDL's own REFERENCES clauses rather than asserted positionally. A positional
+  // assertion reports a correct order as a failure the moment a table is inserted in front of it —
+  // which is exactly what happened to the opportunity schema's equivalent check.
+  const src = require('node:fs').readFileSync(
+    require('node:path').join(__dirname, '..', '..', '..', 'scripts', 'migrate-connectors.js'), 'utf8');
+  const order = [...src.match(/const ROLLBACK_ORDER = \[([\s\S]*?)\];/)[1]
+    .matchAll(/'([a-z_][a-z0-9_]*)'/g)].map((x) => x[1]);
+  const at = (t) => order.indexOf(t);
+
+  for (const stmt of DDL) {
+    const created = stmt.match(/CREATE TABLE IF NOT EXISTS (\w+)/);
+    if (!created) continue;
+    const child = created[1];
+    if (at(child) < 0) continue;
+    for (const ref of stmt.matchAll(/REFERENCES\s+(\w+)\s*\(/g)) {
+      const parent = ref[1];
+      if (parent === child || at(parent) < 0) continue;
+      assert.ok(at(child) < at(parent),
+        `${child} references ${parent} but is dropped after it — the rollback will fail on the FK`);
+    }
+  }
+});

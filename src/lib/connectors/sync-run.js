@@ -207,6 +207,119 @@ async function dayBudget(ctx, sourceKey, deps = {}) {
 }
 
 /**
+ * RESERVE ALLOWANCE BEFORE A REQUEST IS ATTEMPTED.
+ *
+ * dayBudget above answers "is there room?" — a question whose answer is stale the instant it is
+ * returned. Two harvests can both ask, both be told yes, and both proceed. This takes the room
+ * instead of asking about it, and takes it BEFORE the network attempt, so:
+ *
+ *   - a retry costs allowance, because the far end counted it;
+ *   - a document retrieval costs allowance, because it is a request like any other;
+ *   - a run killed mid-flight has already spent what it drew, so an interrupted harvest cannot
+ *     come back and spend it twice;
+ *   - two concurrent harvests contend for ONE row and the loser is refused, rather than both
+ *     reading the same total and both believing they fit.
+ *
+ * ── WHY THE REFUSAL IS A MISSING ROW, NOT AN EXCEPTION ──────────────────────
+ *
+ * ON CONFLICT DO UPDATE ... WHERE returns no row when the WHERE fails. That is the whole
+ * arbitration: the row lock is held across the check and the increment, so the number the ceiling
+ * is compared against is the committed one and not a snapshot taken before someone else's write.
+ *
+ * ── AN ABSENT CONNECTOR REFUSES. IT DOES NOT PROCEED UNMETERED ──────────────
+ *
+ * Production harvests SAM.gov today with no `sam_sgs` row, so beginSync throws, the job logs
+ * "sync record: NOT OPENED" and carries on — 193 import batches against 0 sync runs. The harvest
+ * was governed but unaccounted. Here an unknown source_key is a REFUSAL: if nothing can record the
+ * request, the request is not made. Unmetered is a state this function will not grant.
+ *
+ * A NULL ceiling is a different thing and is allowed. It means the published limit is unknown, not
+ * that accounting is missing — every reservation is still recorded, so the usage is metered even
+ * though it is uncapped, and the real number can be read off the table later.
+ *
+ * @returns {Promise<{granted:boolean, reserved:number, ceiling:number|null, remaining:number|null,
+ *                    because:string|null}>}
+ */
+async function reserveCalls(ctx, sourceKey, n = 1, deps = {}) {
+  assertContext(ctx);
+  if (!Number.isInteger(n) || n < 1) throw new Error('reserveCalls: n must be a positive integer');
+
+  const conn = await getConnector(sourceKey, deps);
+  if (!conn) {
+    // Deliberately not a throw the caller can shrug off: the caller is about to hit a public API.
+    return {
+      granted: false,
+      reserved: 0,
+      ceiling: null,
+      remaining: 0,
+      because: `no connector row for "${sourceKey}", so this request cannot be accounted for`,
+    };
+  }
+  const ceiling = conn.daily_call_ceiling;
+
+  // A single reservation larger than the whole day can never fit, and the INSERT branch below has
+  // no WHERE to stop it. Caught here so the first reservation of the day cannot exceed the ceiling.
+  if (ceiling != null && n > ceiling) {
+    return {
+      granted: false, reserved: 0, ceiling, remaining: ceiling,
+      because: `a single reservation of ${n} exceeds the whole daily ceiling of ${ceiling}`,
+    };
+  }
+
+  const { rows } = await q(deps)(
+    `INSERT INTO source_call_budget (company_id, source_key, utc_day, reserved, ceiling)
+          VALUES ($1, $2, (NOW() AT TIME ZONE 'UTC')::date, $3, $4)
+     ON CONFLICT (company_id, source_key, utc_day) DO UPDATE
+            SET reserved = source_call_budget.reserved + $3,
+                last_reserved_at = NOW()
+          WHERE $4::int IS NULL OR source_call_budget.reserved + $3 <= $4::int
+      RETURNING reserved, ceiling`,
+    [ctx.companyId, sourceKey, n, ceiling]);
+
+  if (!rows.length) {
+    const cur = await q(deps)(
+      `SELECT reserved, ceiling FROM source_call_budget
+        WHERE company_id = $1 AND source_key = $2
+          AND utc_day = (NOW() AT TIME ZONE 'UTC')::date`,
+      [ctx.companyId, sourceKey]);
+    const r = cur.rows[0] || { reserved: 0, ceiling };
+    return {
+      granted: false,
+      reserved: r.reserved,
+      ceiling: r.ceiling,
+      remaining: r.ceiling == null ? null : Math.max(0, r.ceiling - r.reserved),
+      because: `today's budget for ${sourceKey} is spent: ${r.reserved} of ${r.ceiling} reserved`,
+    };
+  }
+
+  const r = rows[0];
+  return {
+    granted: true,
+    reserved: r.reserved,
+    ceiling: r.ceiling,
+    remaining: r.ceiling == null ? null : r.ceiling - r.reserved,
+    because: null,
+  };
+}
+
+/** Today's reservation ledger for a source, as evidence rather than as a gate. */
+async function reservedToday(ctx, sourceKey, deps = {}) {
+  assertContext(ctx);
+  const { rows } = await q(deps)(
+    `SELECT reserved, ceiling, first_reserved_at, last_reserved_at
+       FROM source_call_budget
+      WHERE company_id = $1 AND source_key = $2
+        AND utc_day = (NOW() AT TIME ZONE 'UTC')::date`,
+    [ctx.companyId, sourceKey]);
+  if (!rows.length) return { reserved: 0, ceiling: undefined, firstAt: null, lastAt: null };
+  const r = rows[0];
+  return {
+    reserved: r.reserved, ceiling: r.ceiling,
+    firstAt: r.first_reserved_at, lastAt: r.last_reserved_at,
+  };
+}
+
+/**
  * Upsert normalised awards. Idempotent by the unique index on
  * (company_id, source_key, award_key) — enforced by the database, not by a read-then-write that
  * races itself under concurrency (§15: no duplicates after repeated synchronisation).
@@ -428,6 +541,8 @@ module.exports = {
   beginSync,
   chargeCalls,
   dayBudget,
+  reserveCalls,
+  reservedToday,
   upsertAwards,
   upsertFundingOpportunities,
   completeSync,

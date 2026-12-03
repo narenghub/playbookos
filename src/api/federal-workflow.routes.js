@@ -60,6 +60,7 @@ const ASSIGN = require('../lib/office/assignment-workflow');
 const BID = require('../lib/office/bid-workflow');
 const AUDIT = require('../lib/office/opportunity-audit');
 const SCOPE = require('../lib/office/scope');
+const EARLY = require('../lib/office/early-signals');
 const { resolveCompanyForReadSession } = require('../lib/office/context');
 
 const router = express.Router();
@@ -924,6 +925,73 @@ router.get('/federal/pipeline', read, async (req, res) => {
       stages: ['discovered', 'verifying', 'assemblable', 'assembling', 'awaiting_approval',
         'approved', 'submitted', 'decided'],
       opportunities: rows,
+    });
+  } catch (e) { return schemaMissing(res, e) || bad(res, e, 500); }
+});
+
+// ── 19. THE EARLY-OPPORTUNITY WATCH LIST ────────────────────────────────────
+//
+// Owner directive 2026-12-02 item 5: "Add the early-opportunity watch list for sources sought and
+// presolicitations using the existing schema. Keep them separate from biddable solicitations.
+// Surface questions deadlines, document-access restrictions and approved-source requirements."
+//
+// SEPARATE BY CONSTRUCTION, NOT BY CONVENTION. The WHERE clause below reads `is_biddable = false`,
+// and is_biddable is a GENERATED column whose definition excludes these notice types. A
+// presolicitation cannot appear on the bid board however this query is later edited, because
+// putting it there would mean writing a column the database computes.
+//
+// The three signals are DERIVED here rather than stored: no new column, no migration, and the
+// evidence sentence travels with every one of them so a reader can overrule a derivation instead
+// of inheriting it.
+router.get('/federal/watch-list', read, async (req, res) => {
+  try {
+    const { rows } = await query(
+      `SELECT id, notice_id, solicitation_number, title, agency, notice_type, posted_date,
+              response_deadline, source_url, description, naics_code, psc_code, set_aside
+         FROM federal_opportunities
+        WHERE company_id = $1
+          AND is_current = TRUE
+          AND is_biddable = FALSE
+          AND notice_type = ANY($2)
+        ORDER BY COALESCE(response_deadline, posted_date) ASC NULLS LAST
+        LIMIT 200`,
+      [req.ctx.companyId, EARLY.WATCH_TYPES]);
+
+    const now = new Date();
+    const items = rows.map((r) => {
+      const signals = EARLY.earlySignals(r, { now });
+      return {
+        id: r.id,
+        notice_id: r.notice_id,
+        solicitation_number: r.solicitation_number,
+        title: r.title,
+        agency: r.agency,
+        notice_type: r.notice_type,
+        posted_date: r.posted_date,
+        response_deadline: r.response_deadline,
+        source_url: r.source_url,
+        naics_code: r.naics_code,
+        psc_code: r.psc_code,
+        set_aside: r.set_aside,
+        questions_deadline: signals.questions,
+        document_access: signals.access,
+        approved_sources: signals.approvedSources,
+        blockers: signals.blockers,
+      };
+    });
+
+    res.json({
+      watch_types: EARLY.WATCH_TYPES,
+      count: items.length,
+      items,
+      // On the response, because a reader arriving at an unfamiliar list needs to know what it is
+      // for before the rows mean anything.
+      note: 'These are NOT biddable. A presolicitation or sources-sought notice is the stage at '
+        + 'which a qualification gap can still be raised with a contracting officer — on 2026-12-02, '
+        + 'three of four assessed solicitations had such a predecessor whose window had already '
+        + 'closed, DOE BSA478026 by ten weeks. Questions deadlines, document access and approved '
+        + 'sources are DERIVED from the notice text and each carries the sentence it came from; '
+        + 'treat a derivation as a prompt to read the notice, not as a finding.',
     });
   } catch (e) { return schemaMissing(res, e) || bad(res, e, 500); }
 });

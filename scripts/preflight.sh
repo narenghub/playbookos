@@ -642,6 +642,10 @@ pf_step "no route path is declared in two routers" node scripts/check-prpa-route
 # 43 migrate-*.js scripts were only ever run by hand, so a fresh database was missing 57 tables and
 # the app 500'd on its own page load. The migrator must create everything any of them creates.
 pf_step "the migrator creates every table a migration script creates" node scripts/check-migration-coverage.js
+# A daily ceiling enforced by SUMming rows cannot be enforced at all: two harvests read the same
+# total, both find room, both proceed. Only real Postgres shows the row lock arbitrating — a stub
+# test of the same function passes against the broken version, so this has to be a cluster check.
+pf_step "the daily call ceiling holds across concurrent harvests" node scripts/check-call-budget-concurrency.js
 # ENG-003: boot no longer applies DDL, so the app must start and work as a restricted role.
 pf_step "the app starts and works with no superuser and no DDL (ENG-003)" node scripts/check-startup-without-ddl.js
 # The product, end to end over HTTP: import, documents, feasibility, deadline, decision, export.

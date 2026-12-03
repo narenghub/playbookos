@@ -123,6 +123,36 @@ const IMPLAUSIBLE_TOTAL = 5000;
 // biddable, and ingesting them as if they were would be the product lying about its own pipeline.
 const BIDDABLE_TYPES = Object.freeze(['Solicitation', 'Combined Synopsis/Solicitation']);
 
+// ── THE WATCH LIST, AND WHY IT COSTS NOTHING ────────────────────────────────
+//
+// Owner directive 2026-12-02 item 5: "Add the early-opportunity watch list for sources sought and
+// presolicitations using the existing schema. Keep them separate from biddable solicitations."
+//
+// On 2026-12-02 three of four assessed notices had a presolicitation or sources-sought predecessor
+// whose window had already closed — DOE BSA478026's by ten weeks. That is the stage at which a
+// qualification gap can still be raised with a contracting officer, and it was the one stage the
+// board did not show.
+//
+// THIS IS FREE IN REQUEST TERMS, which is the part worth knowing before weighing it. `types` is
+// not a query parameter: FILTER_PARAMS is naics and psc only, and the type test happens at the
+// loop below over records ALREADY FETCHED, counted as `wrongNoticeType` and discarded. These
+// notices have been coming down the wire all along and being thrown away. Widening the filter
+// ingests them and makes not one additional HTTP request.
+//
+// AND THEY CANNOT REACH THE BID BOARD. `federal_opportunities.is_biddable` is a GENERATED column
+// whose definition includes `notice_type IN ('solicitation','combined_synopsis')`. A
+// presolicitation is excluded by the database, not by a WHERE clause somebody has to remember, so
+// no view built on top of this can promote one by accident.
+//
+// Spellings verified against fixtures/sam-opportunities-*.csv rather than recalled: this module's
+// own header records a fixture written in the wrong dialect, and these two strings are exactly
+// what SAM.gov returns in `type.value`.
+const WATCH_TYPES = Object.freeze(['Presolicitation', 'Sources Sought']);
+
+// What a governed harvest ingests: biddable notices AND the stage before them, separated
+// downstream by notice_type rather than by having been fetched differently.
+const HARVEST_TYPES = Object.freeze([...BIDDABLE_TYPES, ...WATCH_TYPES]);
+
 // The columns the tracker's importer already accepts — SAM.gov's own CSV export names, identical
 // to fixtures/sam-opportunities-real-2026-11-06.csv. Harvesting into THIS rather than into a new
 // record shape is deliberate: importCsv() already does header mapping, normalisation, rejection,
@@ -227,6 +257,46 @@ class HarvestError extends Error {
 }
 
 /**
+ * The day's allowance is spent, or there is nothing that can account for the request.
+ *
+ * A SEPARATE CLASS FROM HarvestError ON PURPOSE. A quota refusal is not a failure of the harvest —
+ * nothing went wrong, a control worked, and the correct operator response is to wait rather than to
+ * investigate. Folded into HarvestError it would surface in logs beside genuine SAM.gov outages and
+ * train whoever reads them to skim past both.
+ *
+ * It extends HarvestError so no existing `catch (e) { if (e instanceof HarvestError) }` stops
+ * working: a refusal still ends the harvest, it just says something different about why.
+ */
+class QuotaRefused extends HarvestError {
+  constructor(message, detail) {
+    super(message, detail);
+    this.name = 'QuotaRefused';
+  }
+}
+
+/**
+ * NO ACCOUNTING, NO REQUESTS.
+ *
+ * Owner directive 2026-12-02: "Missing or unavailable quota accounting must not silently permit
+ * unmetered requests." The word that earns this function is SILENTLY. The old failure was not a
+ * decision to run unmetered; it was nobody noticing that the thing which would have metered it had
+ * failed, because failing to account for a request has no symptom.
+ *
+ * So the default is refusal, and the exemption has to be written down at the call site. Offline
+ * tests pass `allowUnmetered: true` — visible in the diff, greppable, and impossible to reach by
+ * forgetting something. The opposite default is how production ended up with 193 import batches
+ * and 0 sync runs.
+ */
+function requireAccounting({ reserve, allowUnmetered, what }) {
+  if (reserve) return;
+  if (allowUnmetered === true) return;
+  throw new QuotaRefused(
+    `${what} refuses to run without request accounting: pass { reserve } to meter each request, `
+    + 'or { allowUnmetered: true } if no request will reach the network',
+    { reserve: null, allowUnmetered: false });
+}
+
+/**
  * Throw unless the payload is the shape measured on 2026-11-08.
  *
  * Loud on purpose. A renamed wrapper read as undefined produces an empty harvest, and an empty
@@ -322,8 +392,34 @@ function toCsv(rows) {
  * multiple requests." It made up to 65 search requests plus one per description, and charged 1.
  * Deriving the total from pagesFetched + descriptionsFetched would have been a second count that
  * drifts from the first; incrementing at the call site cannot.
+ *
+ * ── RESERVE FIRST, THEN ASK ─────────────────────────────────────────────────
+ *
+ * Owner directive, same day: "Reserve or charge request allowance BEFORE each network attempt,
+ * including retries and document retrieval." Counting before the call made the number honest;
+ * it did not make the ceiling preventive, because the charge still landed at the end of the run.
+ * A run that overran the day only said so once it was over.
+ *
+ * `reserve` is awaited BEFORE the fetch and a refusal throws, so the request is never made. It is
+ * the same hook for a search page and for a description: this is the only call site, so document
+ * retrieval cannot quietly be the cheap one.
+ *
+ * `meter` still counts, and still counts before the attempt. Reservation is the GATE; the meter is
+ * the EVIDENCE of what was actually attempted. They are allowed to differ — a refusal reserves
+ * nothing and attempts nothing, a timeout reserves and attempts — and a reader who conflates them
+ * will misread an incident.
  */
-async function getJson(url, { fetchImpl = fetch, timeoutMs = 30000, meter = null } = {}) {
+async function getJson(url, {
+  fetchImpl = fetch, timeoutMs = 30000, meter = null, reserve = null,
+} = {}) {
+  if (reserve) {
+    const grant = await reserve(1);
+    if (!grant || grant.granted !== true) {
+      throw new QuotaRefused(
+        `request not attempted: ${(grant && grant.because) || 'no allowance was granted'}`,
+        { remaining: grant ? grant.remaining : null, ceiling: grant ? grant.ceiling : null });
+    }
+  }
   const ctl = new AbortController();
   const t = setTimeout(() => ctl.abort(), timeoutMs);
   if (meter) meter.requests += 1;
@@ -381,7 +477,11 @@ function htmlToText(html) {
  */
 async function fetchDescriptions(rows, {
   have = new Set(), fetchImpl = fetch, max = 200, pauseMs = 250, log = () => {}, meter = null,
+  // Document retrieval is named in the owner's directive alongside retries, and it is the half a
+  // reader is most likely to think of as free. It is one HTTP request per notice.
+  reserve = null, allowUnmetered = false,
 } = {}) {
+  requireAccounting({ reserve, allowUnmetered, what: 'fetchDescriptions' });
   // A local count so this function's own stats are about this function, and a push to the shared
   // meter so the caller's quota charge covers both halves of the harvest. One place increments
   // each; the shared total is the sum, never a second independent tally.
@@ -391,7 +491,8 @@ async function fetchDescriptions(rows, {
     if (stats.fetched >= max) { stats.skipped += 1; continue; }
     if (have.has(row.NoticeId)) { stats.skipped += 1; continue; }
     try {
-      const d = await getJson(SGS_DETAIL + encodeURIComponent(row.NoticeId), { fetchImpl, meter: local });
+      const d = await getJson(SGS_DETAIL + encodeURIComponent(row.NoticeId),
+        { fetchImpl, meter: local, reserve });
       // TWO SHAPES, BOTH REAL. Some notices carry the text at the TOP level as
       // description[].body; others under data2.descriptions[].content. Reading only the second
       // returned "none published" for all 149 notices on 2026-11-09 while the text sat one level
@@ -425,6 +526,9 @@ async function fetchDescriptions(rows, {
 async function harvest({
   naics = DEFAULT_NAICS,
   psc = DEFAULT_PSC,
+  // Defaults to BIDDABLE_TYPES so this function's behaviour is unchanged for every existing
+  // caller. The governed job asks for HARVEST_TYPES explicitly — a widening somebody chose, not
+  // one that arrived with an upgrade.
   types = BIDDABLE_TYPES,
   pageSize = 100,
   maxPagesPerNaics = 5,
@@ -443,7 +547,12 @@ async function harvest({
   // (`rec && rec.meter`) passes null, and request ACCOUNTING must never be the thing that breaks a
   // harvest — the whole point of it is to make the harvest safe to run.
   meter: meterIn = null,
+  // Allowance is taken before each request rather than charged after the run. See getJson and
+  // requireAccounting: without one of these two, nothing is requested at all.
+  reserve = null,
+  allowUnmetered = false,
 } = {}) {
+  requireAccounting({ reserve, allowUnmetered, what: 'harvest' });
   const meter = meterIn || { requests: 0 };
   const seen = new Set();
   const rows = [];
@@ -492,7 +601,7 @@ async function harvest({
     for (let page = 0; page < maxPagesPerNaics; page += 1) {
       const url = `${SGS_SEARCH}?index=opp&page=${page}&size=${pageSize}`
         + `&is_active=true&${buildFilter(param, code)}&sort=-modifiedDate`;
-      const payload = await getJson(url, { fetchImpl, meter });
+      const payload = await getJson(url, { fetchImpl, meter, reserve });
       const { results, total } = assertShape(payload, `${param}=${code} page=${page}`);
       stats.pagesFetched += 1;
 
@@ -584,6 +693,8 @@ async function harvest({
 
 module.exports = {
   SGS_SEARCH, SGS_DETAIL, DEFAULT_NAICS, DEFAULT_PSC, FILTER_PARAMS, IMPLAUSIBLE_TOTAL,
-  buildFilter, buildKeywordFilter, KEYWORD_SEARCH_UNUSABLE, BIDDABLE_TYPES, COLUMNS, HarvestError,
+  buildFilter, buildKeywordFilter, KEYWORD_SEARCH_UNUSABLE, BIDDABLE_TYPES, WATCH_TYPES,
+  HARVEST_TYPES, COLUMNS,
+  HarvestError, QuotaRefused, requireAccounting,
   harvest, toCsv, toRow, assertShape, deadlineOf, fetchDescriptions, htmlToText,
 };

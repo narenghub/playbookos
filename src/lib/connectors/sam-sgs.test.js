@@ -59,7 +59,7 @@ test('assertShape throws without a total — a truncated harvest must not look f
 
 test('an empty first page against a non-zero total is an ERROR, not an empty harvest', async () => {
   await assert.rejects(
-    SGS.harvest({ naics: ['325412'], psc: [], fetchImpl: ok(page([], 232)) }),
+    SGS.harvest({ allowUnmetered: true, naics: ['325412'], psc: [], fetchImpl: ok(page([], 232)) }),
     /returned an empty first page/);
 });
 
@@ -67,7 +67,7 @@ test('a whole page with no deadline key is treated as a field rename, not as dat
   const noDeadline = Array.from({ length: 6 }, (_, i) =>
     notice({ _id: `n${i}`, responseDate: undefined, responseDateActual: undefined }));
   await assert.rejects(
-    SGS.harvest({ naics: ['325412'], psc: [], fetchImpl: ok(page(noDeadline, 6)) }),
+    SGS.harvest({ allowUnmetered: true, naics: ['325412'], psc: [], fetchImpl: ok(page(noDeadline, 6)) }),
     /deadline field has been renamed/);
 });
 
@@ -75,7 +75,7 @@ test('a record with no _id is refused — the dedupe natural key cannot be absen
   const bad = notice({ _id: undefined });
   delete bad._id;
   await assert.rejects(
-    SGS.harvest({ naics: ['325412'], psc: [], fetchImpl: ok(page([bad], 1)) }),
+    SGS.harvest({ allowUnmetered: true, naics: ['325412'], psc: [], fetchImpl: ok(page([bad], 1)) }),
     /no _id/);
 });
 
@@ -87,7 +87,7 @@ test('only biddable notice types are harvested — Sources Sought and awards are
     notice({ _id: 'd', type: 'Presolicitation' }),
     notice({ _id: 'e', type: 'Combined Synopsis/Solicitation' }),
   ];
-  const { rows } = await SGS.harvest({ naics: ['325412'], psc: [], fetchImpl: ok(page(mixed, 5)) });
+  const { rows } = await SGS.harvest({ allowUnmetered: true, naics: ['325412'], psc: [], fetchImpl: ok(page(mixed, 5)) });
   assert.deepStrictEqual(rows.map((r) => r.NoticeId).sort(), ['a', 'e']);
 });
 
@@ -97,7 +97,7 @@ test('notices whose deadline has passed are skipped, and counted', async () => {
     notice({ _id: 'old', responseDate: '2020-05-28T17:00:00+00:00' }),
     notice({ _id: 'new', responseDate: '2026-12-01T17:00:00+00:00' }),
   ];
-  const { rows, stats } = await SGS.harvest({ naics: ['325412'], psc: [], now, fetchImpl: ok(page(recs, 2)) });
+  const { rows, stats } = await SGS.harvest({ allowUnmetered: true, naics: ['325412'], psc: [], now, fetchImpl: ok(page(recs, 2)) });
   assert.deepStrictEqual(rows.map((r) => r.NoticeId), ['new']);
   assert.strictEqual(stats.closedSkipped, 1);
 });
@@ -105,7 +105,7 @@ test('notices whose deadline has passed are skipped, and counted', async () => {
 test('onlyOpen:false keeps what the index calls active', async () => {
   const now = new Date('2026-11-09T00:00:00Z');
   const recs = [notice({ _id: 'old', responseDate: '2020-05-28T17:00:00+00:00' })];
-  const { rows } = await SGS.harvest({
+  const { rows } = await SGS.harvest({ allowUnmetered: true,
     naics: ['325412'], psc: [], now, onlyOpen: false, fetchImpl: ok(page(recs, 1)),
   });
   assert.strictEqual(rows.length, 1);
@@ -149,14 +149,14 @@ test('responseDateActual wins over responseDate — it carries the real local ti
 
 test('an HTTP error is raised, never swallowed into an empty harvest', async () => {
   const bad = async () => ({ ok: false, status: 503, json: async () => ({}) });
-  await assert.rejects(SGS.harvest({ naics: ['325412'], psc: [], fetchImpl: bad }), /HTTP 503/);
+  await assert.rejects(SGS.harvest({ allowUnmetered: true, naics: ['325412'], psc: [], fetchImpl: bad }), /HTTP 503/);
 });
 
 test('no Accept header is sent — this endpoint answers 406 to application/json', async () => {
   // Measured 2026-11-08: it cost a failed harvest run. Asserted so it cannot be "tidied" back in.
   let seen = null;
   const spy = async (url, opts) => { seen = opts.headers; return { ok: true, status: 200, json: async () => page([], 0) }; };
-  await SGS.harvest({ naics: ['325412'], psc: [], fetchImpl: spy });
+  await SGS.harvest({ allowUnmetered: true, naics: ['325412'], psc: [], fetchImpl: spy });
   assert.ok(seen, 'no request was made');
   const keys = Object.keys(seen).map((k) => k.toLowerCase());
   assert.ok(!keys.includes('accept'), `an Accept header was sent: ${JSON.stringify(seen)}`);
@@ -186,7 +186,7 @@ test('descriptions are skipped for notices already held, and fetched for the res
     return { ok: true, status: 200,
       json: async () => ({ data2: { descriptions: [{ content: '<p>Fresh text</p>' }] } }) };
   };
-  const stats = await SGS.fetchDescriptions(rows, {
+  const stats = await SGS.fetchDescriptions(rows, { allowUnmetered: true,
     have: new Set(['held']), fetchImpl: fake, pauseMs: 0,
   });
   assert.strictEqual(calls, 1, 'the held notice was re-fetched');
@@ -204,7 +204,7 @@ test('a description that cannot be fetched thins one row, it does not fail the h
     if (n === 1) throw new Error('boom');
     return { ok: true, status: 200, json: async () => ({ data2: { descriptions: [{ content: 'ok' }] } }) };
   };
-  const stats = await SGS.fetchDescriptions(rows, { fetchImpl: flaky, pauseMs: 0 });
+  const stats = await SGS.fetchDescriptions(rows, { allowUnmetered: true, fetchImpl: flaky, pauseMs: 0 });
   assert.strictEqual(stats.failed, 1);
   assert.strictEqual(stats.fetched, 1);
   assert.strictEqual(rows[1].Description, 'ok');
@@ -217,7 +217,7 @@ test('the per-run request ceiling is honoured, so a backlog cannot become a stam
     calls += 1;
     return { ok: true, status: 200, json: async () => ({ data2: { descriptions: [{ content: 'x' }] } }) };
   };
-  const stats = await SGS.fetchDescriptions(rows, { fetchImpl: fake, max: 3, pauseMs: 0 });
+  const stats = await SGS.fetchDescriptions(rows, { allowUnmetered: true, fetchImpl: fake, max: 3, pauseMs: 0 });
   assert.strictEqual(calls, 3);
   assert.strictEqual(stats.fetched, 3);
   assert.strictEqual(stats.skipped, 7);
@@ -245,7 +245,7 @@ test('a total too large to be one code is refused as an ignored filter, not inge
   const flood = [notice({ _id: 'a' }), notice({ _id: 'b' }), notice({ _id: 'c' }),
     notice({ _id: 'd' }), notice({ _id: 'e' })];
   await assert.rejects(
-    SGS.harvest({ naics: ['325199'], psc: [], fetchImpl: ok(page(flood, 45190)) }),
+    SGS.harvest({ allowUnmetered: true, naics: ['325199'], psc: [], fetchImpl: ok(page(flood, 45190)) }),
     (e) => {
       assert.match(e.message, /the filter was ignored/);
       assert.strictEqual(e.detail.total, 45190);
@@ -257,7 +257,7 @@ test('a total too large to be one code is refused as an ignored filter, not inge
 test('a plausible total for one code is harvested normally', async () => {
   // 541715 measured 476 on 2026-12-01 — the largest real single-code population. Nothing near the
   // ceiling, so the guard must not fire on ordinary volume.
-  const { rows } = await SGS.harvest({
+  const { rows } = await SGS.harvest({ allowUnmetered: true,
     naics: ['541715'], psc: [], fetchImpl: ok(page([notice({ _id: 'z' })], 476)),
   });
   assert.strictEqual(rows.length, 1);
@@ -271,7 +271,7 @@ test('PSC codes are queried by default, and counted apart from NAICS', async () 
   assert.ok(SGS.DEFAULT_NAICS.includes('325199'), 'basic organic chemicals carries the real volume');
   assert.ok(SGS.DEFAULT_NAICS.includes('424690'), "the registration's own code was missing");
 
-  const { stats } = await SGS.harvest({
+  const { stats } = await SGS.harvest({ allowUnmetered: true,
     naics: ['325199'], fetchImpl: ok(page([notice({ _id: 'q' })], 1)),
   });
   assert.strictEqual(stats.pscQueried, SGS.DEFAULT_PSC.length);
@@ -334,4 +334,52 @@ test('the stats object declares all four doors', () => {
   // And the two that used to be silent must now increment.
   assert.ok(/stats\.wrongNoticeType \+= 1/.test(src), 'wrong notice type is still a silent continue');
   assert.ok(/stats\.duplicates \+= 1/.test(src), 'duplicates are still a silent continue');
+});
+
+// ── THE WATCH LIST (owner directive 2026-12-02 item 5) ──────────────────────
+
+test('the watch types are SAM.gov\'s own spellings, taken from real fixtures', () => {
+  // The module header records a fixture written in the wrong dialect. These two strings were read
+  // out of fixtures/sam-opportunities-*.csv, where they appear 97 and 31 times.
+  assert.deepStrictEqual([...SGS.WATCH_TYPES], ['Presolicitation', 'Sources Sought']);
+  assert.deepStrictEqual([...SGS.HARVEST_TYPES],
+    ['Solicitation', 'Combined Synopsis/Solicitation', 'Presolicitation', 'Sources Sought']);
+});
+
+test('INGESTING THE WATCH LIST COSTS NO EXTRA HTTP REQUEST', () => {
+  // The claim that makes item 5 cheap, asserted rather than believed: `type` is not a filter this
+  // route sends. If it ever becomes one, widening the types multiplies the request count and this
+  // test is where that gets noticed.
+  assert.ok(!SGS.FILTER_PARAMS.includes('type'),
+    'type has become a query parameter — the watch list is no longer free and the quota maths changed');
+  assert.deepStrictEqual([...SGS.FILTER_PARAMS], ['naics', 'psc']);
+});
+
+test('a widened harvest makes the same number of requests as a narrow one', async () => {
+  // Measured, not reasoned. Same fixture, same filters, two different type sets.
+  const mk = () => {
+    const state = { calls: 0 };
+    const recs = [
+      { _id: 'a', type: { value: 'Solicitation' }, title: 'A', responseDate: '2027-01-01T12:00:00-05:00' },
+      { _id: 'b', type: { value: 'Presolicitation' }, title: 'B', responseDate: '2027-01-01T12:00:00-05:00' },
+      { _id: 'c', type: { value: 'Sources Sought' }, title: 'C', responseDate: '2027-01-01T12:00:00-05:00' },
+      { _id: 'd', type: { value: 'Special Notice' }, title: 'D', responseDate: '2027-01-01T12:00:00-05:00' },
+    ];
+    const fetchImpl = async () => {
+      state.calls += 1;
+      return { ok: true, status: 200, json: async () => ({ _embedded: { results: recs }, page: { totalElements: recs.length } }) };
+    };
+    return { state, fetchImpl };
+  };
+
+  const narrow = mk();
+  const wide = mk();
+  const base = { naics: ['325412'], psc: [], allowUnmetered: true, log: () => {} };
+  const n = await SGS.harvest({ ...base, fetchImpl: narrow.fetchImpl, types: SGS.BIDDABLE_TYPES });
+  const w = await SGS.harvest({ ...base, fetchImpl: wide.fetchImpl, types: SGS.HARVEST_TYPES });
+
+  assert.strictEqual(wide.state.calls, narrow.state.calls, 'the widening must not cost a request');
+  assert.strictEqual(n.rows.length, 1, 'narrow keeps only the solicitation');
+  assert.strictEqual(w.rows.length, 3, 'wide keeps it and the two watch-list notices');
+  assert.strictEqual(w.stats.wrongNoticeType, 1, 'and Special Notice is still discarded');
 });

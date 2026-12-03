@@ -321,6 +321,10 @@ const PRPA = [
   'POST /api/federal/opportunities/:id/submissions',
   'POST /api/federal/submissions/:id/outcome',
   'GET /api/federal/pipeline',
+  // Presolicitations and sources-sought notices: the stage BEFORE a bid, kept deliberately apart
+  // from the biddable board. Read-only, and it cannot return a biddable notice — the query filters
+  // on is_biddable, which the database computes rather than the query asserting.
+  'GET /api/federal/watch-list',
 ];
 
 const GOLFNEX = [

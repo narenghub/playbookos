@@ -59,8 +59,12 @@ function fakeSam({ failDetails = false } = {}) {
   return { state, fetchImpl };
 }
 
+// allowUnmetered because every request here goes to `fetchImpl`, a function defined in this file.
+// Nothing reaches SAM.gov, so there is no allowance to take. It is spelled out at the call site
+// rather than defaulted, so a test that needs to prove metering cannot get it by forgetting —
+// those pass a real `reserve` instead, at the end of this file.
 const harvestOpts = (fetchImpl, over = {}) => ({
-  naics: ['541380', '325412'], psc: ['6505'],
+  naics: ['541380', '325412'], psc: ['6505'], allowUnmetered: true,
   pageSize: PAGE, maxPagesPerNaics: 10, fetchImpl, pauseMs: 0, log: () => {}, ...over,
 });
 
@@ -90,7 +94,7 @@ test('the description half reports its own requests, not the search half\'s', as
   const meter = { requests: 0 };
   const { rows } = await S.harvest(harvestOpts(fetchImpl, { meter }));
   const afterSearch = state.calls;
-  const d = await S.fetchDescriptions(rows, { fetchImpl, pauseMs: 0, meter });
+  const d = await S.fetchDescriptions(rows, { allowUnmetered: true, fetchImpl, pauseMs: 0, meter });
   assert.ok(d.fetched > 0, 'fixture sanity: descriptions were actually fetched');
   assert.strictEqual(d.httpRequests, state.detailCalls, 'must match the boundary');
   assert.strictEqual(d.httpRequests, state.calls - afterSearch, 'must exclude the search half');
@@ -100,7 +104,7 @@ test('A SHARED METER TOTALS BOTH HALVES — this is what the quota charge rests 
   const { state, fetchImpl } = fakeSam();
   const meter = { requests: 0 };
   const { rows } = await S.harvest(harvestOpts(fetchImpl, { meter }));
-  await S.fetchDescriptions(rows, { fetchImpl, pauseMs: 0, meter });
+  await S.fetchDescriptions(rows, { allowUnmetered: true, fetchImpl, pauseMs: 0, meter });
   assert.strictEqual(meter.requests, state.calls,
     `the shared meter said ${meter.requests}; the boundary saw ${state.calls}`);
   assert.ok(meter.requests > 10, `fixture sanity: ${meter.requests} requests, not one`);
@@ -112,7 +116,7 @@ test('A FAILED DESCRIPTION REQUEST IS STILL A REQUEST', async () => {
   const { state, fetchImpl } = fakeSam({ failDetails: true });
   const meter = { requests: 0 };
   const { rows } = await S.harvest(harvestOpts(fetchImpl, { meter }));
-  const d = await S.fetchDescriptions(rows, { fetchImpl, pauseMs: 0, meter });
+  const d = await S.fetchDescriptions(rows, { allowUnmetered: true, fetchImpl, pauseMs: 0, meter });
   assert.strictEqual(d.fetched, 0, 'fixture sanity: nothing succeeded');
   assert.ok(d.failed > 0, 'fixture sanity: it failed');
   assert.strictEqual(d.httpRequests, d.failed, 'every failure was a request and must be counted');
@@ -140,4 +144,117 @@ test('the count is the requests made, not the records found', async () => {
   assert.strictEqual(rows.length, 0, 'nothing found');
   assert.strictEqual(stats.httpRequests, 3, 'and three requests were still spent');
   assert.strictEqual(stats.httpRequests, state.calls);
+});
+
+// ── PREVENTIVE ACCOUNTING: RESERVE BEFORE THE ATTEMPT ───────────────────────
+//
+// Everything above measures requests honestly. None of it PREVENTS one. The charge landed at
+// close, so a run that overran the day only said so once it was over, and a run that was killed
+// said nothing at all.
+//
+// Owner directive 2026-12-02: "Reserve or charge request allowance before each network attempt,
+// including retries and document retrieval." These tests are about ORDER and REFUSAL, which is
+// what separates a meter from a gate.
+
+/** A reserve that grants `budget` times and refuses after, recording the order of events. */
+function fakeReserve(budget, trace) {
+  let left = budget;
+  return async (n = 1) => {
+    if (left < n) {
+      trace.push('reserve:refused');
+      return { granted: false, reserved: budget, ceiling: budget, remaining: 0, because: 'today\'s budget is spent' };
+    }
+    left -= n;
+    trace.push('reserve:granted');
+    return { granted: true, reserved: budget - left, ceiling: budget, remaining: left, because: null };
+  };
+}
+
+test('NO ACCOUNTING, NO REQUESTS — harvest refuses rather than running unmetered', async () => {
+  // The production failure this reverses: beginSync threw, the job logged "sync record: NOT
+  // OPENED", and the harvest carried on. 193 import batches against 0 sync runs.
+  let called = false;
+  const fetchImpl = async () => { called = true; throw new Error('must never be reached'); };
+  await assert.rejects(
+    () => S.harvest({ naics: ['325412'], psc: [], fetchImpl, log: () => {} }),
+    (e) => e.name === 'QuotaRefused' && /refuses to run without request accounting/.test(e.message));
+  assert.strictEqual(called, false, 'and not one request was attempted');
+});
+
+test('fetchDescriptions refuses too — document retrieval is not the cheap half', async () => {
+  let called = false;
+  const fetchImpl = async () => { called = true; throw new Error('must never be reached'); };
+  await assert.rejects(
+    () => S.fetchDescriptions([{ NoticeId: 'n1' }], { fetchImpl, pauseMs: 0 }),
+    (e) => e.name === 'QuotaRefused');
+  assert.strictEqual(called, false);
+});
+
+test('THE RESERVATION HAPPENS BEFORE THE REQUEST, NOT AFTER IT', async () => {
+  // The whole of the directive's first sentence. If these interleave the other way, the ceiling is
+  // a report rather than a control, which is exactly what it was.
+  const trace = [];
+  const { fetchImpl } = fakeSam();
+  const wrapped = async (...args) => { trace.push('fetch'); return fetchImpl(...args); };
+  await S.harvest(harvestOpts(wrapped, { allowUnmetered: false, reserve: fakeReserve(99, trace) }));
+
+  assert.ok(trace.length >= 2, 'fixture sanity: something happened');
+  assert.strictEqual(trace[0], 'reserve:granted', 'the first event must be a reservation');
+  // Every fetch is immediately preceded by a grant, with no fetch running on unreserved allowance.
+  for (let i = 0; i < trace.length; i += 1) {
+    if (trace[i] === 'fetch') {
+      assert.strictEqual(trace[i - 1], 'reserve:granted',
+        `the fetch at position ${i} was not preceded by a granted reservation`);
+    }
+  }
+  const grants = trace.filter((x) => x === 'reserve:granted').length;
+  const fetches = trace.filter((x) => x === 'fetch').length;
+  assert.strictEqual(grants, fetches, 'one reservation per request, neither more nor fewer');
+});
+
+test('A REFUSAL MEANS THE REQUEST IS NOT MADE', async () => {
+  const trace = [];
+  const { state, fetchImpl } = fakeSam();
+  const wrapped = async (...args) => { trace.push('fetch'); return fetchImpl(...args); };
+  // Two grants, then refusal. The harvest wants nine.
+  await assert.rejects(
+    () => S.harvest(harvestOpts(wrapped, { reserve: fakeReserve(2, trace) })),
+    (e) => e.name === 'QuotaRefused' && /budget is spent/.test(e.message));
+  assert.strictEqual(state.searchCalls, 2, 'exactly the two that were paid for');
+  assert.strictEqual(trace.filter((x) => x === 'fetch').length, 2);
+  assert.strictEqual(trace[trace.length - 1], 'reserve:refused',
+    'the run ends on the refusal, not on a request that slipped through');
+});
+
+test('a retry costs allowance, because the far end counted it', async () => {
+  // A failing request is still a request. Reserving only for successes would make an outage free
+  // precisely when the API is least willing to be hammered.
+  const trace = [];
+  const fetchImpl = async () => { trace.push('fetch'); throw new Error('simulated timeout'); };
+  await assert.rejects(
+    () => S.harvest(harvestOpts(fetchImpl, { reserve: fakeReserve(99, trace) })),
+    /simulated timeout/);
+  assert.strictEqual(trace.filter((x) => x === 'reserve:granted').length,
+    trace.filter((x) => x === 'fetch').length,
+    'the failed attempt reserved allowance like any other');
+  assert.ok(trace.filter((x) => x === 'fetch').length >= 1);
+});
+
+test('a QuotaRefused is a HarvestError, so existing handlers still catch it', async () => {
+  // It must not be a NEW error class that every caller has to learn about. It carries a different
+  // name so logs can tell a control from an outage, and the same ancestry so nothing breaks.
+  const err = new S.QuotaRefused('spent', { remaining: 0 });
+  assert.ok(err instanceof S.HarvestError);
+  assert.ok(err instanceof Error);
+  assert.strictEqual(err.name, 'QuotaRefused');
+});
+
+test('allowUnmetered is the ONLY way past accounting, and it has to be written down', async () => {
+  // Grepping for it finds every place that opted out. A default would have no such property.
+  const src = require('node:fs').readFileSync(require.resolve('./sam-sgs'), 'utf8');
+  const m = src.match(/function requireAccounting\(\{[^}]*\}\) \{([\s\S]*?)\n\}/);
+  assert.ok(m, 'requireAccounting is gone — the refusal it enforces is gone with it');
+  assert.ok(/allowUnmetered === true/.test(m[1]),
+    'the exemption must be an explicit true, not any truthy value');
+  assert.ok(/throw new QuotaRefused/.test(m[1]), 'and the default path must refuse');
 });

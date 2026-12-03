@@ -70,7 +70,7 @@ them**. An offer missing any one of them is not a weak offer. It is ineligible.
 |---|---|---|
 | NYSDOH ELAP certification | **NOT HELD** | no certificate on file |
 | NELAP accreditation | **NOT HELD** | no certificate on file |
-| ISO/IEC 17025 (implied by the above) | **NOT HELD** | a *proposed target* for the planned laboratory, pending owner confirmation |
+| ISO/IEC 17025 (implied by the above) | **NOT HELD** | a strategic accreditation TARGET for the planned laboratory — not held, not applied for |
 | NIST WP/WS proficiency participation | **NOT HELD** | no enrolment |
 | DOE MAPEP proficiency participation | **NOT HELD** | no enrolment |
 | DOECAP-AP audit status | **NOT HELD** | never audited |
@@ -79,14 +79,34 @@ them**. An offer missing any one of them is not a weak offer. It is ineligible.
 | **Two years of proficiency-test results** | **NOT POSSIBLE BY THE DEADLINE** | the first year cannot be compressed |
 | Quality assurance / quality control manual | **NOT HELD for a testing laboratory** | ISO 9001 and ISO/IEC 27001 are held, and neither is a laboratory QA/QC manual |
 
-What Abiozen does hold: **ISO 9001** (quality management) and **ISO/IEC 27001** (information
-security). Both are real and neither is relevant to laboratory testing competence. A reader
-skimming a capability statement could mistake "ISO certified" for "ISO 17025 accredited"; they are
-different standards for different things, and this solicitation asks for the one we do not have.
+What Abiozen does hold, **with the certificate evidence named rather than the certification merely
+asserted**:
 
-The Buffalo Grove QC and analytical laboratory is **planned / in development**, with ISO 17025 as a
-*proposed* accreditation target **pending the owner's confirmation**. It is not operational and not
-accredited, and nothing in this assessment claims otherwise.
+| Held | Certificate | Issued by | Valid to |
+|---|---|---|---|
+| ISO 9001:2015 | 300626010114 | ARS Assessment Private Limited (UAF CB-MS-3923) | 2029-06-29 |
+| ISO/IEC 27001:2022 | 300626050115 | ARS Assessment Private Limited | 2029-06-29 |
+
+Both are real and neither is relevant to laboratory testing competence. A reader skimming a
+capability statement could mistake "ISO certified" for "ISO 17025 accredited"; they are different
+standards for different things, and this solicitation asks for the one we do not have.
+
+⚠️ **Neither is recorded as `verified` in the capability registry**, and that is not an oversight.
+`verified_capabilities` carries a CHECK that makes `verification_status = 'verified'` unreachable
+without an evidence source, a verifier, a verified_at date, an approval id and a valid_from. The
+certificates above supply the evidence; the **approval id is the owner's act**, and inventing one
+would defeat the only control that makes a row in that registry mean anything. The exact command is
+in the acceptance package under owner actions.
+
+**ISO 17025 is a strategic accreditation target for the planned laboratory, not a currently held
+accreditation.** The Buffalo Grove QC and analytical laboratory is **planned / in development**.
+Nothing in this assessment claims it is operational or accredited.
+
+**Environmental radiochemistry and proficiency-programme participation are not claimed at any
+status.** They are not capabilities Abiozen has assessed itself for; whether they are feasible at
+all is a separate question about instruments, licensing and waste handling that has not been asked.
+They are recorded as verification tasks, not as planned capabilities, because "planned" would
+assert a decision nobody has made.
 
 ## 4. The two-year proficiency record is the hard stop
 
@@ -135,8 +155,8 @@ Recorded as a verification task list rather than prose, because this contract re
 cycle is the real opportunity. Roughly ordered by lead time:
 
 1. **Buffalo Grove laboratory operational** — instruments, staff, methods validated.
-2. **Owner confirms ISO 17025 as the accreditation target.** It is currently *proposed*, and the
-   rest of this list depends on it.
+2. **Owner confirms ISO 17025 as the accreditation target.** It is a strategic target, not a
+   currently held accreditation and not one applied for. The rest of this list depends on it.
 3. **Enrol in the proficiency programmes now** — NIST WP/WS, MAPEP, ERA, NPDES PE. The two-year
    clock starts at enrolment, not at bid time, so enrolment is the single highest-value action on
    this list and the cheapest.
@@ -207,7 +227,12 @@ never to be fabricated:
 - No accreditation Abiozen does not hold is claimed, implied, or described as "in progress" where it
   has not been applied for.
 - The Buffalo Grove laboratory is described as planned/in development throughout. ISO 17025 is
-  described as a *proposed* target pending owner confirmation.
+  described as a strategic accreditation TARGET, never as held or in progress.
+- ISO 9001 and ISO/IEC 27001 are stated with their certificate numbers, issuing body and expiry,
+  and are explicitly NOT recorded as `verified` in the capability registry, because the approval
+  that would make them so is the owner's to give.
+- Environmental radiochemistry and proficiency-programme participation are claimed at no status at
+  all. Their feasibility is an open verification task.
 - No supplier or subcontractor commitment is asserted. No laboratory has been approached about this
   solicitation.
 - No price has been estimated.

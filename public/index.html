@@ -4231,8 +4231,9 @@ window.federalWorkflowPage = async function federalWorkflowPage() {
     API('/federal/assignments').catch(function (e) { return { error: e.message }; }),
     API('/federal/verification-tasks').catch(function (e) { return { error: e.message }; }),
     API('/federal/capabilities').catch(function (e) { return { error: e.message }; }),
+    API('/federal/watch-list').catch(function (e) { return { error: e.message }; }),
   ]);
-  window._fwState.data = { pipeline: r[0], assignments: r[1], tasks: r[2], caps: r[3] };
+  window._fwState.data = { pipeline: r[0], assignments: r[1], tasks: r[2], caps: r[3], watch: r[4] };
 
   if (r[0] && r[0].error) {
     // Shown empty with the reason rather than filled with assumptions. If this says the schema is
@@ -4257,8 +4258,10 @@ function fwShell() {
       + '<b style="color:' + FW_STAGE_COLOUR[s] + '">' + n + '</b> ' + FW_STAGE_LABEL[s] + '</span>';
   }).join('');
 
+  var watchCount = (d.watch && d.watch.count) || 0;
   var tabs = [['pipeline', 'Pipeline'], ['assignments', 'Assignments'],
-    ['gaps', 'Verification gaps'], ['capabilities', 'Capabilities']];
+    ['gaps', 'Verification gaps'], ['capabilities', 'Capabilities'],
+    ['watch', 'Watch list' + (watchCount ? ' (' + watchCount + ')' : '')]];
   var tabBar = tabs.map(function (t) {
     var on = window._fwState.tab === t[0];
     return '<button onclick="fwTab(\'' + t[0] + '\')" style="margin-right:8px;padding:6px 14px;'
@@ -4290,6 +4293,92 @@ function fwShell() {
     + '<div id="fw-tab"></div>';
 }
 
+// ── TAB 5: THE EARLY-OPPORTUNITY WATCH LIST ──────────────────────────────────
+//
+// Owner directive 2026-12-02 item 5. These notices are NOT biddable and the screen says so once,
+// at the top, rather than qualifying every row.
+//
+// Each of the three signals shows the SENTENCE it was derived from. A derived date with no text
+// behind it is a number a recruiter has to trust; with the text, it is a prompt to open the notice
+// and check. That is the difference between a finding and a hint, and only one of them is honest
+// about what a regex produced.
+function fwWatchSignal(label, colour, text, evidence) {
+  return '<div style="margin-top:4px;font-size:11px">'
+    + '<span style="color:' + colour + ';font-weight:700">' + fwEsc(label) + '</span> '
+    + '<span style="color:var(--gray)">' + fwEsc(text) + '</span>'
+    + (evidence
+      ? '<div style="margin:2px 0 0 12px;padding-left:8px;border-left:2px solid var(--border);'
+        + 'color:var(--gray);font-style:italic">&ldquo;' + fwEsc(evidence) + '&rdquo;</div>'
+      : '')
+    + '</div>';
+}
+
+function fwWatchList() {
+  var w = window._fwState.data.watch || {};
+  if (w.error) return fwErr(w, 'The watch list could not load');
+  var rows = w.items || [];
+
+  var head = '<div class="card">'
+    + '<div class="card-title">Early opportunities &mdash; not biddable</div>'
+    + '<p style="color:var(--gray);font-size:12px;margin:0">'
+    + 'Presolicitations and sources-sought notices. A reply to one of these is market research, '
+    + 'not a bid &mdash; and it is the last point at which a qualification gap can still be raised '
+    + 'with a contracting officer. On 2 December 2026, three of four assessed solicitations had a '
+    + 'predecessor whose window had already closed; DOE BSA478026&rsquo;s by ten weeks.</p>'
+    + '<p style="color:var(--gray);font-size:11px;margin:8px 0 0">'
+    + 'These rows cannot reach the bid board. <code>is_biddable</code> is computed by the database '
+    + 'from the notice type, so putting one there would mean writing a column Postgres owns.</p>'
+    + '</div>';
+
+  if (!rows.length) {
+    return head + '<div class="card"><p style="color:var(--gray)">'
+      + 'No presolicitation or sources-sought notices are currently held. They arrive with the '
+      + 'next harvest &mdash; the harvester now keeps them instead of discarding them.</p></div>';
+  }
+
+  var body = rows.map(function (r) {
+    var sig = '';
+    if (r.questions_deadline && r.questions_deadline.date) {
+      sig += fwWatchSignal(
+        r.questions_deadline.passed ? 'QUESTIONS CLOSED' : 'Questions due',
+        r.questions_deadline.passed ? 'var(--danger)' : 'var(--warn)',
+        r.questions_deadline.date, r.questions_deadline.evidence);
+    }
+    if (r.document_access && r.document_access.posture === 'gated') {
+      sig += fwWatchSignal('DOCUMENTS GATED', 'var(--danger)',
+        r.document_access.why || r.document_access.portal, r.document_access.evidence);
+    } else if (r.document_access && r.document_access.posture === 'unknown') {
+      sig += fwWatchSignal('Document access unknown', 'var(--gray)',
+        r.document_access.why || '', null);
+    }
+    if (r.approved_sources && r.approved_sources.restricted) {
+      sig += fwWatchSignal('APPROVED SOURCES ONLY', 'var(--danger)',
+        (r.approved_sources.cages || []).join(', ') || 'named sources',
+        r.approved_sources.evidence);
+    }
+
+    var deadline = r.response_deadline
+      ? new Date(r.response_deadline).toISOString().slice(0, 10)
+      : 'none stated';
+
+    return '<div style="border-top:1px solid var(--border);padding:10px 0">'
+      + '<b style="font-size:13px">' + fwEsc(r.title || r.notice_id) + '</b>'
+      + ' <span style="font-size:11px;color:var(--teal)">' + fwEsc(r.notice_type) + '</span>'
+      + '<div style="font-size:11px;color:var(--gray)">'
+      + fwEsc(r.agency || '') + ' &middot; ' + fwEsc(r.solicitation_number || r.notice_id)
+      + ' &middot; responds by ' + fwEsc(deadline) + '</div>'
+      + sig
+      + (r.source_url
+        ? '<div style="margin-top:4px"><a href="' + fwEsc(r.source_url) + '" target="_blank" '
+          + 'rel="noopener noreferrer" style="font-size:11px;color:var(--teal)">open the notice at SAM.gov</a></div>'
+        : '')
+      + '</div>';
+  }).join('');
+
+  return head + '<div class="card"><div class="card-title">'
+    + rows.length + ' notice(s) to watch</div>' + body + '</div>';
+}
+
 window.fwTab = function fwTab(t) {
   window._fwState.tab = t;
   document.getElementById('content').innerHTML = fwShell();
@@ -4303,6 +4392,7 @@ window.fwRenderTab = function fwRenderTab() {
   if (t === 'assignments') host.innerHTML = fwAssignments();
   else if (t === 'gaps') host.innerHTML = fwGaps();
   else if (t === 'capabilities') host.innerHTML = fwCapabilities();
+  else if (t === 'watch') host.innerHTML = fwWatchList();
   else host.innerHTML = fwPipeline();
 };
 
