@@ -196,9 +196,17 @@ const h = (t) => { console.log(`\n${bar()}\n${t}\n${bar()}`); };
        -- refused the whole fixture: the constraint was right and the fixture was wrong, which
        -- is the third time a hand-written fixture in this repo has been corrected by a CHECK
        -- rather than by a reader. 6505 is Drugs and Biologicals, a real code of the right shape.
+       -- deadline_confirmed_at IS DELIBERATELY NULL, and this is the load-bearing line.
+       -- is_biddable is a GENERATED column requiring a confirmed deadline, so leaving it unset
+       -- means THE DATABASE keeps this fixture off the biddable board — the same mechanism that
+       -- keeps presolicitations off it. That matters because the fixture CANNOT BE DELETED
+       -- afterwards: once any audit event names it, the append-only trigger forbids removing the
+       -- audit rows and their FK is ON DELETE RESTRICT, so the opportunity is permanently
+       -- resident. A resident fixture must therefore be unbiddable by construction, not by label.
+       -- canAssemble needs an unexpired deadline, not a confirmed one, so the workflow still runs.
        VALUES ($1,$2,$3,$4,$5,'FIXTURE AGENCY (not a real buyer)','541380','6505',$6,
-               'combined_synopsis', NOW() + INTERVAL '30 days', true, NOW(),
-               'verify-federal-workflow-live.js', CURRENT_DATE - 1, $7, 'open',
+               'combined_synopsis', NOW() + INTERVAL '30 days', true, NULL,
+               NULL, CURRENT_DATE - 1, $7, 'open',
                'https://example.invalid/fixture')`,
       [oppId, companyId, batchId, `FIXTURE-${SUFFIX}`,
         'FIXTURE — item 9 workflow demonstration (NOT A REAL SOLICITATION)',
@@ -237,7 +245,9 @@ const h = (t) => { console.log(`\n${bar()}\n${t}\n${bar()}`); };
 
     const asg = await hit('POST', '/api/federal/assignments', {
       opportunity_id: oppId, assigned_to: me,
-      responsibility: 'Confirm the fixture requirement (item 9 demonstration)',
+      // One of the seven values opportunity_assignments_responsibility permits. My first version
+      // sent a free-text sentence and the database refused it — the constraint was right.
+      responsibility: 'confirm_deadline',
       due_on: new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10),
     });
     check('an assignment is created', asg.status, 201);
@@ -387,26 +397,55 @@ const h = (t) => { console.log(`\n${bar()}\n${t}\n${bar()}`); };
       for (const id of made.tasks) await query('DELETE FROM opportunity_verification_tasks WHERE id = $1', [id]);
       for (const id of made.assignments) await query('DELETE FROM opportunity_assignments WHERE id = $1', [id]);
       for (const id of made.assessments) await query('DELETE FROM opportunity_assessments WHERE id = $1', [id]);
-      // Audit rows reference the opportunity with ON DELETE RESTRICT, so they go before it. These
-      // are rows this run's own actions produced, identified by the fixture's id.
-      await query('DELETE FROM opportunity_audit_events WHERE opportunity_id = ANY($1)',
-        [made.opportunities]);
-      for (const id of made.opportunities) await query('DELETE FROM federal_opportunities WHERE id = $1', [id]);
-      for (const id of made.batches) await query('DELETE FROM opportunity_import_batches WHERE id = $1', [id]);
+      // ── THE AUDIT TRAIL AND THE OPPORTUNITY STAY, AND THAT IS CORRECT ──────
+      //
+      // The first version of this deleted the audit events so the opportunity could follow them.
+      // The database refused: `opportunity_audit_events is append-only: an audit event may not be
+      // altered or deleted`. The trigger was right and the cleanup was wrong.
+      //
+      // Which leaves a real consequence rather than a tidy one. Audit rows reference the
+      // opportunity ON DELETE RESTRICT and cannot themselves be removed, so ONCE A DEMONSTRATION
+      // HAS BEEN AUDITED ITS FIXTURE IS PERMANENTLY RESIDENT. Two properties were in tension and
+      // only one of them can be preserved: an audit trail that can be erased to tidy up is not an
+      // audit trail.
+      //
+      // So the fixture stays, and is made HARMLESS BY CONSTRUCTION rather than by removal — it is
+      // created with no confirmed deadline, so the generated column is_biddable is false and the
+      // database keeps it off the biddable board. That is asserted below, because "it is labelled"
+      // is a weaker guarantee than "the database will not let it count".
+      const retained = (await query(
+        `SELECT COUNT(*)::int AS n,
+                COUNT(*) FILTER (WHERE is_biddable)::int AS biddable
+           FROM federal_opportunities WHERE id = ANY($1)`, [made.opportunities])).rows[0];
+      if (retained.biddable === 0) {
+        ok(`the ${retained.n} fixture opportunity row(s) are retained with their audit trail, `
+          + 'and NONE is biddable — is_biddable is generated, so this is the database refusing');
+      } else {
+        bad('A RETAINED FIXTURE IS ON THE BIDDABLE BOARD',
+          `${retained.biddable} of ${retained.n} — a demonstration has entered the live pipeline`);
+      }
 
-      // Assert MY FIXTURES ARE GONE. Never that a table is empty — that is a statement which
-      // becomes false the moment the product is used, and when it starts failing the obvious fix
-      // is to widen the DELETE.
+      // And prove the append-only guarantee rather than assuming it, since this run depends on it.
+      try {
+        await query('DELETE FROM opportunity_audit_events WHERE opportunity_id = ANY($1)',
+          [made.opportunities]);
+        bad('the audit trail was deletable', 'append-only is not being enforced');
+      } catch (e) {
+        if (/append-only/i.test(e.message)) ok('the audit trail refuses deletion — append-only holds');
+        else bad('the audit delete failed for the wrong reason', e.message);
+      }
+
+      // Assert MY FIXTURES ARE GONE, for everything that CAN go. Never that a table is empty —
+      // that is a statement which becomes false the moment the product is used, and when it starts
+      // failing the obvious fix is to widen the DELETE.
       const leaks = (await query(
-        `SELECT (SELECT COUNT(*)::int FROM federal_opportunities WHERE id = ANY($1))   AS opps,
-                (SELECT COUNT(*)::int FROM opportunity_proposals WHERE id = ANY($2))   AS props,
-                (SELECT COUNT(*)::int FROM opportunity_assignments WHERE id = ANY($3)) AS asgs,
-                (SELECT COUNT(*)::int FROM opportunity_import_batches WHERE id = ANY($4)) AS batches`,
-        [made.opportunities, made.proposals, made.assignments, made.batches])).rows[0];
-      const total = leaks.opps + leaks.props + leaks.asgs + leaks.batches;
+        `SELECT (SELECT COUNT(*)::int FROM opportunity_proposals WHERE id = ANY($1))   AS props,
+                (SELECT COUNT(*)::int FROM opportunity_assignments WHERE id = ANY($2)) AS asgs,
+                (SELECT COUNT(*)::int FROM opportunity_submissions WHERE id = ANY($3)) AS subs`,
+        [made.proposals, made.assignments, made.submissions])).rows[0];
+      const total = leaks.props + leaks.asgs + leaks.subs;
       if (total === 0) {
-        const n = Object.values(made).reduce((a, v) => a + v.length, 0);
-        ok(`all ${n} fixture row(s) removed by id, none leaked`);
+        ok('every removable fixture row was removed by id, none leaked');
       } else bad('fixtures leaked', JSON.stringify(leaks));
     } catch (e) {
       bad('cleanup failed', e && e.message);

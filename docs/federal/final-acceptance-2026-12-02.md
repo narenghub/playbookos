@@ -363,6 +363,37 @@ The cleanup still worked while the harness was aborting: *"all 1 fixture row(s) 
 leaked."* That is the self-cleaning rule doing its job on the failure path, which is the path that
 matters.
 
+### 8c. A design conflict the verification exposed, and how it resolves
+
+The second deployed run got further and hit something more interesting than a typo.
+
+`opportunity_audit_events` is append-only — a trigger added in v6 refuses any UPDATE or DELETE —
+and its foreign key to the opportunity is `ON DELETE RESTRICT`. Put together:
+**once a demonstration has been audited, its fixture opportunity is permanently resident.** The
+audit rows cannot be removed, and the opportunity cannot be removed while they reference it.
+
+The cleanup tried to delete the audit rows so the opportunity could follow, and the database
+refused: *"opportunity_audit_events is append-only: an audit event may not be altered or
+deleted."* **The trigger was right and the cleanup was wrong.** An audit trail that can be erased
+to tidy up is not an audit trail.
+
+So two properties were in tension and only one could be kept. The resolution is not to delete the
+fixture but to **make it harmless by construction**: it is now created with `deadline_confirmed_at`
+NULL, so the generated column `is_biddable` is **false** and the database keeps it off the biddable
+board — the same mechanism that keeps presolicitations off it. `canAssemble` needs an unexpired
+deadline, not a confirmed one, so the whole workflow still runs.
+
+That is a stronger guarantee than deleting it would have been. "The fixture was removed" depends on
+the cleanup having worked; "the database will not let a fixture count as biddable" does not depend
+on anything going right afterwards.
+
+The run now asserts both: that the retained fixtures are **not biddable**, and that the audit trail
+**refuses deletion** — proving the append-only guarantee rather than assuming the guarantee this
+run depends on.
+
+⚠️ **Consequence to know:** each full run leaves one labelled, non-biddable fixture opportunity and
+its audit trail on staging, permanently. That is the designed cost of an append-only audit.
+
 ---
 
 ## 9. ⚠️ Not done. Stated plainly rather than softened.
