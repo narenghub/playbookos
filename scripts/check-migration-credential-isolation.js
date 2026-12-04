@@ -143,7 +143,61 @@ if (!fs.existsSync(dbPath)) {
     : ok(`src/lib/db.js never mentions ${NEEDLE}`);
 }
 
-// ── 3. THE SCANNER BITES — PLANTED VIOLATION ─────────────────────────────────
+// ── 3. THE APPLICATION SERVICE RUNS NO PRIVILEGED PRE-DEPLOY ─────────────────
+//
+// Owner directive 2026-12-04 item 1: *"remove the privileged application pre-deploy command."*
+//
+// railway.json's preDeployCommand runs on the APPLICATION service, with the APPLICATION's
+// variables, on every deploy — including deploys that are not releases, such as the env-var
+// redeploy during a credential rotation. It carried
+// `node scripts/migrate-inquiry-direction-check.js --apply`, which is DDL: ALTER TABLE … DROP
+// CONSTRAINT / ADD CONSTRAINT.
+//
+// Three reasons it is gone rather than merely unused:
+//
+//   1. IT IS ALREADY IN THE CHAIN. src/lib/db.js:1021-1023 widens the same constraint inside
+//      migrateSchemas(), which is SCHEMA_STEPS[2] with required: true.
+//      scripts/check-inquiry-constraint-in-chain.js proves it on a database that starts with
+//      production's narrow constraint and real rows — including the negative control, without
+//      which "the insert succeeded afterwards" would be equally true of a dropped CHECK.
+//   2. BOOT ALREADY FAILS CLOSED WITHOUT IT. src/lib/schema-ready.js REQUIRED_CHECK_VALUES holds
+//      ['inquiry_messages', 'inquiry_messages_direction_check', 'outbound_pending'], so an
+//      unwidened constraint stops the server starting rather than producing a runtime violation
+//      on the first drafted buyer letter.
+//   3. UNDER ENG-003 IT WOULD BREAK EVERY DEPLOY. The restricted application role will not own
+//      inquiry_messages, so the script would correctly refuse — "not a member of the owner, ALTER
+//      TABLE requires ownership" — and a failing preDeployCommand blocks the deploy. The
+//      privileged pre-deploy is not just redundant; it is incompatible with the role separation
+//      it would have to run under.
+//
+// So this asserts the absence. A removal with nothing watching it comes back.
+const railwayPath = path.join(ROOT, 'railway.json');
+if (!fs.existsSync(railwayPath)) {
+  note('railway.json is absent — the pre-deploy assertion was skipped, not passed');
+} else {
+  let cfg = null;
+  try { cfg = JSON.parse(fs.readFileSync(railwayPath, 'utf8')); } catch (e) {
+    bad('railway.json does not parse', e.message);
+  }
+  if (cfg) {
+    const pre = cfg.deploy && cfg.deploy.preDeployCommand;
+    const cmds = pre == null ? [] : (Array.isArray(pre) ? pre : [String(pre)]);
+    if (!cmds.length) {
+      ok('railway.json declares no preDeployCommand on the application service');
+    } else {
+      // A pre-deploy is not forbidden outright — a read-only check would be fine. DDL is not.
+      const ddl = cmds.filter((c) => /migrate|ALTER\s+TABLE|CREATE\s+TABLE|--apply/i.test(String(c)));
+      ddl.length
+        ? bad(`railway.json runs ${ddl.length} privileged pre-deploy command(s) on the application service`,
+          `${ddl.join(' | ')}\n          Migrations belong in the release path (scripts/release.sh → `
+          + 'release-migrate.js) under MIGRATION_DATABASE_URL, not on every deploy under the '
+          + "application's own credential.")
+        : ok(`railway.json's ${cmds.length} pre-deploy command(s) apply no schema changes`);
+    }
+  }
+}
+
+// ── 4. THE SCANNER BITES — PLANTED VIOLATION ─────────────────────────────────
 //
 // A clean sweep and a broken sweep look identical. So: a copy of the tree with one line added,
 // scanned by the same function. If this does not go red, section 1 proved nothing.
@@ -179,7 +233,7 @@ try {
   if (tmp) { try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (_) { /* best effort */ } }
 }
 
-// ── 4. THE HALF THIS CANNOT PROVE, STATED ────────────────────────────────────
+// ── 5. THE HALF THIS CANNOT PROVE, STATED ────────────────────────────────────
 console.log('');
 note('WHAT THIS DOES NOT ESTABLISH — the environment half.');
 note(`  Code that never reads ${NEEDLE} is not a process that cannot read it. If the variable`);

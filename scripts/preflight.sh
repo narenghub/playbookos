@@ -713,10 +713,56 @@ pf_step "CPHI reconciliation is auditable, repeatable and recoverable" node scri
 # `git status` was run for an unrelated reason. .gitignore stops only the `git add -A` accident; this
 # is the half that holds against `git add -f` and cannot be forgotten.
 pf_step "no database dump is sitting in the working tree" node scripts/check-no-database-dumps.js
-pf_step "the migration is a pre-deploy step, not part of starting the server" node scripts/check-deploy-ordering.js
+pf_step "the migration runs in the release path, not on deploy and not at startup" node scripts/check-deploy-ordering.js
 pf_step "the production reconciliation gate cannot be talked past" node scripts/check-cphi-production-path.js
 pf_step "database TLS verification refuses the wrong certificate" node scripts/check-db-tls-verification.js
 pf_step "the migration connects as the migrator, not as DATABASE_URL" node scripts/check-migrate-connection-ordering.js
+
+# ── THE RELEASE CONTROLS, NOW MANDATORY RATHER THAN OPTIONAL ──────────────────
+#
+# Owner directive 2026-12-04 item 2: *"Authorize integration of the ledger gate suite, independent
+# clearance verification and migration delta checks into the mandatory release workflow and
+# appropriate CI checks. Execution time is not a reason to leave critical security and release
+# controls optional."*
+#
+# These three were written and run by hand, which is the same as not having them: a control that is
+# only exercised when somebody remembers it is a control whose absence nothing reports. They belong
+# here specifically because scripts/release.sh step 1 runs this script and refuses on any exit
+# other than 0 — so preflight is the single place that makes them mandatory for a release without
+# adding a second gate that could drift from this one.
+#
+# Exit status is preserved by pf_step, which captures $? directly from the command with no pipe
+# between them, and by the three-verdict aggregator in scripts/lib/verdict.sh: exit 3 is INCOMPLETE,
+# not a pass. scripts/preflight-verdict.test.js drives that aggregator with synthetic codes.
+#
+# The clearance verification (scripts/check-release-cleared.js) is deliberately NOT here: it asks a
+# live database whether a specific commit was cleared, so it belongs where the commit and the
+# database exist — release.sh step 3, which already runs it as its own command.
+
+# The whole release sequence, driven against a fake `railway` on PATH that records its arguments, in
+# a throwaway git repository. 19 cases, each asserting a REFUSAL: a bad sha, a wrong HEAD, a dirty
+# tree, preflight exiting 1 and exiting 3, a failed migration, an uncleared ledger, an UNREADABLE
+# ledger, and the two steps after the deploy refusing rather than printing RELEASED. The positive
+# control runs FIRST, because a suite where every case expects a refusal passes completely if the
+# script is simply broken. It also asserts the deploy's ARGUMENTS, which is how the missing
+# `--commit` was found: `railway redeploy` without it redeploys the LATEST image, so every gate
+# could pass for the commit the operator verified and a different artifact could ship.
+pf_step "the release sequence refuses at every gate, and deploys the exact commit" node scripts/check-release-sequence-gating.js
+
+# The application must not be able to reach the migrator's credential. Scans src/ and server.js
+# with comments stripped, asserts src/lib/db.js builds its pool from DATABASE_URL, asserts
+# railway.json declares no privileged pre-deploy, and PLANTS a violation in a copy of the tree —
+# because a clean sweep and a broken sweep look identical from the outside. It states in its own
+# output the half it cannot prove: whether the variable is PRESENT in the application service's
+# environment is a Railway placement fact, not a repository fact, and remains an owner action.
+pf_step "the application cannot reach the migrator credential from code" node scripts/check-migration-credential-isolation.js
+
+# Item 1's premise, measured rather than read. Builds a database holding production's NARROW
+# constraint with representative rows, runs the chain, and checks the widening — with the negative
+# control that makes the result mean something, since an INSERT succeeding afterwards is equally
+# true of a CHECK that was dropped rather than widened. Also: data preserved, idempotent on a third
+# run, invalid values still rejected. Exits 3 without a Postgres rather than passing quietly.
+pf_step "the migration chain widens the inquiry constraint, and did not drop it" node scripts/check-inquiry-constraint-in-chain.js
 
 pf_step "the release posture is still inert where it must be" node scripts/check-release-safety-posture.js
 
