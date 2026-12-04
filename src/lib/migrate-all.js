@@ -441,6 +441,18 @@ const SCHEMA_STEPS = [
     required: true,
     run: (q) => applyVersioned(q, require('./office/opportunity-audit-schema')),
   },
+  {
+    // LAST on purpose. This creates the table boot reads to decide whether a build may run, and
+    // the row recording a release is written only after every step above has succeeded. Creating
+    // it last keeps the sequence honest: the evidence cannot exist before the work it describes.
+    //
+    // Its second statement re-applies the runtime REVOKE on every migration, because
+    // prod-roles.sql re-grants on ALL TABLES and ALTER DEFAULT PRIVILEGES would otherwise hand
+    // the application INSERT on the very table that authorises it to run.
+    name: 'release ledger',
+    required: true,
+    run: (q) => require('./release-ledger').ensureReleaseLedger(q),
+  },
 ];
 
 // Seeds are DML, not DDL — an application role could run them. They are here because they belong

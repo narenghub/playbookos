@@ -89,7 +89,11 @@ const REQUIRED_CHECK_VALUES = Object.freeze([
  * @returns {{ready: boolean, missingTables: string[], missingColumns: string[],
  *            staleConstraints: string[], error?: string}}
  */
-async function check(q) {
+// `release` is false for the callers that run BEFORE a release is cleared — the migrator, and the
+// release job's own verification. Asking them "is this commit already cleared?" would be asking
+// the question they exist to answer, and on Railway it would make every pre-deploy migration
+// report a database it had just correctly migrated as not ready.
+async function check(q, { release = true } = {}) {
   const missingTables = [];
   const missingColumns = [];
   const staleConstraints = [];
@@ -128,10 +132,46 @@ async function check(q) {
   } catch (e) {
     return { ready: false, missingTables, missingColumns, staleConstraints, error: e.message };
   }
+  const rel = release
+    ? await checkRelease(q)
+    : { cleared: true, applicable: false, reason: 'release check not requested by this caller' };
   return {
-    ready: !missingTables.length && !missingColumns.length && !staleConstraints.length,
-    missingTables, missingColumns, staleConstraints,
+    ready: !missingTables.length && !missingColumns.length && !staleConstraints.length
+      && rel.cleared,
+    missingTables, missingColumns, staleConstraints, release: rel,
   };
+}
+
+// ── IS THIS EXACT BUILD CLEARED TO RUN? ──────────────────────────────────────
+//
+// The checks above ask whether the database looks right. They cannot ask whether the migration for
+// THIS release ran, because they are a hand-maintained list of tables and constraints — a release
+// that adds one column nobody added to that list would pass every one of them.
+//
+// So boot also reads the release ledger, which answers the only question that is exact: has a
+// migration job recorded success for the commit this build was made from?
+//
+// WHEN IT APPLIES. Only where a deployment identity exists. Off Railway — a developer's machine,
+// the test harness, a scratch cluster — there is no release to clear and the gate does not apply.
+// On Railway it ALWAYS applies, and a missing commit identity there is a refusal rather than a
+// skip: an environment that cannot say which build it is running is exactly the case this exists
+// to stop. That is the difference between fail-closed and "closed unless something is missing".
+async function checkRelease(q) {
+  const onRailway = !!process.env.RAILWAY_ENVIRONMENT_NAME;
+  if (!onRailway) return { cleared: true, applicable: false, reason: 'not a Railway deployment' };
+
+  const sha = process.env.RAILWAY_GIT_COMMIT_SHA || process.env.RELEASE_COMMIT_SHA || '';
+  if (!sha) {
+    return {
+      cleared: false,
+      applicable: true,
+      reason: 'running on Railway with no commit identity — RAILWAY_GIT_COMMIT_SHA is unset, so '
+        + 'which build this is cannot be established',
+    };
+  }
+  const { releaseIsCleared } = require('./release-ledger');
+  const verdict = await releaseIsCleared(q, sha);
+  return { ...verdict, applicable: true, sha };
 }
 
 /**
@@ -145,6 +185,11 @@ async function assertReadyOrExit(q, { log = console.log, err = console.error, ex
   if (r.ready) {
     log('[boot] schema check: ready — required tables, columns and check constraints all present '
       + '(no DDL executed)');
+    if (r.release && r.release.applicable) {
+      const row = r.release.row || {};
+      log(`[boot] release check: commit ${r.release.sha} cleared — ${row.kind} migration recorded `
+        + `${row.migrated_at ? row.migrated_at.toISOString() : ''} by ${row.migrator}`);
+    }
     return r;
   }
   err('[boot] SCHEMA NOT READY — refusing to start.');
@@ -154,6 +199,16 @@ async function assertReadyOrExit(q, { log = console.log, err = console.error, ex
   // Reported in its own words. "stale constraint" and "missing column" send a reader to different
   // places, and a constraint that exists with the wrong predicate would otherwise be invisible.
   for (const c of r.staleConstraints) err(`[boot]   stale constraint: ${c}`);
+  if (r.release && r.release.applicable && !r.release.cleared) {
+    err(`[boot]   release NOT cleared: ${r.release.reason}`);
+    err('[boot]');
+    err('[boot] This build has no recorded successful migration. Run the release migration job');
+    err('[boot] for this exact commit, as the migrator role:');
+    err('[boot]     RELEASE_COMMIT_SHA=<this commit> node scripts/release-migrate.js --apply');
+    err('[boot]');
+    err('[boot] Deploying application code whose migration did not run is the failure this gate');
+    err('[boot] exists to prevent. The previous deployment keeps serving.');
+  }
   err('[boot]');
   err('[boot] Migrations are no longer run at boot (ENG-003). Run them as the migrator role:');
   err('[boot]     node scripts/migrate.js');

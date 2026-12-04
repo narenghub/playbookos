@@ -97,6 +97,21 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA public
 ALTER DEFAULT PRIVILEGES IN SCHEMA public
   GRANT USAGE, SELECT ON SEQUENCES TO playbookos_app;
 
+-- 5. THE ONE TABLE THE APPLICATION MAY NOT WRITE.
+--
+--    release_migrations records that a migration succeeded for an exact commit, and boot refuses
+--    to start a build with no row. An application that can INSERT here can write itself permission
+--    to run, which makes the gate decorative.
+--
+--    MUST COME AFTER STEP 3. The broad GRANT above covers ALL TABLES, including this one, and a
+--    REVOKE written before it would be silently undone by it.
+--
+--    The migration chain re-applies this same pair on every run (src/lib/release-ledger.js), for
+--    the case this file is re-run later: ALTER DEFAULT PRIVILEGES would otherwise hand the
+--    application INSERT on the table the moment a migration recreated it.
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON release_migrations FROM playbookos_app;
+GRANT  SELECT                          ON release_migrations TO   playbookos_app;
+
 COMMIT;
 
 -- ── VERIFY, as playbookos_app ───────────────────────────────────────────────
