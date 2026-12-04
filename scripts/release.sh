@@ -133,6 +133,67 @@ if [ -z "${MIGRATION_DATABASE_URL:-}" ]; then
 fi
 echo "  ok    the migrator credential is present in this shell (value not read, not printed)"
 
+# ── 1c. THE MIGRATIONS WERE REHEARSED AGAINST A RESTORE OF THIS DATABASE ─────
+#
+# Owner directive 2026-12-04 item 2: *"Authorize integration of the ledger gate suite, independent
+# clearance verification and migration delta checks into the mandatory release workflow."* Item 3:
+# *"Repeat the rehearsal against an actual restored production database, not only the 224-row seed
+# fixture."*
+#
+# The gate suite and the credential isolation are in preflight (step 1), which makes them mandatory
+# for every release. The delta rehearsal cannot live there: it needs a dump of the database being
+# released to, and preflight has to pass on a laptop with no production data on it.
+#
+# So it lives here, and for PRODUCTION it is required rather than suggested. A rehearsal that is
+# only performed when somebody remembers it is a rehearsal whose absence nothing reports — the same
+# reason the three controls above moved into preflight.
+#
+# WHY A DUMP AND NOT A FIXTURE. The 224-row seed fixture shows the migrations are idempotent and
+# additive against a shape this repository built. It cannot show them against seven years of
+# production's own constraints, indexes, column types and row values, and the differences between
+# those two are exactly where a migration fails at 2am. The harness refuses a dump that restores
+# to fewer than DELTA_EXPECT_MIN_TABLES tables for the same reason: a restore that silently produced
+# an empty database once let it report "0 tables, no table lost" as a pass.
+#
+# --compatibility-only runs NO migration, so there is no delta to rehearse. Skipped with a reason
+# printed, not silently.
+case "$BASE" in
+  *one.playnexa.ai*|*playbookos-production*) RELEASE_IS_PROD="yes" ;;
+  *)                                         RELEASE_IS_PROD="" ;;
+esac
+
+if [ -n "$COMPAT" ]; then
+  echo "  --    delta rehearsal not applicable: --compatibility-only runs no migration"
+elif [ -z "${RELEASE_DELTA_DUMP:-}" ]; then
+  if [ -n "$RELEASE_IS_PROD" ]; then
+    die "RELEASE_DELTA_DUMP is not set, and this release targets PRODUCTION ($BASE).
+
+  The migrations this release adds have to be rehearsed against a restore of the database they
+  will run on — not against the seed fixture, which cannot carry production's own constraints,
+  indexes, column types or row values.
+
+      pg_dump -Fc \"\$MIGRATION_DATABASE_URL\" -f /var/tmp/prod.dump
+      export RELEASE_DELTA_DUMP=/var/tmp/prod.dump
+
+  Then re-run. Delete the dump afterwards: scripts/check-no-database-dumps.js refuses a tree with
+  one in it, and three full production dumps once sat untracked in a checkout of this public repo."
+  else
+    echo "  --    delta rehearsal skipped: target is $BASE, not production, and no RELEASE_DELTA_DUMP given"
+  fi
+else
+  [ -f "$RELEASE_DELTA_DUMP" ] || die "RELEASE_DELTA_DUMP points at $RELEASE_DELTA_DUMP, which is not a file." 2
+  echo "  ..    rehearsing this release's migrations against $RELEASE_DELTA_DUMP"
+  # Its own command, its own status. Not piped, not chained to anything that follows: the exit code
+  # is the verdict, and `node … | tee` would hand us tee's status instead — which is how a migrator
+  # reporting FAIL was once read as MIGRATE_EXIT=0.
+  node scripts/verify-release-delta-on-restore.js "$RELEASE_DELTA_DUMP"
+  rc=$?
+  [ "$rc" -eq 0 ] || die "the delta rehearsal exited $rc (3 means it did not execute, which is not a
+  pass). The migrations this release adds have not been shown to be safe against a restore of the
+  target database, so nothing has been migrated or deployed."
+  echo "  ok    the delta rehearsal exited 0 against a restore of the target database"
+fi
+
 # ── 2. THE MIGRATION JOB ─────────────────────────────────────────────────────
 #
 # MIGRATION_DATABASE_URL is EXPORTED by the operator, so the child inherits it. It is deliberately

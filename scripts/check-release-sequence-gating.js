@@ -76,6 +76,20 @@ stub('preflight.sh', 'STUB_PREFLIGHT_EXIT');
 stub('wait-for-deploy.sh', 'STUB_WAIT_EXIT');
 stub('smoke-deployed.sh', 'STUB_SMOKE_EXIT');
 
+// Step 1c's delta rehearsal. A .js invoked as `node scripts/verify-release-delta-on-restore.js`,
+// so the stub is JavaScript rather than a shell script — a bash stub would be run by node and die
+// on a syntax error, which would pass the gate for the wrong reason.
+fs.writeFileSync(path.join(scripts, 'verify-release-delta-on-restore.js'),
+  '#!/usr/bin/env node\n'
+  + "console.log('  [stub] delta rehearsal ' + process.argv.slice(2).join(' '));\n"
+  + 'process.exit(Number(process.env.STUB_DELTA_EXIT || 0));\n');
+
+// A file for RELEASE_DELTA_DUMP to point at. Its CONTENT is irrelevant — the stub above never
+// reads it — but step 1c checks the path is a real file, so the "not a file" case has to be
+// distinguishable from the "no dump given" case.
+const FAKE_DUMP = path.join(sandbox, 'fake-prod.dump');
+fs.writeFileSync(FAKE_DUMP, 'not a real dump\n');
+
 // The fake railway. Distinguishes the migration job, the clearance read and the deploy, and is the
 // ONLY thing that writes the sentinel.
 fs.writeFileSync(path.join(bin, 'railway'), `#!/usr/bin/env bash
@@ -213,6 +227,62 @@ try {
 
   blocked('step 2 · the migration job failed',
     [HEAD, '--compatibility-only', '--deploy'], { STUB_MIGRATE_EXIT: '1' });
+
+  // ── STEP 1c · THE DELTA REHEARSAL ──────────────────────────────────────────
+  //
+  // Every case above passes --compatibility-only, which runs no migration and therefore has no
+  // delta to rehearse — so step 1c skips in all of them and none of them exercises it. These do
+  // the opposite: they omit the flag, so a migration WOULD run and the rehearsal is required.
+  //
+  // The positive control comes first again, for the same reason as the one at the top of the file.
+  // A gate that always refuses is indistinguishable from a gate that is simply broken, and a
+  // mandatory rehearsal that could never be satisfied would stop every release rather than the
+  // unsafe ones.
+  const deltaGreen = run([HEAD, '--deploy'], { RELEASE_DELTA_DUMP: FAKE_DUMP });
+  deltaGreen.deployed && deltaGreen.code === 0
+    ? ok('step 1c · positive control: a dump present and the rehearsal green DOES release')
+    : bad(`step 1c · positive control: exit ${deltaGreen.code}, deployed=${deltaGreen.deployed}`,
+      deltaGreen.out.slice(-500));
+  /the delta rehearsal exited 0/.test(deltaGreen.out)
+    ? ok('step 1c · the rehearsal is reported as having run, not assumed')
+    : bad('step 1c · a green release never reported running the rehearsal', deltaGreen.out.slice(-300));
+
+  // Production + a migration + no dump. The owner's requirement is that the rehearsal happens
+  // against a restore of the real database, so the absence of one is a refusal rather than a note.
+  const noDump = blocked('step 1c · production release with no RELEASE_DELTA_DUMP', [HEAD, '--deploy'], {});
+  /RELEASE_DELTA_DUMP is not set/.test(noDump.out)
+    ? ok('step 1c · the refusal names the missing variable and how to produce a dump')
+    : bad('step 1c · the refusal does not say what is missing', noDump.out.slice(-300));
+
+  blocked('step 1c · RELEASE_DELTA_DUMP points at something that is not a file',
+    [HEAD, '--deploy'], { RELEASE_DELTA_DUMP: path.join(sandbox, 'no-such-file.dump') }, { expectCode: 2 });
+
+  blocked('step 1c · the rehearsal failed (exit 1)',
+    [HEAD, '--deploy'], { RELEASE_DELTA_DUMP: FAKE_DUMP, STUB_DELTA_EXIT: '1' });
+
+  // Exit 3 is "did not execute" — no Postgres, or a restore that produced nothing. It is the case
+  // most likely to be read as a pass, because the harness prints no failures when it never ran.
+  blocked('step 1c · the rehearsal DID NOT EXECUTE (exit 3)',
+    [HEAD, '--deploy'], { RELEASE_DELTA_DUMP: FAKE_DUMP, STUB_DELTA_EXIT: '3' });
+
+  // A non-production target must not be held to the production-dump requirement: requiring a
+  // production dump to release to staging would make the staging path unusable, and an unusable
+  // safe path is how people end up releasing straight to production.
+  const stagingNoDump = run([HEAD, '--deploy'],
+    { RELEASE_BASE_URL: 'https://playbookos-staging.up.railway.app' });
+  stagingNoDump.deployed && stagingNoDump.code === 0
+    ? ok('step 1c · a staging release with no dump still proceeds')
+    : bad(`step 1c · staging was blocked by the production dump requirement (exit ${stagingNoDump.code})`,
+      stagingNoDump.out.slice(-400));
+  /delta rehearsal skipped: target is/.test(stagingNoDump.out)
+    ? ok('step 1c · the staging skip prints its reason rather than passing silently')
+    : bad('step 1c · staging skipped the rehearsal with no reason given', stagingNoDump.out.slice(-300));
+
+  // And --compatibility-only, which genuinely has no delta: skipped, with the reason stated.
+  const compatSkip = run([HEAD, '--compatibility-only', '--deploy']);
+  /not applicable: --compatibility-only runs no migration/.test(compatSkip.out)
+    ? ok('step 1c · --compatibility-only states why there is nothing to rehearse')
+    : bad('step 1c · --compatibility-only skipped the rehearsal silently', compatSkip.out.slice(-300));
 
   // ── THE OPTION-B GATES ─────────────────────────────────────────────────────
   //
