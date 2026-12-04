@@ -7,7 +7,10 @@
 //
 // Precision over recall: prefer FEWER, high-confidence molecules; [] is valid.
 // Never guess a CAS number (null if unknown). Generic/chemical names, not brands.
-const { callClaude } = require('../../llm');
+// METERED (5 Dec 2026): every call is recorded in llm_spend_log with its agent and workflow.
+// Before this, the call went to llm.callClaude directly and its spend appeared nowhere in One.
+const { meteredCall } = require('../../llm-spend');
+const callClaude = (spec) => meteredCall({ agent: 'research-intelligence', workflow: 'infer-molecules', ...spec });
 
 const INFER_MODEL = 'claude-sonnet-5';
 const INFER_PROMPT_VERSION = 'infer-v1';

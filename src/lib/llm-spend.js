@@ -56,8 +56,9 @@ async function recordSpend(row, deps = {}) {
     await q(deps)(
       `INSERT INTO llm_spend_log
          (agent, workflow, provider, model, tokens_input, tokens_output,
-          cost_usd, cost_known, ok, error, duration_ms)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+          cost_usd, cost_known, ok, error, duration_ms,
+          product, tenant, request_id, cost_estimated_usd, stop_reason)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
       [row.agent, row.workflow || null, row.provider || 'anthropic', row.model,
         row.tokensInput ?? null, row.tokensOutput ?? null,
         // The database CHECK refuses a row that claims a cost it does not know, and refuses one
@@ -66,10 +67,30 @@ async function recordSpend(row, deps = {}) {
         row.costKnown ? (row.costUsd ?? 0) : null,
         Boolean(row.costKnown),
         row.ok !== false, row.error ? String(row.error).slice(0, 500) : null,
-        row.durationMs ?? null]
+        row.durationMs ?? null,
+        row.product || 'one', row.tenant || 'platform', row.requestId || null,
+        // ESTIMATED, NEVER MIXED WITH ACTUAL: only for a call whose cost is unknown (attempted, no usage
+        // returned), the worst case it could have cost. Actual spend stays in cost_usd.
+        row.costKnown ? null : (row.costEstimatedUsd ?? null),
+        row.stopReason || null]
     );
     return true;
   } catch (e) {
+    // DEPLOY ORDER MUST NOT LOSE ROWS: if the attribution columns are not migrated yet (42703
+    // undefined_column), record the row in the original shape rather than not at all.
+    if (e && e.code === '42703') {
+      try {
+        await q(deps)(
+          `INSERT INTO llm_spend_log
+             (agent, workflow, provider, model, tokens_input, tokens_output, cost_usd, cost_known, ok, error, duration_ms)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+          [row.agent, row.workflow || null, row.provider || 'anthropic', row.model, row.tokensInput ?? null,
+            row.tokensOutput ?? null, row.costKnown ? (row.costUsd ?? 0) : null, Boolean(row.costKnown),
+            row.ok !== false, row.error ? String(row.error).slice(0, 500) : null, row.durationMs ?? null]);
+        console.warn('[SPEND] attribution columns not migrated yet; row recorded without them — run node scripts/migrate.js');
+        return true;
+      } catch (e2) { e = e2; } // fall through to the report below
+    }
     console.error(`[SPEND UNRECORDED] ${row.agent}/${row.workflow || 'unlabelled'} `
       + `· ${row.model} · ${e && e.message ? e.message : e}`);
     return false;
@@ -84,7 +105,14 @@ async function recordSpend(row, deps = {}) {
  *
  * Returns llm.callClaude's result unchanged — `{ text, json, usage, costUsd, costKnown, error }`.
  */
-async function meteredCall({ agent, workflow = null, ...spec }, deps = {}) {
+/** Upper bound for a call whose usage never came back: prompt characters / 3 as input tokens, plus maxTokens. */
+function worstCaseUsd(spec) {
+  const [inR, outR] = llm.ratesFor(llm.resolveModel(spec.model));   // per-token rates; unknown → opus-tier
+  const inTok = Math.ceil((String(spec.prompt || '').length + String(spec.system || '').length) / 3);
+  return inTok * inR + (spec.maxTokens || 4096) * outR;
+}
+
+async function meteredCall({ agent, workflow = null, product = 'one', tenant = 'platform', ...spec }, deps = {}) {
   if (!agent) throw new Error('meteredCall requires an `agent`: unattributed spend is a number nobody can act on');
   if (!spec.model) throw new Error('meteredCall requires a `model`: llm.js has no default on purpose');
 
@@ -106,6 +134,11 @@ async function meteredCall({ agent, workflow = null, ...spec }, deps = {}) {
     ok: !res.error,
     error: res.error,
     durationMs,
+    product,
+    tenant,
+    requestId: res.requestId || null,
+    stopReason: res.stopReason || null,
+    costEstimatedUsd: res.costKnown === false ? worstCaseUsd(spec) : null,
   }, deps);
 
   return res;

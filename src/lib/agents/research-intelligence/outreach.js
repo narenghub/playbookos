@@ -10,7 +10,10 @@
 // { skipped, ... } when there is nothing actionable to pitch, or { error, ... } on any
 // failure. Never throws. The signature is appended deterministically (the model is told
 // NOT to write one) so it is always exact.
-const { callClaude } = require('../../llm');
+// METERED (5 Dec 2026): every call is recorded in llm_spend_log with its agent and workflow.
+// Before this, the call went to llm.callClaude directly and its spend appeared nowhere in One.
+const { meteredCall } = require('../../llm-spend');
+const callClaude = (spec) => meteredCall({ agent: 'research-intelligence', workflow: 'outreach', ...spec });
 
 const OUTREACH_MODEL = 'claude-opus-4-8';
 const OUTREACH_PROMPT_VERSION = 'outreach-v1';

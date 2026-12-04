@@ -729,6 +729,18 @@ const DDL = [
        (cost_known AND cost_usd IS NOT NULL) OR (NOT cost_known AND cost_usd IS NULL)),
      CONSTRAINT llm_spend_agent_check CHECK (length(btrim(agent)) > 0)
    )`,
+  // ATTRIBUTION COLUMNS (5 Dec 2026, docs/AI_COST_AUDIT_2026-12-04.md): which product and tenant a
+  // call served, the provider's request id (ties a row to the provider's own records), the worst-case
+  // ESTIMATE for a call whose cost is unknown (kept apart from cost_usd, which is only ever actual),
+  // and the stop reason. Additive, nullable or defaulted: existing rows and writers are unaffected.
+  // ROLLBACK: ALTER TABLE llm_spend_log DROP COLUMN product, DROP COLUMN tenant, DROP COLUMN request_id,
+  //           DROP COLUMN cost_estimated_usd, DROP COLUMN stop_reason;
+  `ALTER TABLE llm_spend_log
+     ADD COLUMN IF NOT EXISTS product            TEXT NOT NULL DEFAULT 'one',
+     ADD COLUMN IF NOT EXISTS tenant             TEXT NOT NULL DEFAULT 'platform',
+     ADD COLUMN IF NOT EXISTS request_id         TEXT,
+     ADD COLUMN IF NOT EXISTS cost_estimated_usd NUMERIC(12,6),
+     ADD COLUMN IF NOT EXISTS stop_reason        TEXT`,
   `CREATE INDEX IF NOT EXISTS idx_llm_spend_at ON llm_spend_log (at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_llm_spend_agent_at ON llm_spend_log (agent, at DESC)`,
 

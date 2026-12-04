@@ -189,3 +189,28 @@ test('a call refused by the kill switch is still recorded', async () => {
     assert.strictEqual(q.rows[0].params[6], 0, 'a refusal spent nothing — that is a known zero');
   } finally { llm.callClaude = real; }
 });
+
+// ── 5 Dec 2026: attribution columns, separate estimate, migration-lag fallback ─────────────
+test('recordSpend writes product, tenant, request id, stop reason; the estimate only when cost is unknown', async () => {
+  const seen = [];
+  const query = async (sql, params) => { seen.push({ sql, params }); return { rows: [] }; };
+  await SPEND.recordSpend({ agent: 'a', model: 'm', costKnown: true, costUsd: 0.01, requestId: 'req_1', stopReason: 'end_turn', costEstimatedUsd: 9 }, { query });
+  await SPEND.recordSpend({ agent: 'a', model: 'm', costKnown: false, costEstimatedUsd: 0.25, product: 'aros', tenant: 'c1' }, { query });
+  const [known, unknown] = seen.map((x) => x.params);
+  assert.match(seen[0].sql, /product, tenant, request_id, cost_estimated_usd, stop_reason/);
+  assert.deepEqual(known.slice(11), ['one', 'platform', 'req_1', null, 'end_turn'], 'a known cost carries no estimate');
+  assert.deepEqual(unknown.slice(11, 15), ['aros', 'c1', null, 0.25]);
+  assert.equal(unknown[6], null, 'actual cost stays NULL when unknown');
+});
+
+test('recordSpend still records the row if the attribution columns are not migrated yet', async () => {
+  const seen = [];
+  const query = async (sql, params) => {
+    seen.push(sql);
+    if (/request_id/.test(sql)) { const e = new Error('column "product" does not exist'); e.code = '42703'; throw e; }
+    return { rows: [] };
+  };
+  assert.equal(await SPEND.recordSpend({ agent: 'a', model: 'm', costKnown: true, costUsd: 0.01 }, { query }), true);
+  assert.equal(seen.length, 2);
+  assert.doesNotMatch(seen[1], /request_id/);
+});

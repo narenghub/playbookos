@@ -8,6 +8,16 @@ const { query } = require('../db');
 const { runClaudeAnalysis } = require('../core');
 const { sendEmail, sendEmailOrReport } = require('../mailer');
 const { logAgentActivity, getCEOUser, parseClaudeJSON } = require('../agent-core');
+const { recordSpend } = require('../llm-spend');
+
+// OPENAI IMAGES ARE METERED (5 Dec 2026). The images API returns no token usage, so the actual cost
+// is UNKNOWN and recorded as such; the estimate is a deliberate upper bound per request, kept in its
+// own column and never presented as actual spend.
+const IMAGE_ESTIMATE_USD = 0.25;
+function meterImage(model, workflow, started, ok, error) {
+  return recordSpend({ agent: 'linkedin-agent', workflow, provider: 'openai', model, tokensInput: null, tokensOutput: null,
+    costKnown: false, costEstimatedUsd: IMAGE_ESTIMATE_USD, ok, error, durationMs: Date.now() - started });
+}
 
 const AGENT = 'linkedin-agent';
 const MAX_POST_CHARS = 1300;
@@ -285,6 +295,7 @@ async function generatePostImage(molecule_name, post_type, promptOverride = null
     }, null, 2));
 
     let res;
+    const started = Date.now();
     try {
       res = await fetch(url, {
         method: 'POST',
@@ -293,8 +304,10 @@ async function generatePostImage(molecule_name, post_type, promptOverride = null
       });
     } catch (e) {
       console.error('[linkedin-agent] ' + model + ' network error:', e.message);
+      await meterImage(model, 'image-generate', started, false, 'network: ' + e.message);
       return { error: 'network: ' + e.message, status: 0, raw: '' };
     }
+    await meterImage(model, 'image-generate', started, res.ok, res.ok ? null : `HTTP ${res.status}`);
 
     if (!res.ok) {
       const t = await res.text().catch(() => '');
@@ -343,7 +356,9 @@ async function generatePostImage(molecule_name, post_type, promptOverride = null
     fd.append('quality', 'medium');
     fd.append('image', new Blob([referenceImage.buffer], { type: referenceImage.mimetype || 'image/png' }), 'reference.png');
     try {
+      const started = Date.now();
       const res = await fetch('https://api.openai.com/v1/images/edits', { method: 'POST', headers: { Authorization: 'Bearer ' + apiKey }, body: fd });
+      await meterImage(modelUsed, 'image-edit', started, res.ok, res.ok ? null : `HTTP ${res.status}`);
       if (!res.ok) {
         const t = await res.text().catch(() => '');
         console.error('[linkedin-agent] images/edits FAILED — status ' + res.status + ': ' + t.slice(0, 400));

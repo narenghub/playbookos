@@ -95,8 +95,23 @@ async function acquireLease(holder, { minutes = 12 } = {}, deps = {}) {
   };
 }
 
+/**
+ * The tables come from the migrator (src/lib/migrate-all.js, ENG-003). At runtime this only CHECKS
+ * they exist; if they do not, it tries to create them once (the role may still hold DDL during the
+ * ENG-003 transition) and, if that is refused, throws — and the caller triages nothing. A restricted
+ * application role therefore fails CLOSED with a message that names the fix, never open.
+ */
 async function ensureSchema(deps = {}) {
-  await q(deps)(DDL);
+  const r = await q(deps)(
+    `SELECT to_regclass('public.inquiry_triage_claims') IS NOT NULL AS claims,
+            to_regclass('public.job_leases') IS NOT NULL AS leases`);
+  const row = r.rows[0] || {};
+  if (row.claims && row.leases) return;
+  try {
+    await q(deps)(DDL);
+  } catch (e) {
+    throw new Error(`triage tables missing and the application role cannot create them (${e.message}); run: node scripts/migrate.js`);
+  }
 }
 
 module.exports = { claim, mark, acquireLease, ensureSchema, DDL, MAX_ATTEMPTS, LEASE_NAME };

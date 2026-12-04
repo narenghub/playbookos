@@ -4,7 +4,6 @@ const crypto = require('crypto');
 const { query } = require('./db');
 const { sendEmail } = require('./mailer');
 const { getRoleTier, isExternalRole } = require('./roles');
-const { callClaude } = require('./llm');
 
 const JWT_SECRET = process.env.JWT_SECRET;
 if (!JWT_SECRET) {

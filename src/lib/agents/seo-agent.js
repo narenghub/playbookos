@@ -7,7 +7,10 @@ const { sendEmail, sendEmailOrReport } = require('../mailer');
 const { fetchGSCData, syncAlgoliaSearchData } = require('./growth-agent');
 const { getAppId, getSearchKey, getAnalyticsKey } = require('../algolia-keys');
 const { logAgentActivity } = require('../agent-core');
-const { callClaude } = require('../llm');
+// METERED (5 Dec 2026): every call is recorded in llm_spend_log with its agent and workflow.
+// Before this, the call went to llm.callClaude directly and its spend appeared nowhere in One.
+const { meteredCall } = require('../llm-spend');
+const callClaude = (spec) => meteredCall({ agent: 'seo-agent', workflow: 'seo-content', ...spec });
 
 // CAS numbers that have generated SEO content but NO matching product in the
 // abiozen catalog — never pushed (they'd match nothing anyway). Semaglutide and

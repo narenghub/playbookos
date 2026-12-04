@@ -8,7 +8,10 @@
 //
 // PHASE is deliberately NOT classified here — it's authoritative from
 // clinicaltrials.js (CT.gov's structured phase enum). Always trust the source.
-const { callClaude } = require('../../llm');
+// METERED (5 Dec 2026): every call is recorded in llm_spend_log with its agent and workflow.
+// Before this, the call went to llm.callClaude directly and its spend appeared nowhere in One.
+const { meteredCall } = require('../../llm-spend');
+const callClaude = (spec) => meteredCall({ agent: 'research-intelligence', workflow: 'classify', ...spec });
 
 const CLASSIFY_MODEL = 'claude-sonnet-5';
 const CLASSIFY_PROMPT_VERSION = 'classify-v1';

@@ -441,6 +441,14 @@ const SCHEMA_STEPS = [
     required: true,
     run: (q) => applyVersioned(q, require('./office/opportunity-audit-schema')),
   },
+  {
+    // Inquiry triage idempotency and its single-runner lease (4 Dec 2026 hotfix,
+    // docs/AI_COST_AUDIT_2026-12-04.md). Registered here so the tables come from the migrator like
+    // every other table (ENG-003), not from the application at runtime.
+    name: 'inquiry triage claims + job leases',
+    required: true,
+    run: (q) => q(require('./agents/triage-ledger').DDL),
+  },
 ];
 
 // Seeds are DML, not DDL — an application role could run them. They are here because they belong

@@ -7,7 +7,10 @@
 // Returns (never throws):
 //   { headline, body, usage, costUsd }  on success
 //   { error, ...cost }                  on a call failure or unparseable output
-const { callClaude } = require('../../llm');
+// METERED (5 Dec 2026): every call is recorded in llm_spend_log with its agent and workflow.
+// Before this, the call went to llm.callClaude directly and its spend appeared nowhere in One.
+const { meteredCall } = require('../../llm-spend');
+const callClaude = (spec) => meteredCall({ agent: 'content', workflow: 'generate', ...spec });
 
 const GENERATE_PROMPT_VERSION = 'content-generate-v1';
 

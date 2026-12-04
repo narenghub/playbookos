@@ -195,7 +195,10 @@ async function callClaude({ model, system, prompt, maxTokens, expectJson = false
   const text = extractClaudeText(body);
   const usage = body.usage || null;
   const cost = costOf(usage, model);          // rates resolve on the ALIAS-OR-LITERAL the caller gave
-  const out = { text, usage, model: resolvedModel, timeoutMs: bound, ...cost };
+  // The provider's request id and stop reason travel with the result: the id ties a ledger row to the
+  // provider's own records (reconciliation), and stop_reason 'max_tokens' marks a cut-off answer.
+  const requestId = (res.headers && typeof res.headers.get === 'function' && res.headers.get('request-id')) || body.id || null;
+  const out = { text, usage, model: resolvedModel, timeoutMs: bound, requestId, stopReason: body.stop_reason || null, ...cost };
   if (expectJson) out.json = parseClaudeJSON(text); // null (not an error) when unparseable
   return out;
 }
