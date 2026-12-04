@@ -53,7 +53,52 @@ const { Client } = require('pg');
 const R = require('./lib/restore');
 
 const PGPORT = 55991;
-const DEFAULT_DELTA = ['workflow health', 'release ledger'];
+
+// ── THE DELTA IS MEASURED, NOT DECLARED ─────────────────────────────────────
+//
+// This shipped with a hand-written default of ['workflow health', 'release ledger'], which was
+// WRONG and is worth recording rather than quietly correcting. Measured: origin/main has 59
+// steps; RC-A (082bfbb) adds exactly one, 'workflow health'; the release-ledger branch adds
+// exactly one, 'release ledger'. They are divergent siblings off origin/main, so that default
+// described a tree that exists on NEITHER — and because the names are resolved against this
+// checkout, it could only ever have refused, from either branch. A default nobody could use.
+//
+// A hand-maintained list of "what this release migrates" is the same class of artefact as a
+// hand-maintained schema-readiness list: right the day it is written, silently wrong afterwards.
+// So the delta is computed from git — the steps in THIS tree that are absent from the base ref,
+// in SCHEMA_STEPS order, because migrations are ordered and alphabetical is not the order.
+//
+// Explicit names on the command line still win, for the case where the base ref is unavailable.
+const BASE_REF = process.env.RELEASE_DELTA_BASE || 'origin/main';
+
+function stepNamesAt(ref) {
+  // eslint-disable-next-line global-require
+  const { execFileSync } = require('child_process');
+  const src = execFileSync('git', ['show', `${ref}:src/lib/migrate-all.js`], {
+    cwd: path.join(__dirname, '..'), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  return new Set([...src.matchAll(/name:\s*'([^']+)'/g)].map((m) => m[1]));
+}
+
+// Throws with a reason rather than returning []. An empty delta means either the measurement
+// failed or there is nothing to rehearse, and both must stop the run — a green "rehearsed 0
+// steps" is the silent-skip failure this harness exists to avoid.
+function measureDelta(SCHEMA_STEPS) {
+  let base;
+  try {
+    base = stepNamesAt(BASE_REF);
+  } catch (e) {
+    throw new Error(`could not read ${BASE_REF}:src/lib/migrate-all.js `
+      + `(${String(e.message).split('\n')[0]}). Fetch the base ref, or pass the step names.`);
+  }
+  const delta = SCHEMA_STEPS.map((s) => s.name).filter((n) => !base.has(n));
+  if (!delta.length) {
+    throw new Error(`this checkout adds no schema step over ${BASE_REF}, so there is no migration `
+      + 'delta to rehearse. If that is expected, the release is application-only and wants '
+      + 'scripts/release-migrate.js --compatibility-only instead.');
+  }
+  return delta;
+}
 
 let fail = 0;
 const ok = (m) => console.log(`  ok    ${m}`);
@@ -64,7 +109,6 @@ const h = (t) => console.log(`\n${bar()}\n${t}\n${bar()}`);
 
 const dumpPath = process.argv[2];
 const wanted = process.argv.slice(3).filter(Boolean);
-const DELTA = wanted.length ? wanted : DEFAULT_DELTA;
 
 if (!dumpPath) {
   console.error(`
@@ -80,7 +124,9 @@ on 2026-12-03, so use the tunnel rather than DATABASE_PUBLIC_URL:
 This script never connects to production. It restores the dump into a cluster it creates and
 destroys, and migrates THAT copy.
 
-Default delta: ${DEFAULT_DELTA.map((s) => `'${s}'`).join(', ')}
+With no step names given, the delta is MEASURED: the schema steps in this checkout that are
+absent from ${BASE_REF} (override with RELEASE_DELTA_BASE). Run it from the release
+candidate's own branch — the steps are resolved against this tree.
 `);
   process.exit(3);
 }
@@ -126,15 +172,28 @@ async function snapshot(q) {
   let cluster = null;
   let client = null;
   try {
-    h(`RELEASE DELTA AGAINST A RESTORE — ${DELTA.map((s) => `'${s}'`).join(', ')}`);
-
     // ── THE STEPS MUST EXIST IN THIS TREE ────────────────────────────────────
     //
-    // Resolved before the cluster is built, so a wrong branch costs a second rather than a
-    // restore. src/lib/db is NOT required here and must not be: it builds a pool from
+    // Measured and resolved before the cluster is built, so a wrong branch costs a second rather
+    // than a restore. src/lib/db is NOT required here and must not be: it builds a pool from
     // DATABASE_URL at require time, which is production's connection string on an operator's
     // machine. The steps are plain functions taking a query; they do not need it.
     const { SCHEMA_STEPS } = require('../src/lib/migrate-all');
+    let DELTA;
+    if (wanted.length) {
+      DELTA = wanted;
+    } else {
+      try {
+        DELTA = measureDelta(SCHEMA_STEPS);
+      } catch (e) {
+        bad('the migration delta could not be measured', e.message);
+        process.exit(3);
+      }
+    }
+    h(`RELEASE DELTA AGAINST A RESTORE — ${DELTA.map((s) => `'${s}'`).join(', ')}`);
+    note(wanted.length
+      ? `${DELTA.length} step(s) named on the command line`
+      : `measured against ${BASE_REF}: ${DELTA.length} step(s) this tree adds`);
     const steps = [];
     for (const name of DELTA) {
       const s = SCHEMA_STEPS.find((x) => x.name === name);
@@ -157,7 +216,28 @@ async function snapshot(q) {
     }
     note(`toolchain: ${tools.dir}`);
     cluster = R.startCluster(tools.dir, { port: PGPORT, prefix: 'delta-' });
-    R.restoreDump(cluster, dumpPath);
+
+    // ── restoreDump REPORTS FAILURE BY RETURNING IT, NOT BY THROWING ─────────
+    //
+    // The first version of this line was `R.restoreDump(cluster, dumpPath);` — the return value
+    // discarded. restoreDump catches pg_restore's failure and returns `{ error }`, so a restore
+    // that did nothing at all raised nothing, and this harness went on to connect to an empty
+    // database and rehearse the delta against NOTHING. It then printed "ok 0 tables · 0 rows"
+    // and, in section 5, "no table lost" — true of nothing, and green.
+    //
+    // That is the 2026-09-30 defect exactly: a verdict that lives in a value, read as though not
+    // throwing were the verdict. Found by running this against a real dump and reading line 2 of
+    // its own output. The failure, for the record, was `pg_restore: could not open input file …
+    // Permission denied` — the cluster runs as the postgres user when this runs as root, and
+    // restoreDump chmods the FILE but cannot make the parent directories traversable. So the dump
+    // must sit somewhere postgres can reach, and now the harness says so instead of continuing.
+    const restored = R.restoreDump(cluster, dumpPath);
+    if (!restored || restored.error) {
+      bad('the dump did not restore', (restored && restored.error) || 'restoreDump returned nothing');
+      note('Nothing was rehearsed. If this is a permission error, move the dump somewhere the '
+        + 'postgres user can traverse (/var/tmp), not a 0700 home or scratch directory.');
+      process.exit(3);
+    }
     const url = R.urlFor(cluster);
     client = new Client({ connectionString: url });
     await client.connect();
@@ -172,6 +252,25 @@ async function snapshot(q) {
     const totalRows = Object.values(before.counts).reduce((a, b) => a + b, 0);
     ok(`${before.tables.length} tables · ${before.indexes.length} indexes · `
       + `${before.constraints.length} constraints · ${totalRows} rows`);
+
+    // ── A RESTORE THAT SUCCEEDED IS NOT A RESTORE THAT CONTAINS ANYTHING ─────
+    //
+    // Braces to the belt above. Even with restoreDump's error checked, a dump can restore cleanly
+    // and still be the wrong file: a schema-only dump, a truncated archive, another project's
+    // database. EVERY assertion below is vacuously true against an empty one — including the one
+    // that matters most, "nothing pre-existing changed", which held happily over nothing when this
+    // harness first ran. So the shape is asserted before anything is concluded from it.
+    //
+    // 50 is a floor, not a measurement: this application's schema carries ~159 tables, so no real
+    // dump fails it and no accident passes it.
+    const MIN_TABLES = Number(process.env.DELTA_EXPECT_MIN_TABLES || 50);
+    if (before.tables.length < MIN_TABLES) {
+      bad(`the restored copy holds only ${before.tables.length} table(s)`,
+        `Under ${MIN_TABLES} this is not a production-shaped dump, and every assertion below would `
+        + 'pass vacuously. Override with DELTA_EXPECT_MIN_TABLES if that is genuinely expected.');
+      process.exit(3);
+    }
+    ok(`the restore is production-shaped (${before.tables.length} tables, floor ${MIN_TABLES})`);
 
     // ── THE DELTA MUST ACTUALLY BE A DELTA ───────────────────────────────────
     //
