@@ -37,6 +37,7 @@
 'use strict';
 
 const llm = require('./llm');
+const BUDGET = require('./llm-budget');
 
 // Resolved lazily so this module can be required by tests that have no database.
 let _query = null;
@@ -116,9 +117,33 @@ async function meteredCall({ agent, workflow = null, product = 'one', tenant = '
   if (!agent) throw new Error('meteredCall requires an `agent`: unattributed spend is a number nobody can act on');
   if (!spec.model) throw new Error('meteredCall requires a `model`: llm.js has no default on purpose');
 
+  // PER-AGENT BUDGET (src/lib/llm-budget.js; LLM_BUDGET_MODE defaults to off = no change). The
+  // worst case is reserved BEFORE the call; a refusal is returned as an explicit error and recorded,
+  // never replaced by another key or funding source. If the budget ledger itself cannot be reached,
+  // the call proceeds and the gap is logged loudly (LLM_BUDGET_ON_ERROR=refuse makes it fail closed).
+  let reservation = null;
+  try {
+    const b = await BUDGET.reserve(agent, worstCaseUsd(spec), deps);
+    if (!b.allowed) {
+      const refused = { error: `refused by budget: ${b.reason}`, refused: true, model: llm.resolveModel(spec.model), ...llm.COST_NONE };
+      await recordSpend({ agent, workflow, model: llm.resolveModel(spec.model), costUsd: 0, costKnown: true, ok: false, error: refused.error, durationMs: 0, product, tenant }, deps);
+      return refused;
+    }
+    if (b.wouldRefuse) console.warn(`[BUDGET shadow] ${agent}/${workflow || '-'} would have been refused (over its daily cap)`);
+    if (b.usedFraction != null && b.usedFraction >= 0.8) console.warn(`[BUDGET] ${agent} at ${Math.round(b.usedFraction * 100)}% of its daily cap`);
+    reservation = b.reservation;
+  } catch (e) {
+    if (process.env.LLM_BUDGET_ON_ERROR === 'refuse') {
+      return { error: `refused: budget ledger unavailable (${e.message})`, refused: true, model: llm.resolveModel(spec.model), ...llm.COST_NONE };
+    }
+    console.error(`[BUDGET UNCHECKED] ${agent}/${workflow || '-'}: ${e.message}`);
+  }
+
   const started = Date.now();
   const res = await llm.callClaude(spec);
   const durationMs = Date.now() - started;
+  try { await BUDGET.settle(reservation, res.costKnown === false ? NaN : (res.costUsd ?? 0), deps); }
+  catch (e) { console.error(`[BUDGET SETTLE FAILED] ${agent}: ${e.message} (reservation expires by reconciliation)`); }
 
   // `stopped` is a refusal by the kill switch — nothing left the process, so it is a KNOWN zero
   // rather than an unknown. It is still recorded: a stop that silently produced no evidence would

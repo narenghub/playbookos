@@ -449,6 +449,13 @@ const SCHEMA_STEPS = [
     required: true,
     run: (q) => q(require('./agents/triage-ledger').DDL),
   },
+  {
+    // Per-agent daily LLM budgets with atomic reservations (src/lib/llm-budget.js). The table is
+    // inert until LLM_BUDGET_MODE is set to shadow or enforce.
+    name: 'llm budget days',
+    required: true,
+    run: (q) => q(require('./llm-budget').DDL),
+  },
 ];
 
 // Seeds are DML, not DDL — an application role could run them. They are here because they belong

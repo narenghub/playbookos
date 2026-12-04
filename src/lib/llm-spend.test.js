@@ -214,3 +214,24 @@ test('recordSpend still records the row if the attribution columns are not migra
   assert.equal(seen.length, 2);
   assert.doesNotMatch(seen[1], /request_id/);
 });
+
+test('budget enforce: a stopped agent is refused explicitly, nothing is sent, and the refusal is recorded', async () => {
+  const llm = require('./llm');
+  const orig = llm.callClaude;
+  let sent = 0;
+  llm.callClaude = async () => { sent++; return { text: 'x', costUsd: 0.01, costKnown: true }; };
+  const prev = { m: process.env.LLM_BUDGET_MODE, s: process.env.LLM_AGENT_STOP };
+  process.env.LLM_BUDGET_MODE = 'enforce'; process.env.LLM_AGENT_STOP = 'inquiry-triage';
+  const rows = [];
+  try {
+    const r = await SPEND.meteredCall({ agent: 'inquiry-triage', workflow: 'classify', model: 'claude-haiku-4-5-20251001', prompt: 'p', maxTokens: 10 }, { query: async (sql, p) => { rows.push({ sql, p }); return { rows: [] }; } });
+    assert.equal(sent, 0, 'nothing was sent');
+    assert.equal(r.refused, true);
+    assert.match(r.error, /refused by budget: .*stopped/);
+    assert.ok(rows.some((x) => /INSERT INTO llm_spend_log/.test(x.sql)), 'the refusal is in the ledger');
+  } finally {
+    llm.callClaude = orig;
+    if (prev.m === undefined) delete process.env.LLM_BUDGET_MODE; else process.env.LLM_BUDGET_MODE = prev.m;
+    if (prev.s === undefined) delete process.env.LLM_AGENT_STOP; else process.env.LLM_AGENT_STOP = prev.s;
+  }
+});
