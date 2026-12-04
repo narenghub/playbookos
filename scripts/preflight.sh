@@ -764,6 +764,22 @@ pf_step "the application cannot reach the migrator credential from code" node sc
 # run, invalid values still rejected. Exits 3 without a Postgres rather than passing quietly.
 pf_step "the migration chain widens the inquiry constraint, and did not drop it" node scripts/check-inquiry-constraint-in-chain.js
 
+# Owner directive 2026-12-04 item 4: "Demonstrate the exact failed-startup scenario introduced by
+# the protected ledger and confirm the existing compatible application remains operational."
+#
+# Boots the REAL server.js seven times against a disposable cluster, once per ledger state, and
+# watches two things at once: whether the process exited, and whether /health was ever answered.
+# The second is why this is not a unit test — src/lib/schema-ready.test.js already proves the
+# predicate decides correctly, which is a different claim from "the process does not serve".
+#
+# It found a real defect on its first honest run. The gate was installed as a fire-and-forget call,
+# so app.listen() ran while the ledger query was still in flight: /health answered 200 at 681ms and
+# the gate killed the process at 723ms — a 42ms window in which a build whose migration never ran
+# served traffic, over a unix socket, wider on Railway where the query crosses a network, and
+# reopened by every ON_FAILURE restart. server.js now awaits the gate before binding, and CASE B
+# asserts /health is never answered.
+pf_step "an uncleared release never serves, and a cleared one stays up" node scripts/check-release-boot-gate-db.js
+
 pf_step "the release posture is still inert where it must be" node scripts/check-release-safety-posture.js
 
 pf_verdict

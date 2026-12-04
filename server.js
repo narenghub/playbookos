@@ -17,7 +17,29 @@ require('dotenv').config();
 // proves by booting this check as exactly such a role.
 const { query } = require('./src/lib/db');
 const schemaReady = require('./src/lib/schema-ready');
-schemaReady.assertReadyOrExit(query).catch((e) => {
+// ── THE GATE IS AWAITED BEFORE THE PORT IS BOUND, AND THAT IS A FIX ─────────
+//
+// This used to be a bare fire-and-forget call. Everything below it — a thousand lines of requires,
+// the express app, and app.listen(PORT) at the foot of the file — ran while the ledger query was
+// still in flight, so whether the process ever accepted a connection was decided by a race between
+// a database round-trip and the synchronous remainder of module loading.
+//
+// MEASURED, not suspected: scripts/check-release-boot-gate-db.js booted this file against a
+// database whose release_migrations held no row for the commit, and /health answered 200 at 681ms
+// while the gate killed the process at 723ms. A 42ms window in which an application whose
+// migration never ran serves traffic — over a unix socket. On Railway the ledger query crosses a
+// network, so the window is wider there, and restartPolicyType ON_FAILURE reopens it on every
+// restart, giving the platform healthcheck repeated chances to land inside it and mark a doomed
+// deployment healthy.
+//
+// A server answering /health with 200 while requests fail is the 2026-09-30 outage's exact shape —
+// the one schema-ready.js's own closing message names. The gate existed to prevent it and, bound
+// this way, did not.
+//
+// So the promise is kept and app.listen waits on it. Nothing else changes: the requires below still
+// run concurrently with the check, which is what keeps boot fast. Only the binding waits, which
+// turns the gate from a delayed shutdown into a refusal to start.
+const bootGate = schemaReady.assertReadyOrExit(query).catch((e) => {
   console.error('[boot] schema check could not run:', e.message);
   process.exit(1);
 });
@@ -1241,8 +1263,12 @@ cron.schedule('41 * * * *', withAlerts('hourly-send-reconciliation', async (fire
   }
 }));
 
-app.listen(PORT, () => {
-  console.log(`
+// The port is bound only after the boot gate has resolved. assertReadyOrExit calls process.exit(1)
+// on a schema or release failure, so on that path this callback never runs and nothing ever listens
+// — which is the whole difference between refusing to start and exiting shortly after starting.
+bootGate.then(() => {
+  app.listen(PORT, () => {
+    console.log(`
 ╔══════════════════════════════════════════════════╗
 ║         ABIOZEN PLAYBOOKOS — RUNNING             ║
 ╠══════════════════════════════════════════════════╣
@@ -1251,5 +1277,6 @@ app.listen(PORT, () => {
 ║                                                  ║
 ║  First time? Run: node scripts/setup-db.js       ║
 ╚══════════════════════════════════════════════════╝
-  `);
+    `);
+  });
 });
