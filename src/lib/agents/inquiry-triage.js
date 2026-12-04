@@ -27,6 +27,7 @@
 
 const { getGoogleAccessToken, SCOPES } = require('../google-auth');
 const { meteredCall } = require('../llm-spend');
+const LEDGER = require('./triage-ledger');
 
 // EVERY TRIAGE CALL IS METERED. This module called llm.callClaude directly, so its spend appeared
 // nowhere in llm_spend_log — and on 4 Dec 2026 it was the one confirmed runaway on the PlaybookOS1
@@ -278,13 +279,37 @@ ${String(msg.body || '').slice(0, 6000)}`,
 async function run({
   maxMessages = 25, query: q = DEFAULT_QUERY, dryRun = false,
   fetchImpl = fetch, claude = callClaude, log = () => {},
+  ledger = LEDGER, tokenFn = token, holder = `triage-${process.pid}-${Date.now()}`,
 } = {}) {
   const out = {
-    ok: true, checked: 0, labelled: 0, drafted: 0, skipped: 0, errors: [], samples: [],
+    ok: true, checked: 0, labelled: 0, drafted: 0, skipped: 0, already: 0, own: 0, errors: [], samples: [],
     mailbox: SALES_MAILBOX(), dry_run: dryRun,
   };
 
-  const tok = await token();
+  // ONE RUN AT A TIME. A slow run (Gmail or model latency) must not overlap the next cron tick and
+  // triage the same messages twice. If the ledger is unreachable the run does nothing: see
+  // triage-ledger.js, FAIL CLOSED.
+  let release = null;
+  if (!dryRun) {
+    try {
+      await ledger.ensureSchema();
+      release = await ledger.acquireLease(holder);
+    } catch (e) {
+      out.ok = false;
+      out.errors.push(`triage ledger unavailable — nothing triaged: ${e.message}`);
+      return out;
+    }
+    if (!release) { out.skipped_run = 'another triage run holds the lease'; return out; }
+  }
+  try {
+    return await runLocked({ maxMessages, q, dryRun, fetchImpl, claude, log, ledger, tokenFn, out });
+  } finally {
+    if (release) await release();
+  }
+}
+
+async function runLocked({ maxMessages, q, dryRun, fetchImpl, claude, log, ledger, tokenFn, out }) {
+  const tok = await tokenFn();
   if (!tok || tok.error || !tok.access_token) {
     out.ok = false;
     out.errors.push(`google auth: ${(tok && tok.error) || 'no token'} — the service account must be `
@@ -313,15 +338,22 @@ async function run({
         body: bodyText(full.payload) || full.snippet || '',
       };
       out.checked += 1;
-      if (isOwnMessage(full)) { out.skipped += 1; continue; }
+      if (isOwnMessage(full)) { out.skipped += 1; out.own += 1; continue; }
 
       // A message this run already has our label on has been triaged before. Re-drafting it would
       // pile duplicate drafts into the thread every fifteen minutes.
       const already = (full.labelIds || []).some((id) => Object.values(labelIds).includes(id));
       if (already) { out.skipped += 1; continue; }
 
+      // DURABLE IDEMPOTENCY: only the run that claims this Gmail message id may classify and draft
+      // it. Labels can be removed or fail to apply; this row cannot be skipped by either.
+      if (!dryRun && !(await ledger.claim(msg.id, msg.threadId))) { out.skipped += 1; out.already += 1; continue; }
+
       const { category, confidence, why } = await classify(msg, { claude });
       if (!category) {
+        // No draft exists, so a bounded retry is safe and keeps a real inquiry from being lost to
+        // one transient classifier failure.
+        if (!dryRun) await ledger.mark(msg.id, 'retry', { reason: String(why || 'unclassified').slice(0, 200) });
         out.skipped += 1;
         out.samples.push({ subject: msg.subject.slice(0, 60), category: null, note: why });
         continue;
@@ -333,9 +365,11 @@ async function run({
         });
       }
       out.labelled += 1;
+      if (!dryRun) await ledger.mark(msg.id, 'labelled', { category });
 
       const draft = await draftReply(msg, category, { claude });
       if (draft.skip) {
+        if (!dryRun) await ledger.mark(msg.id, 'no_draft', { category, reason: String(draft.reason).slice(0, 200) });
         out.samples.push({ subject: msg.subject.slice(0, 60), category, note: draft.reason });
         continue;
       }
@@ -358,6 +392,7 @@ async function run({
         });
       }
       out.drafted += 1;
+      if (!dryRun) await ledger.mark(msg.id, 'drafted', { category });
       out.samples.push({
         subject: msg.subject.slice(0, 60), category, confidence, note: 'draft created',
       });

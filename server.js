@@ -281,9 +281,11 @@ cron.schedule('3,18,33,48 * * * *', withAlerts('inquiry-triage-15m', async () =>
   const TRIAGE = require('./src/lib/agents/inquiry-triage');
   const r = await TRIAGE.run({ log: (s) => console.log(`[CRON]${s}`) });
   if (!r.ok) throw new Error(r.errors.join(' · '));
+  if (r.skipped_run) console.log(`[CRON] inquiry triage — skipped: ${r.skipped_run}`);
   if (r.checked || r.drafted) {
+    // own = drafts/sent the query let through; already = claimed by an earlier run (never re-drafted).
     console.log(`[CRON] inquiry triage — checked=${r.checked} labelled=${r.labelled} `
-      + `drafted=${r.drafted} skipped=${r.skipped}`);
+      + `drafted=${r.drafted} skipped=${r.skipped} own=${r.own} already=${r.already}`);
   }
 }));
 
