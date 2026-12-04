@@ -12,8 +12,29 @@
 // deletes by timestamp, by pattern, or by "recent", and it never asserts the table is empty —
 // a real release row may sit beside these and must survive.
 //
-// Requires a database it may write the ledger of. Run it against a scratch restore, never against
-// production.
+// ── IT REFUSES TO RUN AGAINST PRODUCTION, RATHER THAN ASKING NOT TO ─────────
+//
+// This script is destructive in a way its fixture cleanup does not cover: section 4 RENAMES
+// `verified_capabilities` to make schema verification fail, and restores the name in a `finally`.
+// Against production that is an outage for the duration, and a process killed in between leaves the
+// table renamed — the application would then refuse to boot, correctly, and for a reason nobody
+// would connect to a test run.
+//
+// The first version of this file guarded that with a comment: *"Run it against a scratch restore,
+// never against production."* CLAUDE.md names that shape exactly — **"it will be refused anyway" is
+// a prediction, not a safeguard** — and the comment is weaker still, because it predicts the
+// OPERATOR rather than the system. So the precondition is now enforced:
+//
+//   RELEASE_GATE_CONFIRM=1    explicit acknowledgement that this writes and renames (exit 3 without)
+//   host denylist             a Railway production host is refused outright (exit 3)
+//
+// `RELEASE_GATE_CONFIRM` mirrors `DR_DRILL_CONFIRM` in abiozen/ops/dr/restore_drill.sh, so the
+// repository has one idiom for "this is destructive, say so on purpose" rather than two.
+//
+// Emptiness is deliberately NOT the test. A legitimate target is a scratch RESTORE of production,
+// which carries all 434 federal_opportunities rows — refusing on "this database has data" would
+// reject the correct target and accept a freshly-migrated production. The connection target is the
+// only thing that actually distinguishes them.
 
 'use strict';
 
@@ -31,6 +52,42 @@ const ROOT = path.join(__dirname, '..');
 let fail = 0;
 const ok = (c, m) => { console.log((c ? '  ok    ' : '  FAIL  ') + m); if (!c) fail += 1; };
 const sha = () => randomBytes(20).toString('hex');
+
+// ── PRECONDITION, ENFORCED ──────────────────────────────────────────────────
+const EXIT_NOT_EXECUTED = 3;   // preflight's third verdict, as scripts/lib/pg-cluster.js defines it
+
+function refuse(why, fix) {
+  console.error('RELEASE GATE — NOT EXECUTED');
+  console.error(`  ${why}`);
+  console.error(`  ${fix}`);
+  console.error('');
+  console.error('  Exit 3 is "did not execute", NOT "passed". Nothing about the gate was proved,');
+  console.error('  so a release must not read this as clearance.');
+  process.exit(EXIT_NOT_EXECUTED);
+}
+
+const TARGET = process.env.MIGRATION_DATABASE_URL || process.env.DATABASE_URL || '';
+if (!TARGET) {
+  refuse('neither DATABASE_URL nor MIGRATION_DATABASE_URL is set, so there is no database to test.',
+    'Point one at a disposable cluster or a scratch restore.');
+}
+
+// Hostname only. The credential is never parsed out, never logged, never compared.
+let targetHost = '';
+try { targetHost = new URL(TARGET).hostname; } catch (_) { targetHost = ''; }
+
+const PRODUCTION_HOSTS = [/\.railway\.internal$/i, /\.proxy\.rlwy\.net$/i, /\.up\.railway\.app$/i];
+if (PRODUCTION_HOSTS.some((re) => re.test(targetHost))) {
+  refuse(`${targetHost} is a Railway host. Section 4 renames a table the application needs in `
+    + 'order to boot, so running here risks an outage and, on a crash, a database left broken.',
+    'Restore a dump into a local cluster and point this at that instead.');
+}
+
+if (process.env.RELEASE_GATE_CONFIRM !== '1') {
+  refuse('RELEASE_GATE_CONFIRM is not 1. This writes ledger rows and RENAMES verified_capabilities '
+    + `on ${targetHost || 'the target database'}.`,
+    'Re-run with RELEASE_GATE_CONFIRM=1 once you are certain the target is disposable.');
+}
 
 // Boot's verdict, asked exactly as boot asks it: on Railway, for one commit.
 async function bootWouldStart(commitSha, { onRailway = true } = {}) {
@@ -99,12 +156,28 @@ function releaseJob(commitSha, extra = []) {
     // compatibility-only release against a database missing a required table — the same position
     // a half-applied migration leaves behind.
     const partial = sha();
+    const RECOVER = 'ALTER TABLE verified_capabilities_gatecheck RENAME TO verified_capabilities';
+    // The window between the rename and the restore is the one genuinely dangerous moment in this
+    // file. A process killed inside it leaves the table renamed, and src/lib/schema-ready.js then
+    // refuses to boot — correctly, and for a reason nobody would trace back to a test run. So the
+    // recovery statement is printed BEFORE the risk is taken, while it can still be read.
+    console.log(`  note  renaming verified_capabilities. If this run dies here, recover with:`);
+    console.log(`          ${RECOVER}`);
+    const onSignal = (sig) => {
+      console.error(`\n  INTERRUPTED (${sig}) — verified_capabilities is probably still renamed.`);
+      console.error(`  Run:  ${RECOVER}`);
+      process.exit(EXIT_NOT_EXECUTED);
+    };
+    process.once('SIGINT', onSignal);
+    process.once('SIGTERM', onSignal);
     await query('ALTER TABLE verified_capabilities RENAME TO verified_capabilities_gatecheck');
     let partialRun;
     try {
       partialRun = releaseJob(partial, ['--compatibility-only']);
     } finally {
-      await query('ALTER TABLE verified_capabilities_gatecheck RENAME TO verified_capabilities');
+      await query(RECOVER);
+      process.off('SIGINT', onSignal);
+      process.off('SIGTERM', onSignal);
     }
     ok(partialRun.status !== 0, `partial migration: the job exits non-zero (${partialRun.status})`);
     ok(!/RELEASE_MIGRATION_OK/.test(partialRun.stdout || ''),
