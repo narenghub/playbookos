@@ -50,6 +50,7 @@ const F = require('../src/lib/office/fulfillment-feasibility');
 const LC = require('../src/lib/office/landed-cost');
 const DT = require('../src/lib/office/delivery-terms');
 const PI = require('../src/lib/procurement/procurement-identity');
+const ISO = require('../src/lib/office/iso-day');
 const EARLY = require('../src/lib/office/early-signals');
 
 // ── THE COMPANY IS RESOLVED, NEVER INVENTED ─────────────────────────────────
@@ -254,7 +255,7 @@ function realNoticesCsv(fx) {
       : bad(`expected 2 persisted rows, got ${rows.length}`, JSON.stringify(imported).slice(0, 300));
     for (const r of rows) {
       console.log(`     ${r.solicitation_number}  ${String(r.title).slice(0, 40).padEnd(40)} `
-        + `deadline ${r.response_deadline ? r.response_deadline.toISOString().slice(0, 10) : '—'} · ${r.set_aside || 'unrestricted'}`);
+        + `deadline ${ISO.isoDay(r.response_deadline) || '—'} · ${r.set_aside || 'unrestricted'}`);
     }
     const intek = rows.find((r) => r.solicitation_number === fx.intek.solicitation_number);
     const micro = rows.find((r) => r.solicitation_number === fx.microset.solicitation_number);
@@ -404,7 +405,9 @@ function realNoticesCsv(fx) {
     if (asg.status === 201 && asg.body.assignment) {
       row = asg.body.assignment;
       created.assignments.push(row.id);
-      ok(`assignment ${row.id} created through the route, due ${row.due_on ? String(row.due_on).slice(0, 10) : '—'}, status ${row.status}`);
+      // isoDay(), never String(<a pg Date>).slice(0,10) — that yields "Sat Nov 21", which displays
+      // wrongly and compares wrongly against an ISO day. It has caused two real defects here.
+      ok(`assignment ${row.id} created through the route, due ${ISO.isoDay(row.due_on) || '—'}, status ${row.status}`);
     } else {
       bad(`the assignment route must create the row; got ${asg.status}`, asg.raw);
     }
