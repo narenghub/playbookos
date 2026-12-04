@@ -26,7 +26,23 @@
 'use strict';
 
 const { getGoogleAccessToken, SCOPES } = require('../google-auth');
-const { callClaude } = require('../llm');
+const { meteredCall } = require('../llm-spend');
+
+// EVERY TRIAGE CALL IS METERED. This module called llm.callClaude directly, so its spend appeared
+// nowhere in llm_spend_log — and on 4 Dec 2026 it was the one confirmed runaway on the PlaybookOS1
+// key (see docs/AI_COST_AUDIT_2026-12-04.md). meteredCall returns callClaude's result untouched.
+const callClaude = (spec) => meteredCall({ agent: 'inquiry-triage', ...spec });
+
+// THE MAILBOX QUERY EXCLUDES WHAT TRIAGE ITSELF WRITES. Without -in:drafts, every run found the
+// replies it drafted fifteen minutes earlier as the newest unlabelled messages, classified them and
+// drafted replies to its own drafts: checked=25 labelled=24 drafted=24 on every run, 96 runs a day.
+const DEFAULT_QUERY = 'newer_than:2d -in:chats -in:drafts -in:sent';
+
+/** A message triage must never classify or answer: its own drafts and anything the mailbox sent. */
+function isOwnMessage(full) {
+  const ids = (full && full.labelIds) || [];
+  return ids.includes('DRAFT') || ids.includes('SENT');
+}
 
 const GMAIL = 'https://gmail.googleapis.com/gmail/v1/users';
 const MODEL = 'claude-haiku-4-5-20251001';
@@ -186,6 +202,7 @@ async function classify(msg, { model = MODEL, claude = callClaude } = {}) {
   if (quick) return { category: quick, confidence: 'heuristic', why: 'matched a deterministic rule' };
 
   const r = await claude({
+    workflow: 'classify',
     model,
     system: 'You classify inbound business email for a pharmaceutical CRO and chemical '
       + 'distributor. Answer with JSON only.',
@@ -233,6 +250,7 @@ function buildRawReply({ to, subject, inReplyTo, references, bodyTextOut }) {
 async function draftReply(msg, category, { model = MODEL, claude = callClaude } = {}) {
   if (category === 'spam') return { skip: true, reason: 'spam — no reply drafted' };
   const r = await claude({
+    workflow: 'draft',
     model,
     system: DRAFTING_RULES,
     prompt: `Draft a reply to this ${category} email. Plain text only, no subject line, no
@@ -258,7 +276,7 @@ ${String(msg.body || '').slice(0, 6000)}`,
  * @returns {{ok, checked, labelled, drafted, skipped, errors, samples}}
  */
 async function run({
-  maxMessages = 25, query: q = 'newer_than:2d -in:chats', dryRun = false,
+  maxMessages = 25, query: q = DEFAULT_QUERY, dryRun = false,
   fetchImpl = fetch, claude = callClaude, log = () => {},
 } = {}) {
   const out = {
@@ -295,6 +313,7 @@ async function run({
         body: bodyText(full.payload) || full.snippet || '',
       };
       out.checked += 1;
+      if (isOwnMessage(full)) { out.skipped += 1; continue; }
 
       // A message this run already has our label on has been triaged before. Re-drafting it would
       // pile duplicate drafts into the thread every fifteen minutes.
@@ -350,6 +369,7 @@ async function run({
 }
 
 module.exports = {
+  DEFAULT_QUERY, isOwnMessage,
   run, classify, heuristicCategory, draftReply, ensureLabels, buildRawReply,
   bodyText, header, CATEGORIES, labelFor, SALES_MAILBOX, DRAFTING_RULES,
 };

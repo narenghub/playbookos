@@ -189,3 +189,23 @@ test('the body reader prefers text/plain and falls back to stripped html', () =>
     mimeType: 'text/html', body: { data: b64('<p>only <b>html</b></p>') },
   }), 'only html');
 });
+
+// ── THE SELF-LOOP (4 Dec 2026) ────────────────────────────────────────────────
+// Production logged checked=25 labelled=24 drafted=24 on every 15-minute run: the query did not
+// exclude drafts, so each run triaged the drafts the previous run had written.
+test('the mailbox query excludes drafts and sent mail', () => {
+  assert.match(T.DEFAULT_QUERY, /-in:drafts/);
+  assert.match(T.DEFAULT_QUERY, /-in:sent/);
+});
+
+test('a draft or a sent message is never triaged, even if the query lets one through', () => {
+  assert.equal(T.isOwnMessage({ labelIds: ['DRAFT'] }), true);
+  assert.equal(T.isOwnMessage({ labelIds: ['SENT', 'INBOX'] }), true);
+  assert.equal(T.isOwnMessage({ labelIds: ['INBOX', 'UNREAD'] }), false);
+  assert.equal(T.isOwnMessage({}), false);
+});
+
+test('every model call in this module goes through the meter', () => {
+  assert.ok(/^const callClaude = \(spec\) => meteredCall\(\{ agent: 'inquiry-triage'/m.test(RAW), 'triage calls are not metered');
+  assert.ok(!/require\(['"]\.\.\/llm['"]\)/.test(SOURCE), 'llm.js is still called directly');
+});
