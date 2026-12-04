@@ -190,6 +190,24 @@ function releaseJob(commitSha, extra = []) {
       });
     } catch (e) { refused = /schema was not verified/.test(e.message); }
     ok(refused, 'recordRelease refuses to write a row claiming an unverified schema');
+
+    // ── 10. "I COULD NOT ASK" IS NOT "NO" ────────────────────────────────────
+    //
+    // Both refuse, and both must — boot fails closed either way. But they send a reader to
+    // DIFFERENT places: an absent row means run the migration, an unreachable ledger means fix
+    // the connection. Before the `unreadable` flag they printed the same advice, and for the
+    // unreachable case that advice was wrong: it told an operator to re-run a migration that may
+    // have been perfectly fine. Found by pointing scripts/check-release-cleared.js at a dead host
+    // and reading what it actually instructed.
+    const throwingQ = async () => { throw new Error('connect ECONNREFUSED 127.0.0.1:1'); };
+    const unreadable = await releaseIsCleared(throwingQ, sha());
+    ok(unreadable.cleared === false, 'unreadable ledger: still refuses (fails closed)');
+    ok(unreadable.unreadable === true,
+      'unreadable ledger: flagged as unverifiable, so the advice can differ from "run the migration"');
+    const absent = await releaseIsCleared(query, sha());
+    ok(absent.cleared === false, 'absent row: refuses');
+    ok(!absent.unreadable,
+      'absent row: NOT flagged unverifiable — this one really does mean run the migration');
   } catch (e) {
     ok(false, `exception: ${e.message}`);
   } finally {

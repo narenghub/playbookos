@@ -199,7 +199,16 @@ async function assertReadyOrExit(q, { log = console.log, err = console.error, ex
   // Reported in its own words. "stale constraint" and "missing column" send a reader to different
   // places, and a constraint that exists with the wrong predicate would otherwise be invisible.
   for (const c of r.staleConstraints) err(`[boot]   stale constraint: ${c}`);
-  if (r.release && r.release.applicable && !r.release.cleared) {
+  if (r.release && r.release.applicable && !r.release.cleared && r.release.unreadable) {
+    // The refusal is the same — boot fails closed whether the answer is "no" or "I could not
+    // ask" — but the INSTRUCTION must not be. Telling an operator to re-run a migration when the
+    // ledger was merely unreachable sends them to fix something that was never broken.
+    err(`[boot]   release UNVERIFIABLE: ${r.release.reason}`);
+    err('[boot]');
+    err('[boot] The ledger was not reached, so nothing is known about this build either way.');
+    err('[boot] Do NOT re-run the migration on the strength of this message — check the database');
+    err('[boot] connection first. The previous deployment keeps serving.');
+  } else if (r.release && r.release.applicable && !r.release.cleared) {
     err(`[boot]   release NOT cleared: ${r.release.reason}`);
     err('[boot]');
     err('[boot] This build has no recorded successful migration. Run the release migration job');

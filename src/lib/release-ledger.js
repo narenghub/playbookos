@@ -118,7 +118,19 @@ async function releaseIsCleared(q, commitSha) {
       `SELECT commit_sha, kind, schema_verified, migrated_at, migrator, steps_applied
          FROM release_migrations WHERE commit_sha = $1`, [commitSha]));
   } catch (e) {
-    return { cleared: false, reason: `the release ledger could not be read: ${e.message}` };
+    // UNREADABLE IS NOT ABSENT, and the two must not reach a reader looking alike. Both are
+    // `cleared: false` — boot fails closed either way, which is the point of the comment above —
+    // but "no row exists" means run the migration, while "the question could not be asked" means
+    // fix the connection. Before this flag both printed the same advice and it was wrong for half
+    // of them: a merely unreachable database told the operator to re-run a migration that may have
+    // been perfectly fine. That is the same defect class as a checker whose verdict does not mean
+    // what it says — found 2026-12-04 by running scripts/check-release-cleared.js against a dead
+    // host and reading what it actually told the operator to do.
+    return {
+      cleared: false,
+      unreadable: true,
+      reason: `the release ledger could not be read: ${e.message}`,
+    };
   }
   if (!rows.length) {
     return { cleared: false, reason: `no successful migration is recorded for commit ${commitSha}` };
