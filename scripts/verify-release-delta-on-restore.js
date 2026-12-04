@@ -80,29 +80,95 @@ function stepNamesAt(ref) {
   return new Set([...src.matchAll(/name:\s*'([^']+)'/g)].map((m) => m[1]));
 }
 
+// ── A NEW NAME IS NOT THE ONLY WAY A MIGRATION CHANGES ──────────────────────
+//
+// The first version of this compared step NAMES and nothing else. It reported RC-A's delta as the
+// single step 'workflow health', the rehearsal applied exactly that, and schema-ready then refused
+// the copy for two missing tables — which I was one sentence away from reporting as a deployment
+// defect in RC-A. It was not. It was this function.
+//
+// RC-A's step 'PRPA opportunity schema (v4)' has the SAME NAME in both branches, while the module
+// it runs — src/lib/office/opportunity-schema.js — changed by +514/-1 lines and is what creates
+// opportunity_assignments and opportunity_verification_tasks. A versioned schema module that grew
+// is the most ordinary kind of migration change there is, and a name diff cannot see any of it.
+//
+// So a step is in the delta when its NAME is new, or when a module its `run` requires CHANGED
+// between the base ref and this tree. Order follows SCHEMA_STEPS, because migrations are ordered.
+//
+// ── AND WHAT THIS STILL CANNOT SEE, SAID OUT LOUD ───────────────────────────
+//
+// A step whose `run` contains inline SQL rather than a require is invisible to this: there is no
+// file to diff. Those steps are counted and REPORTED, so the residual gap is on screen rather
+// than implied by its absence. A harness that quietly covers most of a delta is the one that gets
+// trusted for all of it.
+const LIB_DIR = path.join(__dirname, '..', 'src', 'lib');
+
+function changedFilesSince(ref) {
+  // eslint-disable-next-line global-require
+  const { execFileSync } = require('child_process');
+  const out = execFileSync('git', ['diff', '--name-only', ref, 'HEAD'], {
+    cwd: path.join(__dirname, '..'), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  return new Set(out.split('\n').filter(Boolean));
+}
+
+// The repo-relative paths a step's run() pulls in. Resolved against src/lib, because that is where
+// migrate-all.js lives and its requires are relative to it.
+function modulesOf(step) {
+  const src = String(step.run || '');
+  const out = [];
+  for (const m of src.matchAll(/require\(\s*['"](\.[^'"]+)['"]\s*\)/g)) {
+    const guess = path.resolve(LIB_DIR, m[1]);
+    for (const cand of [`${guess}.js`, path.join(guess, 'index.js'), guess]) {
+      if (fs.existsSync(cand)) {
+        out.push(path.relative(path.join(__dirname, '..'), cand));
+        break;
+      }
+    }
+  }
+  return out;
+}
+
 // Throws with a reason rather than returning []. An empty delta means either the measurement
 // failed or there is nothing to rehearse, and both must stop the run — a green "rehearsed 0
 // steps" is the silent-skip failure this harness exists to avoid.
 function measureDelta(SCHEMA_STEPS) {
   let base;
+  let changed;
   try {
     base = stepNamesAt(BASE_REF);
+    changed = changedFilesSince(BASE_REF);
   } catch (e) {
-    throw new Error(`could not read ${BASE_REF}:src/lib/migrate-all.js `
+    throw new Error(`could not compare against ${BASE_REF} `
       + `(${String(e.message).split('\n')[0]}). Fetch the base ref, or pass the step names.`);
   }
-  const delta = SCHEMA_STEPS.map((s) => s.name).filter((n) => !base.has(n));
-  if (!delta.length) {
-    throw new Error(`this checkout adds no schema step over ${BASE_REF}, so there is no migration `
-      + 'delta to rehearse. If that is expected, the release is application-only and wants '
-      + 'scripts/release-migrate.js --compatibility-only instead.');
+
+  const added = [];
+  const touched = [];
+  const inlineOnly = [];
+  for (const s of SCHEMA_STEPS) {
+    const mods = modulesOf(s);
+    if (!mods.length) inlineOnly.push(s.name);
+    if (!base.has(s.name)) { added.push(s.name); continue; }
+    const hit = mods.filter((m) => changed.has(m));
+    if (hit.length) touched.push({ name: s.name, files: hit });
   }
-  return delta;
+
+  const names = new Set([...added, ...touched.map((t) => t.name)]);
+  const delta = SCHEMA_STEPS.map((s) => s.name).filter((n) => names.has(n));
+  if (!delta.length) {
+    throw new Error(`this checkout adds and changes no schema step over ${BASE_REF}, so there is `
+      + 'no migration delta to rehearse. If that is expected, the release is application-only and '
+      + 'wants scripts/release-migrate.js --compatibility-only instead.');
+  }
+  return { delta, added, touched, inlineOnly };
 }
 
 let fail = 0;
 const ok = (m) => console.log(`  ok    ${m}`);
-const bad = (m, d) => { fail += 1; console.log(`  FAIL  ${m}`); if (d) console.log(`          ${String(d).slice(0, 500)}`); };
+// 2000, not 500: a redefined CHECK is reported as before + after, and a truncated "after" is the
+// one thing the operator came for. A detail worth printing is worth printing whole.
+const bad = (m, d) => { fail += 1; console.log(`  FAIL  ${m}`); if (d) console.log(`          ${String(d).slice(0, 2000)}`); };
 const note = (m) => console.log(`  note  ${m}`);
 const bar = () => '─'.repeat(78);
 const h = (t) => console.log(`\n${bar()}\n${t}\n${bar()}`);
@@ -153,20 +219,41 @@ async function snapshot(q) {
     const r = await q(`SELECT count(*)::int AS n FROM "${t.table_name}"`);
     counts[t.table_name] = r.rows[0].n;
   }
+  const cons = await rows(
+    `SELECT c.conname, t.relname AS tbl, pg_get_constraintdef(c.oid) AS def
+       FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid
+       JOIN pg_namespace n ON n.oid = t.relnamespace
+      WHERE n.nspname='public' ORDER BY t.relname, c.conname`);
+  // Keyed by table.name so a DROPPED constraint and a REDEFINED one can be told apart. The flat
+  // list stays for the idempotence comparison, where any difference at all is the thing of
+  // interest and the distinction does not matter.
+  const constraintDefs = {};
+  for (const r of cons) constraintDefs[`${r.tbl}.${r.conname}`] = r.def;
   return {
     tables: tables.map((t) => t.table_name),
     counts,
     indexes: (await rows(
       `SELECT indexname, tablename FROM pg_indexes WHERE schemaname='public' ORDER BY indexname`))
       .map((r) => `${r.tablename}.${r.indexname}`),
-    constraints: (await rows(
-      `SELECT c.conname, t.relname AS tbl, pg_get_constraintdef(c.oid) AS def
-         FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid
-         JOIN pg_namespace n ON n.oid = t.relnamespace
-        WHERE n.nspname='public' ORDER BY t.relname, c.conname`))
-      .map((r) => `${r.tbl}.${r.conname} ${r.def}`),
+    constraints: cons.map((r) => `${r.tbl}.${r.conname} ${r.def}`),
+    constraintDefs,
   };
 }
+
+// ── ACKNOWLEDGING AN EXPECTED CHANGE, BY NAME ───────────────────────────────
+//
+// Some migrations legitimately redefine a constraint or seed a row — widening the
+// inquiry_messages direction CHECK is the documented example, and src/lib/schema-ready.js asserts
+// the widened value at boot. A harness that goes red on those is a harness that gets ignored, and
+// one that stays silent on them is worse.
+//
+// So both default to FAILING, and are cleared only by naming the exact thing:
+//
+//   DELTA_ACK_REDEFINED='opportunity_audit_events.opportunity_audit_events_action'
+//   DELTA_ACK_ROWS='source_connectors'
+//
+// A blanket override would let the next change through unseen; a named one cannot.
+const ackList = (v) => new Set(String(process.env[v] || '').split(',').map((s) => s.trim()).filter(Boolean));
 
 (async () => {
   let cluster = null;
@@ -180,20 +267,34 @@ async function snapshot(q) {
     // machine. The steps are plain functions taking a query; they do not need it.
     const { SCHEMA_STEPS } = require('../src/lib/migrate-all');
     let DELTA;
+    let measured = null;
     if (wanted.length) {
       DELTA = wanted;
     } else {
       try {
-        DELTA = measureDelta(SCHEMA_STEPS);
+        measured = measureDelta(SCHEMA_STEPS);
+        DELTA = measured.delta;
       } catch (e) {
         bad('the migration delta could not be measured', e.message);
         process.exit(3);
       }
     }
     h(`RELEASE DELTA AGAINST A RESTORE — ${DELTA.map((s) => `'${s}'`).join(', ')}`);
-    note(wanted.length
-      ? `${DELTA.length} step(s) named on the command line`
-      : `measured against ${BASE_REF}: ${DELTA.length} step(s) this tree adds`);
+    if (!measured) {
+      note(`${DELTA.length} step(s) named on the command line`);
+    } else {
+      note(`measured against ${BASE_REF}: ${DELTA.length} step(s)`);
+      if (measured.added.length) note(`  new steps:     ${measured.added.join(', ')}`);
+      for (const t of measured.touched) {
+        note(`  changed step:  '${t.name}' — ${t.files.join(', ')}`);
+      }
+      // Stated whether or not it matters here, because the reader needs to know the size of what
+      // this measurement cannot see, not just what it found.
+      note(measured.inlineOnly.length
+        ? `  NOT CHECKED:   ${measured.inlineOnly.length} step(s) run inline SQL with no module to `
+          + 'diff, so a change inside one is invisible here. Pass names explicitly if one changed.'
+        : '  every step runs a module, so all of them were diffable');
+    }
     const steps = [];
     for (const name of DELTA) {
       const s = SCHEMA_STEPS.find((x) => x.name === name);
@@ -316,19 +417,53 @@ async function snapshot(q) {
     const after = await snapshot(q);
     const lostTables = before.tables.filter((t) => !after.tables.includes(t));
     const lostIndexes = before.indexes.filter((i) => !after.indexes.includes(i));
-    const lostConstraints = before.constraints.filter((c) => !after.constraints.includes(c));
     lostTables.length ? bad(`${lostTables.length} table(s) lost`, lostTables.join(', ')) : ok('no table lost');
     lostIndexes.length ? bad(`${lostIndexes.length} index(es) lost`, lostIndexes.join(', ')) : ok('no index lost');
-    lostConstraints.length
-      ? bad(`${lostConstraints.length} constraint(s) lost or weakened`, lostConstraints.join(' | '))
-      : ok('no constraint lost or weakened');
 
+    // DROPPED and REDEFINED are different events and must not share a message. The first version
+    // reported both as "lost or weakened", which is wrong for a deliberate widening and gave the
+    // operator the BEFORE definition only — not actionable, because the question is what it became.
+    const ackCons = ackList('DELTA_ACK_REDEFINED');
+    const dropped = Object.keys(before.constraintDefs).filter((k) => !(k in after.constraintDefs));
+    const redefined = Object.keys(before.constraintDefs)
+      .filter((k) => k in after.constraintDefs && after.constraintDefs[k] !== before.constraintDefs[k]);
+    dropped.length
+      ? bad(`${dropped.length} constraint(s) DROPPED`, dropped.join(', '))
+      : ok('no constraint dropped');
+    const unackCons = redefined.filter((k) => !ackCons.has(k));
+    if (!redefined.length) {
+      ok('no constraint redefined');
+    } else {
+      for (const k of redefined) {
+        const line = `${k}\n            before: ${before.constraintDefs[k]}\n            after:  ${after.constraintDefs[k]}`;
+        if (ackCons.has(k)) note(`constraint redefined, acknowledged: ${line}`);
+        else bad('constraint redefined and NOT acknowledged', line);
+      }
+      if (!unackCons.length) ok(`${redefined.length} redefinition(s), all acknowledged by name`);
+      else {
+        note('A widening can be correct — review the two definitions above, then acknowledge the '
+          + `exact name: DELTA_ACK_REDEFINED='${unackCons.join(',')}'`);
+      }
+    }
+
+    const ackRows = ackList('DELTA_ACK_ROWS');
     const moved = before.tables
       .filter((t) => after.counts[t] !== undefined && after.counts[t] !== before.counts[t])
-      .map((t) => `${t}: ${before.counts[t]} -> ${after.counts[t]}`);
-    moved.length
-      ? bad(`${moved.length} pre-existing table(s) changed row count`, moved.join(', '))
-      : ok(`every pre-existing table holds exactly the rows it held (${totalRows} total)`);
+      .map((t) => ({ t, line: `${t}: ${before.counts[t]} -> ${after.counts[t]}` }));
+    const unackRows = moved.filter((m) => !ackRows.has(m.t));
+    if (!moved.length) {
+      ok(`every pre-existing table holds exactly the rows it held (${totalRows} total)`);
+    } else {
+      for (const m of moved) {
+        if (ackRows.has(m.t)) note(`row count changed, acknowledged: ${m.line}`);
+        else bad('a pre-existing table changed row count, NOT acknowledged', m.line);
+      }
+      if (!unackRows.length) ok(`${moved.length} row-count change(s), all acknowledged by name`);
+      else {
+        note('A migration that SEEDS a row is writing business data, not only schema. Confirm the '
+          + `row is wanted, then: DELTA_ACK_ROWS='${unackRows.map((m) => m.t).join(',')}'`);
+      }
+    }
 
     h('6. applying it again is safe');
     for (const s of steps) {
