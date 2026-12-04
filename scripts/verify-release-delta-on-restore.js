@@ -1,0 +1,262 @@
+#!/usr/bin/env node
+'use strict';
+// ── THE RELEASE'S MIGRATIONS, AGAINST A RESTORE OF REAL PRODUCTION ──────────
+//
+//   node scripts/verify-release-delta-on-restore.js <production-dump> ['step name' ...]
+//   echo $?
+//
+// Exit: 0 every property held · 1 one did not · 3 did not execute
+//
+// ── WHY ONLY SOME STEPS ─────────────────────────────────────────────────────
+//
+// "Rehearse the exact migrations this release adds. Do not execute the entire migration chain
+// blindly." Running all 55+ steps against a restored production copy proves that the chain is
+// idempotent, which is already known, while burying the thing actually under test. It also
+// rehearses the wrong risk: the steps that have been applied to production for months are not the
+// ones that can break it tonight.
+//
+// So this runs the DELTA — by default the steps a release adds over the deployed branch — and
+// leaves the rest untouched, exactly as a production deploy would find them.
+//
+// Measure the delta before running this, and pass the names if they differ:
+//
+//   git show origin/main:src/lib/migrate-all.js | grep -oE "name: '[^']+'" | sort -u > /tmp/a
+//   git show HEAD:src/lib/migrate-all.js        | grep -oE "name: '[^']+'" | sort -u > /tmp/b
+//   comm -13 /tmp/a /tmp/b
+//
+// RUN IT FROM THE RELEASE CANDIDATE'S CHECKOUT. The steps are resolved from THIS tree's
+// SCHEMA_STEPS, so a name that only exists on another branch is a refusal, not a silent skip —
+// a harness that quietly rehearses nothing is worse than one that does not run.
+//
+// ── IT NEVER TOUCHES PRODUCTION ─────────────────────────────────────────────
+//
+// The dump is read from disk and restored into a cluster this script creates in /var/tmp and
+// destroys on exit. There is no code path that reads DATABASE_URL, so production is not reachable
+// from here even by accident.
+//
+// ── WHAT IT PROVES ──────────────────────────────────────────────────────────
+//
+//   1  the production dump restores, and the delta's objects are genuinely ABSENT beforehand
+//      (a step whose table already exists is rehearsing nothing)
+//   2  a BEFORE snapshot: every table, index, constraint definition and row count
+//   3  the delta steps apply against production's ACTUAL schema, not a fixture of it
+//   4  src/lib/schema-ready.js then reports the copy ready
+//   5  NOTHING PRE-EXISTING CHANGED — no table, index or constraint lost, no row count moved
+//   6  applying the delta a second time is safe and changes nothing further
+//
+// Property 5 is the one that matters. A migration that works and quietly drops an index is the
+// failure you find a week later under load.
+
+const fs = require('fs');
+const path = require('path');
+const { Client } = require('pg');
+const R = require('./lib/restore');
+
+const PGPORT = 55991;
+const DEFAULT_DELTA = ['workflow health', 'release ledger'];
+
+let fail = 0;
+const ok = (m) => console.log(`  ok    ${m}`);
+const bad = (m, d) => { fail += 1; console.log(`  FAIL  ${m}`); if (d) console.log(`          ${String(d).slice(0, 500)}`); };
+const note = (m) => console.log(`  note  ${m}`);
+const bar = () => '─'.repeat(78);
+const h = (t) => console.log(`\n${bar()}\n${t}\n${bar()}`);
+
+const dumpPath = process.argv[2];
+const wanted = process.argv.slice(3).filter(Boolean);
+const DELTA = wanted.length ? wanted : DEFAULT_DELTA;
+
+if (!dumpPath) {
+  console.error(`
+Usage: node scripts/verify-release-delta-on-restore.js <production-dump> ['step name' ...]
+
+Take the dump first, without copying a connection string by hand. The public proxy was removed
+on 2026-12-03, so use the tunnel rather than DATABASE_PUBLIC_URL:
+
+  railway connect Postgres        # encrypted tunnel, no public access needed
+  # then, in another shell:
+  pg_dump --format=custom --no-owner --no-privileges "<tunnel url>" -f prod-$(date +%Y%m%d).dump
+
+This script never connects to production. It restores the dump into a cluster it creates and
+destroys, and migrates THAT copy.
+
+Default delta: ${DEFAULT_DELTA.map((s) => `'${s}'`).join(', ')}
+`);
+  process.exit(3);
+}
+if (!fs.existsSync(dumpPath)) {
+  if (!R.reportPlaceholder(dumpPath, process.argv[1])) {
+    console.error(`dump file not found: ${dumpPath}`);
+  }
+  process.exit(3);
+}
+
+// ── SNAPSHOT ────────────────────────────────────────────────────────────────
+//
+// Constraint DEFINITIONS, not just names: a CHECK can be replaced with a weaker one under the
+// same name, and a name-only comparison would call that unchanged. Row counts for every table,
+// because "the migration did not touch business data" is a claim about rows, not about DDL.
+async function snapshot(q) {
+  const rows = async (sql) => (await q(sql)).rows;
+  const tables = await rows(
+    `SELECT table_name FROM information_schema.tables
+      WHERE table_schema='public' AND table_type='BASE TABLE' ORDER BY table_name`);
+  const counts = {};
+  for (const t of tables) {
+    // Identifier quoted because production has tables whose names need it.
+    const r = await q(`SELECT count(*)::int AS n FROM "${t.table_name}"`);
+    counts[t.table_name] = r.rows[0].n;
+  }
+  return {
+    tables: tables.map((t) => t.table_name),
+    counts,
+    indexes: (await rows(
+      `SELECT indexname, tablename FROM pg_indexes WHERE schemaname='public' ORDER BY indexname`))
+      .map((r) => `${r.tablename}.${r.indexname}`),
+    constraints: (await rows(
+      `SELECT c.conname, t.relname AS tbl, pg_get_constraintdef(c.oid) AS def
+         FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid
+         JOIN pg_namespace n ON n.oid = t.relnamespace
+        WHERE n.nspname='public' ORDER BY t.relname, c.conname`))
+      .map((r) => `${r.tbl}.${r.conname} ${r.def}`),
+  };
+}
+
+(async () => {
+  let cluster = null;
+  let client = null;
+  try {
+    h(`RELEASE DELTA AGAINST A RESTORE — ${DELTA.map((s) => `'${s}'`).join(', ')}`);
+
+    // ── THE STEPS MUST EXIST IN THIS TREE ────────────────────────────────────
+    //
+    // Resolved before the cluster is built, so a wrong branch costs a second rather than a
+    // restore. src/lib/db is NOT required here and must not be: it builds a pool from
+    // DATABASE_URL at require time, which is production's connection string on an operator's
+    // machine. The steps are plain functions taking a query; they do not need it.
+    const { SCHEMA_STEPS } = require('../src/lib/migrate-all');
+    const steps = [];
+    for (const name of DELTA) {
+      const s = SCHEMA_STEPS.find((x) => x.name === name);
+      if (!s) {
+        bad(`step '${name}' does not exist in this checkout`,
+          'Run this from the release candidate\'s branch. Rehearsing a step that is not here '
+          + 'would prove nothing, so this refuses rather than skipping.');
+        process.exit(3);
+      }
+      steps.push(s);
+    }
+    ok(`all ${steps.length} delta step(s) resolved from this tree`);
+
+    h('1. restore');
+    const isCustom = R.archiveVersion(dumpPath) !== null;
+    const tools = R.toolchainFor(dumpPath, isCustom);
+    if (!tools) {
+      bad('no PostgreSQL toolchain new enough for this dump');
+      process.exit(3);
+    }
+    note(`toolchain: ${tools.dir}`);
+    cluster = R.startCluster(tools.dir, { port: PGPORT, prefix: 'delta-' });
+    R.restoreDump(cluster, dumpPath);
+    const url = R.urlFor(cluster);
+    client = new Client({ connectionString: url });
+    await client.connect();
+    const q = (text, params) => client.query(text, params);
+    // "the dump", not "the production dump": this script cannot tell whose dump it was handed,
+    // and a line claiming provenance it never checked is how a rehearsal against the wrong file
+    // gets reported as a rehearsal against production.
+    ok(`the dump restored into a disposable cluster (${path.basename(dumpPath)})`);
+
+    h('2. before');
+    const before = await snapshot(q);
+    const totalRows = Object.values(before.counts).reduce((a, b) => a + b, 0);
+    ok(`${before.tables.length} tables · ${before.indexes.length} indexes · `
+      + `${before.constraints.length} constraints · ${totalRows} rows`);
+
+    // ── THE DELTA MUST ACTUALLY BE A DELTA ───────────────────────────────────
+    //
+    // If a step's table is already present in the restore, this release does not add it, and
+    // rehearsing it proves nothing about tonight's deploy. Reported rather than failed: a
+    // partially-applied delta is a real state (somebody ran it by hand), and the operator needs
+    // to be told, not stopped.
+    const target = { 'workflow health': 'workflow_health', 'release ledger': 'release_migrations' };
+    let anyNew = false;
+    for (const s of steps) {
+      const t = target[s.name];
+      if (!t) { note(`'${s.name}': no known target table to check beforehand`); anyNew = true; continue; }
+      const present = (await q(`SELECT to_regclass($1) IS NOT NULL AS p`, [`public.${t}`])).rows[0].p;
+      if (present) note(`'${s.name}': ${t} ALREADY EXISTS in production — this step adds nothing`);
+      else { ok(`'${s.name}': ${t} is absent beforehand, so this is genuinely new`); anyNew = true; }
+    }
+    if (!anyNew) note('every delta step is already applied in this dump — the rehearsal is a no-op');
+
+    h('3. apply the delta');
+    for (const s of steps) {
+      try {
+        await s.run(q);
+        ok(`'${s.name}' applied${s.required === false ? ' (optional step)' : ''}`);
+      } catch (e) {
+        bad(`'${s.name}' failed against production's actual schema`, e.message);
+      }
+    }
+
+    h('4. the schema reader agrees');
+    // release:false — the release half asks whether THIS commit is cleared, which is not what a
+    // restored copy can answer and not what is under test here.
+    const schemaReady = require('../src/lib/schema-ready');
+    const verdict = await schemaReady.check(q, { release: false });
+    if (verdict.ready) ok('schema-ready reports the restored copy ready');
+    else {
+      bad('schema-ready refuses the restored copy after the delta',
+        [...verdict.missingTables.map((t) => `missing table ${t}`),
+          ...verdict.missingColumns.map((c) => `missing column ${c}`),
+          ...verdict.staleConstraints].join('; ') || verdict.error);
+    }
+
+    h('5. nothing pre-existing changed');
+    const after = await snapshot(q);
+    const lostTables = before.tables.filter((t) => !after.tables.includes(t));
+    const lostIndexes = before.indexes.filter((i) => !after.indexes.includes(i));
+    const lostConstraints = before.constraints.filter((c) => !after.constraints.includes(c));
+    lostTables.length ? bad(`${lostTables.length} table(s) lost`, lostTables.join(', ')) : ok('no table lost');
+    lostIndexes.length ? bad(`${lostIndexes.length} index(es) lost`, lostIndexes.join(', ')) : ok('no index lost');
+    lostConstraints.length
+      ? bad(`${lostConstraints.length} constraint(s) lost or weakened`, lostConstraints.join(' | '))
+      : ok('no constraint lost or weakened');
+
+    const moved = before.tables
+      .filter((t) => after.counts[t] !== undefined && after.counts[t] !== before.counts[t])
+      .map((t) => `${t}: ${before.counts[t]} -> ${after.counts[t]}`);
+    moved.length
+      ? bad(`${moved.length} pre-existing table(s) changed row count`, moved.join(', '))
+      : ok(`every pre-existing table holds exactly the rows it held (${totalRows} total)`);
+
+    h('6. applying it again is safe');
+    for (const s of steps) {
+      try { await s.run(q); } catch (e) { bad(`'${s.name}' is not idempotent`, e.message); }
+    }
+    const twice = await snapshot(q);
+    const drift = [
+      ...after.tables.filter((t) => !twice.tables.includes(t)).map((t) => `table ${t}`),
+      ...after.indexes.filter((i) => !twice.indexes.includes(i)).map((i) => `index ${i}`),
+      ...after.constraints.filter((c) => !twice.constraints.includes(c)).map((c) => `constraint ${c}`),
+      ...Object.keys(after.counts)
+        .filter((t) => twice.counts[t] !== after.counts[t])
+        .map((t) => `rows in ${t}`),
+    ];
+    drift.length ? bad(`${drift.length} thing(s) changed on the second run`, drift.join(', '))
+      : ok('a second application changed nothing');
+  } catch (e) {
+    bad(`exception: ${e.message}`, e.stack);
+  } finally {
+    if (client) { try { await client.end(); } catch (_) { /* closing */ } }
+    if (cluster) { try { R.stopCluster(cluster); } catch (_) { /* disposable */ } }
+    console.log(`\n${bar()}`);
+    console.log(fail
+      ? `  ${fail} property did not hold. This release's migrations are NOT rehearsed.`
+      : `  Every property held against ${path.basename(dumpPath)}. That is a statement about THAT`
+        + '\n  dump — this script cannot verify where it came from.');
+    console.log(bar());
+    process.exit(fail ? 1 : 0);
+  }
+})();
