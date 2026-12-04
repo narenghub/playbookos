@@ -1,0 +1,200 @@
+#!/usr/bin/env node
+'use strict';
+// ── CAN THE APPLICATION RUNTIME REACH THE MIGRATOR'S CREDENTIAL? ─────────────
+//
+//   node scripts/check-migration-credential-isolation.js ; echo $?
+//
+// Exit: 0 the application cannot reach it from code · 1 it can · 3 not executed
+//
+// Owner directive 2026-12-04: *"Ensure the release workflow cannot access privileged migration
+// credentials through the application runtime."*
+//
+// ── THE PROPERTY SPLITS IN TWO, AND ONLY ONE HALF IS CODE ───────────────────
+//
+// 1. CODE. No module the application loads may read MIGRATION_DATABASE_URL. The migrator's
+//    credential owns the schema; the application runs with no DDL by design (ENG-003). A single
+//    `process.env.MIGRATION_DATABASE_URL` anywhere under src/ or in server.js would hand the
+//    running web process the ability to alter or drop the schema it serves.
+//
+// 2. ENVIRONMENT. The variable must not be PRESENT in the application process's environment at
+//    all. Code that never reads it is not the same as a process that cannot read it: anything
+//    executing inside that container — an injection, a debug endpoint, `railway ssh` — reads
+//    process.env directly and does not care what the repository does.
+//
+// This script proves (1) and CANNOT prove (2), because (2) is a fact about Railway variable
+// placement rather than about this tree. It says so explicitly rather than passing and letting a
+// reader assume both halves were checked. Half a property reported as the whole one is the defect
+// class this repository keeps paying for.
+//
+// ── WHY STATIC, AND WHY A PLANTED CONTROL ───────────────────────────────────
+//
+// A runtime check cannot establish this: the application would have to be started, and a module
+// that reads the variable only on some code path would not be observed. So the question is asked of
+// the source. A scanner that finds nothing is indistinguishable from a scanner that is broken, so
+// the last section plants a violation in a copy of the tree and FAILS if the scanner misses it.
+//
+// Comments are stripped before scanning. src/lib/migrate-all.js:108 mentions the variable in prose
+// describing how scripts/migrate.js works; counting that would make the check permanently red for
+// documentation, and a check that cries wolf gets disabled. A mention inside a string literal is
+// still counted — that direction is the safe one.
+
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+
+const ROOT = path.join(__dirname, '..');
+const NEEDLE = 'MIGRATION_DATABASE_URL';
+const EXIT_NOT_EXECUTED = 3;
+
+let fail = 0;
+const ok = (m) => console.log(`  ok    ${m}`);
+const bad = (m, d) => { fail += 1; console.log(`  FAIL  ${m}`); if (d) console.log(`          ${d}`); };
+const note = (m) => console.log(`  note  ${m}`);
+
+// Strip // line comments and /* */ blocks. Deliberately simple: it does not understand strings, so
+// a `//` inside a URL literal would truncate that line. That loses coverage rather than inventing
+// it, and the planted control below is what proves the scanner still bites.
+function stripComments(src) {
+  return src
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .split('\n')
+    .map((line) => line.replace(/\/\/.*$/, ''))
+    .join('\n');
+}
+
+function jsFilesUnder(dir, out = []) {
+  let entries;
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return out; }
+  for (const e of entries) {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) {
+      if (e.name === 'node_modules' || e.name === '.git') continue;
+      jsFilesUnder(p, out);
+    } else if (e.isFile() && e.name.endsWith('.js') && !e.name.endsWith('.test.js')) {
+      out.push(p);
+    }
+  }
+  return out;
+}
+
+// Every file the APPLICATION loads: server.js plus src/. scripts/ is excluded on purpose — that is
+// where the migrator lives, and scripts/migrate.js reading this variable is the design, not a leak.
+function applicationFiles(root) {
+  const files = jsFilesUnder(path.join(root, 'src'));
+  const server = path.join(root, 'server.js');
+  if (fs.existsSync(server)) files.push(server);
+  return files;
+}
+
+function violations(root) {
+  const hits = [];
+  for (const f of applicationFiles(root)) {
+    let src;
+    try { src = fs.readFileSync(f, 'utf8'); } catch (_) { continue; }
+    if (!src.includes(NEEDLE)) continue;                 // cheap reject before stripping
+    const lines = stripComments(src).split('\n');
+    lines.forEach((line, i) => {
+      if (line.includes(NEEDLE)) {
+        hits.push({ file: path.relative(root, f), line: i + 1, text: line.trim().slice(0, 120) });
+      }
+    });
+  }
+  return hits;
+}
+
+console.log('MIGRATION CREDENTIAL ISOLATION');
+
+// ── 1. THE APPLICATION'S OWN CODE ────────────────────────────────────────────
+const appFiles = applicationFiles(ROOT);
+if (appFiles.length < 50) {
+  console.error(`  only ${appFiles.length} application file(s) found under src/ — this is not the`);
+  console.error('  repository root, so a clean result would mean nothing.');
+  process.exit(EXIT_NOT_EXECUTED);
+}
+ok(`${appFiles.length} application file(s) scanned (src/ + server.js; scripts/ excluded by design)`);
+
+const found = violations(ROOT);
+if (found.length) {
+  bad(`${found.length} application file(s) read ${NEEDLE}`,
+    found.map((h) => `${h.file}:${h.line}  ${h.text}`).join('\n          '));
+  console.log('          The application runs with no DDL by design (ENG-003). A module that can');
+  console.log('          read the migrator credential can alter the schema it serves.');
+} else {
+  ok(`no application module reads ${NEEDLE}`);
+}
+
+// ── 2. THE POOL IS BUILT FROM THE APPLICATION'S OWN URL ──────────────────────
+//
+// Narrower and more direct than the sweep: whatever else the tree does, the connection the
+// application actually opens must come from DATABASE_URL.
+const dbPath = path.join(ROOT, 'src', 'lib', 'db.js');
+if (!fs.existsSync(dbPath)) {
+  bad('src/lib/db.js is missing', 'the application connection could not be located');
+} else {
+  const db = stripComments(fs.readFileSync(dbPath, 'utf8'));
+  const poolFromAppUrl = /connectionString:\s*process\.env\.DATABASE_URL/.test(db);
+  const poolFromMigUrl = db.includes(NEEDLE);
+  poolFromAppUrl
+    ? ok('src/lib/db.js builds its pool from DATABASE_URL')
+    : bad('src/lib/db.js does not build its pool from process.env.DATABASE_URL',
+      'the application connection could not be confirmed');
+  poolFromMigUrl
+    ? bad(`src/lib/db.js mentions ${NEEDLE} in code`, 'the application pool must never see it')
+    : ok(`src/lib/db.js never mentions ${NEEDLE}`);
+}
+
+// ── 3. THE SCANNER BITES — PLANTED VIOLATION ─────────────────────────────────
+//
+// A clean sweep and a broken sweep look identical. So: a copy of the tree with one line added,
+// scanned by the same function. If this does not go red, section 1 proved nothing.
+let tmp = null;
+try {
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'credisol-'));
+  const planted = path.join(tmp, 'src', 'lib');
+  fs.mkdirSync(planted, { recursive: true });
+  // 50+ files so the section-1 floor is met in the copy too, one of which is the violation.
+  for (let i = 0; i < 60; i += 1) {
+    fs.writeFileSync(path.join(planted, `filler${i}.js`), 'module.exports = {};\n');
+  }
+  fs.writeFileSync(path.join(planted, 'leak.js'),
+    `const u = process.env.${NEEDLE};\nmodule.exports = { u };\n`);
+  // And a comment-only mention, which must NOT be counted — the real tree has one of these.
+  fs.writeFileSync(path.join(planted, 'prose.js'),
+    `// scripts/migrate.js assigns ${NEEDLE} before requiring db\nmodule.exports = {};\n`);
+
+  const control = violations(tmp);
+  const leaked = control.filter((h) => h.file.endsWith('leak.js'));
+  const prose = control.filter((h) => h.file.endsWith('prose.js'));
+  leaked.length === 1
+    ? ok('planted control: the scanner catches a real read')
+    : bad(`planted control: the scanner MISSED it (${leaked.length} hit(s))`,
+      'section 1 cannot be trusted — a clean result would be meaningless');
+  prose.length === 0
+    ? ok('planted control: a comment-only mention is NOT counted')
+    : bad('planted control: a comment was counted as a read',
+      'the check would be permanently red for documentation and would get disabled');
+} catch (e) {
+  bad('the planted control could not run', e.message);
+} finally {
+  if (tmp) { try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (_) { /* best effort */ } }
+}
+
+// ── 4. THE HALF THIS CANNOT PROVE, STATED ────────────────────────────────────
+console.log('');
+note('WHAT THIS DOES NOT ESTABLISH — the environment half.');
+note(`  Code that never reads ${NEEDLE} is not a process that cannot read it. If the variable`);
+note('  is set on the application service, the web process holds the migrator credential in');
+note('  process.env regardless of this result, and anything running inside that container reads');
+note('  it directly.');
+note('  Measured on production 2026-12-04: MIGRATION_DATABASE_URL and DATABASE_URL are');
+note('  byte-identical and both the postgres superuser, so there is no separation to protect');
+note('  yet — and once ENG-003 lands there will be. At that point the variable belongs ONLY in');
+note('  the migration job\'s environment, never on the application service.');
+note('  That is a Railway variable-placement fact, not a repository fact. It is an owner action');
+note('  and it is listed in the production release sequence.');
+
+console.log('');
+console.log(fail
+  ? `  ${fail} failure(s) — the application can reach the migrator credential from code.`
+  : '  The application cannot reach the migrator credential from code.');
+process.exit(fail ? 1 : 0);
