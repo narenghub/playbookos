@@ -81,11 +81,20 @@ stub('smoke-deployed.sh', 'STUB_SMOKE_EXIT');
 fs.writeFileSync(path.join(bin, 'railway'), `#!/usr/bin/env bash
 case "$*" in
   *redeploy*)
-    echo "  [fake railway] redeploy invoked"
-    printf 'deployed\\n' >> "${SENTINEL}"
+    echo "  [fake railway] redeploy invoked: $*"
+    # The ARGUMENTS are recorded, not just the fact of a deploy, so the harness can assert WHICH
+    # artifact was asked for. "a deploy happened" and "the intended commit was deployed" are
+    # different claims, and only the second is what the gates above were about.
+    printf '%s\\n' "$*" >> "${SENTINEL}"
     exit "\${STUB_REDEPLOY_EXIT:-0}" ;;
   *release-migrate.js*)
     echo "  [fake railway] migration job"
+    # Step 2b reads this line to decide WHICH credential the migration used, so the stub has to be
+    # able to report either one — and the shared-role warning migrate.js prints.
+    echo "  connection: \${STUB_MIG_CONN:-MIGRATION_DATABASE_URL}"
+    if [ "\${STUB_MIG_SHARED:-}" = "1" ]; then
+      echo "  note: MIGRATION_DATABASE_URL is not set, so the migrator and the application share a role."
+    fi
     exit "\${STUB_MIGRATE_EXIT:-0}" ;;
   *check-release-cleared.js*)
     if [ "\${STUB_CLEARED_MODE:-absent}" = "unreadable" ]; then
@@ -109,13 +118,26 @@ git('commit', '-q', '-m', 'sandbox');
 const HEAD = git('rev-parse', 'HEAD').trim();
 const OTHER = 'a'.repeat(40) === HEAD ? 'b'.repeat(40) : 'a'.repeat(40);
 
+// A placeholder migrator URL, present for every run so the step-1b gate is satisfied by default.
+// It is never connected to — the fake railway intercepts the command — and it is not a credential:
+// no host that exists, no password. A case can remove it by passing MIGRATION_DATABASE_URL: ''.
+const FAKE_MIG_URL = 'postgresql://fake-migrator@localhost:1/none';
+
 function run(args, env = {}) {
   try { fs.rmSync(SENTINEL, { force: true }); } catch (_) { /* fresh */ }
+  const merged = {
+    ...process.env,
+    PATH: `${bin}:${process.env.PATH}`,
+    SENTINEL,
+    MIGRATION_DATABASE_URL: FAKE_MIG_URL,
+    ...env,
+  };
+  if (merged.MIGRATION_DATABASE_URL === '') delete merged.MIGRATION_DATABASE_URL;
   const r = spawnSync('bash', [path.join(scripts, 'release.sh'), ...args], {
     cwd: sandbox,
     encoding: 'utf8',
     timeout: 120000,
-    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, SENTINEL, ...env },
+    env: merged,
   });
   return { code: r.status, out: `${r.stdout || ''}${r.stderr || ''}`, deployed: fs.existsSync(SENTINEL) };
 }
@@ -157,6 +179,17 @@ try {
     ? ok('positive control: a fully green run exits 0')
     : bad(`positive control: a fully green run exited ${green.code}`, green.out.slice(-400));
 
+  // ── THE EXACT ARTIFACT, NOT "THE LATEST ONE" ───────────────────────────────
+  //
+  // `railway redeploy` without --commit redeploys the LATEST deployment's existing image. Every
+  // gate would pass for the commit the operator verified and a different artifact could ship.
+  // So the deploy must NAME this commit.
+  const deployArgs = green.deployed ? fs.readFileSync(SENTINEL, 'utf8') : '';
+  deployArgs.includes('--commit') && deployArgs.includes(HEAD)
+    ? ok(`the deploy names the exact commit (--commit ${HEAD.slice(0, 12)}), not "the latest deployment"`)
+    : bad('the deploy did not name the release commit',
+      `redeploy was invoked as: ${deployArgs.trim() || '(nothing recorded)'}`);
+
   // ── 2. DEPLOY IS OPT-IN ────────────────────────────────────────────────────
   const noFlag = run([HEAD, '--compatibility-only']);
   if (noFlag.deployed) bad('without --deploy: it deployed anyway', 'deploy must be a separate decision');
@@ -180,6 +213,23 @@ try {
 
   blocked('step 2 · the migration job failed',
     [HEAD, '--compatibility-only', '--deploy'], { STUB_MIGRATE_EXIT: '1' });
+
+  // ── THE OPTION-B GATES ─────────────────────────────────────────────────────
+  //
+  // MIGRATION_DATABASE_URL was removed from the playbookos service, so the release runner can no
+  // longer have it injected. These three are what stop that change turning into a release that
+  // quietly migrates through the application's own credential.
+  blocked('step 1b · the migrator credential is not exported (option B)',
+    [HEAD, '--compatibility-only', '--deploy'], { MIGRATION_DATABASE_URL: '' }, { expectCode: 2 });
+
+  blocked('step 2b · the migration fell back to DATABASE_URL',
+    [HEAD, '--compatibility-only', '--deploy'], { STUB_MIG_CONN: 'DATABASE_URL' });
+
+  // Exits 0 and proves nothing: the two credentials being the SAME role is the nominal separation
+  // measured on production today, and under it a role that can INSERT into release_migrations can
+  // clear its own build.
+  blocked('step 2b · the migrator and the application are the same role',
+    [HEAD, '--compatibility-only', '--deploy'], { STUB_MIG_SHARED: '1' });
 
   blocked('step 3 · the ledger does not clear this commit',
     [HEAD, '--compatibility-only', '--deploy'],

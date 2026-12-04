@@ -174,7 +174,10 @@ const bar = () => '─'.repeat(78);
 const h = (t) => console.log(`\n${bar()}\n${t}\n${bar()}`);
 
 const dumpPath = process.argv[2];
-const wanted = process.argv.slice(3).filter(Boolean);
+// Flags are not step names. Without this filter `--full-chain` was taken as a step to resolve,
+// and the harness refused with "step '--full-chain' does not exist in this checkout" — which was
+// the fail-closed behaviour working, on my own argument-parsing bug.
+const wanted = process.argv.slice(3).filter((a) => a && !a.startsWith('--'));
 
 if (!dumpPath) {
   console.error(`
@@ -390,7 +393,60 @@ const ackList = (v) => new Set(String(process.env[v] || '').split(',').map((s) =
     }
     if (!anyNew) note('every delta step is already applied in this dump — the rehearsal is a no-op');
 
+    // ── 3. APPLY ──────────────────────────────────────────────────────────────
+    //
+    // ── WHY --full-chain EXISTS, AND WHY IT IS THE HONEST DEFAULT TO OFFER ───
+    //
+    // Owner directive 2026-12-04 item 3: *"The release report describes five migration steps while
+    // release-migrate.js calls runAll(). Reconcile this before production execution."*
+    //
+    // He is right that those are two different claims. The delta is what this release CHANGES;
+    // runAll is what production will EXECUTE. Rehearsing the five and shipping the sixty is a gap
+    // between the thing measured and the thing done — the defect class this whole architecture is
+    // about, with the roles reversed.
+    //
+    // The 55 unchanged steps are all `CREATE TABLE IF NOT EXISTS` / `ALTER … IF NOT EXISTS` shapes
+    // and SHOULD be no-ops against a schema that already has them. "Should be" is not a
+    // measurement, so --full-chain runs exactly what production runs and then asserts the same
+    // section 5 and 6 properties. If the end state matches the delta-only end state and nothing
+    // pre-existing moved, the two claims are reconciled by evidence instead of by reasoning.
+    const FULL = process.argv.includes('--full-chain');
+    if (FULL) {
+      // ── THIS FLAG IS REFUSED, AND SAYS WHAT TO RUN INSTEAD ─────────────────
+      //
+      // I built --full-chain to answer item 3 and it CANNOT work in this harness. Recorded rather
+      // than quietly deleted, because the reason is a property of the repository that the next
+      // person will hit too.
+      //
+      // ~30 migrator steps are marked `usesOwnPool` and connect from process.env.DATABASE_URL
+      // instead of through the query function they are handed. This harness never sets that
+      // variable — that is its safety posture, so production is unreachable from here by accident.
+      // So the chain stopped at its first step: `core tables (initDB): connect ECONNREFUSED
+      // 127.0.0.1:5432`, with the other 59 never run.
+      //
+      // Setting DATABASE_URL after building the cluster does not fix it either, which is the part
+      // worth knowing: `src/lib/db` builds its Pool AT REQUIRE TIME, once, and this file requires
+      // migrate-all in section 0 to resolve step names — long before a cluster exists. By the time
+      // the assignment happens the pool is already built and pointed at the default. That is the
+      // exact ordering scripts/check-dump-test-isolation.js exists to protect in the other
+      // direction.
+      //
+      // And the right tool already exists, so a second one here would be two answers to one
+      // question with this one wrong:
+      bad('--full-chain is refused: this harness structurally cannot run the full chain',
+        'see the note below for the command that can');
+      note('WHY: ~30 steps use their own pool from DATABASE_URL, and src/lib/db builds its pool at');
+      note('     require time — section 0 requires migrate-all before any cluster exists.');
+      note('USE INSTEAD, which sets DATABASE_URL to its own disposable cluster BEFORE requiring');
+      note('     migrate-all (line 235 before line 445), runs runAll(seeds:false), and re-runs it:');
+      note('       node scripts/verify-migration-readiness.js [prod-YYYYMMDD.dump] ; echo $?');
+      note('     With a dump it rehearses the full chain against real production DATA. Without one');
+      note('     it builds a production-LIKE database and still exercises every step.');
+      note('THIS harness answers the narrower question: what does THIS release CHANGE.');
+      process.exit(1);
+    }
     h('3. apply the delta');
+    note('the DELTA — what this release changes. For the full chain: verify-migration-readiness.js');
     for (const s of steps) {
       try {
         await s.run(q);
@@ -466,8 +522,20 @@ const ackList = (v) => new Set(String(process.env[v] || '').split(',').map((s) =
     }
 
     h('6. applying it again is safe');
-    for (const s of steps) {
-      try { await s.run(q); } catch (e) { bad(`'${s.name}' is not idempotent`, e.message); }
+    // Re-run whatever section 3 ran, not a different thing: idempotence of the delta says nothing
+    // about idempotence of the chain, and the chain is what production executes.
+    if (FULL) {
+      try {
+        const { runAll } = require('../src/lib/migrate-all');
+        const again = await runAll(q, { seeds: false, log: () => {} });
+        const f2 = (again && again.failed) || [];
+        if (f2.length) bad(`${f2.length} step(s) failed on the SECOND full-chain run`,
+          f2.map((x) => `${x.name}: ${x.error || ''}`).join(' | '));
+      } catch (e) { bad('the full chain is not idempotent', e.message); }
+    } else {
+      for (const s of steps) {
+        try { await s.run(q); } catch (e) { bad(`'${s.name}' is not idempotent`, e.message); }
+      }
     }
     const twice = await snapshot(q);
     const drift = [
