@@ -100,7 +100,12 @@ const CLASS_PATTERNS = [
   ['facility_service', /\b(medical gas (testing|certification)|husbandry|animal (care|facility) service|boiler|steam (and|&) water testing|HVAC|elevator|pest control|grounds maintenance|janitorial|calibration services for (facility|plant)|fire (alarm|suppression)|deicer|de-icing|snow removal)/i],
   ['reference_standard', /\b(reference standard|USP (reference|standard)|certified reference material|\bCRM\b|calibration standard|proficiency (test|sample))/i],
   ['generic_api', /\b(active pharmaceutical ingredient|\bAPI\b|bulk drug substance|injection, USP|ophthalmic solution|tablets?, USP|generic drug)/i],
-  ['research_chemical', /\b(research chemical|custom synthes|synthesis and distribution|compound librar|building block|intermediate|reagent grade chemical|solvent|\bacid\b|\bhydroxide\b|organic chemical)/i],
+  // The single generic tokens that used to live on this line — `solvent`, `\bacid\b`,
+  // `\bhydroxide\b` — have moved to WEAK_CLASS_PATTERNS below, which is matched against the TITLE
+  // ONLY. On 2026-12-04 the word "solvent", appearing once inside a FAR clause in a 57-page
+  // solicitation, classified the Microset replication compound as a research chemical and then
+  // reported Abiozen's supply channel as REACHING it.
+  ['research_chemical', /\b(research chemical|custom synthes|synthesis and distribution|compound librar|building block|intermediate|reagent grade chemical|organic chemical)/i],
   // "tip" on its own matched the acronym TIP (NSF's Directorate for Technology, Innovation and
   // Partnerships) and classified a research funding announcement as a consumables buy. A
   // three-letter word is not a product class; the tip has to be a pipette tip.
@@ -113,9 +118,32 @@ const CLASS_PATTERNS = [
   ['instrument_hardware', /\b(instrument|analyzer|spectrometer|chromatograph system|printer|laser|dilatometer|microscope|incubator|freezer|centrifuge|workstation|software (and|&) hardware)/i],
 ];
 
-/** Classify what the notice is actually buying. Unknown when the text does not say. */
+// ── WEAK SIGNALS: TITLE ONLY ─────────────────────────────────────────────────
+//
+// A single generic word can identify a product when it is the TITLE of the notice — "SODIUM
+// HYDROXIDE" is a chemical buy. The same word inside a contract-terms paragraph identifies nothing,
+// and a federal solicitation contains thousands of words of contract terms.
+//
+// So these are matched against the title and never against the body. Boilerplate stripping (below)
+// removes most clause text, but stripping is best-effort and a generic token is exactly the case
+// where a missed clause would still produce a false class. Two controls, because the optimistic
+// direction is the expensive one.
+const WEAK_CLASS_PATTERNS = [
+  ['research_chemical', /\b(solvent|acid|hydroxide|chloride|sulfate|sulphate|nitrate|carbonate|phosphate|acetate|oxide|chromate|peroxide|ethanol|methanol|acetone|toluene|glycerin|glycerol|urea)\b/i],
+];
+
+/**
+ * Classify what the notice is actually buying. Unknown when the text does not say.
+ *
+ * The body is passed through far-boilerplate.stripFarBoilerplate() first, so FAR and DFARS clause
+ * text cannot establish a product class. The title is used unstripped — it is never boilerplate.
+ */
 function classifyProduct(opp) {
-  const hay = `${opp.title || ''} ${opp.description || ''}`;
+  const title = opp.title || '';
+  // eslint-disable-next-line global-require
+  const { stripFarBoilerplate } = require('./far-boilerplate');
+  const body = stripFarBoilerplate(opp.description || '');
+  const hay = `${title} ${body}`;
   const oem = OEM_DIAGNOSTIC_MANUFACTURERS.find((m) => new RegExp(`\\b${m}\\b`, 'i').test(hay));
   const instrument = INSTRUMENT_MANUFACTURERS.find((m) => new RegExp(`\\b${m}\\b`, 'i').test(hay));
 
@@ -134,6 +162,44 @@ function classifyProduct(opp) {
     }
   }
   if (oem) return { product_class: 'oem_diagnostic_consumable', manufacturer: oem, basis: `names ${oem}` };
+
+  // ── WEAK SIGNALS, TITLE ONLY ──────────────────────────────────────────────
+  for (const [cls, re] of WEAK_CLASS_PATTERNS) {
+    const m = title.match(re);
+    if (m) {
+      return {
+        product_class: cls,
+        manufacturer: null,
+        basis: `the TITLE names "${String(m[0]).slice(0, 32)}" — a weak signal, accepted only from `
+          + 'the title',
+      };
+    }
+  }
+
+  // ── AN NSN OR A PART NUMBER IS A PURCHASE WE CANNOT CLASS, NOT A BLANK ────
+  //
+  // A DLA notice reading "Proposed procurement for NSN 6850015748506 SCALE PREVENTION CO: Line 0001
+  // Qty 427 UI BX" says precisely what is being bought. It simply does not say it in prose that any
+  // product pattern matches, and on 2026-12-04 the answer was `unknown — the notice text does not
+  // say what is being bought`, which is false and reads as missing data.
+  //
+  // The class stays unresolved, because the class genuinely is unresolved — a scale prevention
+  // compound might be a research chemical or a proprietary formulation and the notice does not say.
+  // What changes is the REASON, which now points at the identity that exists rather than denying
+  // there is one. procurement-identity.requiredIdentityType() is what reads it.
+  const idSignal = `${title} ${body}`.match(/\bNSN[: ]\s*([\d-]{13,20})/i)
+    || `${title} ${body}`.match(/\bPart (?:Reference )?Number[: ]\s*([A-Za-z0-9.\-/]{3,40})/i);
+  if (idSignal) {
+    return {
+      product_class: 'unknown',
+      manufacturer: null,
+      identity_signal: idSignal[1],
+      basis: `the notice identifies the item by ${/NSN/i.test(idSignal[0]) ? 'NSN' : 'part number'} `
+        + `${idSignal[1]} rather than by description, so the PRODUCT CLASS is unresolved — but the `
+        + 'ITEM is identified. Resolve it through procurement-identity, not by reading prose',
+    };
+  }
+
   return { product_class: 'unknown', manufacturer: null, basis: 'the notice text does not say what is being bought' };
 }
 
@@ -194,18 +260,58 @@ function assessFeasibility(opp, ctx = {}) {
     set('proprietary_oem', 'ok', `product class ${product_class} — ${basis}`);
   }
 
-  // 2. MANUFACTURER AUTHORIZATION WHERE REQUIRED
-  if (verified && /OEM|authoriz|letter of authorization/i.test(verified.bar || '')) {
-    set('oem_authorization', 'blocked', `the notice requires it: ${String(verified.bar).slice(0, 90)}`);
-  } else if (/letter of authorization|authorized (dealer|distributor|reseller)|852\.212-71|gray market/i
-    .test(`${opp.title || ''} ${opp.description || ''}`)) {
-    set('oem_authorization', 'blocked', 'the notice text requires OEM authorization, which is not on record');
-  } else if (product_class === 'oem_diagnostic_consumable') {
-    set('oem_authorization', 'unknown',
-      'the notice does not require an authorization letter, but the product is OEM-proprietary. '
-      + 'Absence of the clause is not a supply route — verify before relying on it');
+  // 2. AUTHORIZATION — TWO RESTRICTIONS, HELD APART
+  //
+  // This was ONE check, and it produced a false pass on 2026-12-04. For SPE4A627T226M —
+  // "Approved sources are 1UHZ1 CHTC-CA-6; 1UHZ1 INTEK CHTC (CHEMICAL); 1WAH6 CHTC-CA-6" — it
+  // reported `ok: no manufacturer authorization is required by the notice`.
+  //
+  // Meanwhile office/early-signals.js, in this same directory and on this same commit, returned
+  // `{restricted: true, cages: ["1UHZ1","1WAH6"], blockers: ["award is restricted to approved
+  // sources"]}` for the same notice. Two modules, opposite answers, and the optimistic one fed the
+  // board. The detection was never missing; nothing consumed it.
+  //
+  // So early-signals is now the source of truth for the Government's restriction, and the two
+  // restrictions are separate checks because they have separate evidence and separate remedies:
+  //
+  //   approved_source_restriction  the GOVERNMENT restricts award to named CAGE codes.
+  //                                Satisfied by being one, or by traceable supply of one's part.
+  //   distributor_authorization    the MANUFACTURER requires evidence of authorised distribution.
+  //                                Satisfied by a letter.
+  //
+  // Neither is satisfied by the absence of a clause.
+  // eslint-disable-next-line global-require
+  const PI = require('../procurement/procurement-identity');
+  // eslint-disable-next-line global-require
+  const EARLY = require('./early-signals');
+  let signals = ctx.signals || null;
+  if (!signals) {
+    try { signals = EARLY.earlySignals(opp); } catch (_) { signals = null; }
+  }
+  const auth = PI.authorizationRequirement(opp, signals, {
+    we_are_approved_source: ctx.weAreApprovedSource === true,
+    traceable_supply_of: ctx.traceableSupplyOf || null,
+    oem_authorization_on_record: ctx.oemAuthorizationOnRecord === true,
+  });
+
+  if (auth.approved_source.status === 'unsatisfied') {
+    set('approved_source_restriction', 'blocked', auth.approved_source.because);
+  } else if (auth.approved_source.required === false) {
+    set('approved_source_restriction', 'ok', auth.approved_source.because);
   } else {
-    set('oem_authorization', 'ok', 'no manufacturer authorization is required by the notice');
+    set('approved_source_restriction', 'ok', auth.approved_source.because);
+  }
+
+  if (auth.distributor_authorization.status === 'unsatisfied') {
+    set('distributor_authorization', 'blocked', auth.distributor_authorization.because);
+  } else if (auth.distributor_authorization.status === 'satisfied') {
+    set('distributor_authorization', 'ok', auth.distributor_authorization.because);
+  } else if (product_class === 'oem_diagnostic_consumable' || product_class === 'unknown') {
+    set('distributor_authorization', 'unknown',
+      `${auth.distributor_authorization.because}. The product class is ${product_class}, so a `
+      + 'manufacturer requirement is likely and unverified');
+  } else {
+    set('distributor_authorization', 'unknown', auth.distributor_authorization.because);
   }
 
   // 3. SUPPLIER AVAILABILITY
@@ -240,17 +346,49 @@ function assessFeasibility(opp, ctx = {}) {
   const dLeft = opp.response_deadline
     ? Math.round((Date.parse(`${isoDay(opp.response_deadline)}T00:00:00Z`) - Date.parse(`${today}T00:00:00Z`)) / 864e5)
     : null;
+  // ── THREE DURATIONS, AND THEY ARE NOT INTERCHANGEABLE ─────────────────────
+  //
+  // The branch below used to fall through to the RESPONSE deadline when it could not read a
+  // delivery window, and report that as a lead-time problem. On 2026-12-04, for SPE4A627T226M,
+  // it produced "7 day(s) to respond — too little to establish a supply route from a standing
+  // start" about a requirement whose notice says `By: 0334 DAYS ADO` — 334 days to deliver. The
+  // most comfortable delivery window in the pipeline, reported as the reason not to bid.
+  //
+  // office/delivery-terms.js reads the CONTRACT's requirement and holds it apart from the response
+  // deadline and from our supplier's lead time. Whether there is time to prepare a quote is a real
+  // question — it is just not this check's question, and it now has its own check below.
+  // eslint-disable-next-line global-require
+  const DT = require('./delivery-terms');
+  const contractDelivery = DT.readDeliveryTerms(opp);
+  const tl = DT.timeline({
+    responseDeadline: opp.response_deadline ? isoDay(opp.response_deadline) : null,
+    contractDelivery,
+    supplierLeadDays: (quotes[opp.solicitation_number] || {}).lead_time_days ?? null,
+    today,
+  });
   if (firstDelivery) {
+    // A VERIFIED first-delivery date outranks a duration read from prose: somebody confirmed it.
     const days = Math.round((Date.parse(firstDelivery) - Date.parse(today)) / 864e5);
     set('fulfilment_lead_time', days < 30 ? 'blocked' : 'unknown',
-      `first delivery required in ${days} day(s) and no supply route exists to build in that time`);
-  } else if (deliveryWindow) {
-    set('fulfilment_lead_time', 'unknown',
-      `the notice requires delivery ${deliveryWindow[0]}; our lead time for this product is UNKNOWN`);
-  } else if (dLeft !== null && dLeft <= 7) {
-    set('fulfilment_lead_time', 'unknown', `${dLeft} day(s) to respond — too little to establish a supply route from a standing start`);
+      `first delivery required in ${days} day(s), verified, and no supply route exists to build in that time`);
   } else {
-    set('fulfilment_lead_time', 'unknown', 'no delivery schedule read from the notice, and no supplier lead time on record');
+    set('fulfilment_lead_time', tl.delivery.status, tl.delivery.because);
+  }
+  checks.fulfilment_lead_time.contract_delivery = contractDelivery;
+  checks.fulfilment_lead_time.supplier_lead_days = tl.delivery.supplierLeadDays;
+
+  // The response deadline, as its OWN check, so it can never again be read as a supply constraint.
+  set('response_window',
+    tl.response.status === 'closed' ? 'blocked' : tl.response.status === 'open' ? 'ok' : 'unknown',
+    tl.response.daysRemaining === null
+      ? 'the notice carries no response deadline'
+      : `${tl.response.daysRemaining} day(s) to prepare and submit a quote`
+        + (tl.response.status === 'very_tight'
+          ? ' — a PAPERWORK constraint. It says nothing about whether we could deliver if we won'
+          : ''));
+  if (deliveryWindow && !contractDelivery) {
+    checks.response_window.note = `a delivery phrase was present ("${deliveryWindow[0]}") that `
+      + 'delivery-terms did not parse — read it by hand';
   }
 
   // 6. REQUIRED CERTIFICATIONS
@@ -282,19 +420,35 @@ function assessFeasibility(opp, ctx = {}) {
   }
 
   // 7. ESTIMATED GROSS MARGIN
-  const haveValue = opp.estimated_value_usd !== null && opp.estimated_value_usd !== undefined;
-  const haveCost = !!quotes[opp.solicitation_number];
-  if (haveValue && haveCost) {
-    const q = quotes[opp.solicitation_number];
-    const margin = (opp.estimated_value_usd - q.cost) / opp.estimated_value_usd;
-    set('estimated_gross_margin', margin > 0 ? 'ok' : 'blocked', `${(margin * 100).toFixed(1)}% from a recorded quote`);
-    checks.estimated_gross_margin.value = margin;
-  } else {
-    set('estimated_gross_margin', 'unknown',
-      !haveValue && !haveCost
-        ? 'neither a contract value nor a supplier cost exists — margin is not estimable, and a number here would be invented'
-        : !haveValue ? 'the SAM index carries no estimated value for this notice' : 'no supplier quote, so there is no cost side');
-  }
+  // ── LANDED COST, NOT GOODS COST ───────────────────────────────────────────
+  //
+  // This used to be `(value - quote.cost) / value`. A supplier quote is a GOODS cost, and every
+  // component it omits — freight, duties, packaging, direct compliance work — makes the margin look
+  // BIGGER than it is. The error ran in the direction that encourages a bid.
+  //
+  // The worked example: SPMYM227Q0262 is 282 Microset cartridges. A supplier quote alone could show
+  // a healthy margin while hazmat air freight from the UK to Bremerton, MIL-STD-129 marking and a
+  // shelf-life-compliant fresh fill are all unpriced. office/landed-cost.js assembles the whole
+  // cost and returns NO NUMBER while any required component is missing — see its header for why a
+  // conservative partial number is worse than none.
+  // eslint-disable-next-line global-require
+  const LC = require('./landed-cost');
+  const q = quotes[opp.solicitation_number] || null;
+  const landed = LC.landedCost({
+    unit_cost: q ? q.unit_cost ?? q.cost ?? null : null,
+    quantity: q ? q.quantity ?? opp.quantity ?? null : (opp.quantity ?? null),
+    freight: q ? q.freight ?? null : null,
+    duties: q ? q.duties ?? null : null,
+    packaging: q ? q.packaging ?? null : null,
+    other_direct: q ? q.other_direct ?? null : null,
+    currency: (q && q.currency) || 'USD',
+  }, { applicable: q && Array.isArray(q.applicable_components) ? q.applicable_components : null });
+
+  const gm = LC.grossMargin({ award_value: opp.estimated_value_usd, landed });
+  set('estimated_gross_margin', gm.status, gm.because);
+  checks.estimated_gross_margin.value = gm.margin;
+  checks.estimated_gross_margin.landed_cost = landed;
+  checks.estimated_gross_margin.missing_components = gm.missing;
 
   // ── verdict ──────────────────────────────────────────────────────────────
   // NOT_FEASIBLE when something is blocked. Otherwise UNPROVEN — never "feasible", because with an
