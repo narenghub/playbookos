@@ -361,16 +361,51 @@ cron.schedule('3,18,33,48 * * * *', withAlerts('inquiry-triage-15m', async () =>
 // line between the previous stray comment opener and this one — which silently hid the intake
 // mount from intake-mount.test.js and made three unrelated assertions fail. Listing the hours is
 // the same schedule and carries no such character.
-cron.schedule('20 0,3,6,9,12,15,18,21 * * *', withAlerts('sam-gov-harvest-3h', async () => {
-  const { runHarvestAndImport } = require('./src/lib/connectors/sam-sgs-job');
-  console.log('[CRON] SAM.gov harvest starting...');
-  const r = await runHarvestAndImport(query, { log: (s) => console.log(`[CRON]${s}`) });
-  if (!r.ok) throw new Error(r.error);
-  const o = r.outcome;
-  console.log(`[CRON] SAM.gov harvest done — seen=${r.stats.recordsSeen} open=${r.stats.biddable} `
-    + `closed_skipped=${r.stats.closedSkipped} inserted=${o.inserted.length} `
-    + `amended=${o.amended.length} unchanged=${o.unchanged.length} batch=${r.batchId}`);
-}));
+// ── THE PAUSE ────────────────────────────────────────────────────────────────
+//
+// Before this guard there was NO way to stop this harvest. The registration below was
+// unconditional; the job has no gate; sam-sgs.js reads process.env zero times and sends no API
+// key at all — so removing SAM_API_KEY, the move anyone reaches for first, changes nothing,
+// because that key belongs to the documented api.sam.gov and this path does not use it. The only
+// controls were a code change or stopping the whole service, and stopping the service also stops
+// Grants.gov and every other cron in this file.
+//
+// IT GATES THE REGISTRATION, NOT THE JOB. A guard inside runHarvestAndImport would still have
+// fetched before returning, and the fetching is the thing being paused. Nothing is scheduled.
+//
+// IT GATES EXACTLY ONE CRON. Grants.gov, twenty lines below, is deliberately untouched: the
+// point is that metered federal discovery keeps running while the unmetered path stops.
+//
+// DEFAULT IS RUN, AND STRICT EQUALITY TO '1'. A missing or misspelled variable leaves the harvest
+// running, which is today's behaviour; it does not silently stop federal discovery. The opposite
+// default would make a lost variable look exactly like a quiet market — the 2026-09-30 failure
+// shape this file keeps warning about.
+//
+// THE LOG LINE IS THE EVIDENCE, NOT THE VARIABLE. Both branches announce themselves at boot, so
+// "is the harvest paused right now?" is answered by what this process did, not by what someone
+// remembers setting. Verify a pause by the ABSENCE of '[CRON] SAM.gov harvest starting...' at the
+// next scheduled slot and by no new import batch — never by the presence of the variable.
+//
+// WHAT IT CANNOT DO: protect against its own absence. Deploying a commit that predates this guard
+// removes the pause with it and the harvest resumes unmetered, with nothing in the log to say so.
+// A rollback past this commit is a decision about harvesting, not only about code.
+const SAM_HARVEST_PAUSED = process.env.SAM_HARVEST_PAUSED === '1';
+if (SAM_HARVEST_PAUSED) {
+  console.log('[CRON] SAM.gov harvest PAUSED by SAM_HARVEST_PAUSED=1 — not scheduled. '
+    + 'Grants.gov is unaffected.');
+} else {
+  console.log('[CRON] SAM.gov harvest ACTIVE — scheduled every 3h at :20.');
+  cron.schedule('20 0,3,6,9,12,15,18,21 * * *', withAlerts('sam-gov-harvest-3h', async () => {
+    const { runHarvestAndImport } = require('./src/lib/connectors/sam-sgs-job');
+    console.log('[CRON] SAM.gov harvest starting...');
+    const r = await runHarvestAndImport(query, { log: (s) => console.log(`[CRON]${s}`) });
+    if (!r.ok) throw new Error(r.error);
+    const o = r.outcome;
+    console.log(`[CRON] SAM.gov harvest done — seen=${r.stats.recordsSeen} open=${r.stats.biddable} `
+      + `closed_skipped=${r.stats.closedSkipped} inserted=${o.inserted.length} `
+      + `amended=${o.amended.length} unchanged=${o.unchanged.length} batch=${r.batchId}`);
+  }));
+}
 
 // Every six hours at :40 — grants.gov funding (NIH, NIA, NSF and the rest).
 //
