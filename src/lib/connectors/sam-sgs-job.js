@@ -454,6 +454,27 @@ async function runHarvestAndImport(q, {
       + '(SAM.gov web UI backend, no API key, UNDOCUMENTED — see src/lib/connectors/sam-sgs.js)',
   });
 
+  // ── WHAT THE RUN ACTUALLY WROTE ────────────────────────────────────────────
+  //
+  // closeSyncRecord reads stats.recordsUpserted, and NOTHING ever set it. The 2026-12-03 fix
+  // wired records_seen and left this one exactly as the bug it describes: `recordsUpserted`
+  // appeared once in this whole connector, at the read site, so it was always undefined,
+  // recordRunStats defaulted it to 0, and GREATEST(0, 0) pinned it at zero forever. Measured on
+  // staging the same day: the 21:20Z run wrote records_upserted=0 while its own import batch
+  // recorded accepted_count=16.
+  //
+  // THE SAME EXPRESSION AS accepted_count, DELIBERATELY. opportunity-tracker.js sets
+  // accepted_count = inserted.length + amended.length, so defining this the same way makes the
+  // two columns reconcilable by equality rather than by interpretation. `unchanged` is excluded
+  // from both: a notice we already held, re-read and not changed, was seen — which records_seen
+  // counts — but nothing was written for it.
+  //
+  // SET HERE, NOT AT THE CLOSE CALL. The three earlier closeSyncRecord call sites are failure
+  // exits taken BEFORE this import runs, and on those paths nothing was written and 0 is the
+  // honest figure. Setting it on stats at the one point where an import has actually committed
+  // keeps those paths correct without touching them.
+  stats.recordsUpserted = r.outcome.inserted.length + r.outcome.amended.length;
+
   // ── CLOSE WHAT HAS EXPIRED ─────────────────────────────────────────────────
   //
   // A notice arrives open and stays open in our database forever, because status comes from the
