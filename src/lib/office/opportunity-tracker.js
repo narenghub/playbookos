@@ -182,14 +182,31 @@ async function confirmDeadline(q, { companyId, opportunityId, confirmedBy }) {
  * refusal from looking like a crash. The raw verdict is still returned as `computed_verdict` so a
  * demonstration can honestly say "this would have qualified, on fixture evidence".
  */
-async function assessAll(q, { companyId, assessedBy, capabilities, evidenceBasis, opts = {} }) {
+async function assessAll(q, {
+  companyId, assessedBy, capabilities, evidenceBasis, opportunityIds, opts = {},
+}) {
   if (evidenceBasis !== 'real_registry' && evidenceBasis !== 'fixture') {
     throw new Error("assessAll needs evidenceBasis: 'real_registry' or 'fixture'. There is no "
       + 'default, because a default is what a demonstration script inherits by accident.');
   }
+  // ── OPTIONAL NARROWING, BECAUSE "ALL" MADE THE LIFECYCLE UNVERIFIABLE ──────
+  //
+  // Without `opportunityIds` this assesses — and WRITES an assessment row for — every current
+  // opportunity in the company. That is correct for the sweep it was built for, and it meant no
+  // verification could exercise this stage on a real board: a script may only write to rows it
+  // created, so the assessment never ran, and with no assessment the proposal route correctly
+  // refuses with NOT_ASSESSED. Everything after assessment became undemonstrable the moment the
+  // board held anything the verifier had not inserted itself — which is every real board.
+  //
+  // `opportunityIds` NARROWS ONLY: it is ANDed with the company's own current set, so it cannot
+  // widen scope or reach another tenant's row, and omitting it leaves the previous behaviour
+  // byte-for-byte unchanged.
+  const narrowed = Array.isArray(opportunityIds) && opportunityIds.length > 0;
   const opps = (await q(
-    `SELECT * FROM federal_opportunities WHERE company_id = $1 AND is_current ORDER BY response_deadline NULLS LAST`,
-    [companyId])).rows;
+    'SELECT * FROM federal_opportunities WHERE company_id = $1 AND is_current'
+    + (narrowed ? ' AND id = ANY($2)' : '')
+    + ' ORDER BY response_deadline NULLS LAST',
+    narrowed ? [companyId, opportunityIds] : [companyId])).rows;
   const results = [];
   for (const opp of opps) {
     const a = assess(opp, capabilities, opts);

@@ -509,3 +509,67 @@ test('the fixture declares its own provenance', () => {
   assert.strictEqual(FX._provenance.retrieved, '2026-12-04');
   assert.match(FX._provenance.source, /sam\.gov/);
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 8. assessAll's OPTIONAL NARROWING — it may narrow, and must never widen
+//
+// Added because the absence of this made the lifecycle undemonstrable: assessAll wrote an
+// assessment for every current opportunity in the company, a verification may only write to rows
+// it created, so the assessment stage could not run on a real board — and with no assessment the
+// proposal route correctly refuses with NOT_ASSESSED. The parameter narrows only. These tests use
+// an injected query function and need no database, so they assert the SQL and the parameters
+// directly rather than inferring intent from a result.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const TRACKER = require('./opportunity-tracker');
+
+/** Captures the SELECT assessAll issues, and returns no rows so nothing is written. */
+function spyQuery() {
+  const calls = [];
+  const q = async (sql, params) => { calls.push({ sql, params }); return { rows: [] }; };
+  q.calls = calls;
+  return q;
+}
+const BASE = { companyId: 'co-x', assessedBy: 'tester', capabilities: [], evidenceBasis: 'fixture' };
+
+test('assessAll narrows to the given ids, and still scopes to the company', async () => {
+  const q = spyQuery();
+  await TRACKER.assessAll(q, { ...BASE, opportunityIds: ['opp-a', 'opp-b'] });
+  const { sql, params } = q.calls[0];
+  assert.match(sql, /AND id = ANY\(\$2\)/, 'the id filter must be present');
+  assert.match(sql, /company_id = \$1/, 'company scope must survive narrowing');
+  assert.match(sql, /is_current/, 'the current-version filter must survive narrowing');
+  assert.deepStrictEqual(params, ['co-x', ['opp-a', 'opp-b']]);
+});
+
+test('assessAll without ids is byte-for-byte the previous behaviour', async () => {
+  const q = spyQuery();
+  await TRACKER.assessAll(q, { ...BASE });
+  const { sql, params } = q.calls[0];
+  assert.doesNotMatch(sql, /id = ANY/, 'no id filter when none was asked for');
+  assert.deepStrictEqual(params, ['co-x'], 'one parameter only, exactly as before');
+});
+
+test('an empty id list is not a filter — it would otherwise match nothing and look like a clean run', async () => {
+  const q = spyQuery();
+  await TRACKER.assessAll(q, { ...BASE, opportunityIds: [] });
+  assert.doesNotMatch(q.calls[0].sql, /id = ANY/);
+  assert.deepStrictEqual(q.calls[0].params, ['co-x']);
+});
+
+test('a non-array opportunityIds is ignored rather than interpolated', async () => {
+  for (const bad of ['opp-a', 42, {}, null]) {
+    const q = spyQuery();
+    await TRACKER.assessAll(q, { ...BASE, opportunityIds: bad });
+    assert.doesNotMatch(q.calls[0].sql, /id = ANY/, `rejected: ${JSON.stringify(bad)}`);
+    assert.deepStrictEqual(q.calls[0].params, ['co-x']);
+  }
+});
+
+test('narrowing did NOT weaken the evidenceBasis requirement', async () => {
+  await assert.rejects(
+    () => TRACKER.assessAll(spyQuery(), { companyId: 'co-x', assessedBy: 't', capabilities: [], opportunityIds: ['opp-a'] }),
+    /evidenceBasis/,
+    'a default basis is still refused, narrowed or not',
+  );
+});

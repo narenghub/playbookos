@@ -157,6 +157,9 @@ function realNoticesCsv(fx) {
   // Hoisted, because the closing delta assertion lives in `finally` and a baseline that is out of
   // scope there would quietly become "no baseline was taken".
   let base = null;
+  // Hoisted: the assessment rows this run wrote are ITS OWN even where the opportunity pre-existed,
+  // so cleanup must be able to reach them from `finally`.
+  let assessedSubjectIds = [];
 
   // ── STAGES 5 AND 9 GO THROUGH THE REAL HTTP ROUTES ──────────────────────────
   //
@@ -245,14 +248,54 @@ function realNoticesCsv(fx) {
       source: 'csv',
     });
     created.batches.push(imported.batchId);
+
+    // ── IDS COME FROM THE INSERT, NEVER FROM A SELECT ───────────────────────
+    //
+    // The first version of this recorded `created.opportunities` from a
+    // `SELECT … WHERE company_id = $1 AND is_current`, which registered every PRE-EXISTING row as
+    // one this script had created. Two consequences, and the second is the serious one:
+    //
+    //   · the foreign-row guard before assessAll could never fire, because nothing was foreign;
+    //   · CLEANUP would have DELETED rows this script never created — on a real database, real
+    //     opportunities.
+    //
+    // CLAUDE.md: "A verification script may only touch rows it created, by explicit id. Never by
+    // timestamp, never by pattern, never by 'recent'." A SELECT is a pattern. The import's own
+    // outcome is the only honest source of what this run made.
+    // TWO DISTINCT THINGS, which the first version conflated:
+    //
+    //   madeIds    — what THIS RUN inserted or amended. Only these are eligible for cleanup.
+    //   subjectIds — the two genuine notices the rest of the lifecycle runs against, whether this
+    //                run created them or a previous one did.
+    //
+    // They differ on any repeat run, because `importCsv` is idempotent and reports an already-known
+    // notice as `unchanged` — and because the append-only audit trail means a notice a route has
+    // touched is retained permanently. Treating "present" as "mine" is how a cleanup deletes
+    // somebody else's row.
+    const madeIds = [
+      ...(imported.outcome.inserted || []).map((r) => r.id),
+      ...(imported.outcome.amended || []).map((r) => r.id),
+    ].filter(Boolean);
+    for (const id of madeIds) created.opportunities.push(id);
+
+    const wanted = [fx.microset.solicitation_number, fx.intek.solicitation_number];
     const rows = (await query(
       'SELECT id, solicitation_number, title, response_deadline, set_aside, psc_code, naics_code, notice_type '
-      + 'FROM federal_opportunities WHERE company_id = $1 AND is_current ORDER BY solicitation_number',
-      [COMPANY])).rows;
-    for (const r of rows) created.opportunities.push(r.id);
+      + 'FROM federal_opportunities WHERE company_id = $1 AND is_current AND solicitation_number = ANY($2) '
+      + 'ORDER BY solicitation_number', [COMPANY, wanted])).rows;
+    const already = rows.length - madeIds.length;
+    // The assertion is "both genuine notices are persisted and readable", never "the table holds
+    // two rows" — an absolute that becomes false the moment anything else is on the board, and
+    // whose obvious fix is a wider query.
     rows.length === 2
-      ? ok(`${rows.length} genuine solicitation(s) persisted, batch ${imported.batchId}`)
-      : bad(`expected 2 persisted rows, got ${rows.length}`, JSON.stringify(imported).slice(0, 300));
+      ? ok(`both genuine solicitations persisted and read back — ${madeIds.length} inserted by this `
+        + `run, ${already} already present and retained, batch ${imported.batchId}`)
+      : bad(`expected both notices present; found ${rows.length}`,
+        JSON.stringify(imported.outcome).slice(0, 300));
+    if (imported.outcome.rejected && imported.outcome.rejected.length) {
+      bad(`the importer rejected ${imported.outcome.rejected.length} row(s)`,
+        JSON.stringify(imported.outcome.rejected).slice(0, 200));
+    }
     for (const r of rows) {
       console.log(`     ${r.solicitation_number}  ${String(r.title).slice(0, 40).padEnd(40)} `
         + `deadline ${ISO.isoDay(r.response_deadline) || '—'} · ${r.set_aside || 'unrestricted'}`);
@@ -335,33 +378,37 @@ function realNoticesCsv(fx) {
       'SELECT id FROM federal_opportunities WHERE company_id = $1 AND is_current', [COMPANY])).rows
       .map((r) => r.id);
     const foreign = currentIds.filter((x) => !created.opportunities.includes(x));
-    let assessed = [];
     if (foreign.length) {
-      bad(`assessAll SKIPPED — ${foreign.length} opportunit(ies) in this scope were not created by `
-        + 'this script, and assessAll has no id filter',
-        'Assessing them would write rows against real records. Run this against a database whose '
-        + 'federal_opportunities are only this script\'s, or give assessAll an id filter first.');
-    } else {
-      assessed = await T.assessAll(query, {
-        companyId: COMPANY, assessedBy: ACTOR, capabilities: [],
-        // NO DEFAULT EXISTS. assessAll throws without this, deliberately.
-        evidenceBasis: 'fixture',
-        opts: { today: TODAY },
-      });
-      assessed.length === 2
-        ? ok(`${assessed.length} assessment(s) recorded, evidence_basis = fixture`)
-        : bad(`expected 2 assessments, got ${assessed.length}`);
-      for (const a of assessed) {
-        const sol = (a.opportunity && a.opportunity.solicitation_number) || '(unknown)';
-        const down = a.computed_verdict !== a.verdict
-          ? `  [computed ${a.computed_verdict}, DOWNGRADED on fixture evidence]` : '';
-        console.log(`     ${sol}: ${a.verdict}${down}`);
-      }
-      // The downgrade itself is a control: a fixture may never be STORED as QUALIFIED.
-      assessed.every((a) => a.verdict !== 'QUALIFIED')
-        ? ok('no fixture assessment was stored as QUALIFIED — the label cannot survive a screenshot')
-        : bad('a fixture assessment was stored as QUALIFIED');
+      note(`${foreign.length} opportunit(ies) on this board were not created by this run — `
+        + 'narrowing assessAll to this run\'s own rows by explicit id, so nothing else is written to');
     }
+    const subjectIds = rows.map((r) => r.id);
+    assessedSubjectIds = subjectIds;
+    const assessed = await T.assessAll(query, {
+      companyId: COMPANY, assessedBy: ACTOR, capabilities: [],
+      // NO DEFAULT EXISTS. assessAll throws without this, deliberately.
+      evidenceBasis: 'fixture',
+      // NARROWS ONLY, and is intersected with the company's own current set inside assessAll.
+      opportunityIds: subjectIds,
+      opts: { today: TODAY },
+    });
+    assessed.length === 2
+      ? ok(`${assessed.length} assessment(s) recorded for this run's two notices only, evidence_basis = fixture`)
+      : bad(`expected 2 assessments, got ${assessed.length}`);
+    const assessedIds = assessed.map((a) => a.opportunity && a.opportunity.id);
+    assessedIds.every((id) => subjectIds.includes(id))
+      ? ok('and every assessment written belongs to one of this run\'s own two rows')
+      : bad('assessAll wrote outside the narrowed set', JSON.stringify(assessedIds));
+    for (const a of assessed) {
+      const sol = (a.opportunity && a.opportunity.solicitation_number) || '(unknown)';
+      const down = a.computed_verdict !== a.verdict
+        ? `  [computed ${a.computed_verdict}, DOWNGRADED on fixture evidence]` : '';
+      console.log(`     ${sol}: ${a.verdict}${down}`);
+    }
+    // The downgrade itself is a control: a fixture may never be STORED as QUALIFIED.
+    assessed.every((a) => a.verdict !== 'QUALIFIED')
+      ? ok('no fixture assessment was stored as QUALIFIED — the label cannot survive a screenshot')
+      : bad('a fixture assessment was stored as QUALIFIED');
     const intekAssess = F.assessFeasibility(
       { ...intek, description: fx.intek.description, solicitation_number: fx.intek.solicitation_number },
       { capabilities: [], verification: {}, supplierQuotes: {}, today: TODAY },
@@ -585,8 +632,13 @@ function realNoticesCsv(fx) {
     }
     // Assessments carry no id here, so they go by the OPPORTUNITY ids this script created —
     // still explicit, never a scope sweep.
-    for (const oid of created.opportunities) {
-      try { await query('DELETE FROM opportunity_assessments WHERE opportunity_id = $1', [oid]); } catch (_) { /* absent */ }
+    // The assessment rows are THIS SCRIPT'S even when the opportunity is not, so they are removed
+    // by this run's actor — explicit, and reaching nothing another actor wrote.
+    if (assessedSubjectIds.length) {
+      try {
+        await query('DELETE FROM opportunity_assessments WHERE opportunity_id = ANY($1) AND assessed_by = $2',
+          [assessedSubjectIds, ACTOR]);
+      } catch (e) { note(`assessments: ${e.message.slice(0, 70)}`); }
     }
 
     // ── THE AUDIT TRAIL IS NOT DELETED, AND THE OPPORTUNITY CANNOT FOLLOW ───
