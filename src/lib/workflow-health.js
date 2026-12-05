@@ -90,6 +90,15 @@ const EXPECTED_INTERVAL_MINUTES = Object.freeze({
   'daily-2cst-research-intel': 1440,
   'daily-7cst-ceo-briefing': 1440,
   'daily-8utc-github-sync': 1440,
+  // Arrived with PR #12's owner-approved Gmail clean-up, and this test caught it — the SECOND
+  // consecutive production merge to schedule a cron with no declared cadence (PR #11's was
+  // `heartbeat-watchdog`). That is a pattern rather than a coincidence: a branch adds a cron, its
+  // own tests pass, and the assertion that notices lives on the other side of the merge.
+  //
+  // 1440 is MEASURED, not read off "daily": `37 9 * * *` walked backwards through 40 fire times
+  // with the repo's own previousFire() gives a largest gap of 1440 minutes, and the control
+  // `0 8 * * *` above gives the same — which checks the method and not only the answer.
+  'daily-gmail-archive-retention': 1440,
   'daily-9cst-inquiry-agent': 1440,
   'nightly-23cst-research-agent': 1440,
   // ── daily, weekdays only: the Friday-to-Monday gap is normal ──
