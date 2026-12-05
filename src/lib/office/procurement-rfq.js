@@ -101,11 +101,20 @@ function identityContainment(text, { approvedCas, filedCas }) {
 //
 // `is_active = 1` is the whole point: a row left behind for a departed employee is not a
 // signatory. It never falls back to a literal name, because that is the defect this replaces.
+// ⚠️ "Director", NOT "Chief Executive Officer", for admin/super_admin.
+//
+// The one-pager's signature was changed from "Chief Executive Officer" to "Director" on 12 Oct 2026
+// to match Naren's business card — `scripts/build-one-pager.js` records that change in writing — and
+// THIS renderer was never updated with it. So a governed RFQ has been signing him with a title his
+// card does not carry, and one that contradicts the one-pager attached to the same email.
+//
+// Restated by the owner 2026-12-05: "Narenb, Director, ABIOZEN LLC". An outreach signature matches
+// the card, not the corporate title.
 const SIGNATORY_TITLES = Object.freeze({
   procurement_director: 'Procurement Director',
   procurement_team: 'Procurement',
-  admin: 'Chief Executive Officer',
-  super_admin: 'Chief Executive Officer',
+  admin: 'Director',
+  super_admin: 'Director',
 });
 
 // Returns null, or { id, name, email, title, role, why, skipped[], fallback }.
@@ -148,7 +157,7 @@ async function resolveSignatory(deps = {}) {
   const ceo = consider(rows, 'admin/super_admin');
   if (ceo) {
     return { id: ceo.id, name: ceo.name, email: ceo.email,
-      title: SIGNATORY_TITLES[ceo.role] || 'Chief Executive Officer', role: ceo.role,
+      title: SIGNATORY_TITLES[ceo.role] || 'Director', role: ceo.role,
       why: `no active procurement_director or procurement_team, so the resolution fell back to an `
         + `active ${ceo.role}`,
       skipped, fallback: true };
