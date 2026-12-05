@@ -1,0 +1,99 @@
+// GMAIL DRAFT CLEAN-UP — INVENTORY AND CLASSIFICATION (4 Dec 2026 triage self-loop).
+//
+// The inquiry-triage loop drafted replies to its own drafts in the sales mailbox, ~24 per 15
+// minutes, until the fix at ~21:00 UTC on 4 Dec. This module decides which drafts are the loop's
+// and records every draft's verdict, by exact id, in gmail_draft_inventory. It deletes nothing:
+// deletion is a separate, owner-approved step, and Gmail's drafts.delete is PERMANENT (it does not
+// move to Trash), so the inventory and an archive must exist before any batch runs.
+//
+// TWO INDEPENDENT CLASSIFIERS. A draft is a clean-up candidate only when both agree.
+//
+//   A  RECIPIENT     addressed to the sales mailbox itself. This is the original inventory rule.
+//   B  PROVENANCE    built without looking at the recipient: written at a triage cron minute
+//                    (:03/:18/:33/:48 ±3), subject is a reply ("Re:"), carries triage's fixed
+//                    signature, and dated before the fix.
+//
+//   A && B  → 'loop'      clean-up candidate
+//   A xor B → 'review'    the classifiers disagree: a human decides, nothing is cleaned
+//   neither → 'keep'      legitimate correspondence
+'use strict';
+
+const TRIAGE_MINUTES = [3, 18, 33, 48];
+/** The deploy that stopped the loop. A draft after this cannot be the loop's. */
+const FIX_AT_MS = Date.parse('2026-12-04T21:00:00Z');
+
+const DDL = `
+CREATE TABLE IF NOT EXISTS gmail_draft_inventory (
+  draft_id       TEXT PRIMARY KEY,
+  message_id     TEXT NOT NULL,
+  thread_id      TEXT,
+  mailbox        TEXT NOT NULL,
+  internal_at    TIMESTAMPTZ NOT NULL,
+  verdict        TEXT NOT NULL CHECK (verdict IN ('loop', 'review', 'keep')),
+  by_recipient   BOOLEAN NOT NULL,
+  by_provenance  BOOLEAN NOT NULL,
+  reasons        TEXT NOT NULL,
+  subject_80     TEXT,
+  inventoried_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  -- filled only by the approved clean-up step, never by the inventory
+  archived_at    TIMESTAMPTZ,
+  cleanup_batch  TEXT,
+  deleted_at     TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS gmail_draft_inventory_verdict ON gmail_draft_inventory (verdict, internal_at);
+`;
+
+function header(m, name) {
+  const h = ((m.payload || {}).headers || []).find((x) => String(x.name).toLowerCase() === name.toLowerCase());
+  return h ? h.value : '';
+}
+
+function byRecipient(to, mailbox) {
+  return String(to).toLowerCase().includes(String(mailbox).toLowerCase());
+}
+
+/** Classifier B. Never reads the recipient. Returns { match, reasons[] } for the record. */
+function byProvenance({ subject, snippet, internalDate }) {
+  const at = Number(internalDate);
+  const min = new Date(at).getUTCMinutes();
+  const checks = {
+    cron_minute: TRIAGE_MINUTES.some((t) => Math.abs(min - t) <= 3),
+    reply_subject: /^\s*re:/i.test(String(subject)),
+    triage_signature: /naren b\s*abiozen llc/i.test(String(snippet).replace(/\s+/g, ' ')),
+    before_fix: at < FIX_AT_MS,
+  };
+  const failed = Object.keys(checks).filter((k) => !checks[k]);
+  return { match: failed.length === 0, reasons: failed.length ? failed.map((k) => `not:${k}`) : ['all_provenance_checks'] };
+}
+
+function classify(m, mailbox) {
+  const to = header(m, 'To');
+  const subject = header(m, 'Subject');
+  const a = byRecipient(to, mailbox);
+  const b = byProvenance({ subject, snippet: m.snippet || '', internalDate: m.internalDate });
+  const verdict = a && b.match ? 'loop' : (a || b.match ? 'review' : 'keep');
+  return {
+    verdict, by_recipient: a, by_provenance: b.match,
+    reasons: [a ? 'to:self' : 'to:other', ...b.reasons].join(','),
+    subject_80: subject.slice(0, 80),
+  };
+}
+
+/** Upsert one draft's verdict. Re-running the inventory refreshes verdicts but never touches the
+ *  clean-up columns, so a re-run cannot erase what a batch did. */
+async function record(q, { draftId, message, mailbox }) {
+  const c = classify(message, mailbox);
+  await q(
+    `INSERT INTO gmail_draft_inventory
+       (draft_id, message_id, thread_id, mailbox, internal_at, verdict, by_recipient, by_provenance, reasons, subject_80)
+     VALUES ($1, $2, $3, $4, to_timestamp($5 / 1000.0), $6, $7, $8, $9, $10)
+     ON CONFLICT (draft_id) DO UPDATE SET
+       verdict = EXCLUDED.verdict, by_recipient = EXCLUDED.by_recipient,
+       by_provenance = EXCLUDED.by_provenance, reasons = EXCLUDED.reasons,
+       subject_80 = EXCLUDED.subject_80, inventoried_at = NOW()`,
+    [draftId, message.id, message.threadId || null, mailbox, Number(message.internalDate),
+      c.verdict, c.by_recipient, c.by_provenance, c.reasons, c.subject_80]);
+  return c;
+}
+
+module.exports = { DDL, classify, byRecipient, byProvenance, record, FIX_AT_MS, TRIAGE_MINUTES };

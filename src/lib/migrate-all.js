@@ -456,6 +456,13 @@ const SCHEMA_STEPS = [
     required: true,
     run: (q) => q(require('./llm-budget').DDL),
   },
+  {
+    // Exact per-draft inventory for the owner-approved clean-up of the 4 Dec triage self-loop
+    // drafts (src/lib/agents/draft-cleanup.js). Inert: only scripts/inventory-draft-ids.js writes it.
+    name: 'gmail draft inventory',
+    required: true,
+    run: (q) => q(require('./agents/draft-cleanup').DDL),
+  },
 ];
 
 // Seeds are DML, not DDL — an application role could run them. They are here because they belong
