@@ -74,12 +74,28 @@ if ! node "$HERE/check-spa-parse.js" --url "$BASE/"; then
   exit 1
 fi
 
-# 4. one authenticated read, so "renders" is backed by "and can fetch"
+# 4. AN ANONYMOUS REFUSAL. Not an authenticated read — read the next paragraph.
+#
+# This block used to be headed "one authenticated read, so 'renders' is backed by 'and can fetch'".
+# The code below it has never performed an authenticated read: it sends NO token and asserts a 401.
+# The comment promised the stronger thing and the assertion delivered the weaker one, which is how a
+# smoke test ends up quoted as evidence of something it never checked.
+#
+# WHAT A 401 HERE PROVES: the route is mounted and the auth middleware is wired, so the API stack
+# exists rather than 404ing. That is worth asserting and it is all this asserts.
+#
+# WHAT IT DOES NOT PROVE, and must never be reported as: that an authenticated caller can read, that
+# roles are enforced, or anything whatsoever about tenant isolation — whether a signed-in user of one
+# company can see another's data. An anonymous refusal is the same for a correctly scoped app and for
+# one with no scoping at all. Authenticated acceptance needs a real identity on the target, and the
+# checks for it are scripts/check-auth-boundary-db.js (revocation, role-from-database, expiry) and
+# scripts/check-office-isolation-db.js (cross-company, each mechanism proved load-bearing).
 CODE=$(curl -s -o /dev/null -m 20 -w '%{http_code}' "$BASE/api/auth/me" || true)
 if [ "$CODE" != "401" ]; then
   echo "FAIL  /api/auth/me returned $CODE without a token; expected 401" >&2
   exit 1
 fi
-echo "  ok    /api/auth/me refuses an anonymous caller (401), so the API stack is wired"
+echo "  ok    /api/auth/me refuses an ANONYMOUS caller (401), so the API stack is wired"
+echo "  --    this is NOT authenticated acceptance and proves nothing about tenant isolation"
 
 echo "PASS  ${WANT:0:12} is deployed to staging and the application is alive"
