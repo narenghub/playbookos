@@ -21,7 +21,7 @@ That is why this is a document rather than a report of an agreement.
 
 ## 1. What "chasing moving commits" actually cost
 
-Production moved **five times** while this candidate was being assembled:
+Production moved **six times** while this candidate was being assembled:
 
 | Production HEAD | What landed |
 |---|---|
@@ -29,11 +29,27 @@ Production moved **five times** while this candidate was being assembled:
 | `0948bd9` | PR #10 — `feat/triage-anomaly-guard` |
 | `46304d8` | PR #11 — lease fencing (C8), crash reconciliation (C9), heartbeats + watchdog (C13) |
 | `b2a77c2` | PR #12 — `feat/gmail-cleanup-runner` |
-| **`35a0039`** | **PR #13 — `feat/gmail-cleanup-mailbox-credential` (`f71dd89`)** |
+| `35a0039` | PR #13 — `feat/gmail-cleanup-mailbox-credential` (`f71dd89`) |
+| **`b0cfb93`** | **PR #14 — `fix/gmail-cleanup-never-sends` (`0f3e49b`), deployed mid-gate-run** |
 
 Each move triggered a merge, and PR #11's merge produced **11 conflicts** and turned the gate red on
 a real defect. Nothing was lost — but the work is unbounded: a fourth move means a fourth merge, and
 the candidate is never "the thing that was tested" for longer than the interval between pushes.
+
+### ⚠️ AND IT MOVED A SIXTH TIME DURING THE GATE RUN — 19:27Z
+
+`35a0039` → **`b0cfb93`** (PR #14, `0f3e49b` — *"the clean-up client can never send mail"*),
+deployed about ten minutes before this was written, i.e. while the 129-check gate was running. The
+figures below were measured at 19:03Z and were stale within 24 minutes.
+
+Current, 19:27Z: **4 commits in `main` are not in the candidate; 104 the other way.** The conclusion
+is unchanged and strengthened — the two have diverged, and **the release must be a merge.** Three
+production-side commits now at stake instead of one, all three in the Gmail-cleanup credential and
+send-safety area.
+
+**This is the sixth move, and it is the argument for §2b rather than a complaint.** No amount of
+re-merging converges while `main` is open; the baseline has to be frozen by agreement, not chased.
+Measure it at the moment of use.
 
 ### ⚠️ VERIFIED 2026-12-05 19:03Z — production is NOT on the stated baseline, and the gap matters
 
@@ -82,13 +98,13 @@ A release baseline is a **commit id**, not "current main". Right now:
 
 | | |
 |---|---|
-| Baseline, verified 2026-12-05 19:03Z | `origin/main` = deployed = **`35a0039`** (re-verify before relying on it) |
+| Baseline, verified 2026-12-05 **19:27Z** | `origin/main` = deployed = **`b0cfb93`** (re-verify before relying on it — it was `35a0039` 24 minutes earlier) |
 | Candidate | `release/rc-2026-12-05` = `a8d0f67` + today's commissioning commits |
-| Relationship | **diverged** — 2 commits in `main` not in the candidate, 103 the other way |
+| Relationship | **diverged** — **4** commits in `main` not in the candidate, **104** the other way |
 
-⚠️ The earlier version of this table named `46304d8`. It was correct when written and wrong within
-hours, which is the argument for measuring the baseline at the moment of use rather than reading it
-from a document — **including this one.**
+⚠️ The earlier versions of this table named `46304d8`, then `35a0039`. Each was correct when written
+and wrong within hours — the second within **24 minutes**. That is the argument for measuring the
+baseline at the moment of use rather than reading it from a document — **including this one.**
 
 Both sessions should state, in a message you relay, that the baseline is that id.
 
