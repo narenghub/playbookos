@@ -543,6 +543,23 @@ const LEDGER_DDL = [
      ms           INTEGER,
      detail       TEXT
    )`,
+  // PRODUCTION HAD AN OLDER SHAPE. Before this runner existed, three hand-run scripts created
+  // schema_migrations as (version, applied_at, applied_by) and recorded their own versions
+  // ('2026-11-05.connectors.v1' and friends). CREATE TABLE IF NOT EXISTS is a no-op against that
+  // table, so every ledger write here failed on the missing `ms` column — on 2026-12-04, once per
+  // step. The migration itself was unaffected; its record was lost. Each ALTER below is additive,
+  // nullable or defaulted, and IF NOT EXISTS: a no-op on the new shape, a repair on the old one.
+  `ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS applied_by TEXT`,
+  `ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS ms INTEGER`,
+  `ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS detail TEXT`,
+  // HISTORY, NOT JUST THE LATEST RUN. Steps are idempotent and re-run on every migrate, and the
+  // upsert below moves applied_at each time. Without these two, "when was this first applied?"
+  // was overwritten by every routine run. Backfilled from applied_at, which for rows written
+  // before this change IS the first application.
+  `ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS first_applied_at TIMESTAMPTZ`,
+  `UPDATE schema_migrations SET first_applied_at = applied_at WHERE first_applied_at IS NULL`,
+  `ALTER TABLE schema_migrations ALTER COLUMN first_applied_at SET DEFAULT NOW()`,
+  `ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS run_count INTEGER NOT NULL DEFAULT 1`,
 ];
 
 async function ensureLedger(q) {
@@ -554,11 +571,13 @@ async function recordInLedger(q, { version, ms, detail }) {
   // reported, because a silent ledger is the state this is meant to end.
   try {
     await q(
-      `INSERT INTO schema_migrations (version, applied_by, ms, detail)
-       VALUES ($1, $2, $3, $4)
+      `INSERT INTO schema_migrations (version, applied_by, ms, detail, first_applied_at, run_count)
+       VALUES ($1, $2, $3, $4, NOW(), 1)
        ON CONFLICT (version) DO UPDATE
          SET applied_at = NOW(), applied_by = EXCLUDED.applied_by,
-             ms = EXCLUDED.ms, detail = EXCLUDED.detail`,
+             ms = EXCLUDED.ms, detail = EXCLUDED.detail,
+             first_applied_at = COALESCE(schema_migrations.first_applied_at, schema_migrations.applied_at),
+             run_count = schema_migrations.run_count + 1`,
       [version, process.env.USER || process.env.LOGNAME || 'migrator', ms, detail || null]);
     return { ok: true };
   } catch (e) {
