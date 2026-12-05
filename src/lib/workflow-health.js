@@ -64,6 +64,15 @@ const EXPECTED_INTERVAL_MINUTES = Object.freeze({
   'hourly-send-reconciliation': 60,               // 41 * * * *
   'hourly-50-workflow-watchdog': 60,              // 50 * * * * — it monitors itself too, and its
                                                   // own absence is the one thing it cannot report
+  // Added when production's C13 work merged into this candidate, and this test is what caught it:
+  // a cron whose whole job is reporting OTHER jobs' missed runs had been scheduled with no cadence
+  // of its own, so the one absence it could never report was its own.
+  //
+  // THE TWO WATCHDOGS NOW COVER EACH OTHER. heartbeat-watchdog sees a missed
+  // `hourly-50-workflow-watchdog` slot; this entry lets workflow-health report heartbeat-watchdog
+  // stale. That mutual cover is new, and it exists only because the merge kept BOTH sides'
+  // registrations — keeping one would have left the surviving watchdog uncovered again.
+  'heartbeat-watchdog': 15,                       // 11,26,41,56 * * * * — every 15m, all hours, all days
 
   'hourly-05-cphi-followup': 2940,                // 5 * * * 1-5 — Fri 23:05 → Mon 00:05
   // ── every few hours ──
