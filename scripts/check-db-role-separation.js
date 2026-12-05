@@ -108,6 +108,12 @@ const refused = async (c, sql, params) => {
   try { await c.query(sql, params); return null; } catch (e) { return e.message; }
 };
 
+/** Does this table exist in the schema the migrator just applied? */
+const tableExists = async (q, name) => {
+  const r = await q("SELECT to_regclass('public.' || $1) IS NOT NULL AS present", [name]);
+  return Boolean(r.rows[0] && r.rows[0].present);
+};
+
 async function main() {
   h('ENG-003 — LEAST-PRIVILEGE DATABASE ROLES, EXECUTED NOT PROPOSED');
   const base = startCluster();
@@ -181,6 +187,20 @@ async function main() {
     for (const t of BUSINESS) {
       await q(`GRANT SELECT, INSERT, UPDATE ON ${t} TO playbookos_app`);
     }
+    // ── THE FEDERAL AUDIT TRAIL: APPEND-ONLY AT THE PRIVILEGE LEVEL TOO ──────
+    //
+    // opportunity_audit_events already has an append-only TRIGGER, and it holds — it is exercised
+    // on every lifecycle run. But a trigger is ONE mechanism, and this table is the record an audit
+    // reads. It was absent from this role model entirely, so the production grants said nothing
+    // about it at all.
+    //
+    // SELECT and INSERT, and deliberately NOT UPDATE and NOT DELETE. Two independent refusals then
+    // stand between an audit event and its alteration: the privilege does not exist, and the
+    // trigger would refuse even if it did.
+    const auditTable = await tableExists(q, 'opportunity_audit_events');
+    if (auditTable) {
+      await q('GRANT SELECT, INSERT ON opportunity_audit_events TO playbookos_app');
+    }
     // intake_documents: UPDATE on everything EXCEPT the verdict columns.
     await q(`GRANT SELECT, INSERT ON intake_documents TO playbookos_app`);
     await q(`GRANT UPDATE (${APP_COLUMNS.join(', ')}) ON intake_documents TO playbookos_app`);
@@ -199,6 +219,40 @@ async function main() {
       const r = await c.query(`SELECT current_user, usesuper FROM pg_user WHERE usename = current_user`);
       if (r.rows[0] && r.rows[0].usesuper === false) ok(`'${n}' connects as ${r.rows[0].current_user}, usesuper=false`);
       else bad(`'${n}' is a superuser`, JSON.stringify(r.rows[0] || null));
+    }
+
+    // ── THE FEDERAL AUDIT TRAIL CANNOT BE ALTERED BY THE APPLICATION ─────────
+    //
+    // Proven by attempting it, not asserted. An audit trail is only worth the refusals standing
+    // between it and a rewrite, and "it would be refused anyway" is a prediction, not a safeguard.
+    if (auditTable) {
+      const ins = await refused(app,
+        "INSERT INTO opportunity_audit_events (id, company_id, action) VALUES ('ae-rolecheck','co-x','probe')");
+      // An INSERT may legitimately fail on a NOT NULL or FK it does not satisfy; what must NOT
+      // appear is "permission denied", because the application has to be able to WRITE audit events.
+      if (ins && /permission denied/i.test(ins)) {
+        bad('app INSERT into opportunity_audit_events → PERMISSION DENIED',
+          'the application must be able to RECORD audit events; only altering them is forbidden');
+      } else ok('app may INSERT into opportunity_audit_events — recording is allowed');
+
+      for (const [label, sql] of [
+        ['UPDATE', "UPDATE opportunity_audit_events SET action = 'rewritten'"],
+        ['DELETE', 'DELETE FROM opportunity_audit_events'],
+      ]) {
+        const msg = await refused(app, sql);
+        if (msg && /permission denied/i.test(msg)) {
+          ok(`app ${label} on opportunity_audit_events → PERMISSION DENIED (privilege level)`);
+        } else if (msg && /append-only/i.test(msg)) {
+          // The trigger caught it first. Correct outcome, weaker mechanism — say which fired.
+          bad(`app ${label} on opportunity_audit_events was refused by the TRIGGER, not the grant`,
+            'the privilege should not exist in the first place; the trigger is the second line');
+        } else {
+          bad(`app ${label} on opportunity_audit_events was NOT refused`, msg || 'it succeeded');
+        }
+      }
+    } else {
+      bad('opportunity_audit_events is absent from the applied schema',
+        'this check asserted nothing about the federal audit trail');
     }
 
     // ── 3. THE POINT: the application cannot write a verdict ───────────────
