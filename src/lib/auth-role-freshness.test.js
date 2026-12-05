@@ -118,42 +118,118 @@ test('an unsigned or forged token is still rejected before any lookup', async ()
   assert.equal((await get('/whoami', wrongKey)).status, 401);
 });
 
-// ── the deliberate fail-open, stated as a test so it is a decision and not a surprise ──
-test('when the DATABASE IS DOWN the token is trusted, and that is on purpose', async () => {
-  // Failing closed here logs the whole company out during a blip, and during a DB outage no route can
-  // read data anyway — so the exposure is a role change made within the token's remaining life DURING an
-  // outage. The alternative is an outage inside an outage. Asserted so it is visible rather than
-  // discovered.
+// ── AUTHORIZATION THAT CANNOT BE VERIFIED IS NOT GRANTED ─────────────────────────
+//
+// THIS BLOCK USED TO ASSERT THE OPPOSITE. It read "when the DATABASE IS DOWN the token is trusted,
+// and that is on purpose", on the reasoning that failing closed logs the whole company out during a
+// blip while "during a DB outage no route can read data anyway".
+//
+// The second half is a PREDICTION, not a safeguard, and it is false in three checkable ways: the
+// role came from a 7-day token, so a demoted or deactivated user kept their privileges for the rest
+// of that week; protected routes that write to a queue, serve computed results, call an outside API
+// or use another pool keep working through the outage and were handed a privileged `req.user`; and
+// the guard is a `catch` around ONE SELECT, so a pool exhausted by a slow query or a single
+// statement timeout opened it while the database was otherwise fine.
+//
+// 503, not 401: the request was not refused on its merits and may succeed shortly, and a client that
+// treats 401 as "log in again" should not be told that by a blip.
+test('when the lookup FAILS the request is REFUSED with 503, not granted on the token', async () => {
   DB_DOWN = true;
   const r = await get('/whoami', claim('u-3', 'dev_team'));
-  assert.equal(r.status, 200);
-  assert.equal(r.body.role, 'dev_team', "falls back to the token's claim");
+  assert.equal(r.status, 503);
+  assert.equal(r.body.error, 'Service unavailable');
+  assert.ok(!('role' in r.body), 'no role is reported, because none was verified');
 });
 
-test('the fallback is logged, because a silent fail-open is the thing to avoid', () => {
+test('a STALE PRIVILEGED CLAIM is not honoured when the lookup fails', async () => {
+  // The exposure that mattered. u-3 is dev_team in the database; the token claims super_admin,
+  // which is what a token minted before a demotion looks like. Under the old fallback this reached
+  // the handler as super_admin for up to seven days.
+  DB_DOWN = true;
+  for (const path of ['/whoami', '/admin', '/super', '/tier']) {
+    const r = await get(path, claim('u-3', 'super_admin'));
+    assert.equal(r.status, 503, `${path} must refuse rather than honour the token's claim`);
+    assert.notEqual(r.body.role, 'super_admin', `${path} must not report the stale claim`);
+  }
+});
+
+test('a REVOKED user is refused on both paths — 401 normally, 503 when unverifiable', async () => {
+  // Deactivated and deleted accounts are refused on the merits when the database answers...
+  assert.equal((await get('/whoami', claim('u-off', 'admin'))).status, 401);
+  assert.equal((await get('/whoami', claim('u-gone', 'admin'))).status, 401);
+  // ...and are not let through when it does not. Different status, same outcome: no access.
+  DB_DOWN = true;
+  assert.equal((await get('/whoami', claim('u-off', 'admin'))).status, 503);
+  assert.equal((await get('/whoami', claim('u-gone', 'admin'))).status, 503);
+});
+
+test('a 503 is RETRYABLE and advertises it, which is what separates it from a 401', async () => {
+  DB_DOWN = true;
+  const r = await fetch(base() + '/whoami', { headers: { Authorization: 'Bearer ' + claim('u-1', 'super_admin') } });
+  assert.equal(r.status, 503);
+  assert.equal(r.headers.get('retry-after'), '5');
+});
+
+test('NORMAL RECOVERY: the same token works again once the lookup succeeds', async () => {
+  // A blip must not require re-authentication. The token is untouched across all three calls.
+  const token = claim('u-1', 'super_admin');
+  assert.equal((await get('/super', token)).status, 200);
+  DB_DOWN = true;
+  assert.equal((await get('/super', token)).status, 503);
+  DB_DOWN = false;
+  const back = await get('/super', token);
+  assert.equal(back.status, 200, 'recovery needs no new token');
+  assert.equal(back.body.role, 'super_admin');
+});
+
+test('the refusal says nothing about the infrastructure', async () => {
+  // A pg error message can carry a host, port, database or role name. The log gets it; the caller
+  // does not.
+  DB_DOWN = true;
+  const r = await get('/whoami', claim('u-1', 'super_admin'));
+  const body = JSON.stringify(r.body);
+  for (const leak of ['connection refused', 'postgres', '5432', 'ECONNREFUSED']) {
+    assert.ok(!body.toLowerCase().includes(leak.toLowerCase()), `response must not carry "${leak}"`);
+  }
+});
+
+test('the refusal is logged, because a silent refusal is as hard to diagnose as a silent grant', () => {
   const fs = require('fs');
   const src = fs.readFileSync(__dirname + '/core.js', 'utf8');
   const fn = src.slice(src.indexOf('async function authMiddleware'));
-  assert.match(fn.slice(0, 3000), /console\.error\([^)]*role lookup FAILED/,
-    'the fall-back path must say so in the logs');
+  assert.match(fn.slice(0, 5000), /console\.error\([^)]*authorization lookup FAILED/,
+    'the refusal path must say so in the logs');
 });
 
 // ── the shape of the fix, so it cannot quietly regress ──────────────────────────
-test('authMiddleware does not assign the token payload to req.user', () => {
+test('authMiddleware NEVER assigns the token payload to req.user', () => {
   const fs = require('fs');
   const src = fs.readFileSync(__dirname + '/core.js', 'utf8');
   const fn = src.slice(src.indexOf('async function authMiddleware'), src.indexOf('function adminOnly'));
-  // `req.user = payload` is the exact line that caused this. It survives only in the DB-down branch,
-  // which is why the count matters rather than its absence.
-  const assignments = (fn.match(/req\.user = payload/g) || []).length;
-  assert.equal(assignments, 1, 'only the DB-down fallback may assign the raw payload');
+
+  // COMMENTS ARE STRIPPED FIRST, and that is the point of this line rather than an optimisation.
+  // The property is "no CODE PATH assigns the raw payload". Counting the pattern in raw source text
+  // is a different thing that usually agrees — and it stopped agreeing the moment the comment above
+  // the 503 began quoting `req.user = payload` to explain what was removed. Unstripped, this test
+  // fails because the fix is DOCUMENTED, which would teach the next person to delete the
+  // explanation rather than the behaviour. Same shape as every other defect in this release: a
+  // convenient measurement standing in for the property.
+  const code = fn.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+
+  // `req.user = payload` is the exact line that caused the original bug. It used to survive in the
+  // DB-down branch and this assertion counted it; the count is now ZERO, which is the whole change.
+  const assignments = (code.match(/req\.user = payload/g) || []).length;
+  assert.equal(assignments, 0, 'the raw token payload is never the authorization');
+  // And the stripping must not be how it passes: the prose that explains the fix is still there.
+  assert.match(fn, /req\.user = payload/, 'the comment explaining the removed fallback is retained');
   assert.match(fn, /req\.user = \{ id: payload\.id, email: payload\.email, role: row\.role \}/,
-    'the normal path builds req.user from the database row');
+    'the only path that sets req.user builds it from the database row');
 });
 
-test('signToken still carries the role, for the shadow log and for the DB-down fallback', () => {
+test('signToken still carries the role, for the shadow log — and no longer for a fallback', () => {
   const decoded = jwt.decode(claim('u-1', 'super_admin'));
   assert.equal(decoded.role, 'super_admin');
-  // Keeping it is deliberate: product_shadow_log records the token's role, and that disagreement is
-  // exactly how this bug was found.
+  // Keeping it is still deliberate: product_shadow_log records the token's role, and the
+  // disagreement between it and the database is exactly how the original bug was found. What has
+  // changed is that nothing AUTHORIZES on it any more — it is evidence, not a credential.
 });

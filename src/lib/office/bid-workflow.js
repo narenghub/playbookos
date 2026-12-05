@@ -35,6 +35,9 @@
 
 'use strict';
 
+// Pure, no I/O — this module stays testable without a database, and commercial-terms.js is the same.
+const CT = require('./commercial-terms');
+
 const PROPOSAL_STATES = Object.freeze(['draft', 'ready_for_approval', 'approved', 'rejected', 'withdrawn']);
 const OUTCOMES = Object.freeze(['pending', 'won', 'lost', 'no_award', 'withdrawn']);
 const SUBMISSION_METHODS = Object.freeze([
@@ -207,6 +210,22 @@ function canSubmit(proposal, { submittedBy, method, projected } = {}) {
       + 'gross profit and margin must exist and be positive before the submission is recorded. '
       + 'Compute it with landedCost() + projectedProfit(); a partial cost does not count, and an '
       + 'award value is not a substitute.');
+  }
+  // ── AND THE PROJECTION MUST REST ON TERMS SOMEBODY APPROVED ────────────────
+  //
+  // The check above asks whether a projection EXISTS and is positive. It cannot ask whether anybody
+  // AGREED to it, and for a while nothing could: the submission route computed the projection from
+  // the REQUEST BODY, because this table held no price. So a proposal approved on one price could
+  // be submitted on another — both records truthful, and about different commercial deals.
+  //
+  // The terms now live on the proposal and their hash is captured at approval. This refuses when
+  // the two have parted company, which also covers an approval recorded without the binding at
+  // all: an approval that did not capture the terms did not approve them.
+  const bound = CT.approvalStillBound(proposal);
+  if (!bound.ok) {
+    return no('COMMERCIAL_TERMS_NOT_BOUND',
+      `${bound.because}. Re-approve the proposal — that captures the commercial terms as they `
+      + 'stand — and submit against the new approval.');
   }
   return yes('record_submission');
 }

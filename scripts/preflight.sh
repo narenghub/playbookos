@@ -843,6 +843,18 @@ pf_step "the release clearance gate cannot be talked past" \
 pf_step "the SAM pause removes exactly one schedule and leaves every other cron alone" \
   node scripts/with-app-server.js --db-only node scripts/check-sam-pause-guard.js
 
+# An approval is bound to the commercial terms it approved, and that is enforced by two CHECK
+# constraints — so this runs them against a REAL Postgres. The first version of one of them read
+# correctly and was wrong: `NULL = 'aaa'` evaluates to NULL, a CHECK only fails on FALSE, so a
+# proposal could be approved with commercial terms and no binding recorded. Nothing short of
+# running it said so.
+#
+# It also proves the migration survives a PRE-EXISTING APPROVED ROW — the shape of every proposal
+# approved before 2026-12-05, and the way this change could have passed on an empty database and
+# broken production on contact.
+pf_step "an approval is bound to the commercial terms it approved, at the database" \
+  node scripts/with-app-server.js --db-only node scripts/check-commercial-terms-binding-db.js
+
 pf_step "the federal lifecycle reaches approval readiness and stops, with every named control exercised" \
   node scripts/with-app-server.js node scripts/federal-lifecycle-demo.js
 

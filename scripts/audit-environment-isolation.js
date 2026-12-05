@@ -117,7 +117,27 @@ const CREDENTIALS = [
   { name: 'YOUR_SEARCH_API_KEY', effect: 'placeholder', channel: '(none — a template value)', can: 'nothing; it is the literal placeholder text from a setup guide' },
 
   // ── cross-environment database ──
+  //
+  // THIS LIST IS WHAT THIS AUDIT CAN SEE, AND IT IS NOT A COMPLETE INVENTORY. The loop below
+  // iterates CREDENTIALS, so a variable absent from this array is never checked and never
+  // mentioned. A PASS therefore means "none of THESE names are present", not "no cross-environment
+  // reach exists". Adding a name here is the only way it becomes visible.
+  //
+  // The two entries after ABIOZEN_DATABASE_URL were added 2026-12-05, from inventorying the
+  // consumers of the Abiozen/storefront production database ACROSS repositories instead of
+  // counting reads in this one. That database answers to FOUR different variable names:
+  //   ABIOZEN_DATABASE_URL  here, and the FIRST CHOICE in abiozen/abiozen/settings.py:448
+  //   DATABASE_URL          the fallback in that same settings.py, and the AROS FastAPI engine
+  //   DATABASE_PUBLIC_URL   AROS backend/run_migration.py:11 prefers it OVER DATABASE_URL
+  //   PROD_PGURL            abiozen/ops/dr/backup_db.sh, whose header says "NEVER rely on $DATABASE_URL"
+  //
+  // ⚠️ If this newly fails a non-production environment, the finding is real and belongs to the
+  // environment, not to this list. Neither name is routine on an application service: Railway
+  // injects DATABASE_PUBLIC_URL on the DATABASE service, so its presence on an app service means
+  // somebody added a public route, and PROD_PGURL is by its own definition production.
   { name: 'ABIOZEN_DATABASE_URL', effect: 'crossenv', channel: "Abiozen production Django DB", can: 'reads another product\'s production database' },
+  { name: 'DATABASE_PUBLIC_URL', effect: 'crossenv', channel: 'a database over the PUBLIC internet', can: 'reaches a database through the public proxy instead of the private network' },
+  { name: 'PROD_PGURL', effect: 'crossenv', channel: 'the explicit PRODUCTION connection string', can: 'reads production directly; ops/dr/backup_db.sh requires it and documents that it must not come from DATABASE_URL' },
   { name: 'RECONCILE_PLAN_DATABASE_URL', effect: 'crossenv', channel: 'another PlaybookOS database', can: 'reads or writes a database that is not this environment\'s' },
   { name: 'TEST_DATABASE_URL', effect: 'crossenv', channel: 'another PlaybookOS database', can: 'reads or writes a database that is not this environment\'s' },
 

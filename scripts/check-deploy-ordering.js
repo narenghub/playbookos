@@ -229,6 +229,42 @@ if (!fs.existsSync(migratePath)) {
   else bad('scripts/migrate.js does not mention MIGRATION_DATABASE_URL', 'the migration would run as whatever the application runs as');
 }
 
+// ── AND THE APPLICATION RUNTIME MUST NOT READ IT ────────────────────────────
+//
+// Owner directive 2026-12-05 item 6: *"Verify that the migration credential is not retained in the
+// application runtime."*
+//
+// Two halves, and only one of them is code. THIS is the code half: the serving path must not read
+// the migration credential, so that even when the variable is present in the environment the
+// application cannot pick it up and quietly run with maintenance rights. That is true today — and
+// it is asserted here so it STAYS true, because "nothing reads it" is a fact about today whereas
+// this is a property.
+//
+// The other half is CONFIGURATION — whether the variable is SET on the application service — and no
+// code in this repository can establish it. The 12-03 record says production holds
+// MIGRATION_DATABASE_URL as a literal, IDENTICAL to DATABASE_URL, which makes the separation
+// nominal. That is an owner verification, recorded in docs/abiozen-database-dependency-inventory.md,
+// and it is deliberately NOT what this assertion claims.
+const RUNTIME_ENTRY_POINTS = ['server.js', path.join('src', 'lib', 'db.js'), path.join('src', 'lib', 'core.js')];
+for (const rel of RUNTIME_ENTRY_POINTS) {
+  const p = path.join(ROOT, rel);
+  if (!fs.existsSync(p)) { bad(`${rel} does not exist`, 'the runtime entry points have moved'); continue; }
+  // Comments stripped first. The property is about CODE, and a file that EXPLAINS why it does not
+  // read the credential must not fail for having explained it — the same correction made in
+  // src/lib/auth-role-freshness.test.js, where counting a pattern in raw source text stopped
+  // agreeing with the property the moment the fix was documented.
+  const code = fs.readFileSync(p, 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/^\s*\/\/.*$/gm, '');
+  if (/MIGRATION_DATABASE_URL/.test(code)) {
+    bad(`${rel} reads MIGRATION_DATABASE_URL`,
+      'the serving path must never pick up the maintenance credential — it would hold DDL rights on '
+      + 'every request, which is exactly the separation ENG-003 exists to create');
+  } else {
+    ok(`${rel} does not read MIGRATION_DATABASE_URL — the serving path cannot run as the migrator`);
+  }
+}
+
 console.log(`\n${'─'.repeat(78)}`);
 if (fail) {
   console.log(`FAIL  ${fail} finding(s). The deploy ordering is not declared. Do not push.\n`);

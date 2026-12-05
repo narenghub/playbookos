@@ -429,7 +429,9 @@ test('a goods-only quote yields NO margin number', () => {
   assert.strictEqual(landed.complete, false);
   const gm = LC.grossMargin({ award_value: 31200, landed });
   assert.strictEqual(gm.status, 'unknown');
-  assert.strictEqual(gm.margin, null, 'a partial cost must not produce a margin at any confidence');
+  assert.strictEqual(gm.expected_margin, null, 'a partial cost must not produce a margin at any confidence');
+  assert.strictEqual(gm.basis, 'awarded_contract');
+  assert.strictEqual(gm.is_realized, false, 'an award value is an obligation, not money received');
   assert.ok(gm.missing.includes('freight'), `missing did not name freight: ${gm.missing}`);
 });
 
@@ -441,7 +443,9 @@ test('POSITIVE CONTROL: a complete landed cost DOES produce a margin', () => {
   assert.strictEqual(landed.complete, true, landed.because);
   const gm = LC.grossMargin({ award_value: 31200, landed });
   assert.strictEqual(gm.status, 'ok');
-  assert.ok(gm.margin > 0 && gm.margin < 1, `margin out of range: ${gm.margin}`);
+  assert.ok(gm.expected_margin > 0 && gm.expected_margin < 1, `margin out of range: ${gm.expected_margin}`);
+  assert.strictEqual(gm.is_realized, false);
+  assert.ok(!('margin' in gm), 'a bare `margin` is the field name that lets a forecast read as fact');
   assert.strictEqual(gm.landed_total, 80 * 250 + 2400 + 350);
 });
 
@@ -599,11 +603,59 @@ test('a sweep is still reachable — by omitting the key, which is the documente
   assert.deepStrictEqual(q.calls[0].params, ['co-x']);
 });
 
-test('an explicitly undefined key is treated as absent, so spread callers still sweep', async () => {
-  // `{ ...opts, opportunityIds: undefined }` is a normal shape when a caller builds options
-  // conditionally. It must mean the sweep, not a refusal.
+// ── AN EXPLICIT `undefined` IS A SUPPLIED FILTER, NOT AN ABSENT ONE ──────────
+//
+// THIS TEST PREVIOUSLY ASSERTED THE OPPOSITE, and it was wrong. It read "an explicitly undefined
+// key is treated as absent, so spread callers still sweep", justified by
+// `{ ...opts, opportunityIds: undefined }` being a normal shape when options are built
+// conditionally.
+//
+// That shape is normal. It is also exactly what a missed `await`, a typo'd property name, or an
+// absent map entry produces — and none of those look like an error at the call site. The two cases
+// are indistinguishable by value, so the question has to be whether the caller WROTE the key, and
+// the tie has to break toward refusing: this function writes one assessment row per opportunity, so
+// the cost of guessing wrong is rows against every opportunity in the company under an `assessed_by`
+// that never asked for them. A caller genuinely building options conditionally can build the OBJECT
+// conditionally, which costs one line and says what it means.
+test('an explicitly undefined filter REFUSES and does not sweep', async () => {
   const q = spyQuery();
-  await TRACKER.assessAll(q, { ...BASE, opportunityIds: undefined });
+  await assert.rejects(
+    () => TRACKER.assessAll(q, { ...BASE, opportunityIds: undefined }),
+    /supplied but is not a non-empty array/,
+  );
+  // A refusal that still ran the SELECT would mean the sweep happened.
+  assert.strictEqual(q.calls.length, 0);
+});
+
+test('an explicitly null filter REFUSES and does not sweep', async () => {
+  const q = spyQuery();
+  await assert.rejects(
+    () => TRACKER.assessAll(q, { ...BASE, opportunityIds: null }),
+    /supplied but is not a non-empty array/,
+  );
+  assert.strictEqual(q.calls.length, 0);
+});
+
+test('an omitted key and a supplied-undefined key have DISTINCT behaviour', async () => {
+  // The whole point. Same resulting VALUE for `opportunityIds`; opposite outcomes, because the
+  // difference that matters is in the caller's code, not in the value.
+  const omitted = spyQuery();
+  await TRACKER.assessAll(omitted, { ...BASE });
+  assert.strictEqual(omitted.calls.length, 1);
+  assert.doesNotMatch(omitted.calls[0].sql, /id = ANY/);
+
+  const supplied = spyQuery();
+  await assert.rejects(() => TRACKER.assessAll(supplied, { ...BASE, opportunityIds: undefined }));
+  assert.strictEqual(supplied.calls.length, 0);
+});
+
+test('a key present on the prototype is not a supplied filter', async () => {
+  // `hasOwnProperty.call` rather than `'opportunityIds' in args`: an options object whose prototype
+  // happens to carry the name must not be read as the caller having asked to narrow.
+  const proto = { opportunityIds: ['opp-a'] };
+  const q = spyQuery();
+  await TRACKER.assessAll(q, Object.assign(Object.create(proto), BASE));
+  assert.strictEqual(q.calls.length, 1);
   assert.doesNotMatch(q.calls[0].sql, /id = ANY/);
   assert.deepStrictEqual(q.calls[0].params, ['co-x']);
 });

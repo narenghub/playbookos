@@ -444,9 +444,16 @@ function assessFeasibility(opp, ctx = {}) {
     currency: (q && q.currency) || 'USD',
   }, { applicable: q && Array.isArray(q.applicable_components) ? q.applicable_components : null });
 
-  const gm = LC.grossMargin({ award_value: opp.estimated_value_usd, landed });
+  // `government_estimate`, NOT `awarded_contract`. The top line here is the solicitation's own
+  // estimated value — published by the Government BEFORE any award, and it may differ from what is
+  // eventually awarded and from what we would bid. The arithmetic is the same as an awarded margin;
+  // the provenance is not, and the label has to say which, or a pre-award estimate ends up in a
+  // report as an awarded margin. Same failure as list pricing arriving as "contract value".
+  const gm = LC.grossMargin({ award_value: opp.estimated_value_usd, landed }, { basis: 'government_estimate' });
   set('estimated_gross_margin', gm.status, gm.because);
-  checks.estimated_gross_margin.value = gm.margin;
+  checks.estimated_gross_margin.basis = gm.basis;
+  checks.estimated_gross_margin.is_realized = gm.is_realized;
+  checks.estimated_gross_margin.value = gm.expected_margin;
   checks.estimated_gross_margin.landed_cost = landed;
   checks.estimated_gross_margin.missing_components = gm.missing;
 

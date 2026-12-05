@@ -16,27 +16,45 @@ covers text, route and signature rather than three.
 | **Engine verdict today** | conditional — turns on shelf life | **NOT_FEASIBLE** — `approved_source_restriction: BLOCKED` |
 | **What the enquiry asks for** | shelf life at destination, unit of issue, price | a **distribution position** first; price only if one exists |
 | **Route** | **socomore.com** own contact form | **SAM.gov public entity search, CAGE 1UHZ1** |
-| **Sender** | Naresh Boda, Director | Naresh Boda, Director |
-| **Reply-to** | naren@abiozen.com **and** raj@abiozen.com | the same pair |
+| **Sender** | Uraj (Raj) Janapurkar, Procurement | Uraj (Raj) Janapurkar, Procurement |
+| **Reply-to** | raj@abiozen.com, cc naren@abiozen.com | the same pair |
 
 **Neither is a commitment.** Both ask for written answers to facts we do not have, and both are
 silent on the solicitation, its closing date and whether we intend to bid.
 
 ---
 
-## Sender identity — proposed, and why this one
+## Sender identity — SET BY YOU, 2026-12-05
+
+> *"Uraj should be the operational procurement contact, with me copied, subject to final approval."*
+
+This reverses what I proposed. I had Naresh Boda signing with raj@ on cc; you have put Uraj on the
+operational line with naren@ copied. Recorded as your decision, and the texts below are signed
+accordingly.
 
 | | |
 |---|---|
-| **Name** | Naresh Boda |
-| **Title** | **Director** — not CEO. Your card says Director, and an outreach signature that disagrees with the card is the first thing a supplier notices |
+| **Name** | Uraj (Raj) Janapurkar |
+| **Title** | Procurement, ABIOZEN LLC |
 | **Entity** | ABIOZEN LLC, Illinois, United States |
-| **From** | naren@abiozen.com |
-| **Cc** | raj@abiozen.com — procurement is shared with Uraj, and a supplier reply that reaches only one of you stalls when that person is unavailable |
+| **From / reply-to** | raj@abiozen.com |
+| **Cc** | naren@abiozen.com — so a supplier reply reaches both of you and nothing stalls when one is unavailable |
 
-**Alternative, if you would rather not be the first contact:** Uraj (Raj) Janapurkar,
-Procurement, raj@abiozen.com, with naren@abiozen.com on cc. The texts below work unchanged either
-way — only the signature block swaps.
+**Why one named person on the operational line is the right shape:** a supplier answering a
+quotation request wants a counterpart who can speak to quantity, shelf life and lead time. Copying
+you keeps visibility without making every quotation thread wait on the Director.
+
+⚠️ **It is also the better match for how the software resolves a signatory.** `renderGovernedRFQ`
+resolves the signing identity from the `users` table in order — `procurement_director`, then
+`procurement_team`, then `admin`/`super_admin`, then **refuses** with `no_active_signatory`. No
+literal-person fallback, by design: the first two governed RFQs were prepared signed by **Palash
+Das**, who had already left, and that was caught by you reading a prepared RFQ before approving it.
+Putting procurement on the operational line makes the human signature and the one the system would
+resolve the same person.
+
+⚠️ **AND IT DEPENDS ON THE RECONCILIATION BELOW.** He is currently **two rows** in `users`, both on
+`raj@abiozen.com`. Which row survives decides which identity the signatory resolution finds — so
+**reconcile first, then approve these texts**, in that order.
 
 ⚠️ **Not proposed, deliberately:** Palash Das, who has left the organization, and Navya Reddy, whose
 remit is compliance rather than supplier commercial contact. Neither should appear on outbound
@@ -94,9 +112,9 @@ address patterns. An inferred address is a fabricated contact and will not be us
 >
 > With thanks,
 >
-> **Naresh Boda**
-> Director, ABIOZEN LLC
-> naren@abiozen.com · cc raj@abiozen.com
+> **Uraj (Raj) Janapurkar**
+> Procurement, ABIOZEN LLC
+> raj@abiozen.com · cc naren@abiozen.com
 > Chicago, Illinois, United States
 
 ### ⚠️ This one may already be a NO-BID, and question 2 is why it is being asked
@@ -169,9 +187,9 @@ sources 1UHZ1 and 1WAH6, and ABIOZEN is neither. A price is not the missing info
 >
 > With thanks,
 >
-> **Naresh Boda**
-> Director, ABIOZEN LLC
-> naren@abiozen.com · cc raj@abiozen.com
+> **Uraj (Raj) Janapurkar**
+> Procurement, ABIOZEN LLC
+> raj@abiozen.com · cc naren@abiozen.com
 > Chicago, Illinois, United States
 
 ### Why ABIOZEN does not need to become an approved manufacturer
@@ -230,6 +248,20 @@ lifecycle gate, so this is the mechanism working rather than a plan for one.
 | INTEK SPE4A627T226M | `confirm_deadline` | Uraj Janapurkar | the response deadline is not the 334-day ADO delivery term, and the two have been conflated before |
 | Microset SPMYM227Q0262 | `source_supplier` | Uraj Janapurkar | the shelf-life-at-destination question |
 | Microset SPMYM227Q0262 | `price_quote` | Naresh Boda | landed cost and the proposed bid price, which now gate submission |
+
+⚠️ **THE DUPLICATE-ASSIGNMENT RISK IS CONCRETE, AND IT IS THE RECONCILIATION.** Three of these five
+name Uraj, and he is currently **two rows** in `users` on the same `raj@abiozen.com`. Creating them
+before the reconciliation is how you get either duplicate assignments — the same work on both rows —
+or work routed to the row nobody is watching. **Reconcile first; create the assignments against the
+surviving id.** `scripts/reconcile-duplicate-employee.js` is already in production, read-only, and
+takes `--keep <id> --supersede <id> --apply`; the surviving id is your choice.
+
+It also **does not delete** the superseded row, which is what keeps this compliant with *"do not
+alter historical records"*: sixteen actor columns across nine federal tables store who-did-what as
+plain text with **no foreign key** to `users`, so deleting the row raises no error, cascades
+nothing, and silently makes that history unreadable. It deactivates and annotates instead, and
+repoints only assignments still `open` or `blocked` — scoped by status, so settled work is out of
+reach by construction rather than by care.
 
 ⚠️ **A guard you will meet:** `prpa_assignment_guard()` refuses a `due_on` after the requirement's
 response deadline — it refused `2026-12-20` against a `2026-12-07` deadline during testing. So due

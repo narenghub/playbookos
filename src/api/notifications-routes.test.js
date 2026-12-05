@@ -40,8 +40,24 @@ function scopeFilter(sql, params, rows) {
 }
 
 const db = require('../lib/db');
+const { answerAuthSql, roleFromIdSuffix } = require('../lib/auth-test-helpers');
+
+// The database role for each account this file acts as. Most ids follow `u-<role>`; the two `as`
+// overrides deliberately do not, because their whole point is an account whose id is not derived
+// from its role — `u-partner` and `u-nobody` both hold business_dev's permissions while holding
+// different products. The database must agree with that intent, or the test asserts a product
+// boundary while authMiddleware is busy rejecting an unknown role.
+const OVERRIDES = { 'u-partner': 'business_dev', 'u-nobody': 'business_dev' };
+const actorRole = (id) => (OVERRIDES[id]
+  ? { role: OVERRIDES[id], is_active: 1 }
+  : roleFromIdSuffix(id));
+
 db.query = async (sql, params = []) => {
-  if (/UPDATE users SET last_login/i.test(sql)) return { rows: [] };                       // authMiddleware
+  // authMiddleware's own statements, FIRST. Until the fail-open was closed this fake threw on the
+  // role lookup, the middleware fell back to the token's claim, and the tier gates below were
+  // testing the TOKEN rather than the database role. See src/lib/auth-test-helpers.js.
+  const auth = answerAuthSql(sql, params, actorRole);
+  if (auth) return auth;
   if (/FROM user_products WHERE user_id/i.test(sql)) {
     return { rows: (HELD[params[0]] || []).map(product => ({ product })) };
   }

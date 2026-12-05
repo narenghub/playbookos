@@ -21,8 +21,15 @@ function seed() {
 seed();
 
 const db = require('../lib/db');
+const { answerAuthSql, roleFromIdSuffix } = require('../lib/auth-test-helpers');
 db.query = async (sql, params = []) => {
-  if (/UPDATE users SET last_login/i.test(sql)) return { rows: [] }; // authMiddleware fire-and-forget
+  // authMiddleware's OWN two statements, answered FIRST. Until the authorization fail-open was
+  // closed, this fake threw on the role lookup, the middleware fell back to the token's claim, and
+  // every gate assertion below was testing the TOKEN rather than the database role — which is the
+  // one thing authMiddleware was rewritten to stop doing. See src/lib/auth-test-helpers.js. Ids
+  // here are `u-<role>`, hence roleFromIdSuffix.
+  const auth = answerAuthSql(sql, params, roleFromIdSuffix);
+  if (auth) return auth;
   if (/FROM content_queue WHERE id = \$1/i.test(sql)) {
     return { rows: STORE.filter(r => String(r.id) === String(params[0])) };
   }

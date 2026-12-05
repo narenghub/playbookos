@@ -4487,6 +4487,15 @@ function fwDetail(p) {
       acts += '<button onclick="fwReady(\'' + fwEsc(pr.id) + '\')" style="margin-right:6px">'
         + 'Send for approval</button>';
     }
+    // Commercial terms are offered on every OPEN state, including `approved`. A quotation that
+    // arrives after approval is the normal case, not the exception, and the server invalidates the
+    // approval when the terms move materially — so the honest affordance is to allow the edit and
+    // say what it costs, rather than hide it and have somebody withdraw and reassemble to get at it.
+    if (pr.state === 'draft' || pr.state === 'ready_for_approval' || pr.state === 'approved') {
+      acts += '<button onclick="fwTermsForm(\'' + fwEsc(pr.id) + '\','
+        + (pr.state === 'approved' ? 'true' : 'false') + ')" style="margin-right:6px">'
+        + 'Commercial terms…</button>';
+    }
     if (pr.state === 'draft' || pr.state === 'ready_for_approval') {
       acts += '<button onclick="fwApproveForm(\'' + fwEsc(pr.id) + '\')" style="margin-right:6px">'
         + 'Owner approval…</button>';
@@ -4636,6 +4645,79 @@ window.fwClose = async function fwClose(propId) {
     }),
   }).catch(function (e) { return { error: e.message }; });
   if (fwToast(res, 'Proposal closed.')) {
+    await window.fwOpen((window._fwState.open.opportunity || {}).id);
+  }
+};
+
+// ── COMMERCIAL TERMS: the evidence an approval binds to ─────────────────────
+//
+// This form exists because the submission form below never had these fields. The price and the
+// landed cost used to travel in the submission REQUEST, reachable only by an API caller — which is
+// why nobody noticed that a proposal could be approved on one price and submitted on another.
+//
+// Changing these on an APPROVED proposal invalidates the approval. The server does that; this warns
+// first, because a person about to undo an approval should know before they click.
+window.fwTermsForm = function fwTermsForm(propId, isApproved) {
+  var h = document.getElementById('fw-form-' + propId);
+  if (!h) return;
+  h.innerHTML = '<div style="margin-top:8px;padding:8px;border:1px solid var(--border);border-radius:6px">'
+    + '<div style="font-size:12px;color:var(--gray);margin-bottom:6px">The bid price and the landed '
+    + 'cost an approval binds to. A supplier quotation reference is required: a cost with no '
+    + 'quotation behind it is a number somebody typed.</div>'
+    + (isApproved
+      ? '<div style="font-size:12px;color:var(--warn);margin-bottom:6px">This proposal is APPROVED. '
+        + 'A material change here INVALIDATES that approval and it will need approving again.</div>'
+      : '')
+    + '<input id="fw-ct-cur-' + propId + '" placeholder="currency" value="USD" '
+    + 'style="width:90px;margin-right:6px">'
+    + '<input id="fw-ct-bid-' + propId + '" placeholder="bid price" style="width:110px;margin-right:6px">'
+    + '<input id="fw-ct-qref-' + propId + '" placeholder="supplier quote ref" '
+    + 'style="width:160px;margin-right:6px">'
+    + '<input id="fw-ct-qat-' + propId + '" placeholder="quote verified (YYYY-MM-DD)" '
+    + 'style="width:190px">'
+    + '<div style="margin-top:6px">'
+    + '<input id="fw-ct-unit-' + propId + '" placeholder="unit cost" style="width:100px;margin-right:6px">'
+    + '<input id="fw-ct-qty-' + propId + '" placeholder="quantity" style="width:90px;margin-right:6px">'
+    + '<input id="fw-ct-frt-' + propId + '" placeholder="freight" style="width:90px;margin-right:6px">'
+    + '<input id="fw-ct-dut-' + propId + '" placeholder="duties" style="width:90px;margin-right:6px">'
+    + '<input id="fw-ct-pkg-' + propId + '" placeholder="packaging" style="width:100px;margin-right:6px">'
+    + '<input id="fw-ct-oth-' + propId + '" placeholder="other direct" style="width:110px">'
+    + '</div>'
+    + '<button onclick="fwTerms(\'' + propId + '\')" style="margin-top:6px">Record commercial terms</button>'
+    + '</div>';
+};
+
+// `window.fwTerms = async function` rather than a bare `async function`: Annex B hoists a plain
+// function declaration out of a block but NOT an async one, so a block-scoped async handler throws
+// ReferenceError on click and does nothing visible.
+window.fwTerms = async function fwTerms(propId) {
+  // An empty box is ABSENT, not zero. Sending 0 for an omitted duty would declare that duties were
+  // costed and came to nothing, which is a different claim from not having costed them — and
+  // landedCost() treats a declared 0 as complete and an absent value as missing.
+  var n = function (id) {
+    var v = fwVal(id);
+    return (v === '' || v === null || v === undefined) ? null : Number(v);
+  };
+  var res = await API('/federal/proposals/' + encodeURIComponent(propId) + '/commercial-terms', {
+    method: 'POST',
+    body: JSON.stringify({
+      currency: fwVal('fw-ct-cur-' + propId) || null,
+      bid_price: n('fw-ct-bid-' + propId),
+      supplier_quote_ref: fwVal('fw-ct-qref-' + propId) || null,
+      supplier_quote_verified_at: fwVal('fw-ct-qat-' + propId) || null,
+      landed_cost: {
+        unit_cost: n('fw-ct-unit-' + propId),
+        quantity: n('fw-ct-qty-' + propId),
+        freight: n('fw-ct-frt-' + propId),
+        duties: n('fw-ct-dut-' + propId),
+        packaging: n('fw-ct-pkg-' + propId),
+        other_direct: n('fw-ct-oth-' + propId),
+      },
+    }),
+  }).catch(function (e) { return { error: e.message }; });
+  if (fwToast(res, res && res.approval_invalidated
+    ? 'Terms recorded. The approval was invalidated and this needs approving again.'
+    : 'Commercial terms recorded.')) {
     await window.fwOpen((window._fwState.open.opportunity || {}).id);
   }
 };

@@ -315,6 +315,10 @@ const PRPA = [
   'POST /api/federal/opportunities/:id/proposals',
   'POST /api/federal/proposals/:id/ready',
   'POST /api/federal/proposals/:id/approve',
+  // The commercial evidence an approval binds to: bid price, landed-cost components, and WHICH
+  // supplier quotation they came from. Same product as the rest of the proposal lifecycle — it
+  // writes only to opportunity_proposals, makes no outbound call, and contacts no supplier.
+  'POST /api/federal/proposals/:id/commercial-terms',
   'POST /api/federal/proposals/:id/close',
   // RECORDS that a person submitted a bid. It does not submit one, and there is no outbound HTTP
   // client in that file at all.

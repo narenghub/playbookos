@@ -59,6 +59,7 @@ const REG = require('../lib/office/capability-registry');
 const ASSIGN = require('../lib/office/assignment-workflow');
 const BID = require('../lib/office/bid-workflow');
 const LC = require('../lib/office/landed-cost');
+const CT = require('../lib/office/commercial-terms');
 const AUDIT = require('../lib/office/opportunity-audit');
 const SCOPE = require('../lib/office/scope');
 const EARLY = require('../lib/office/early-signals');
@@ -749,9 +750,15 @@ router.post('/federal/proposals/:id/approve', owner, async (req, res) => {
     // Arbitrated in ONE statement on the states that may be approved. A prior SELECT the caller is
     // trusted to have done is not arbitration: two reviewers clicking at once would both see
     // 'ready_for_approval' and both proceed.
+    // `commercial_approved_hash = commercial_terms_hash` CAPTURES THE BINDING, and it is set from
+    // the row's OWN column inside the same statement rather than from a value this handler read a
+    // moment ago. Reading the hash, then writing it back, would approve the terms AS THEY WERE WHEN
+    // WE LOOKED — so a terms change landing between the SELECT and the UPDATE would be approved
+    // without anyone seeing it. Inside the statement the two are the same row at the same instant.
     const { rows } = await query(
       `UPDATE opportunity_proposals
-          SET state = 'approved', approval_id = $3, approved_by = $4, approved_at = NOW()
+          SET state = 'approved', approval_id = $3, approved_by = $4, approved_at = NOW(),
+              commercial_approved_hash = commercial_terms_hash
         WHERE company_id = $1 AND id = $2 AND state IN ('draft','ready_for_approval')
         RETURNING *`,
       [req.ctx.companyId, req.params.id, approvalId, actorOf(req)]);
@@ -767,6 +774,144 @@ router.post('/federal/proposals/:id/approve', owner, async (req, res) => {
       detail: { proposal_id: p.id, approval_id: approvalId },
     });
     return res.json({ proposal: rows[0], approval_id: approvalId });
+  } catch (e) { return schemaMissing(res, e) || constraintFell(res, e) || bad(res, e, 500); }
+});
+
+// ── POST /federal/proposals/:id/commercial-terms ────────────────────────────
+//
+// THE COMMERCIAL EVIDENCE: the proposed bid price, the landed-cost components, the supplier
+// quotation it came from, and when that quotation was verified. Set here, hashed here, and bound to
+// an approval when one is given.
+//
+// WHY THIS ROUTE HAS TO EXIST AT ALL. Before it, the only proposal routes were create, ready,
+// approve and close — so there was nowhere to put a supplier quotation that arrives after assembly,
+// which is when quotations actually arrive. The terms therefore travelled in the submission request
+// instead, which is the defect this whole change exists to close.
+//
+// A MATERIAL CHANGE INVALIDATES THE APPROVAL. Not a warning, not a flag: the state goes back to
+// `ready_for_approval` and the approval columns are cleared, so the next submission attempt refuses
+// with NOT_APPROVED until a person approves the new terms. An approval is a decision about a
+// specific commercial deal; changing the deal does not carry the decision across.
+//
+// `write` rather than `owner`: assembling commercial evidence is procurement work. APPROVING it is
+// the owner's, and that gate has not moved.
+router.post('/federal/proposals/:id/commercial-terms', write, async (req, res) => {
+  const b = req.body || {};
+  try {
+    const { rows: found } = await query(
+      `SELECT * FROM opportunity_proposals WHERE company_id = $1 AND id = $2`,
+      [req.ctx.companyId, req.params.id]);
+    const p = found[0];
+    if (!p) return res.status(404).json({ error: 'no such proposal for this company' });
+
+    if (['rejected', 'withdrawn'].includes(p.state)) {
+      return res.status(409).json({
+        error: `this proposal is ${p.state}`, code: 'CLOSED',
+        because: 'a closed proposal is a record of what was decided. Assemble a new one rather than '
+          + 'editing the commercial terms of a decision already taken.',
+      });
+    }
+
+    const next = {
+      currency: b.currency,
+      bid_price: b.bid_price,
+      landed_cost: b.landed_cost,
+      supplier_quote_ref: b.supplier_quote_ref,
+      supplier_quote_verified_at: b.supplier_quote_verified_at,
+    };
+    if (CT.isEmpty(next)) {
+      return res.status(400).json({
+        error: 'no commercial terms were supplied', code: 'NO_TERMS',
+        expected: CT.MATERIAL,
+        because: 'an empty body would clear the evidence rather than set it, and clearing it is not '
+          + 'the same request as changing it.',
+      });
+    }
+
+    // A supplier quotation reference is required, and this is the point of the route. A price and a
+    // cost with no quotation behind them is a number somebody typed — the thing the standing
+    // instruction against fabricated supplier evidence is about. WHICH quotation, and WHEN it was
+    // verified, are what make the cost evidence rather than an estimate.
+    const canon = CT.canonicalTerms(next);
+    const missing = [];
+    if (!canon.supplier_quote_ref) missing.push('supplier_quote_ref');
+    if (!canon.supplier_quote_verified_at) missing.push('supplier_quote_verified_at');
+    if (canon.bid_price === null || canon.bid_price <= 0) missing.push('bid_price');
+    if (!canon.currency) missing.push('currency');
+    if (missing.length) {
+      return res.status(400).json({
+        error: 'incomplete commercial terms', code: 'INCOMPLETE_TERMS', missing,
+        because: 'a landed cost with no supplier quotation behind it is a number somebody typed. '
+          + 'WHICH quotation and WHEN it was verified are what make it evidence.',
+      });
+    }
+
+    const changes = CT.materialChanges(p, next);
+    const wasApproved = p.state === 'approved';
+    const invalidates = wasApproved && changes.length > 0;
+
+    // The landed cost is computed and reported back so the caller sees what their components add up
+    // to, and whether the projection is positive, BEFORE asking anyone to approve it.
+    const landed = LC.landedCost(canon.landed_cost, { currency: canon.currency });
+    const projected = LC.projectedProfit({ bid_price: canon.bid_price, landed });
+    const hash = CT.termsHash(next);
+
+    // One statement. The state change, the approval clearing and the new hash land together, so
+    // there is no instant at which the terms have moved and the approval still stands — which the
+    // opportunity_proposals_commercial_terms_bound constraint would refuse anyway, correctly, but as
+    // a 500 rather than as the behaviour.
+    const { rows } = await query(
+      `UPDATE opportunity_proposals
+          SET currency = $3, bid_price = $4, landed_cost = $5,
+              supplier_quote_ref = $6, supplier_quote_verified_at = $7,
+              commercial_terms_hash = $8,
+              state = CASE WHEN $9 THEN 'ready_for_approval' ELSE state END,
+              approval_id = CASE WHEN $9 THEN NULL ELSE approval_id END,
+              approved_by = CASE WHEN $9 THEN NULL ELSE approved_by END,
+              approved_at = CASE WHEN $9 THEN NULL ELSE approved_at END,
+              commercial_approved_hash = CASE WHEN $9 THEN NULL ELSE commercial_approved_hash END
+        WHERE company_id = $1 AND id = $2
+        RETURNING *`,
+      [req.ctx.companyId, req.params.id, canon.currency, canon.bid_price,
+        JSON.stringify(canon.landed_cost), canon.supplier_quote_ref,
+        canon.supplier_quote_verified_at, hash, invalidates]);
+
+    await audit(req, {
+      action: invalidates ? 'proposal.commercial_terms_changed_approval_invalidated'
+        : 'proposal.commercial_terms_set',
+      opportunityId: p.opportunity_id,
+      detail: {
+        proposal_id: p.id,
+        commercial_terms_hash: hash,
+        material_changes: changes,
+        approval_invalidated: invalidates,
+        // The previous approval is named rather than merely dropped, so the record says WHICH
+        // decision stopped applying and why.
+        invalidated_approval_id: invalidates ? p.approval_id : null,
+        projected_profitability: {
+          basis: projected.basis,
+          is_realized: projected.is_realized,
+          bid_price: projected.bid_price,
+          landed_total: projected.landed_total,
+          projected_gross_profit: projected.projected_gross_profit,
+          projected_margin: projected.projected_margin,
+          status: projected.status,
+          because: projected.because,
+        },
+      },
+    });
+
+    return res.json({
+      proposal: rows[0],
+      projected_profitability: projected,
+      material_changes: changes,
+      approval_invalidated: invalidates,
+      note: invalidates
+        ? `The commercial terms changed materially (${changes.join(', ')}), so approval `
+          + `${p.approval_id} no longer applies and this proposal is back to ready_for_approval. `
+          + 'A submission will refuse until somebody approves the new terms.'
+        : 'Commercial terms recorded. An approval will bind to exactly these.',
+    });
   } catch (e) { return schemaMissing(res, e) || constraintFell(res, e) || bad(res, e, 500); }
 });
 
@@ -811,18 +956,37 @@ router.post('/federal/opportunities/:id/submissions', owner, async (req, res) =>
     if (!p) {
       return res.status(404).json({ error: 'no such proposal for this opportunity and company' });
     }
-    // ── PROJECTED PROFITABILITY, COMPUTED HERE AND NEVER ACCEPTED ───────────
+    // ── THE COMMERCIAL EVIDENCE COMES FROM THE APPROVED PROPOSAL. FULL STOP. ──
     //
-    // opportunity_proposals carries no cost or price column, so the landed-cost components and the
-    // proposed bid price arrive in the request. What does NOT arrive is the profit: the caller
-    // supplies inputs, this computes the result. A client-supplied margin is a number nobody
-    // checked, and the first time it is wrong is the time it mattered.
+    // THIS USED TO READ THE REQUEST BODY: `bid_price: b.bid_price`, `landed: b.landed_cost`. The
+    // comment that stood here explained why — "opportunity_proposals carries no cost or price
+    // column, so the landed-cost components and the proposed bid price arrive in the request" — and
+    // noted, correctly, that the PROFIT was never accepted from the caller, only the inputs.
     //
-    // Not persisted as columns — that would be a migration nobody authorized — but recorded in the
-    // audit detail below, so the projection a submission rested on is readable afterwards.
+    // Refusing the profit while accepting the inputs is the wrong boundary. THE INPUTS ARE THE
+    // EVIDENCE. A proposal approved on one price could be submitted on another: the approval record
+    // would truthfully say approved, the submission record would truthfully say submitted, and no
+    // column anywhere held a price for the two to disagree about.
+    //
+    // The terms now live on the proposal (schema v9) and their hash is captured at approval, so
+    // this reads `p`, never `b`. A caller that still sends commercial values is REFUSED rather than
+    // ignored: silently dropping them would let somebody believe for months that they had submitted
+    // at the price they sent.
+    const sentCommercial = CT.MATERIAL.filter((k) => b[k] !== undefined);
+    if (sentCommercial.length) {
+      return res.status(400).json({
+        error: 'commercial terms may not be supplied at submission time',
+        code: 'COMMERCIAL_TERMS_AT_SUBMISSION',
+        supplied: sentCommercial,
+        because: 'these are the evidence an approval rests on, so they belong to the proposal and '
+          + 'are fixed when it is approved. Set them with '
+          + 'POST /federal/proposals/:id/commercial-terms — which invalidates an existing approval '
+          + 'if they change materially — then approve, then submit.',
+      });
+    }
     const projected = LC.projectedProfit({
-      bid_price: b.bid_price,
-      landed: LC.landedCost(b.landed_cost || {}, { currency: b.currency }),
+      bid_price: p.bid_price,
+      landed: LC.landedCost(p.landed_cost || {}, { currency: p.currency }),
     });
     const can = BID.canSubmit(p, {
       submittedBy: b.submitted_by || actorOf(req), method: b.method, projected,

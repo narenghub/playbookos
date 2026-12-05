@@ -182,9 +182,14 @@ async function confirmDeadline(q, { companyId, opportunityId, confirmedBy }) {
  * refusal from looking like a crash. The raw verdict is still returned as `computed_verdict` so a
  * demonstration can honestly say "this would have qualified, on fixture evidence".
  */
-async function assessAll(q, {
-  companyId, assessedBy, capabilities, evidenceBasis, opportunityIds, opts = {},
-}) {
+// NOTE THE SIGNATURE. This takes the options OBJECT and destructures inside, rather than
+// destructuring in the parameter list, and that is load-bearing rather than stylistic — see the
+// `filterSupplied` comment below. Parameter-list destructuring discards the one fact this function
+// needs: whether the caller WROTE the key.
+async function assessAll(q, args) {
+  const {
+    companyId, assessedBy, capabilities, evidenceBasis, opportunityIds, opts = {},
+  } = args || {};
   if (evidenceBasis !== 'real_registry' && evidenceBasis !== 'fixture') {
     throw new Error("assessAll needs evidenceBasis: 'real_registry' or 'fixture'. There is no "
       + 'default, because a default is what a demonstration script inherits by accident.');
@@ -219,7 +224,21 @@ async function assessAll(q, {
   // array of non-empty strings, or this throws. `null` throws too; a caller that means "no filter"
   // must say so by not passing the key, because the two intentions are not the same request and the
   // difference between them is a company-wide write.
-  const filterSupplied = opportunityIds !== undefined;
+  //
+  // ── AND `{ opportunityIds: undefined }` IS A SUPPLIED FILTER ───────────────
+  //
+  // The second version of this read `opportunityIds !== undefined`, which STILL could not tell
+  // `{}` from `{ opportunityIds: undefined }` — JavaScript gives both the same value. So a caller
+  // that computed a filter, got `undefined`, and passed it anyway was read as "no filter" and swept
+  // the company. That is the identical defect as the empty array, one layer deeper, and it is more
+  // reachable: `undefined` is what a missed `await`, a typo'd property, or an absent map entry
+  // produces, and none of those look like an error at the call site.
+  //
+  // `in` asks the only question that distinguishes the two intentions: DID THE CALLER WRITE THE KEY.
+  // An omitted key is a request for the documented sweep. A written key is a filter, and a filter
+  // that is not usable is a refusal — never a widening. Those two paths now diverge on a fact about
+  // the caller's code rather than on a value that two different intentions share.
+  const filterSupplied = !!args && Object.prototype.hasOwnProperty.call(args, 'opportunityIds');
   if (filterSupplied && !(Array.isArray(opportunityIds)
       && opportunityIds.length > 0
       && opportunityIds.every((x) => typeof x === 'string' && x.length > 0))) {

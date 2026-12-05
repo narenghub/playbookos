@@ -1,0 +1,146 @@
+# Release baseline coordination — how to stop chasing moving commits
+
+**Owner directive 2026-12-05 item 4.** Prepared, not executed. No production merge or deploy has
+been made.
+
+> *"Coordinate with the parallel development session to establish a controlled production release
+> window. Do not repeatedly chase moving production commits without coordinating the release
+> baseline. Preserve all legitimate parallel work. Do not disable existing deployment mechanisms
+> without authorization."*
+
+## ⚠️ I cannot message the parallel session, and I checked rather than assuming
+
+`ListAgents` reports: *"No reachable agents — no other Claude session is running on this machine
+right now."* This session is `claude-61 [a68991]`. Peer messaging works, but there is nobody to
+message: the other session runs elsewhere, so coordination has to be a protocol **you** hand over,
+not a conversation I can have.
+
+That is why this is a document rather than a report of an agreement.
+
+---
+
+## 1. What "chasing moving commits" actually cost
+
+Production moved **three times** while this candidate was being assembled:
+
+| Production HEAD | What landed |
+|---|---|
+| `696bbcc` | PR #9 |
+| `0948bd9` | PR #10 — `feat/triage-anomaly-guard` |
+| `46304d8` | PR #11 — lease fencing (C8), crash reconciliation (C9), heartbeats + watchdog (C13) |
+
+Each move triggered a merge, and PR #11's merge produced **11 conflicts** and turned the gate red on
+a real defect. Nothing was lost — but the work is unbounded: a fourth move means a fourth merge, and
+the candidate is never "the thing that was tested" for longer than the interval between pushes.
+
+**The merges were worth doing.** That is the part worth being precise about: merging found a defect
+that neither side could have found alone (a scheduled watchdog with no declared cadence, so the one
+absence it could never report was its own). The problem is not the merging, it is that there is no
+agreed point at which it stops.
+
+---
+
+## 2. The protocol
+
+### 2a. Name the baseline, in writing, before the window opens
+
+A release baseline is a **commit id**, not "current main". Right now:
+
+| | |
+|---|---|
+| Proposed baseline | `origin/main` = **`46304d8`** (verify before relying on it) |
+| Candidate | `release/rc-2026-12-05`, contains `46304d8` as a verified ancestor |
+
+Both sessions should state, in a message you relay, that the baseline is that id.
+
+### 2b. During the window, production does not move
+
+The window is the interval between "the gate passed on the exact candidate" and "the candidate is
+deployed and smoke-tested". **During it, nothing merges to `main`.** A push to `main` inside the
+window invalidates the gate result, because the gate ran on a tree that is no longer what would
+deploy.
+
+This is the whole point. Without it, the only honest statement after any gate run is "this passed on
+a commit that may already be superseded".
+
+### 2c. Parallel work is not blocked — it is queued
+
+The other session keeps working on its own branches throughout. What it does not do is merge to
+`main` during the window. The window is short by design: gate (~12 minutes), migration, clearance,
+deploy, smoke.
+
+**Preserving parallel work is not a promise, it is the record.** Every merge so far kept BOTH sides
+of every conflict:
+
+| File | Both sides kept because |
+|---|---|
+| `src/lib/migrate-all.js` | dropping either would lose the heartbeats table or the clearance gate |
+| `src/lib/autonomy.js` | both watchdogs are scheduled in `server.js`; an unregistered one is a cron the kill switch cannot name — proven by `autonomy.test.js:237` |
+| `src/lib/cron-alerts.js` | the two calls feed different watchdogs; keeping one blinds the other |
+
+### 2d. If production moves anyway
+
+Do not deploy. Re-merge, re-run the gate, read the bare exit code, and re-open the window. The
+candidate's base is a measurable fact (`git merge-base --is-ancestor origin/main HEAD`) and should
+never be inherited from a document — including this one.
+
+---
+
+## 3. Deployment mechanisms: nothing has been disabled without authorization
+
+Checked, because the instruction is explicit and because the candidate *does* differ from production
+here.
+
+**`railway.json` differs.** Production carries a `preDeployCommand`; the candidate does not:
+
+```
+production  "preDeployCommand": ["node scripts/migrate-inquiry-direction-check.js --apply"]
+candidate   (absent)
+```
+
+**That removal was authorized by name.** Commit `2db7182` quotes your 2026-12-04 directive item 1:
+
+> *"move the inquiry constraint into the migration chain, remove the privileged application
+> pre-deploy command, and remove `MIGRATION_DATABASE_URL` from the normal application environment."*
+
+The guard that asserted a migration pre-deploy command must exist (`check-deploy-ordering.js`) went
+red on the removal and was **inverted rather than deleted**, with the property it protected asserted
+directly instead.
+
+**Its consequence is a precondition, not a defect.** With no pre-deploy command, **a deploy runs no
+migration** — so the schema-v9 commercial-evidence columns added today would not exist on a deployed
+candidate unless the migration runs first. `src/lib/schema-ready.js` fails closed on exactly that
+state, measured:
+
+```
+[boot] SCHEMA NOT READY — refusing to start.
+[boot]   release UNVERIFIABLE: relation "release_migrations" does not exist
+exit 1
+```
+
+It does not degrade; it does not serve at all. Which is correct, and is why
+`docs/production-release-sequence.md` runs the migration at stage 2 and the deploy at stage 4.
+
+⚠️ **One stale note, worth correcting in the handoff:** the project description says the pre-deploy
+runs `provision-if-empty.js && migrate-inquiry-direction-check.js --apply`. Production's
+`railway.json` names only the second. Nothing depends on the difference, but a runbook that lists a
+command the config does not contain is the kind of thing somebody later reasons from.
+
+**Nothing else was touched:** `startCommand`, `healthcheckPath`, `healthcheckTimeout` and
+`restartPolicyType` are identical in both.
+
+---
+
+## 4. The window, when you choose to open it
+
+Stages are in `docs/production-release-sequence.md`. The coordination requirements are only these:
+
+1. Both sessions acknowledge the baseline commit id.
+2. `main` is frozen from the gate run until the post-deploy smoke test passes.
+3. The gate runs on the **exact** candidate, and its **bare exit code** is read — not its summary
+   line, which reports three numbers precisely so a check that quietly stopped running is visible.
+4. The migration is a separate authorized step, before the deploy, because the pre-deploy command is
+   gone by your instruction.
+5. **Five of the six preconditions in the release sequence are still unmet**, the production-dump
+   rehearsal among them. A passing gate says the candidate is internally sound; it says nothing
+   about those.

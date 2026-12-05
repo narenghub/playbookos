@@ -520,8 +520,14 @@ function realNoticesCsv(fx) {
 
     const landedPartial = LC.landedCost({ unit_cost: 42, quantity: 427 });
     const gmPartial = LC.grossMargin({ award_value: 25000, landed: landedPartial });
-    gmPartial.status === 'unknown' && gmPartial.margin === null
-      ? ok(`a goods-only cost yields NO margin — missing ${gmPartial.missing.join(', ')}`)
+    // `expected_margin`, not `margin`. The three profitability kinds no longer share a numeric field
+    // name — `projected_*` before submission, `expected_*` on an award value, `realized_*` on money
+    // received — because a bare `margin` is the field name that lets a forecast be read as fact.
+    // Also asserted: the kind is labelled and is NOT realized, so nobody reading this output can
+    // mistake an award-value calculation for cash received.
+    gmPartial.status === 'unknown' && gmPartial.expected_margin === null
+      && gmPartial.basis === 'awarded_contract' && gmPartial.is_realized === false
+      ? ok(`a goods-only cost yields NO expected margin — missing ${gmPartial.missing.join(', ')}`)
       : bad(`partial cost produced ${JSON.stringify(gmPartial)}`);
 
     const landed = LC.landedCost(fixtureQuote, { applicable: fixtureQuote.applicable_components });

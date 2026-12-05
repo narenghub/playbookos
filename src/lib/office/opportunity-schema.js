@@ -32,7 +32,9 @@
 // version; genuinely changed content does.
 'use strict';
 
-const VERSION = '2026-12-02.opportunities.v8';
+// v9 adds the commercial-evidence columns on opportunity_proposals and the two constraints that
+// bind an approval to the terms it approved. Additive and nullable; see the block at the end of DDL.
+const VERSION = '2026-12-05.opportunities.v9';
 
 const CREATED_TABLES = Object.freeze([
   'opportunity_import_batches',
@@ -902,6 +904,69 @@ const DDL = [
   `CREATE INDEX IF NOT EXISTS opportunity_verification_tasks_open
      ON opportunity_verification_tasks (company_id, opportunity_id, gap_kind)
    WHERE state = 'open'`,
+
+  // ── COMMERCIAL EVIDENCE, BOUND TO THE APPROVED VERSION ────────────────────
+  //
+  // Added 2026-12-05. Until now this table carried NO price and NO cost, and the submission route
+  // said so in its own comment: "opportunity_proposals carries no cost or price column, so the
+  // landed-cost components and the proposed bid price arrive in the request".
+  //
+  // Which meant the approval and the submission could be about different commercial deals. The
+  // approval would truthfully say "approved", the submission would truthfully say "submitted", and
+  // no column anywhere held a price for the two to disagree about.
+  //
+  // The terms now live here. `commercial_terms_hash` is sha256 over their canonical form
+  // (src/lib/office/commercial-terms.js); `commercial_approved_hash` is that hash AS CAPTURED AT
+  // APPROVAL. Equal means the approval covers what is about to be submitted.
+  //
+  // Additive and nullable, following the verified_capabilities / opportunity_assignments pattern
+  // above: ADD COLUMN IF NOT EXISTS, then DROP CONSTRAINT IF EXISTS before ADD CONSTRAINT, because
+  // Postgres has no ADD CONSTRAINT IF NOT EXISTS and a re-run must not fail on a constraint that is
+  // already correct.
+  `ALTER TABLE opportunity_proposals ADD COLUMN IF NOT EXISTS currency TEXT`,
+  `ALTER TABLE opportunity_proposals ADD COLUMN IF NOT EXISTS bid_price NUMERIC(14,2)`,
+  `ALTER TABLE opportunity_proposals ADD COLUMN IF NOT EXISTS landed_cost JSONB`,
+  `ALTER TABLE opportunity_proposals ADD COLUMN IF NOT EXISTS supplier_quote_ref TEXT`,
+  `ALTER TABLE opportunity_proposals ADD COLUMN IF NOT EXISTS supplier_quote_verified_at TIMESTAMPTZ`,
+  `ALTER TABLE opportunity_proposals ADD COLUMN IF NOT EXISTS commercial_terms_hash TEXT`,
+  `ALTER TABLE opportunity_proposals ADD COLUMN IF NOT EXISTS commercial_approved_hash TEXT`,
+
+  // THE BINDING. An approved proposal whose commercial terms have moved since approval is refused
+  // at the DATABASE, not only by the route — the same reason
+  // opportunity_proposals_no_approval_over_gaps is a constraint rather than a check in a handler.
+  //
+  // ⚠️ NOTE THE `commercial_terms_hash IS NULL` ESCAPE, AND WHY IT IS NOT A HOLE. Every proposal
+  // that existed before this migration has no commercial terms, so both hashes are NULL. Without
+  // that clause this constraint would be FALSE for every already-approved row and the migration
+  // would fail on real data. The escape says "a proposal with no commercial evidence has nothing to
+  // bind" — and such a proposal still cannot be SUBMITTED, because canSubmit refuses without a
+  // positive projected profitability, which requires a price and a complete cost. So the gap is
+  // closed by a different control rather than left open.
+  //
+  // ⚠️ AND NOTE `commercial_approved_hash IS NOT NULL AND` — IT IS NOT REDUNDANT. The first version
+  // of this constraint read `OR commercial_approved_hash = commercial_terms_hash`, which LOOKED
+  // total and was not: with terms present and no approved hash, `NULL = 'aaa'` evaluates to NULL,
+  // and a CHECK constraint only fails on FALSE. So `false OR false OR NULL` PASSED, and a proposal
+  // could be approved with commercial terms and no binding recorded — exactly the case this
+  // constraint exists to stop. Found by scripts/check-commercial-terms-binding-db.js against a real
+  // Postgres, which is why that check exists: the predicate reads correctly and is wrong, and only
+  // running it says so.
+  `ALTER TABLE opportunity_proposals
+     DROP CONSTRAINT IF EXISTS opportunity_proposals_commercial_terms_bound`,
+  `ALTER TABLE opportunity_proposals
+     ADD CONSTRAINT opportunity_proposals_commercial_terms_bound CHECK (
+       state <> 'approved'
+       OR commercial_terms_hash IS NULL
+       OR (commercial_approved_hash IS NOT NULL
+           AND commercial_approved_hash = commercial_terms_hash))`,
+
+  // An approved hash may only exist on a proposal that is approved, so a stale binding cannot
+  // survive a withdrawal and silently re-authorize a later re-approval it never saw.
+  `ALTER TABLE opportunity_proposals
+     DROP CONSTRAINT IF EXISTS opportunity_proposals_approved_hash_only_when_approved`,
+  `ALTER TABLE opportunity_proposals
+     ADD CONSTRAINT opportunity_proposals_approved_hash_only_when_approved CHECK (
+       state = 'approved' OR commercial_approved_hash IS NULL)`,
 ];
 
 const ROLLBACK_EXTRA_DDL = [
