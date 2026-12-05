@@ -251,11 +251,34 @@ function normalizeDetail(payload, { companyId, sourceKey = 'grants_gov' } = {}) 
 
 // ── requests ───────────────────────────────────────────────────────────────
 
-function buildSearchRequest({ keyword, rows = 25, startRecordNum = 0, oppStatuses, agencies, cfda } = {}) {
+// ── THE ONLY SORT SPELLINGS THIS API ACCEPTS ───────────────────────────────
+//
+// Measured against the live host on 2026-12-01, keyword "clinical laboratory testing" (hitCount 519):
+//
+//   sortBy "openDate|desc"  → 50 records, newest 2026-11-30, correctly newest-first
+//   sortBy "openDate:desc"  → 0 records
+//   sortBy "openDate"       → 0 records
+//
+// THE WRONG SPELLING RETURNS AN EMPTY RESULT SET, NOT AN ERROR. HTTP 200, errorcode 0, zero hits.
+// So a typo here does not fail loudly — it silently empties the harvest, and the job's own
+// zero-records guard would then report "the host has changed" about a request we malformed
+// ourselves. Refusing an unknown value at construction is the only point where that is cheap to
+// catch: before the call, rather than by interpreting its result.
+const SORTABLE = Object.freeze(['openDate|desc', 'openDate|asc', 'closeDate|desc', 'closeDate|asc']);
+
+function buildSearchRequest({
+  keyword, rows = 25, startRecordNum = 0, oppStatuses, agencies, cfda, sortBy,
+} = {}) {
   if (!keyword || !String(keyword).trim()) throw new Error('buildSearchRequest: keyword is required');
   if (rows < 1 || rows > 1000) throw new Error(`buildSearchRequest: rows must be 1..1000; got ${rows}`);
   if (startRecordNum < 0) throw new Error('buildSearchRequest: startRecordNum must be >= 0');
+  if (sortBy !== undefined && !SORTABLE.includes(sortBy)) {
+    throw new Error(`buildSearchRequest: sortBy must be one of ${SORTABLE.join(', ')}; got `
+      + `"${sortBy}". An unlisted spelling returns ZERO records with HTTP 200, which reads as an `
+      + 'empty market rather than a malformed request.');
+  }
   const body = { keyword: String(keyword).trim(), rows, startRecordNum };
+  if (sortBy) body.sortBy = sortBy;
   // Only send a filter the caller actually set. The API fills its own defaults
   // (oppStatuses "forecasted|posted") and echoes them in data.searchParams, which is how a sync
   // can record what it really asked for rather than what it meant to ask for.
@@ -330,6 +353,7 @@ module.exports = {
   normalizeSearchHit,
   normalizeDetail,
   buildSearchRequest,
+  SORTABLE,
   fetchSearch,
   fetchDetail,
 };

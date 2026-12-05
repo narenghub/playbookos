@@ -141,6 +141,184 @@ async function chargeCalls(ctx, syncId, n = 1, deps = {}) {
   };
 }
 
+// ── THE DAILY BUDGET, WHICH WAS NEVER DAILY ─────────────────────────────────
+//
+// Owner directive 2026-12-02 item 6: "actual HTTP request accounting, rate limits".
+//
+// THE DEFECT. `source_connectors.daily_call_ceiling` is copied onto EVERY run as
+// `source_sync_runs.call_ceiling`, and chargeCalls compares against that one run's own
+// `calls_made`. Nothing anywhere aggregated per day — measured by grep across src/ and scripts/
+// before writing this. So a "900/day" ceiling was 900 PER RUN, and at the three-hourly cadence the
+// effective allowance was eight times the number anyone had agreed to.
+//
+// It is the same defect class as the request count it sits next to: a measurement standing in for
+// the property. `calls_made <= call_ceiling` measured one run and stood in for a day.
+//
+// WHY THIS IS A SEPARATE FUNCTION AND NOT A WIDER chargeCalls. chargeCalls is a single arbitrated
+// UPDATE, and that is what makes a concurrent double-charge impossible. Summing a day inside it
+// would make it a read-then-write. So the day is checked BEFORE the work starts, where a refusal
+// costs nothing, and chargeCalls keeps arbitrating the run.
+//
+// ── WHAT THIS DOES AND DOES NOT PROTECT ─────────────────────────────────────
+//
+// It is PREVENTIVE ACROSS RUNS and NOT protective WITHIN one. A run that begins under budget and
+// then makes 5,000 requests is not stopped mid-flight, because the honest request count is only
+// known once the requests have been made. Stated plainly rather than implied, because the gap is
+// real: closing it needs the connector to charge incrementally as it fetches, which couples a pure
+// HTTP module to the database and is a larger change than this one.
+//
+// What it does buy: a source that burned its day cannot start again three hours later, and the
+// refusal is a visible row rather than a silent success.
+//
+// ── UTC, DELIBERATELY AND STATED ────────────────────────────────────────────
+//
+// The quota belongs to SAM.gov and resets on their clock, which is not published. UTC is the
+// defensible default and is PINNED here with `AT TIME ZONE 'UTC'` rather than left to the session
+// timezone — a sibling project spent a day on a cost dashboard reading zero every evening because
+// one side of a comparison used UTC and the other used the session's America/Chicago.
+async function dayBudget(ctx, sourceKey, deps = {}) {
+  assertContext(ctx);
+  const conn = await getConnector(sourceKey, deps);
+  if (!conn) throw new Error(`dayBudget: unknown source_key "${sourceKey}"`);
+  const ceiling = conn.daily_call_ceiling;
+
+  const { rows } = await q(deps)(
+    `SELECT COALESCE(SUM(calls_made), 0)::int AS spent, COUNT(*)::int AS runs
+       FROM source_sync_runs
+      WHERE company_id = $1 AND source_key = $2
+        AND date_trunc('day', started_at AT TIME ZONE 'UTC')
+            = date_trunc('day', NOW() AT TIME ZONE 'UTC')`,
+    [ctx.companyId, sourceKey]);
+
+  const spent = rows[0].spent;
+  // A NULL ceiling means no published limit. The seed's own rule is that an unpublished limit is
+  // NULL because an invented number looks like knowledge — so it is unlimited here too, rather
+  // than silently defaulting to something.
+  if (ceiling == null) {
+    return { ceiling: null, spent, runs: rows[0].runs, remaining: null, exhausted: false };
+  }
+  return {
+    ceiling,
+    spent,
+    runs: rows[0].runs,
+    remaining: Math.max(0, ceiling - spent),
+    exhausted: spent >= ceiling,
+  };
+}
+
+/**
+ * RESERVE ALLOWANCE BEFORE A REQUEST IS ATTEMPTED.
+ *
+ * dayBudget above answers "is there room?" — a question whose answer is stale the instant it is
+ * returned. Two harvests can both ask, both be told yes, and both proceed. This takes the room
+ * instead of asking about it, and takes it BEFORE the network attempt, so:
+ *
+ *   - a retry costs allowance, because the far end counted it;
+ *   - a document retrieval costs allowance, because it is a request like any other;
+ *   - a run killed mid-flight has already spent what it drew, so an interrupted harvest cannot
+ *     come back and spend it twice;
+ *   - two concurrent harvests contend for ONE row and the loser is refused, rather than both
+ *     reading the same total and both believing they fit.
+ *
+ * ── WHY THE REFUSAL IS A MISSING ROW, NOT AN EXCEPTION ──────────────────────
+ *
+ * ON CONFLICT DO UPDATE ... WHERE returns no row when the WHERE fails. That is the whole
+ * arbitration: the row lock is held across the check and the increment, so the number the ceiling
+ * is compared against is the committed one and not a snapshot taken before someone else's write.
+ *
+ * ── AN ABSENT CONNECTOR REFUSES. IT DOES NOT PROCEED UNMETERED ──────────────
+ *
+ * Production harvests SAM.gov today with no `sam_sgs` row, so beginSync throws, the job logs
+ * "sync record: NOT OPENED" and carries on — 193 import batches against 0 sync runs. The harvest
+ * was governed but unaccounted. Here an unknown source_key is a REFUSAL: if nothing can record the
+ * request, the request is not made. Unmetered is a state this function will not grant.
+ *
+ * A NULL ceiling is a different thing and is allowed. It means the published limit is unknown, not
+ * that accounting is missing — every reservation is still recorded, so the usage is metered even
+ * though it is uncapped, and the real number can be read off the table later.
+ *
+ * @returns {Promise<{granted:boolean, reserved:number, ceiling:number|null, remaining:number|null,
+ *                    because:string|null}>}
+ */
+async function reserveCalls(ctx, sourceKey, n = 1, deps = {}) {
+  assertContext(ctx);
+  if (!Number.isInteger(n) || n < 1) throw new Error('reserveCalls: n must be a positive integer');
+
+  const conn = await getConnector(sourceKey, deps);
+  if (!conn) {
+    // Deliberately not a throw the caller can shrug off: the caller is about to hit a public API.
+    return {
+      granted: false,
+      reserved: 0,
+      ceiling: null,
+      remaining: 0,
+      because: `no connector row for "${sourceKey}", so this request cannot be accounted for`,
+    };
+  }
+  const ceiling = conn.daily_call_ceiling;
+
+  // A single reservation larger than the whole day can never fit, and the INSERT branch below has
+  // no WHERE to stop it. Caught here so the first reservation of the day cannot exceed the ceiling.
+  if (ceiling != null && n > ceiling) {
+    return {
+      granted: false, reserved: 0, ceiling, remaining: ceiling,
+      because: `a single reservation of ${n} exceeds the whole daily ceiling of ${ceiling}`,
+    };
+  }
+
+  const { rows } = await q(deps)(
+    `INSERT INTO source_call_budget (company_id, source_key, utc_day, reserved, ceiling)
+          VALUES ($1, $2, (NOW() AT TIME ZONE 'UTC')::date, $3, $4)
+     ON CONFLICT (company_id, source_key, utc_day) DO UPDATE
+            SET reserved = source_call_budget.reserved + $3,
+                last_reserved_at = NOW()
+          WHERE $4::int IS NULL OR source_call_budget.reserved + $3 <= $4::int
+      RETURNING reserved, ceiling`,
+    [ctx.companyId, sourceKey, n, ceiling]);
+
+  if (!rows.length) {
+    const cur = await q(deps)(
+      `SELECT reserved, ceiling FROM source_call_budget
+        WHERE company_id = $1 AND source_key = $2
+          AND utc_day = (NOW() AT TIME ZONE 'UTC')::date`,
+      [ctx.companyId, sourceKey]);
+    const r = cur.rows[0] || { reserved: 0, ceiling };
+    return {
+      granted: false,
+      reserved: r.reserved,
+      ceiling: r.ceiling,
+      remaining: r.ceiling == null ? null : Math.max(0, r.ceiling - r.reserved),
+      because: `today's budget for ${sourceKey} is spent: ${r.reserved} of ${r.ceiling} reserved`,
+    };
+  }
+
+  const r = rows[0];
+  return {
+    granted: true,
+    reserved: r.reserved,
+    ceiling: r.ceiling,
+    remaining: r.ceiling == null ? null : r.ceiling - r.reserved,
+    because: null,
+  };
+}
+
+/** Today's reservation ledger for a source, as evidence rather than as a gate. */
+async function reservedToday(ctx, sourceKey, deps = {}) {
+  assertContext(ctx);
+  const { rows } = await q(deps)(
+    `SELECT reserved, ceiling, first_reserved_at, last_reserved_at
+       FROM source_call_budget
+      WHERE company_id = $1 AND source_key = $2
+        AND utc_day = (NOW() AT TIME ZONE 'UTC')::date`,
+    [ctx.companyId, sourceKey]);
+  if (!rows.length) return { reserved: 0, ceiling: undefined, firstAt: null, lastAt: null };
+  const r = rows[0];
+  return {
+    reserved: r.reserved, ceiling: r.ceiling,
+    firstAt: r.first_reserved_at, lastAt: r.last_reserved_at,
+  };
+}
+
 /**
  * Upsert normalised awards. Idempotent by the unique index on
  * (company_id, source_key, award_key) — enforced by the database, not by a read-then-write that
@@ -357,11 +535,107 @@ async function lastWatermark(ctx, sourceKey, deps = {}) {
   return rows[0] ? rows[0].high_water_mark : null;
 }
 
+/**
+ * Write what a run actually saw, so the ROW says what the harvest did.
+ *
+ * ── WHY THIS EXISTS ────────────────────────────────────────────────────────
+ *
+ * records_seen and records_upserted sat at their column DEFAULT of 0 on every run the SAM path
+ * ever made, because closeSyncRecord never wrote them. On 2026-12-03 the 00:20Z run read
+ * `calls_made=25, records_seen=0` and I began reporting it as a harvester making requests and
+ * getting nothing back. Its import batch said `fetched=191, accepted=0` — it had fetched 191
+ * notices and accepted none because all were already held, which is the healthiest outcome there
+ * is. A row that reads 0 when the answer is 191 does not fail. It misinforms, and it did.
+ *
+ * GREATEST, NOT ASSIGNMENT. upsertAwards and upsertFundingOpportunities already INCREMENT these
+ * columns on the grants path, so an assignment here could lower a figure another writer had
+ * correctly accumulated. GREATEST can only move a count up, which makes this safe to call from a
+ * path that shares the row with an incrementing one.
+ *
+ * Deliberately NOT restricted to status='running': the stats are the truth about the run whether
+ * it completed, failed or was abandoned, and a failed run that fetched 191 records should say so.
+ */
+async function recordRunStats(ctx, syncId, { recordsSeen = 0, recordsUpserted = 0 } = {}, deps = {}) {
+  assertContext(ctx);
+  if (!syncId) return null;
+  const whole = (v) => (Number.isFinite(Number(v)) ? Math.max(0, Math.trunc(Number(v))) : 0);
+  const { rows } = await q(deps)(
+    `UPDATE source_sync_runs
+        SET records_seen = GREATEST(records_seen, $3),
+            records_upserted = GREATEST(records_upserted, $4)
+      WHERE id = $1 AND company_id = $2
+      RETURNING id, records_seen, records_upserted`,
+    [syncId, ctx.companyId, whole(recordsSeen), whole(recordsUpserted)]);
+  return rows[0] || null;
+}
+
+/**
+ * Close runs left 'running' by a process that died, WITHOUT losing anything.
+ *
+ * ── WHAT IS PRESERVED, AND WHY EACH MATTERS ────────────────────────────────
+ *
+ *   calls_made       untouched. Those requests were really made and really cost quota. Clearing
+ *                    them would make a crashed run a free one — the exact incentive the
+ *                    preventive accounting exists to remove.
+ *   the row          never deleted. It is the audit record that the attempt happened at all.
+ *   high_water_mark  never advanced. 'failed' is a status lastWatermark ignores by design, so a
+ *                    half-finished run cannot become the resume point.
+ *   error_text       says it was recovered and when, so an abandoned run stays distinguishable
+ *                    from one that failed on its own merits. APPENDED, never overwritten.
+ *
+ * ── WHY A THRESHOLD, AND WHY IT IS GENEROUS ────────────────────────────────
+ *
+ * A healthy harvest finishes in about ten seconds. The 60-minute default is far beyond that on
+ * purpose: the cost of waiting an hour to tidy a dead row is nil, and the cost of closing a run
+ * that is actually in flight is a LIVE harvest recorded as failed. When the two errors are that
+ * asymmetric, the threshold belongs nowhere near the real duration.
+ */
+async function recoverStaleRuns(
+  ctx, { sourceKey = null, olderThanMinutes = 60, dryRun = false } = {}, deps = {},
+) {
+  assertContext(ctx);
+  const mins = Math.max(5, Math.trunc(Number(olderThanMinutes) || 60));
+
+  const { rows: candidates } = await q(deps)(
+    `SELECT id, source_key, started_at, calls_made, records_seen
+       FROM source_sync_runs
+      WHERE company_id = $1 AND status = 'running'
+        AND started_at < NOW() - ($2 * INTERVAL '1 minute')
+        AND ($3::text IS NULL OR source_key = $3)
+      ORDER BY started_at`,
+    [ctx.companyId, mins, sourceKey]);
+
+  if (dryRun || !candidates.length) return { recovered: [], candidates, dryRun: Boolean(dryRun) };
+
+  const note = 'recovered: no completion was recorded; closed by the stale-run sweep at '
+    + `${new Date().toISOString()}. calls_made and this row are preserved; the watermark was not advanced.`;
+
+  const { rows: recovered } = await q(deps)(
+    `UPDATE source_sync_runs
+        SET status = 'failed',
+            finished_at = NOW(),
+            error_text = CASE
+              WHEN error_text IS NULL OR btrim(error_text) = '' THEN $4
+              ELSE left(error_text || ' | ' || $4, 2000) END
+      WHERE company_id = $1 AND status = 'running'
+        AND started_at < NOW() - ($2 * INTERVAL '1 minute')
+        AND ($3::text IS NULL OR source_key = $3)
+      RETURNING id, source_key, started_at, finished_at, calls_made, records_seen, status`,
+    [ctx.companyId, mins, sourceKey, note]);
+
+  return { recovered, candidates, dryRun: false };
+}
+
 module.exports = {
   SyncRefused,
   getConnector,
   beginSync,
   chargeCalls,
+  dayBudget,
+  reserveCalls,
+  reservedToday,
+  recordRunStats,
+  recoverStaleRuns,
   upsertAwards,
   upsertFundingOpportunities,
   completeSync,

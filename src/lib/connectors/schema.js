@@ -18,8 +18,13 @@
 //   DROP TABLE IF EXISTS federal_awards;
 //   DROP TABLE IF EXISTS llm_spend_log;
 //   DROP TABLE IF EXISTS psc_award_benchmarks;
+//   DROP TABLE IF EXISTS source_call_budget;
 //   DROP TABLE IF EXISTS source_sync_runs;
 //   DROP TABLE IF EXISTS source_connectors;
+//
+// source_call_budget drops before source_connectors, which it references. Dropping it also
+// discards the record of what was reserved — which is the point of a rollback, but means the
+// day's ceiling restarts from zero rather than from what has already been spent.
 //
 // ── WHY TENANT ISOLATION IS SHAPED THE WAY IT IS ─────────────────────────────
 //
@@ -142,6 +147,43 @@ const DDL = [
   `CREATE INDEX IF NOT EXISTS idx_ssr_completed
      ON source_sync_runs (company_id, source_key, finished_at DESC)
      WHERE status = 'completed'`,
+
+  // ---------------------------------------------------------------------------------------
+  // THE DAILY CALL BUDGET. One row per company, source and UTC day.
+  //
+  // WHY A TABLE AND NOT A SUM OVER source_sync_runs. The ceiling has to hold across runs that
+  // overlap in time — a manual harvest the operator starts while the three-hourly one is still
+  // going. A SUM cannot be gated atomically: two sessions compute the same total, both find room,
+  // and both proceed. Here the ceiling is enforced by ON CONFLICT DO UPDATE ... WHERE, which takes
+  // a row lock, so a second reservation waits for the first to commit and is then judged against
+  // the committed number. One row is the only thing a database can arbitrate cheaply.
+  //
+  // reserved IS NOT A RECORD OF REQUESTS MADE. It is allowance taken BEFORE each attempt, so a run
+  // killed mid-flight has already spent what it drew. That is deliberately conservative: the
+  // failure direction is over-counting, which costs a few requests, rather than under-counting,
+  // which is how a key gets suspended. source_sync_runs.calls_made stays the per-run evidence of
+  // what was actually attempted. The two answer different questions and are allowed to differ.
+  //
+  // ceiling is recorded as it stood when the day's first reservation was made, so editing
+  // source_connectors.daily_call_ceiling cannot retroactively rewrite the budget a past day was
+  // judged against.
+  // ---------------------------------------------------------------------------------------
+  `CREATE TABLE IF NOT EXISTS source_call_budget (
+     company_id          TEXT NOT NULL REFERENCES companies(id),
+     source_key          TEXT        NOT NULL REFERENCES source_connectors(source_key),
+     utc_day             DATE        NOT NULL,
+     reserved            INTEGER     NOT NULL DEFAULT 0,
+     ceiling             INTEGER,
+     first_reserved_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     last_reserved_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     PRIMARY KEY (company_id, source_key, utc_day),
+     CONSTRAINT source_call_budget_reserved_sane CHECK (reserved >= 0),
+     CONSTRAINT source_call_budget_within_ceiling CHECK (ceiling IS NULL OR reserved <= ceiling)
+   )`,
+
+  // Reading today's budget must not scan every day that came before it.
+  `CREATE INDEX IF NOT EXISTS idx_source_call_budget_day
+     ON source_call_budget (utc_day DESC, company_id, source_key)`,
 
   // ---------------------------------------------------------------------------------------
   // USAspending award history. Read-only intelligence: this table is never a source of truth about
@@ -317,6 +359,24 @@ const DDL = [
   // ruling must never hold procurement revenue.
   // ---------------------------------------------------------------------------------------
   `ALTER TABLE funding_opportunities ADD COLUMN IF NOT EXISTS record_kind TEXT`,
+
+  // ── WHICH INTERFACE PRODUCED THIS RUN, AND HOW FRESH IT WAS ───────────────
+  //
+  // Added 2026-12-01 with the sam_sgs activation. Two of the owner's conditions need a column each
+  // and neither had one.
+  //
+  // `route` is source provenance. Discovery can come from the documented API or the undocumented
+  // backend, and "where did this board's data come from" must have an answer that does not depend
+  // on reading the code — particularly while one of the two routes could stop working overnight
+  // and the other needs a key that does not exist yet.
+  //
+  // `freshest_record_at` is data freshness, which is NOT the same as run recency and is the
+  // distinction that caused the original incident here. A run that completes every three hours
+  // proves the job is alive; it says nothing about whether the feed behind it is still producing.
+  // A harvest that succeeds while the newest notice it can see is eleven days old is a healthy job
+  // reading a dead feed, and uptime cannot tell those apart.
+  `ALTER TABLE source_sync_runs ADD COLUMN IF NOT EXISTS route TEXT`,
+  `ALTER TABLE source_sync_runs ADD COLUMN IF NOT EXISTS freshest_record_at TIMESTAMPTZ`,
   `ALTER TABLE funding_opportunities
      ADD CONSTRAINT funding_opportunities_record_kind_check
      CHECK (record_kind IS NULL OR record_kind IN ('grant_opportunity','forecast'))`,
@@ -926,6 +986,100 @@ const CONNECTOR_SEED = Object.freeze([
          + 'Abiozen SAM registration expires 2026-12-30.',
   },
   {
+    // ── WHAT THE HARVEST ACTUALLY USES ────────────────────────────────────────
+    //
+    // Its own row, deliberately NOT an activation of sam_gov above. That row describes
+    // https://api.sam.gov/ — the documented, api_key-authenticated API whose documented paths were
+    // measured returning empty 404s. Flipping its `activated` would have claimed we had verified
+    // access to an API we do not use and cannot currently get results from.
+    //
+    // This is the SAM.gov web interface's own JSON backend: no API key, no published contract, and
+    // it can change without notice. The harvest has run on it every three hours since 2026-11-12 —
+    // 183 harvests on record — so the honest position is a separate connector that says exactly
+    // what it is, rather than silence or a misdescribed one.
+    //
+    // NOT ACTIVATED, and that is a deliberate refusal to decide on the owner's behalf.
+    //
+    // `activated` is a governance flag set by owner ruling, not a description of what happens to be
+    // running — schema.test.js asserts the active list EXACTLY, on the stated grounds that "at
+    // least these" would let a future source switch itself on unnoticed. Seeding this one active
+    // would have been exactly that, done by the person adding the source.
+    //
+    // The tension is real and worth stating rather than resolving quietly: this backend IS in use,
+    // every three hours since 2026-11-12, authorized by the deploy that shipped it. So the registry
+    // and reality already disagree, and this row at least records the source truthfully instead of
+    // leaving it undocumented.
+    //
+    // WHAT ACTIVATION WOULD BUY: sync-run.js refuses a sync for an unactivated connector, so until
+    // the flag is flipped this harvest writes no `source_sync_runs` rows — SAM.gov still has no
+    // durable per-run record, which is the gap this connector was added to close. The wiring in
+    // sam-sgs-job.js is complete and tolerant: it records the run the moment activation happens, and
+    // until then it logs that it could not and harvests anyway. Per-run visibility meanwhile comes
+    // from workflow_health, which covers this cron like the other 41.
+    source_key: 'sam_sgs',
+    display_name: 'SAM.gov — solicitations via the web UI backend (undocumented)',
+    base_url: 'https://sam.gov/api/prod/sgs/v1/',
+    kind: 'procurement',
+    auth_mode: 'none',
+    access_mode: 'api',
+    // SAM.gov publishes no quota for this undocumented route, so this is OURS, not theirs: a
+    // self-imposed limit set from measured volume, which is a different kind of number from a
+    // guess at somebody else's. Measured 2026-12-01: nine filters make nine search calls per
+    // harvest, plus one description fetch per notice we do not already hold, plus up to twenty
+    // attachment requests per notice read. Eight harvests a day at three-hourly cadence, with
+    // headroom for a first-run backlog, lands near 900.
+    //
+    // It is a CEILING, not a target. source_sync_runs CHECKs calls_made <= call_ceiling, so
+    // exceeding it fails the run and records status 'ceiling_reached' rather than being a log line
+    // nobody reads. Being rate-respectful to an undocumented endpoint is also the cheapest way to
+    // keep it available.
+    daily_call_ceiling: 900,
+    // ACTIVATED 2026-12-01 on the owner's explicit authorization: "I approve sam_sgs activation at
+    // the next authorized deployment, subject to applicable SAM.gov access and usage restrictions."
+    //
+    // The conditions attached to that authorization, each implemented rather than noted:
+    //   · prefer the official SAM.gov API once a key is configured — sam-official.chooseRoute()
+    //   · keep this route only as a monitored, reversible fallback — route recorded per run in
+    //     source_sync_runs.route, and `activated: false` still reverses it in one line
+    //   · rate limiting — daily_call_ceiling below, enforced by sync-run, not advisory
+    //   · failure alerts and freshness monitoring — src/lib/connectors/feed-freshness.js plus the
+    //     workflow watchdog
+    //   · never bypass authentication or access controls — no credential is sent to this route and
+    //     nothing gated is fetched; logistics.unnpp.gov and every other pre-registration site stays
+    //     untouched.
+    //
+    // This authorizes the CONNECTOR DECISION. It is not deployment authorization: the flag takes
+    // effect only when a release is separately authorized and the migration is run.
+    activated: true,
+    notes: 'ACTIVATED 2026-12-01 by owner authorization. '
+         + 'SELF-IMPOSED CEILING: the 900/day limit is OURS, not SAM.gov\'s — they publish no '
+         + 'quota for this route. Basis, measured 2026-12-01: nine search calls per harvest, '
+         + 'one description fetch per notice not already held, up to twenty attachment '
+         + 'requests per notice read, eight harvests a day at three-hourly cadence, plus '
+         + 'headroom for a first-run backlog. It is a ceiling, not a target. '
+         + 'See docs/connectors/sam-activation.md for the exact '
+         + 'activation requirement, the official API alternative, usage restrictions, failure '
+         + 'handling and rollback. Activation is an owner ruling, and this source is in use '
+         + 'without one. Until the flag is flipped, sync-run refuses to open a sync for it and '
+         + 'SAM.gov has no per-run record in source_sync_runs. '
+         + 'UNDOCUMENTED. The SAM.gov web UI\'s own backend at '
+         + 'https://sam.gov/api/prod/sgs/v1/search/?index=opp — serves application/hal+json, and '
+         + 'sending Accept: application/json gets a 406, so the connector sends no Accept header. '
+         + 'Verified live 2026-12-01: HTTP 200, _embedded.results an array, page.totalElements a '
+         + 'number, freshest record published that morning. Used because the documented api.sam.gov '
+         + 'paths (see sam_gov above) returned empty 404s. '
+         + 'Deadlines come from responseDateActual or responseDate — NOT responseDeadLine, which is '
+         + 'the documented API\'s spelling and is absent here; the connector asserts that a whole '
+         + 'page carrying neither is a field rename rather than data. '
+         + 'Dedupe on noticeId, track solicitationNumber across amendments. Biddable notice types '
+         + 'only: Solicitation and Combined Synopsis/Solicitation. '
+         + 'IT CAN CHANGE WITHOUT NOTICE AND WILL NOT ANNOUNCE IT, which is why the job treats zero '
+         + 'records across every NAICS code as a failure rather than an empty market. '
+         + 'Abiozen SAM registration expires 2026-12-30 — qualification is evaluated against each '
+         + 'solicitation\'s own deadline, so anything closing after that date is unqualifiable until '
+         + 'the registration is renewed.',
+  },
+  {
     source_key: 'fedconnect',
     display_name: 'FedConnect — EPA/DOE solicitations (portal)',
     base_url: 'https://www.fedconnect.net/FedConnect/',
@@ -994,6 +1148,7 @@ async function migrateConnectors(query) {
 // it under the tenant-scope check automatically instead of requiring somebody to list it twice.
 const CONNECTOR_TABLES = Object.freeze([
   'source_sync_runs',
+  'source_call_budget',
   'federal_awards',
   'funding_opportunities',
   'funding_opportunity_versions',

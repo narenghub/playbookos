@@ -41,12 +41,28 @@ async function main() {
   const { stats } = res;
 
   log('');
+  // Requests first, because it is what the quota ledger charges and what a rate limit counts.
+  // pages fetched is the subset that parsed; the gap between them is the failure rate.
+  const descReqs = (stats.descriptions && stats.descriptions.httpRequests) || 0;
+  log(`  HTTP requests      : ${(stats.httpRequests || 0) + descReqs}`
+    + ` (${stats.httpRequests || 0} search + ${descReqs} description)`);
   log(`  pages fetched      : ${stats.pagesFetched}`);
   log(`  records seen       : ${stats.recordsSeen}`);
   log(`  biddable harvested : ${stats.biddable}`);
   log(`  with a deadline    : ${stats.withDeadline}`);
   log(`  without one        : ${stats.withoutDeadline}`);
   log(`  closed, skipped    : ${stats.closedSkipped}`);
+  // ── THE WHOLE FUNNEL, SO 1,705 → 194 IS EXPLAINED RATHER THAN ASSERTED ────
+  log('');
+  log('  how every record seen was disposed of:');
+  log(`    wrong notice type  : ${stats.wrongNoticeType}  (not a Solicitation or Combined Synopsis)`);
+  log(`    duplicate          : ${stats.duplicates}  (reached by more than one NAICS or PSC query)`);
+  log(`    closed             : ${stats.closedSkipped}  (deadline already passed)`);
+  log(`    unique biddable    : ${stats.biddable}`);
+  log(`    ──────────────────   ${stats.wrongNoticeType + stats.duplicates + stats.closedSkipped + stats.biddable} of ${stats.recordsSeen} seen`);
+  if (stats.unaccounted) {
+    log(`    UNACCOUNTED        : ${stats.unaccounted}  ← a record left by a door nothing counts`);
+  }
 
   // A harvest that SAW nothing is broken, not quiet. Every NAICS code here has standing federal
   // activity; zero records across all of them means the route changed, not that procurement

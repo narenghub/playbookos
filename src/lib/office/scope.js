@@ -176,8 +176,54 @@ async function createObjective(spec, deps = {}) {
   return res.rows[0];
 }
 
+// ── THE FIRST OBJECTIVE COULD NOT BE ACTIVATED AT ALL ───────────────────────
+//
+// Found 2026-12-02 while turning on governed federal discovery. createObjective (above) creates a
+// DRAFT, deliberately. setObjectiveStatus (below) takes a resolved context — and a resolved
+// context comes from resolveCompanyContext({ runId }); a run comes from beginObjectiveRun; and
+// beginObjectiveRun resolves through resolveObjectiveContext, WHICH REFUSES ANYTHING THAT IS NOT
+// ACTIVE.
+//
+// So on a database whose objectives are all draft, there is no path to activate one. Not a policy
+// refusal — a cycle. Each guard is correct and together they close the door.
+//
+// This is the K2 sibling of createObjective and belongs to exactly the same authority. The block
+// above already settles the principle: "picking the company is the substance of setting an
+// objective... that is not a loophole in the context rule — it is the human authority the context
+// rule exists to protect." ACTIVATING an objective is the same act by the same person; it was
+// simply never given a door.
+//
+// The shape distinction that block relies on is preserved, and that is what keeps this from being
+// a loophole: this function takes a companyId and NO context, so an agent-reachable path — which
+// only ever holds a context and can never express a company — cannot reach it. An agent cannot
+// call this to promote its own objective, because it has nothing to pass.
+//
+// `actor` is required for the same reason createdBy is: an activation with no author has no
+// authority behind it, and this is the row that turns scheduled automation on.
+async function ceoSetObjectiveStatus({ companyId, id, status, actor }, deps = {}) {
+  if (!companyId) throw new Error('ceoSetObjectiveStatus requires a companyId: see K2 above');
+  if (!id) throw new Error('ceoSetObjectiveStatus requires an objective id');
+  if (!actor) throw new Error('ceoSetObjectiveStatus requires an actor: an activation with no author has no authority behind it');
+  if (!['draft', 'active', 'paused', 'met', 'missed', 'cancelled'].includes(status)) {
+    throw new Error(`bad objective status: ${status}`);
+  }
+  // Scoped by company AND id, exactly as setObjectiveStatus is, so a correct objective id under
+  // the wrong company matches nothing rather than reaching another tenant's row.
+  const res = await q(deps)(
+    `UPDATE objectives SET status = $3, updated_at = NOW()
+      WHERE company_id = $1 AND id = $2
+      RETURNING id, status, company_id, autonomy_tier, approval_policy`,
+    [companyId, id, status]
+  );
+  return res.rows[0] || null;
+}
+
 // Activation is the CEO's separate, deliberate act — the moment an objective becomes executable.
 // Scoped by company as well as by id so one company's activation cannot reach another's row.
+//
+// THIS one is the agent-reachable path: it takes a context and no company, so it can only change
+// an objective inside the company the run already belongs to. A human act — including the first
+// activation, which this cannot perform — goes through ceoSetObjectiveStatus above.
 async function setObjectiveStatus(ctx, { id, status }, deps = {}) {
   assertContext(ctx);
   if (!['draft', 'active', 'paused', 'met', 'missed', 'cancelled'].includes(status)) {
@@ -742,7 +788,7 @@ module.exports = {
   verifyReleasedApprovalForDigest, approvalsForReview, approvalForReview,
   bootstrapObjectiveForContext, bootstrapApprovalForExecution, bootstrapApprovalOwner,
   rfqApprovalsForEligibility,
-  createObjective, setObjectiveStatus,
+  createObjective, setObjectiveStatus, ceoSetObjectiveStatus,
   listObjectives, getObjective, listOpenExceptions, listPendingApprovals, spendToday, listOutcomes,
   recordCost, openException, resolveException, requestApproval, decideApproval, supersedeApproval,
   recordOutcome,

@@ -226,15 +226,56 @@ async function main() {
     ok(`product classes: ${JSON.stringify(classes)}`);
     ok(`feasibility verdicts: ${JSON.stringify(verdicts)}`);
     if ((verdicts.NOT_FEASIBLE || 0) > 0) ok(`${verdicts.NOT_FEASIBLE} barred as undeliverable — eligible, and we could not supply them`);
-    else bad('nothing was NOT_FEASIBLE, which on this dataset means the feasibility gate did not run');
 
-    // A notice naming a diagnostics OEM must be NOT_FEASIBLE, by name.
-    const roche = rows.find((r) => /roche|ventana/i.test(r.title || ''));
-    if (roche) {
-      if (roche.feasibility.verdict === 'NOT_FEASIBLE') {
-        ok(`${roche.solicitation_number} (Roche Ventana) → NOT_FEASIBLE: ${String(roche.feasibility.blockers[0]).slice(0, 72)}…`);
-      } else bad(`the Roche notice came back ${roche.feasibility.verdict}`);
-    } else skip('the Roche notice is not in this fixture', 'cannot assert the OEM case');
+    // ── DID THE GATE RUN? ASKED DIRECTLY. ─────────────────────────────────
+    //
+    // This read: "if nothing is NOT_FEASIBLE the gate did not run". That infers execution from one
+    // particular verdict, and the two are not the same thing. With an empty capability registry
+    // NOTHING CAN BE PROVEN INFEASIBLE — being unable to supply something is a claim needing
+    // evidence exactly as much as being able to — so UNPROVEN across the board is the correct
+    // output, and the old assertion called correct behaviour a dead gate.
+    //
+    // It also decayed with the clock. The fixture is frozen at 2026-11-06 and the board ranks by
+    // deadline: 18 of its dated notices are already past, so the rows that once carried the verdict
+    // this assertion wanted have aged out of the top ten. It passed when written and was always
+    // going to fail later, blaming the gate for the calendar.
+    //
+    // The property is that every assessed row carries a verdict the gate produced, with a reason.
+    const VERDICTS = ['QUALIFIED', 'UNPROVEN', 'NOT_FEASIBLE', 'NOT_ELIGIBLE'];
+    const noVerdict = rows.filter((r) => !r.feasibility || !VERDICTS.includes(r.feasibility.verdict));
+    if (!noVerdict.length) {
+      ok(`the gate produced a verdict on every row (${rows.length}/${rows.length}), drawn from ${VERDICTS.join('/')}`);
+    } else {
+      bad(`${noVerdict.length} row(s) carry no feasibility verdict — THAT is a gate that did not run`,
+        JSON.stringify(noVerdict[0] && noVerdict[0].feasibility).slice(0, 160));
+    }
+    const unreasoned = rows.filter((r) => r.feasibility
+      && r.feasibility.verdict !== 'QUALIFIED'
+      && !(Array.isArray(r.feasibility.blockers) && r.feasibility.blockers.length)
+      && !(Array.isArray(r.missing_evidence) && r.missing_evidence.length));
+    if (!unreasoned.length) ok('every non-qualified verdict names what is missing or blocking');
+    else bad(`${unreasoned.length} verdict(s) assert a conclusion with no stated reason`);
+
+    // ── THE BARRING PATH, DETERMINISTICALLY ───────────────────────────────
+    //
+    // A notice naming a diagnostics OEM must be barred. Looked up across the WHOLE dataset by
+    // search rather than within the ranked top ten, because ranking and the calendar must not be
+    // able to hide the one case that exercises this path — which is exactly how it became a
+    // DID NOT RUN while the fixture still contained two Roche notices.
+    const oem = await request('GET',
+      '/api/prpa/tracker/opportunities?scope=all&search=roche', { token });
+    const oemRows = (oem.status === 200 && oem.json.opportunities) || [];
+    const roche = oemRows.find((r) => /roche|ventana/i.test(r.title || ''));
+    if (!roche) {
+      bad('the Roche notice is not reachable in this dataset',
+        `searched scope=all, got ${oemRows.length} row(s) — the OEM path is unexercised`);
+    } else if (roche.feasibility.verdict === 'NOT_FEASIBLE') {
+      ok(`${roche.solicitation_number} (Roche Ventana) → NOT_FEASIBLE: `
+        + `${String(roche.feasibility.blockers[0]).slice(0, 72)}…`);
+    } else {
+      bad(`the Roche notice came back ${roche.feasibility.verdict}, not NOT_FEASIBLE`,
+        `blockers: ${JSON.stringify(roche.feasibility.blockers || []).slice(0, 160)}`);
+    }
 
     // ── 4. INSPECT THE DOCUMENTS ──────────────────────────────────────────────
     h('4. INSPECT THE DOCUMENTS ON A NOTICE');

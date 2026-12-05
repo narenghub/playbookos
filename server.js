@@ -141,14 +141,64 @@ function serveShell(res) {
 // exact answer: `scripts/wait-for-deploy.sh`.
 const COMMIT = process.env.RAILWAY_GIT_COMMIT_SHA || null;
 
+// Set by /health below, not at boot: boot already refuses to start without the schema, so this is
+// for the case boot cannot see — a table dropped, or a trigger detached, while the process runs.
+let healthSchemaCache = null;
+
+// A HEALTHCHECK THAT ANSWERS FOR THE APPLICATION, NOT JUST THE SERVER.
+//
+// This endpoint used to report {status:"ok", db:"connected"} whenever SELECT 1 succeeded. On
+// 2026-12-02 it did exactly that for hours while opportunity_assignments did not exist, so a
+// deploy that could not work was reported operational — the same shape as the 2026-09-30 outage in
+// CLAUDE.md, where /health stayed green over a blank SPA.
+//
+// So it now also asserts that THIS BUILD's tables are present, and returns 503 when they are not.
+// Railway gates a deploy on this path, so a build whose migration has not run does not go live and
+// the previous deploy keeps serving: no half-working deployment, and no outage.
 app.get('/health', async (req, res) => {
   const base = { uptime: process.uptime(), timestamp: new Date().toISOString(), commit: COMMIT };
   try {
     await query('SELECT 1');
-    res.json({ status: 'ok', ...base, db: 'connected' });
   } catch (e) {
-    res.status(503).json({ status: 'error', ...base, db: 'error', error: e.message });
+    return res.status(503).json({ status: 'error', ...base, db: 'error', error: e.message });
   }
+  // Cached once ready, re-probed while not. Caching only the SUCCESS is the whole policy: a ready
+  // schema cannot become unready without a deliberate rollback, so caching that is free, whereas
+  // caching a FAILURE would keep reporting a fault that a migration had already fixed — which is
+  // how a safety check becomes an obstacle and then gets switched off.
+  let schema = healthSchemaCache;
+  if (!schema || !schema.ready) {
+    try {
+      schema = await schemaReady.check(query);
+      healthSchemaCache = schema;
+    } catch (e) {
+      // The probe FAILING is not the same as a table being absent, and must not be reported as
+      // "ready" or as a specific missing table. It is an unknown, and an unknown schema is not one
+      // a deploy can be called operational on.
+      return res.status(503).json({
+        status: 'error', ...base, db: 'connected', schema: 'unknown', error: e.message,
+      });
+    }
+  }
+  if (!schema.ready) {
+    // Both facts, together. "db connected" on its own is what made the 2026-09-30 outage and the
+    // v6 gap look healthy; stating it beside the schema verdict is the correction. `status` stays
+    // "error" rather than a new word so a monitor that alerts on status!=="ok" keeps working.
+    return res.status(503).json({
+      status: 'error', ...base, db: 'connected', schema: 'incomplete',
+      missing_tables: schema.missingTables, missing_columns: schema.missingColumns,
+      stale_constraints: schema.staleConstraints, unguarded: schema.unguarded,
+      error: 'The server is running and the database is reachable, but this build is missing '
+        + 'schema it cannot work without. The deploy is NOT operational.',
+      remedy: 'node scripts/migrate.js  (and scripts/migrate-opportunities.js --apply for v6)',
+    });
+  }
+  // Advisories ride along on a 200. They name controls that are inert — not reasons the server
+  // cannot serve — and a condition that only appears on a failing health check is a condition
+  // nobody sees on the day it starts mattering.
+  const body = { status: 'ok', ...base, db: 'connected', schema: 'ready' };
+  if (schema.advisories && schema.advisories.length) body.advisories = schema.advisories;
+  return res.json(body);
 });
 
 // Public sitemap for Google — lists the generated catalog landing-page URLs on
@@ -254,6 +304,14 @@ app.use('/api', require('./src/api/spend.routes'));
 // The one door a human decides through (CEO decision 2026-11-11, priority 2). It approves and
 // rejects; it cannot send. A released approval must still pass every STOP at the transport.
 app.use('/api', require('./src/api/approvals.routes'));
+// The workflow half of the federal surface: capability registration, assignments and their
+// acknowledgment/completion/escalation, verification-task settlement, proposal assembly, owner
+// approval, and submission/outcome RECORDING. Mounted after prpa.routes so a collision would be
+// caught by check-prpa-route-collisions.js rather than silently shadowing a working path; it takes
+// the /federal/* prefix precisely so there is nothing to collide with.
+//
+// NOTHING IN IT TRANSMITS A BID. See the header of that file.
+app.use('/api', require('./src/api/federal-workflow.routes'));
 
 // SPA fallback ('/' now routes here too, since express.static has index:false)
 app.get('*', (req, res) => {
@@ -1206,6 +1264,34 @@ cron.schedule('7,22,37,52 * * * *', withAlerts('quarter-hourly-office-recovery',
 // exception id derives from the claim id, so an hourly scan leaves ONE open incident per unresolved
 // attempt rather than a fresh critical alert every hour.
 //
+// ── THE WORKFLOW WATCHDOG ────────────────────────────────────────────────────
+//
+// Reads workflow_health, raises a notification for anything stale, failing or never-run, and clears
+// the ones that recovered. It sends no email: a capability:email.send STOP is in force and operator
+// alerts are deliberately NOT exempt from it (mailer.js downgrades email.alert to email.send before
+// the gate), so these alerts land in the in-app feed instead of looking for an exemption.
+//
+// A WATCHDOG ON THE SCHEDULER IT WATCHES IS A KNOWN WEAKNESS, not an oversight. If node-cron itself
+// wedges then this wedges with it, and its silence reads as health — the exact inference this whole
+// area exists to stop trusting. It is here because it costs almost nothing and catches the common
+// case: one workflow dying while the rest keep running. The case it CANNOT catch is the scheduler
+// dying whole, and that needs a pull from outside this process —
+// scripts/workflow-health-report.js, which exits non-zero when anything is unhealthy.
+//
+// Minute 50: after the :41 reconciliation, and not :00 where every other scheduler fires.
+cron.schedule('50 * * * *', withAlerts('hourly-50-workflow-watchdog', async () => {
+  const { runWatchdog } = require('./src/lib/workflow-health-watchdog');
+  const r = await runWatchdog(query);
+  if (r.healthy) {
+    console.log('[CRON] workflow watchdog: every workflow within its cadence'
+      + `${r.recovered.length ? ` · ${r.recovered.length} recovered` : ''}`);
+  } else {
+    console.log(`[CRON] workflow watchdog: ${r.problemCount} unhealthy — ${r.raised.length} raised, `
+      + `${r.suppressed.length} in cooldown, ${r.recovered.length} recovered`);
+    for (const x of r.raised) console.log(`[CRON]   RAISED ${x.workflow}: ${x.reason}`);
+  }
+}));
+
 // Minute 41 deliberately: not :00, where every other scheduler in the world also fires.
 cron.schedule('41 * * * *', withAlerts('hourly-send-reconciliation', async (firedAt) => {
   const { instrumentedRun } = require('./src/lib/run-ledger');

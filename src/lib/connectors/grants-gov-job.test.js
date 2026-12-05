@@ -15,15 +15,21 @@ const CTX = Object.freeze({ companyId: 'co-1', objectiveId: JOB.OBJECTIVE_ID, ru
 
 // A fake sync lifecycle that records what it was asked to do.
 function fakeSync(over = {}) {
-  const calls = { begun: 0, charged: 0, completed: 0, ended: [], upserted: null };
+  const calls = { begun: 0, charged: 0, completed: 0, ended: [], upserted: null, watermarks: [] };
   return {
     calls,
     beginSync: async () => { calls.begun += 1; return { syncId: 'sync-1' }; },
     chargeCalls: async () => { calls.charged += 1; return { allowed: true, remaining: null, ceiling: null }; },
+    // Part of the real sync interface. The stub carries it rather than the job tolerating its
+    // absence: a job that treated a missing watermark reader as "no watermark" would read to the
+    // page cap on every firing in production and nothing would say so.
+    lastWatermark: async () => null,
     upsertFundingOpportunities: async (ctx, id, rows) => {
       calls.upserted = rows; return { inserted: rows.filter((r) => !r.skip).length, updated: 0 };
     },
-    completeSync: async () => { calls.completed += 1; return {}; },
+    completeSync: async (ctx, id, { highWaterMark } = {}) => {
+      calls.completed += 1; calls.watermarks.push(highWaterMark); return {};
+    },
     endSyncUnsuccessfully: async (ctx, id, { status, error }) => { calls.ended.push({ status, error }); return {}; },
     ...over,
   };

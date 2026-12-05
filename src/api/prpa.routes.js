@@ -55,6 +55,10 @@ const DATASET = require('../lib/office/prpa-dataset');
 // relevance, award comparables and the advice engine are reached through board.js, which is now
 // the one place the board pipeline lives. Requiring them here too would invite a second copy.
 const BOARD = require('../lib/office/board');
+const { runHarvestAndImport, SOURCE_KEY: SAM_SOURCE_KEY } = require('../lib/connectors/sam-sgs-job');
+// The cron's own name, so a stop pulled on the scheduled job also stops the manual button. One
+// scope, not two that can drift apart.
+const SAM_CRON = 'sam-gov-harvest-3h';
 
 // ── WHY EVERY PATH HERE IS /prpa/tracker/* AND NOT /prpa/* ──────────────────
 //
@@ -697,6 +701,113 @@ router.post('/prpa/tracker/duplicates/:id/resolve', write, async (req, res) => {
     });
     res.json({ ok: true, ...row, merged: false });
   } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ── 10b. REFRESH NOW ─────────────────────────────────────────────────────────
+//
+// Owner directive 2026-12-02 item 2: "A functional Refresh Now action with visible new, amended,
+// unchanged, closed and failed record counts."
+//
+// Runs exactly what the three-hourly cron runs — the same runHarvestAndImport, the same route
+// choice, the same writes — so a manual refresh and a scheduled one cannot diverge in behaviour or
+// in what they report. There is no separate "manual" code path to drift.
+//
+// WHY THIS IS NOT GATED BY CRON_MODE. That variable governs the SCHEDULER: which jobs this
+// environment fires on a timer, unattended. This is a person pressing a button while looking at the
+// board. Refusing it because the scheduler is restricted would conflate "do not run this unattended"
+// with "this operator may not look", and staging exists precisely so an operator can look.
+//
+// IT DOES HONOUR AN EXPLICIT STOP. If somebody has pulled the switch on this workflow, or globally,
+// a manual refresh must not be the way around it — and the refusal is returned as 409 WITH THE
+// REASON rather than as a silent no-op, because a button that appears to do nothing is how an
+// operator concludes the feed is broken.
+router.post('/prpa/tracker/refresh', [authMiddleware, staffOnly, adminOnly, resolveCompany], async (req, res) => {
+  const started = Date.now();
+  try {
+    const { checkStopped, scopesForCron } = require('../lib/autonomy');
+    const blocked = await checkStopped(scopesForCron(SAM_CRON), { consequential: true });
+    if (blocked) {
+      return res.status(409).json({
+        ok: false,
+        stopped: true,
+        scope: `${blocked.scope_type}${blocked.scope_key ? `:${blocked.scope_key}` : ''}`,
+        reason: blocked.reason,
+        note: 'Discovery is stopped by an explicit policy stop. Nothing was fetched and nothing was '
+          + 'written. Resume the stop to refresh.',
+      });
+    }
+
+    const out = await runHarvestAndImport(query, { companyId: req.prpaCompany.id });
+    const o = out.outcome || {};
+    const n = (x) => (Array.isArray(x) ? x.length : 0);
+
+    // Every count the owner asked for, named the way the board names them. `failed` is the harvest
+    // itself failing, which is a different thing from a record being rejected — a failed run tells
+    // you nothing about the source, a rejected record tells you something about that record.
+    const st = out.stats || {};
+
+    // ── HOW EVERY RECORD SEEN WAS DISPOSED OF ────────────────────────────────
+    //
+    // Owner directive item 2. "1,705 seen, 194 kept" is two numbers with no checkable relationship;
+    // this is the relationship. Every record leaves by exactly one door, and `unaccounted` is
+    // non-zero only when one left by a door nothing counts — the condition under which silent data
+    // loss is indistinguishable from ordinary filtering.
+    const funnel = {
+      raw_records_seen: st.recordsSeen || 0,
+      wrong_notice_type: st.wrongNoticeType || 0,
+      duplicates: st.duplicates || 0,
+      closed: st.closedSkipped || 0,
+      unique_biddable: st.biddable || 0,
+      unaccounted: typeof st.unaccounted === 'number' ? st.unaccounted : null,
+      pages_fetched: st.pagesFetched || 0,
+      filters_queried: st.filtersQueried || 0,
+    };
+
+    const counts = {
+      seen: (out.stats && out.stats.recordsSeen) || 0,
+      inserted: n(o.inserted),
+      amended: n(o.amended),
+      unchanged: n(o.unchanged),
+      rejected: n(o.rejected),
+      closed: (out.stats && out.stats.expired) || 0,
+      failed: out.ok ? 0 : 1,
+    };
+
+    await audit(req, {
+      action: 'discovery.refresh',
+      detail: { batch_id: out.batchId || null, counts, route: out.route || null },
+    });
+
+    if (!out.ok) {
+      return res.status(502).json({
+        ok: false, counts, error: out.error || 'the harvest failed',
+        note: 'The harvest failed LOUDLY rather than returning an empty board. An empty result here '
+          + 'would be indistinguishable from a quiet market, which is the failure this refuses to make.',
+      });
+    }
+
+    res.json({
+      ok: true,
+      counts,
+      funnel,
+      batch_id: out.batchId || null,
+      // The interface that ACTUALLY fetched these rows, not the one we would prefer. Until
+      // 2026-12-02 this read out.route.route, which was the PREFERENCE and said 'official' on
+      // every run while every record came from the SGS fallback.
+      route: out.route || null,
+      preferred_route: (out.preferred_route && out.preferred_route.route) || null,
+      freshness: out.freshness || null,
+      ran_for_ms: Date.now() - started,
+      // Zero new is an ORDINARY outcome and must not read as a fault. Said here so the UI does not
+      // have to decide what it means.
+      note: counts.inserted === 0 && counts.amended === 0
+        ? `Nothing new was posted. ${counts.unchanged} stored opportunit${counts.unchanged === 1 ? 'y was' : 'ies were'} `
+          + 'seen again unchanged, which is what a working feed looks like between postings.'
+        : undefined,
+    });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message, ran_for_ms: Date.now() - started });
+  }
 });
 
 // ── 11. RE-ASSESS ────────────────────────────────────────────────────────────

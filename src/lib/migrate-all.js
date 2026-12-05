@@ -127,6 +127,17 @@ const SCHEMA_STEPS = [
     run: (q) => require('./autonomy').migrateAutonomy(q),
   },
   {
+    // ── WORKFLOW HEALTH ─────────────────────────────────────────────────────
+    //
+    // NOT required. The recording path in cron-alerts.js catches its own write failures and logs
+    // them, so a database without this table runs every cron exactly as it did before and says so
+    // on each firing. Marking it required would mean a missing monitoring table could stop the
+    // platform — a monitor able to take down the thing it watches is worse than no monitor.
+    name: 'workflow health',
+    required: false,
+    run: (q) => require('./workflow-health').migrateWorkflowHealth(q),
+  },
+  {
     // ── THE OUTBOUND EXECUTION LEDGER (S1.1) ────────────────────────────────
     //
     // email_log gains the columns that make it span every transport rather than only Resend.

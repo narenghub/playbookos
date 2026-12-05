@@ -150,7 +150,37 @@ test('exactly the two authorized sources are seeded active — SAM.gov and the p
   // exactly rather than loosely: "at least these" would let a future source switch itself on
   // unnoticed, which is the opposite of what the activated flag is for.
   const active = CONNECTOR_SEED.filter((c) => c.activated).map((c) => c.source_key).sort();
-  assert.deepEqual(active, ['grants_gov', 'usaspending']);
+  // sam_sgs joins the list on 2026-12-01, by the owner's explicit words: "I approve sam_sgs
+  // activation at the next authorized deployment, subject to applicable SAM.gov access and usage
+  // restrictions." The list stays asserted EXACTLY, which is the whole value of it — "at least
+  // these" would let the next source switch itself on unnoticed.
+  assert.deepEqual(active, ['grants_gov', 'sam_sgs', 'usaspending']);
+
+  // sam_sgs — the undocumented web backend the solicitation harvest actually runs on — is seeded
+  // but NOT active, on purpose. Adding the source was an engineering change; declaring it authorized
+  // is an owner ruling, and this assertion is what stopped the two being done in one move. Pinned so
+  // the gap is a recorded decision rather than an oversight: while it stays false, SAM.gov writes no
+  // source_sync_runs rows and its per-run visibility comes from workflow_health instead.
+  const sgs = CONNECTOR_SEED.find((c) => c.source_key === 'sam_sgs');
+  assert.ok(sgs, 'sam_sgs must be seeded — it is the source in use, and silence misdescribes it');
+  assert.strictEqual(sgs.activated, true, 'authorized 2026-12-01');
+  // The record must still carry WHEN and BY WHAT it was activated. An activated flag with no
+  // provenance is indistinguishable from one somebody flipped while debugging, and this assertion
+  // is what previously stopped the engineering change and the ruling being done in one move.
+  assert.match(sgs.notes, /ACTIVATED 2026-12-01 by owner authorization/,
+    'activation must carry its authorization on the record, not only in a commit message');
+  assert.strictEqual(sgs.auth_mode, 'none',
+    'no credential is sent to this route — activation does not change that');
+  assert.match(sgs.notes, /UNDOCUMENTED/,
+    'a source that can change without notice must say so on its own record, activated or not');
+
+  // And it must stay distinct from sam_gov rather than becoming an activation of it: that row
+  // describes the documented api.sam.gov, whose documented paths return empty 404s.
+  const api = CONNECTOR_SEED.find((c) => c.source_key === 'sam_gov');
+  assert.strictEqual(api.activated, false);
+  assert.notStrictEqual(api.base_url, sgs.base_url,
+    'the documented API and the web backend are different dependencies and must not be conflated');
+
   const u = CONNECTOR_SEED.find((c) => c.source_key === 'usaspending');
   assert.strictEqual(u.daily_call_ceiling, null, 'no published quota — not a quota of nothing');
   assert.match(u.notes, /OBLIGATIONS at action time, not outlays/);
@@ -158,13 +188,27 @@ test('exactly the two authorized sources are seeded active — SAM.gov and the p
   assert.match(u.notes, /not name matching/);
 });
 
-test('no seeded ceiling is invented — every one is null or a documented number', () => {
+test('no seeded ceiling is invented — it is published, or declared as ours', () => {
+  // The distinction this guard protects, and it survived being inconvenient on 2026-12-01.
+  //
+  // A ceiling copied from somebody else's published quota is knowledge. A ceiling invented for
+  // somebody else's quota looks exactly like knowledge and is not, which is why a NULL was
+  // correct for every unmetered source.
+  //
+  // A SELF-IMPOSED ceiling is a third thing: a limit we choose, from our own measured volume, for
+  // a route whose operator publishes nothing. That is legitimate and is how you stay welcome on an
+  // undocumented endpoint — but only while it is unmistakably labelled as ours, because an
+  // unlabelled number is indistinguishable from the invented kind. So the label is required on the
+  // record itself, not in a comment: `notes` must say SELF-IMPOSED and must carry the basis.
   for (const c of CONNECTOR_SEED) {
-    if (c.daily_call_ceiling !== null) {
-      assert.equal(c.source_key, 'sam_gov',
-        `${c.source_key} has a ceiling of ${c.daily_call_ceiling} but no published limit — an `
-        + 'invented number looks like knowledge');
-    }
+    if (c.daily_call_ceiling === null) continue;
+    if (c.source_key === 'sam_gov') continue;          // published limit
+    assert.match(c.notes || '', /SELF-IMPOSED CEILING/,
+      `${c.source_key} has a ceiling of ${c.daily_call_ceiling} and no published limit, so its `
+      + 'record must declare the number as self-imposed — an unlabelled one reads as knowledge');
+    assert.match(c.notes || '', /Basis, measured/,
+      `${c.source_key} declares a self-imposed ceiling with no basis — a number with no derivation `
+      + 'is a guess wearing a label');
   }
 });
 
@@ -277,4 +321,56 @@ test('the rollback is documented in the file, and drops in dependency order', ()
     'children drop before the table they reference');
   assert.ok(rb.indexOf('funding_opportunity_versions') < rb.indexOf('funding_opportunities'),
     'the version chain drops before the opportunity it belongs to');
+});
+
+test('the migration runner\'s ROLLBACK_ORDER covers every table it creates', () => {
+  // THE THIRD COPY. The rollback order exists as a prose comment in schema.js, as CONNECTOR_TABLES
+  // + GLOBAL_TABLES, and again as ROLLBACK_ORDER in scripts/migrate-connectors.js. On 2026-12-02 a
+  // new table was added to the first two and not the third, and the only thing that noticed was
+  // Postgres — `cannot drop table source_connectors because other objects depend on it`, from a
+  // check that has to start a cluster and apply the whole schema to find out.
+  //
+  // This asks the same question in milliseconds. It does not merge the copies, because the ORDER
+  // is real knowledge the list carries and a set cannot express it; it only asserts that nothing
+  // is missing from it.
+  const src = require('node:fs').readFileSync(
+    require('node:path').join(__dirname, '..', '..', '..', 'scripts', 'migrate-connectors.js'), 'utf8');
+  const m = src.match(/const ROLLBACK_ORDER = \[([\s\S]*?)\];/);
+  assert.ok(m, 'ROLLBACK_ORDER is gone from migrate-connectors.js');
+  const listed = new Set([...m[1].matchAll(/'([a-z_][a-z0-9_]*)'/g)].map((x) => x[1]));
+
+  for (const t of [...CONNECTOR_TABLES, ...GLOBAL_TABLES]) {
+    assert.ok(listed.has(t),
+      `${t} is created by this schema and is NOT in migrate-connectors.js ROLLBACK_ORDER — `
+      + 'the rollback will stop partway when something still references it');
+  }
+  // And nothing in the order that no longer exists, which would drop a table owned elsewhere.
+  for (const t of listed) {
+    assert.ok([...CONNECTOR_TABLES, ...GLOBAL_TABLES].includes(t),
+      `ROLLBACK_ORDER drops "${t}", which this schema does not create`);
+  }
+});
+
+test('a child is ordered before the table it references', () => {
+  // Derived from the DDL's own REFERENCES clauses rather than asserted positionally. A positional
+  // assertion reports a correct order as a failure the moment a table is inserted in front of it —
+  // which is exactly what happened to the opportunity schema's equivalent check.
+  const src = require('node:fs').readFileSync(
+    require('node:path').join(__dirname, '..', '..', '..', 'scripts', 'migrate-connectors.js'), 'utf8');
+  const order = [...src.match(/const ROLLBACK_ORDER = \[([\s\S]*?)\];/)[1]
+    .matchAll(/'([a-z_][a-z0-9_]*)'/g)].map((x) => x[1]);
+  const at = (t) => order.indexOf(t);
+
+  for (const stmt of DDL) {
+    const created = stmt.match(/CREATE TABLE IF NOT EXISTS (\w+)/);
+    if (!created) continue;
+    const child = created[1];
+    if (at(child) < 0) continue;
+    for (const ref of stmt.matchAll(/REFERENCES\s+(\w+)\s*\(/g)) {
+      const parent = ref[1];
+      if (parent === child || at(parent) < 0) continue;
+      assert.ok(at(child) < at(parent),
+        `${child} references ${parent} but is dropped after it — the rollback will fail on the FK`);
+    }
+  }
 });

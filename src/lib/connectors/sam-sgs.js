@@ -65,12 +65,93 @@ const SGS_DETAIL = 'https://sam.gov/api/prod/opps/v2/opportunities/';
 const HEADERS = { 'User-Agent': 'PlaybookOS/1.0 (+https://app.playnexa.ai)' };
 
 // What Abiozen could actually bid on. Overridable so this is not a code change to retune.
-const DEFAULT_NAICS = ['325412', '325411', '541380', '541714', '541715', '621511'];
+//
+// CORRECTED 2026-12-01, after measuring every candidate code against the live index. The previous
+// list was six codes, all of them MANUFACTURING or SERVICES: 325412/325411 make drugs, 541380
+// tests, 541714/541715 do research, 621511 runs a clinical lab. Abiozen does none of those — it
+// DISTRIBUTES research chemicals and reagents. So the board filled with finished-dosage drug and
+// R&D-services notices nobody here can lawfully bid, and the supply notices Abiozen exists to sell
+// into were never fetched at all.
+//
+// 424690 — the owner's recorded SAM registration code, and the obviously right one for a chemical
+// wholesaler — IS ADDED HERE, AND IT WILL NOT PRODUCE BUSINESS. Measured on 2026-12-01: ONE record
+// in the entire active index, ZERO of them open. Contracting officers classify a reagent purchase
+// by what the thing IS (325199 basic organic chemical, 325998 other chemical preparation) and not
+// by what the seller is, so a wholesaler's own code is nearly unused on the buy side. It stays in
+// the list because it is a registered code and its absence was a real gap; it is NOT the fix.
+//
+// The codes that actually carry addressable supply notices are 325199 and 325998, with 325413 for
+// diagnostic reagents. Those are the addition that matters.
+const DEFAULT_NAICS = [
+  '325412', '325411', '541380', '541714', '541715', '621511',
+  '325199', '325998', '325413', '424690',
+];
+
+// PRODUCT SERVICE CODES. What the government is BUYING, which is a better question than who it
+// expects to sell it. PSC 6810 Chemicals separates a drum of potassium chromate from PSC 6505
+// Drugs and Biologicals — and that split is precisely the eligibility line for Abiozen, which has
+// no FDA establishment registration, no DEA registration and no state wholesale drug distributor
+// licence, and therefore cannot supply 6505 at any price.
+//
+// 6505 is harvested anyway, deliberately. A notice nobody here can bid is still worth holding: it
+// is the evidence FOR the exclusion, and a board that silently omits it cannot show the owner why
+// the pipeline is thin. src/lib/office/opportunity-relevance.js marks them, it does not drop them.
+const DEFAULT_PSC = ['6810', '6550', '6640', '6505'];
+
+// A SILENT FILTER FAILURE, measured 2026-12-01 — the reason queries are built through buildQuery()
+// instead of by string concatenation at the call site.
+//
+// This route accepts `psc` and IGNORES `pscCode`. An ignored parameter does not 400 and does not
+// warn: `&pscCode=6820` returned HTTP 200 and totalElements 45190 — THE ENTIRE INDEX, every active
+// notice on SAM.gov, presented as if it were the 6820 result set. The same query with `psc` returns
+// 0, which is the true answer. Harvesting the first spelling would have ingested tens of thousands
+// of unrelated notices and reported a successful run with a healthy-looking count.
+//
+// So an unrecognised parameter name is not a typo to be corrected later; it is a filter that
+// appears to work. Only names on this list may be used, and a total far above any plausible
+// per-filter population is treated as proof the filter was dropped (see IMPLAUSIBLE_TOTAL).
+// 'q' IS DELIBERATELY ABSENT. See KEYWORD_SEARCH_UNUSABLE below.
+const FILTER_PARAMS = Object.freeze(['naics', 'psc']);
+
+// No single NAICS or PSC filter legitimately matches this many active notices — the largest
+// measured on 2026-12-01 was 541715 at 476. A total at or above this means the filter was ignored
+// and the response is the whole index.
+const IMPLAUSIBLE_TOTAL = 5000;
 
 // Only these can be priced and bid. Sources Sought, Presolicitation and Award Notice are
 // intelligence, not solicitations — src/lib/office/qualify.js refuses to call anything else
 // biddable, and ingesting them as if they were would be the product lying about its own pipeline.
 const BIDDABLE_TYPES = Object.freeze(['Solicitation', 'Combined Synopsis/Solicitation']);
+
+// ── THE WATCH LIST, AND WHY IT COSTS NOTHING ────────────────────────────────
+//
+// Owner directive 2026-12-02 item 5: "Add the early-opportunity watch list for sources sought and
+// presolicitations using the existing schema. Keep them separate from biddable solicitations."
+//
+// On 2026-12-02 three of four assessed notices had a presolicitation or sources-sought predecessor
+// whose window had already closed — DOE BSA478026's by ten weeks. That is the stage at which a
+// qualification gap can still be raised with a contracting officer, and it was the one stage the
+// board did not show.
+//
+// THIS IS FREE IN REQUEST TERMS, which is the part worth knowing before weighing it. `types` is
+// not a query parameter: FILTER_PARAMS is naics and psc only, and the type test happens at the
+// loop below over records ALREADY FETCHED, counted as `wrongNoticeType` and discarded. These
+// notices have been coming down the wire all along and being thrown away. Widening the filter
+// ingests them and makes not one additional HTTP request.
+//
+// AND THEY CANNOT REACH THE BID BOARD. `federal_opportunities.is_biddable` is a GENERATED column
+// whose definition includes `notice_type IN ('solicitation','combined_synopsis')`. A
+// presolicitation is excluded by the database, not by a WHERE clause somebody has to remember, so
+// no view built on top of this can promote one by accident.
+//
+// Spellings verified against fixtures/sam-opportunities-*.csv rather than recalled: this module's
+// own header records a fixture written in the wrong dialect, and these two strings are exactly
+// what SAM.gov returns in `type.value`.
+const WATCH_TYPES = Object.freeze(['Presolicitation', 'Sources Sought']);
+
+// What a governed harvest ingests: biddable notices AND the stage before them, separated
+// downstream by notice_type rather than by having been fetched differently.
+const HARVEST_TYPES = Object.freeze([...BIDDABLE_TYPES, ...WATCH_TYPES]);
 
 // The columns the tracker's importer already accepts — SAM.gov's own CSV export names, identical
 // to fixtures/sam-opportunities-real-2026-11-06.csv. Harvesting into THIS rather than into a new
@@ -83,12 +164,136 @@ const COLUMNS = Object.freeze([
   'ClassificationCode', 'PopCity', 'Active', 'AwardNumber', 'Link', 'Description',
 ]);
 
+// ── WHY THERE IS NO KEYWORD DISCOVERY ON THIS ROUTE ─────────────────────────
+//
+// Asked for, measured on 2026-12-01, and it does not work. Three separate ways, each of which
+// LOOKS like it works:
+//
+// 1. MULTI-WORD PHRASES ARE OR-ED, AND QUOTES ARE IGNORED.
+//    `q="stable isotope labeled"` and `q=stable isotope labeled` return the identical total (169),
+//    so the quotes do nothing. The results include BEARING,BALL,DUPLEX and a boiler-stack
+//    replacement. `q="zzqqxx nonsense phrase"` returns 20 records, while `q=zzqqxx` alone returns
+//    0 — which is the proof: an unmatched token contributes nothing and the others still match.
+//    Every multi-word scientific phrase therefore floods the board. A 14-keyword sweep returned
+//    317 "distinct open solicitations", almost all of them noise.
+//
+// 2. SINGLE TOKENS ARE PRECISE AND MOSTLY HOMONYMS. `potassium` returns 12, all genuinely
+//    potassium. But the vocabulary of laboratory supply collides with the vocabulary of industrial
+//    parts: a word-boundary re-check against title and description still left "BUFFER,PIPE
+//    WAFFENV", MAGNET WIRE matching `buffer`, and nine valve assemblies matching `solvent` —
+//    solvent-weld fittings and solvent resistance. 186 raw records reduced to 18, of which about
+//    three were chemicals.
+//
+// 3. CAS NUMBERS ARE NOT INDEXED AT ALL. The one keyword class that cannot match by accident,
+//    because it carries a check digit. Eight real CAS numbers — including water (7732-18-5) and
+//    methanol (67-56-1), which must appear somewhere in an active federal index — returned
+//    totalElements 0. Every one.
+//
+// POINT 3 EXPLAINS POINTS 1 AND 2, AND INVERTS THE DESIGN. CAS numbers live in ATTACHMENTS, and
+// the attachments are not in this search index. The notice body is: and the notice body is nearly
+// empty — four characters on "6505--Ramipril Capsules RFP", 28 on the USGS amplicon notice. There
+// is no text to search where the chemistry is written down.
+//
+// So keyword discovery is not a filter to add here. It is what
+// src/lib/office/solicitation-documents-job.js plus requirement-extraction's check-digit-validated
+// CAS matching already do, on the documents where CAS numbers actually appear. Harvest by the
+// structured codes, which are reliable; read the attachments, which is where the molecule is.
+//
+// Left as a constant and a guard rather than a comment in a document, because the next person to
+// be asked for keyword discovery will reach for `q` first, and it will appear to work.
+const KEYWORD_SEARCH_UNUSABLE = Object.freeze({
+  measured: '2026-12-01',
+  phrase_search: 'quotes ignored; multi-word queries OR their tokens',
+  nonsense_phrase_hits: 20,
+  cas_indexed: false,
+  reason: 'CAS numbers and technical requirements live in attachments, which this index does not '
+    + 'cover; the notice body it does cover is often under 100 characters',
+  use_instead: 'src/lib/office/solicitation-documents-job.js + requirement-extraction CAS matching',
+});
+
+/**
+ * Refuse a free-text keyword filter, with the measurements.
+ *
+ * Deliberately a throw and not a warning. A keyword sweep returns records, and records look like
+ * discovery working.
+ */
+function buildKeywordFilter(keyword) {
+  throw new HarvestError(
+    `free-text keyword discovery is not usable on this route (measured ${KEYWORD_SEARCH_UNUSABLE.measured}): `
+    + `${KEYWORD_SEARCH_UNUSABLE.phrase_search}; a nonsense phrase returns `
+    + `${KEYWORD_SEARCH_UNUSABLE.nonsense_phrase_hits} records; CAS numbers are not indexed. `
+    + `${KEYWORD_SEARCH_UNUSABLE.reason}. Use ${KEYWORD_SEARCH_UNUSABLE.use_instead} instead — `
+    + 'harvest by the structured codes and read the attachments, which is where the chemistry is '
+    + 'written down.',
+    { keyword, ...KEYWORD_SEARCH_UNUSABLE });
+}
+
+/**
+ * Build one filter clause, refusing any parameter name the route does not act on.
+ *
+ * The whole point: `pscCode` is accepted by the server and silently ignored, so a misspelling is
+ * not caught at the request and is invisible in the response. It has to be caught here.
+ */
+function buildFilter(param, value) {
+  if (!FILTER_PARAMS.includes(param)) {
+    throw new HarvestError(
+      `"${param}" is not a filter this route honours — allowed: ${FILTER_PARAMS.join(', ')}. `
+      + 'An unrecognised filter name is NOT rejected by SAM.gov: it is dropped, and the response '
+      + 'is the entire unfiltered index returned with HTTP 200.',
+      { param, allowed: [...FILTER_PARAMS] });
+  }
+  if (!/^\d{3,6}$/.test(String(value))) {
+    throw new HarvestError(`"${value}" is not a NAICS or PSC code`, { param, value });
+  }
+  return `${param}=${encodeURIComponent(value)}`;
+}
+
 class HarvestError extends Error {
   constructor(message, detail) {
     super(message);
     this.name = 'HarvestError';
     this.detail = detail || null;
   }
+}
+
+/**
+ * The day's allowance is spent, or there is nothing that can account for the request.
+ *
+ * A SEPARATE CLASS FROM HarvestError ON PURPOSE. A quota refusal is not a failure of the harvest —
+ * nothing went wrong, a control worked, and the correct operator response is to wait rather than to
+ * investigate. Folded into HarvestError it would surface in logs beside genuine SAM.gov outages and
+ * train whoever reads them to skim past both.
+ *
+ * It extends HarvestError so no existing `catch (e) { if (e instanceof HarvestError) }` stops
+ * working: a refusal still ends the harvest, it just says something different about why.
+ */
+class QuotaRefused extends HarvestError {
+  constructor(message, detail) {
+    super(message, detail);
+    this.name = 'QuotaRefused';
+  }
+}
+
+/**
+ * NO ACCOUNTING, NO REQUESTS.
+ *
+ * Owner directive 2026-12-02: "Missing or unavailable quota accounting must not silently permit
+ * unmetered requests." The word that earns this function is SILENTLY. The old failure was not a
+ * decision to run unmetered; it was nobody noticing that the thing which would have metered it had
+ * failed, because failing to account for a request has no symptom.
+ *
+ * So the default is refusal, and the exemption has to be written down at the call site. Offline
+ * tests pass `allowUnmetered: true` — visible in the diff, greppable, and impossible to reach by
+ * forgetting something. The opposite default is how production ended up with 193 import batches
+ * and 0 sync runs.
+ */
+function requireAccounting({ reserve, allowUnmetered, what }) {
+  if (reserve) return;
+  if (allowUnmetered === true) return;
+  throw new QuotaRefused(
+    `${what} refuses to run without request accounting: pass { reserve } to meter each request, `
+    + 'or { allowUnmetered: true } if no request will reach the network',
+    { reserve: null, allowUnmetered: false });
 }
 
 /**
@@ -175,9 +380,49 @@ function toCsv(rows) {
   return `${lines.join('\n')}\n`;
 }
 
-async function getJson(url, { fetchImpl = fetch, timeoutMs = 30000 } = {}) {
+/**
+ * The ONE place this module performs an HTTP request, and therefore the only honest place to
+ * count them.
+ *
+ * `meter` is incremented BEFORE the request, not after, because a request that fails or times out
+ * still consumed quota at the far end. Counting successes would under-report exactly when the
+ * number matters — during an incident.
+ *
+ * Owner directive 2026-12-02: "Do not count a logical harvest as one HTTP request if it makes
+ * multiple requests." It made up to 65 search requests plus one per description, and charged 1.
+ * Deriving the total from pagesFetched + descriptionsFetched would have been a second count that
+ * drifts from the first; incrementing at the call site cannot.
+ *
+ * ── RESERVE FIRST, THEN ASK ─────────────────────────────────────────────────
+ *
+ * Owner directive, same day: "Reserve or charge request allowance BEFORE each network attempt,
+ * including retries and document retrieval." Counting before the call made the number honest;
+ * it did not make the ceiling preventive, because the charge still landed at the end of the run.
+ * A run that overran the day only said so once it was over.
+ *
+ * `reserve` is awaited BEFORE the fetch and a refusal throws, so the request is never made. It is
+ * the same hook for a search page and for a description: this is the only call site, so document
+ * retrieval cannot quietly be the cheap one.
+ *
+ * `meter` still counts, and still counts before the attempt. Reservation is the GATE; the meter is
+ * the EVIDENCE of what was actually attempted. They are allowed to differ — a refusal reserves
+ * nothing and attempts nothing, a timeout reserves and attempts — and a reader who conflates them
+ * will misread an incident.
+ */
+async function getJson(url, {
+  fetchImpl = fetch, timeoutMs = 30000, meter = null, reserve = null,
+} = {}) {
+  if (reserve) {
+    const grant = await reserve(1);
+    if (!grant || grant.granted !== true) {
+      throw new QuotaRefused(
+        `request not attempted: ${(grant && grant.because) || 'no allowance was granted'}`,
+        { remaining: grant ? grant.remaining : null, ceiling: grant ? grant.ceiling : null });
+    }
+  }
   const ctl = new AbortController();
   const t = setTimeout(() => ctl.abort(), timeoutMs);
+  if (meter) meter.requests += 1;
   try {
     const res = await fetchImpl(url, { headers: HEADERS, signal: ctl.signal });
     if (!res.ok) {
@@ -227,17 +472,27 @@ function htmlToText(html) {
  * @param rows      harvested rows, mutated in place with a Description
  * @param have      Set of notice ids we already hold a description for — skipped
  * @param max       hard ceiling on requests for one run, so a backlog cannot become a stampede
- * @returns {{fetched:number, skipped:number, empty:number, failed:number}}
+ * @param meter     optional shared request counter; this function's own count is added to it
+ * @returns {{fetched:number, skipped:number, empty:number, failed:number, httpRequests:number}}
  */
 async function fetchDescriptions(rows, {
-  have = new Set(), fetchImpl = fetch, max = 200, pauseMs = 250, log = () => {},
+  have = new Set(), fetchImpl = fetch, max = 200, pauseMs = 250, log = () => {}, meter = null,
+  // Document retrieval is named in the owner's directive alongside retries, and it is the half a
+  // reader is most likely to think of as free. It is one HTTP request per notice.
+  reserve = null, allowUnmetered = false,
 } = {}) {
+  requireAccounting({ reserve, allowUnmetered, what: 'fetchDescriptions' });
+  // A local count so this function's own stats are about this function, and a push to the shared
+  // meter so the caller's quota charge covers both halves of the harvest. One place increments
+  // each; the shared total is the sum, never a second independent tally.
+  const local = { requests: 0 };
   const stats = { fetched: 0, skipped: 0, empty: 0, failed: 0 };
   for (const row of rows) {
     if (stats.fetched >= max) { stats.skipped += 1; continue; }
     if (have.has(row.NoticeId)) { stats.skipped += 1; continue; }
     try {
-      const d = await getJson(SGS_DETAIL + encodeURIComponent(row.NoticeId), { fetchImpl });
+      const d = await getJson(SGS_DETAIL + encodeURIComponent(row.NoticeId),
+        { fetchImpl, meter: local, reserve });
       // TWO SHAPES, BOTH REAL. Some notices carry the text at the TOP level as
       // description[].body; others under data2.descriptions[].content. Reading only the second
       // returned "none published" for all 149 notices on 2026-11-09 while the text sat one level
@@ -258,6 +513,8 @@ async function fetchDescriptions(rows, {
     }
     if (pauseMs) await new Promise((r) => setTimeout(r, pauseMs));
   }
+  stats.httpRequests = local.requests;
+  if (meter) meter.requests += local.requests;
   return stats;
 }
 
@@ -268,6 +525,10 @@ async function fetchDescriptions(rows, {
  */
 async function harvest({
   naics = DEFAULT_NAICS,
+  psc = DEFAULT_PSC,
+  // Defaults to BIDDABLE_TYPES so this function's behaviour is unchanged for every existing
+  // caller. The governed job asks for HARVEST_TYPES explicitly — a widening somebody chose, not
+  // one that arrived with an upgrade.
   types = BIDDABLE_TYPES,
   pageSize = 100,
   maxPagesPerNaics = 5,
@@ -279,12 +540,54 @@ async function harvest({
   now = new Date(),
   fetchImpl = fetch,
   log = () => {},
+  // Shared with fetchDescriptions by the caller when both run under one quota charge, so the
+  // charge covers every request the logical harvest actually made.
+  //
+  // Tolerates null as well as undefined on purpose. A caller reaching for a meter it does not have
+  // (`rec && rec.meter`) passes null, and request ACCOUNTING must never be the thing that breaks a
+  // harvest — the whole point of it is to make the harvest safe to run.
+  meter: meterIn = null,
+  // Allowance is taken before each request rather than charged after the run. See getJson and
+  // requireAccounting: without one of these two, nothing is requested at all.
+  reserve = null,
+  allowUnmetered = false,
 } = {}) {
+  requireAccounting({ reserve, allowUnmetered, what: 'harvest' });
+  const meter = meterIn || { requests: 0 };
   const seen = new Set();
   const rows = [];
+  const queries = [
+    ...naics.map((value) => ({ param: 'naics', value })),
+    ...psc.map((value) => ({ param: 'psc', value })),
+  ];
   const stats = {
-    naicsQueried: naics.length, pagesFetched: 0, recordsSeen: 0,
-    biddable: 0, withDeadline: 0, withoutDeadline: 0, closedSkipped: 0, byNaics: {},
+    naicsQueried: naics.length, pscQueried: psc.length, filtersQueried: queries.length,
+    pagesFetched: 0, recordsSeen: 0,
+    // ── WHAT WE ACTUALLY ASKED SAM.GOV FOR ────────────────────────────────
+    //
+    // Owner directive 2026-12-02 item 6: "Do not count a logical harvest as one HTTP request if
+    // it makes multiple requests." The job charged a literal 1 against a 900/day ceiling while
+    // this function made up to 65 search requests — 13 filters x 5 pages — so the ledger read
+    // calls=1/900 after spending 65. A quota reading 1.4% of a ceiling it had actually spent 7%
+    // of is not a safety control; it is a number that will permit the request that gets the key
+    // throttled.
+    //
+    // This is NOT pagesFetched. pagesFetched increments after the response parses, so a timeout
+    // or a 500 is not a page — but it IS a request, and the far end counted it. The gap between
+    // the two is the failure rate, and it belongs in the ledger on the expensive side.
+    httpRequests: 0,
+    biddable: 0, withDeadline: 0, withoutDeadline: 0, closedSkipped: 0,
+    // ── THE STAGES THAT USED TO VANISH ────────────────────────────────────
+    //
+    // Owner directive 2026-12-02 item 2: "Clearly distinguish raw results, duplicates, filtered
+    // records and unique opportunities."
+    //
+    // recordsSeen was 1,705 and biddable was 194, and nothing explained the other 1,511. Two of the
+    // three filters below `continue` without counting anything, so the funnel could not be
+    // reconciled and an unexplained drop was indistinguishable from a bug that silently ate records.
+    wrongNoticeType: 0,   // not a Solicitation / Combined Synopsis — most of the gap
+    duplicates: 0,        // the same notice reached by more than one NAICS or PSC query
+    byNaics: {}, byFilter: {},
   };
 
   const isOpen = (iso) => {
@@ -293,14 +596,25 @@ async function harvest({
     return !Number.isNaN(d.getTime()) && d.getTime() >= now.getTime();
   };
 
-  for (const code of naics) {
+  for (const { param, value: code } of queries) {
     let before = seen.size;
     for (let page = 0; page < maxPagesPerNaics; page += 1) {
       const url = `${SGS_SEARCH}?index=opp&page=${page}&size=${pageSize}`
-        + `&is_active=true&naics=${encodeURIComponent(code)}&sort=-modifiedDate`;
-      const payload = await getJson(url, { fetchImpl });
-      const { results, total } = assertShape(payload, `naics=${code} page=${page}`);
+        + `&is_active=true&${buildFilter(param, code)}&sort=-modifiedDate`;
+      const payload = await getJson(url, { fetchImpl, meter, reserve });
+      const { results, total } = assertShape(payload, `${param}=${code} page=${page}`);
       stats.pagesFetched += 1;
+
+      // THE FILTER WAS IGNORED. `pscCode` returned the whole 45,190-notice index with HTTP 200 on
+      // 2026-12-01; a harvest that trusted it would have reported a record run. No legitimate
+      // single-code population approaches this, so the run stops rather than ingest the index.
+      if (total >= IMPLAUSIBLE_TOTAL) {
+        throw new HarvestError(
+          `${param}=${code} returned ${total} records — no single code matches that many active `
+          + 'notices, so the filter was ignored and this response is the entire index. Refusing '
+          + 'to ingest. Check that the parameter name is still one the route recognises.',
+          { param, value: code, total, implausibleAbove: IMPLAUSIBLE_TOTAL });
+      }
 
       // A first page that is empty while the index claims records exist is a BROKEN HARVEST, not
       // an empty one. Reported as an error rather than quietly contributing nothing.
@@ -316,7 +630,7 @@ async function harvest({
         stats.recordsSeen += 1;
         if (deadlineOf(rec)) deadlineKeysOnPage += 1;
         const t = (rec.type && rec.type.value) || '';
-        if (!types.includes(t)) continue;
+        if (!types.includes(t)) { stats.wrongNoticeType += 1; continue; }
         const nid = rec._id;
         if (!nid) {
           // The natural key is (company, source, notice id). Without it dedupe cannot work, so a
@@ -324,7 +638,10 @@ async function harvest({
           throw new HarvestError('a SAM.gov record arrived with no _id — the natural key for '
             + 'deduplication is absent, refusing to ingest', { title: rec.title });
         }
-        if (seen.has(nid)) continue;
+        // Counted, not silent: a notice matching several of our filters is EXPECTED — 6640 and
+        // 325998 overlap heavily — and the size of that overlap is a fact about how well the filter
+        // set is aimed, not noise to discard.
+        if (seen.has(nid)) { stats.duplicates += 1; continue; }
         const row = toRow(rec);
         if (onlyOpen && !isOpen(row.ResponseDeadLine)) { stats.closedSkipped += 1; continue; }
         seen.add(nid);
@@ -336,23 +653,48 @@ async function harvest({
       // no deadline, so one record missing it is ordinary; a whole page missing it is not.
       if (results.length >= 5 && deadlineKeysOnPage === 0) {
         throw new HarvestError(
-          `no record on naics=${code} page=${page} carried responseDate or responseDateActual — `
+          `no record on ${param}=${code} page=${page} carried responseDate or responseDateActual — `
           + 'the deadline field has been renamed; every ingested notice would be non-biddable',
-          { naics: code, page, pageRecords: results.length });
+          { param, value: code, page, pageRecords: results.length });
       }
 
       if ((page + 1) * pageSize >= total) break;
     }
-    stats.byNaics[code] = seen.size - before;
-    log(`  naics ${code}: ${stats.byNaics[code]} biddable`);
+    const found = seen.size - before;
+    stats.byFilter[`${param}=${code}`] = found;
+    if (param === 'naics') stats.byNaics[code] = found;
+    log(`  ${param} ${code}: ${found} biddable`);
   }
 
   stats.biddable = rows.length;
+  stats.httpRequests = meter.requests;
+
+  // ── THE FUNNEL MUST ADD UP ────────────────────────────────────────────────
+  //
+  // Every record seen leaves by exactly one door: wrong notice type, duplicate, closed, or kept. If
+  // the arithmetic does not close, a record went somewhere this function cannot account for — which
+  // is precisely the condition that made 1,705 → 194 unexplainable, and precisely the condition
+  // under which a silent data-loss bug looks like ordinary filtering.
+  //
+  // Reported rather than thrown. A harvest that fetched real records must not be discarded over an
+  // accounting discrepancy, but the discrepancy must be impossible to miss: it is non-null in the
+  // stats, printed, and the reconciliation script treats it as a failure.
+  const accounted = stats.wrongNoticeType + stats.duplicates + stats.closedSkipped + stats.biddable;
+  stats.unaccounted = stats.recordsSeen - accounted;
+  if (stats.unaccounted !== 0) {
+    log(`  WARNING: the funnel does not reconcile — ${stats.recordsSeen} seen but ${accounted} `
+      + `accounted for (${stats.unaccounted} unexplained). A record left by a door this function `
+      + 'does not count.');
+  }
+
   rows.sort((a, b) => String(a.ResponseDeadLine).localeCompare(String(b.ResponseDeadLine)));
   return { rows, stats };
 }
 
 module.exports = {
-  SGS_SEARCH, SGS_DETAIL, DEFAULT_NAICS, BIDDABLE_TYPES, COLUMNS, HarvestError,
+  SGS_SEARCH, SGS_DETAIL, DEFAULT_NAICS, DEFAULT_PSC, FILTER_PARAMS, IMPLAUSIBLE_TOTAL,
+  buildFilter, buildKeywordFilter, KEYWORD_SEARCH_UNUSABLE, BIDDABLE_TYPES, WATCH_TYPES,
+  HARVEST_TYPES, COLUMNS,
+  HarvestError, QuotaRefused, requireAccounting,
   harvest, toCsv, toRow, assertShape, deadlineOf, fetchDescriptions, htmlToText,
 };

@@ -211,10 +211,25 @@ async function activate(q, {
 }
 
 /** Load the capabilities the qualification engine should use: verified, current, classified. */
-async function activeCapabilities(q, companyId, { today } = {}) {
+async function activeCapabilities(q, companyId, { today, biddingEntity = null } = {}) {
   const day = today || new Date().toISOString().slice(0, 10);
+  // ── responsible_entity IS SELECTED, AND THAT IS THE POINT ────────────────
+  //
+  // It was not. The feasibility engine therefore could not distinguish an accreditation Abiozen
+  // HOLDS from one its partner holds, because the column saying so never left the database —
+  // opportunity-rank.js and fulfillment-feasibility.js contain zero references to it, not because
+  // they ignore it but because they were never given it.
+  //
+  // Abiozen's real position makes that concrete: the partner manufacturer holds ISO 17025 and
+  // GLP/GCP; Abiozen holds ISO 9001 and ISO/IEC 27001 and does NOT hold 17025. Recording the
+  // partner's accreditation is correct — `responsible_entity` exists for exactly that — and the
+  // moment it is recorded, every verified row counts as ours and a 17025 requirement reads as met.
+  //
+  // No fabricated data. A truthful row, a correct schema, and a false conclusion, which would leave
+  // as a false certification in a federal proposal.
   return (await q(
-    `SELECT id, kind, name, evidence_class, business_line, valid_from, valid_to, evidence_source
+    `SELECT id, kind, name, responsible_entity, evidence_class, business_line,
+            valid_from, valid_to, evidence_source
        FROM verified_capabilities
       WHERE company_id = $1
         AND verification_status = 'verified'
@@ -222,18 +237,50 @@ async function activeCapabilities(q, companyId, { today } = {}) {
         -- Fixture-sourced evidence is excluded here, not filtered by the caller, because the
         -- caller is where it would be forgotten.
         AND (evidence_source IS NULL OR evidence_source !~* '^[[:space:]]*FIXTURE\\M')
+        -- WHOSE capability. When the bidding entity is stated, only its own rows count: a bid by
+        -- one entity cannot rest on another entity's accreditation. Filtered here rather than by
+        -- the caller, for the same reason the fixture exclusion is — the caller is where it would
+        -- be forgotten, and this one is load-bearing for a federal certification.
+        --
+        -- DEFAULTS TO THE TENANT'S OWN LEGAL NAME rather than to "anybody". An optional parameter
+        -- that callers may omit is one callers will omit — there are six call sites and not one of
+        -- them was passing an entity — so the safe value is the default and a partner's rows have to
+        -- be asked for deliberately.
+        AND lower(btrim(responsible_entity)) = lower(btrim(COALESCE($3::text,
+              (SELECT display_name FROM companies WHERE id = $1))))
       ORDER BY business_line, name`,
-    [companyId, day])).rows;
+    [companyId, day, biddingEntity])).rows;
 }
 
 /**
  * What is held, what is pending, and what is still missing — per area.
  * This is the document that tells a person what to go and find.
  */
-async function gapReport(q, companyId, { today } = {}) {
+async function gapReport(q, companyId, { today, biddingEntity = null } = {}) {
   const day = today || new Date().toISOString().slice(0, 10);
+
+  // Who "we" are, for the purpose of deciding whose certificate counts. Defaults to the tenant's own
+  // legal name so the safe reading is the default one.
+  //
+  // A NULL HERE MEANS "CANNOT TELL", AND IT DOES NOT SILENTLY BECOME "EVERYTHING IS OURS". When the
+  // company's name cannot be read, isOurs() falls back to counting every row — which is the OLD
+  // behaviour, and is wrong — so this must resolve. It is a separate statement rather than a join so
+  // that a failure to resolve it is visible here rather than changing the shape of the main query.
+  let ours = biddingEntity ? String(biddingEntity).trim().toLowerCase() : null;
+  if (!ours) {
+    const c = await q('SELECT display_name FROM companies WHERE id = $1', [companyId]);
+    ours = c.rows[0] && c.rows[0].display_name
+      ? String(c.rows[0].display_name).trim().toLowerCase()
+      : null;
+  }
+
   const rows = (await q(
-    `SELECT id, name, verification_status, evidence_class, business_line, valid_to, evidence_source
+    // responsible_entity is selected here too, and deliberately NOT filtered. The gap report is the
+    // document a person reads to find out what the company holds, so it must show a partner-held
+    // accreditation — visibly attributed — rather than hide it. activeCapabilities excludes it from
+    // counting toward a certification; this says it exists and whose it is. A row silently absent
+    // from both would send somebody looking for a certificate that is already on file.
+    `SELECT id, name, responsible_entity, verification_status, evidence_class, business_line, valid_to, evidence_source
        FROM verified_capabilities WHERE company_id = $1`, [companyId])).rows;
 
   return CAPABILITY_AREAS.map((area) => {
@@ -243,14 +290,33 @@ async function gapReport(q, companyId, { today } = {}) {
     const verified = allVerified.filter((r) => !isFixture(r));
     // isoDay, not String().slice() — see src/lib/office/iso-day.js. The first version of this
     // function used the naive form and reported a capability that expired on 2026-01-01 as COVERED.
-    const current = verified.filter((r) => !r.valid_to || (isoDay(r.valid_to) || '9999-12-31') >= day);
+    const currentAll = verified.filter((r) => !r.valid_to || (isoDay(r.valid_to) || '9999-12-31') >= day);
     const expired = verified.filter((r) => r.valid_to && (isoDay(r.valid_to) || '9999-12-31') < day);
+
+    // ── WHOSE, AGAIN — AND HERE IT MATTERS MOST ─────────────────────────────
+    //
+    // This report's own header says a fixture-backed row must not be counted because "the gap report
+    // is read as a statement about the company". A PARTNER-HELD row is the same problem wearing
+    // different clothes: it is real, verified, properly evidenced — and it is not ours. Counting it
+    // made an area read COVERED on the strength of an accreditation the bidding entity does not
+    // hold, in the one document a person consults to find out what we can claim.
+    //
+    // Abiozen holds ISO 9001 and ISO/IEC 27001; the partner manufacturer holds ISO 17025 and
+    // GLP/GCP. Recording the partner's is correct. Reading it as coverage is not.
+    const isOurs = (r) => !ours || String(r.responsible_entity || '').trim().toLowerCase() === ours;
+    const current = currentAll.filter(isOurs);
+    const heldByOthers = currentAll.filter((r) => !isOurs(r));
     const sufficient = current.filter((r) => SUFFICIENT_CLASSES.includes(r.evidence_class));
+    const othersSufficient = heldByOthers.filter((r) => SUFFICIENT_CLASSES.includes(r.evidence_class));
     const unclassified = current.filter((r) => !r.evidence_class);
     const pending = mine.filter((r) => r.verification_status === 'pending');
 
     let status;
     if (sufficient.length) status = 'COVERED';
+    // Its own status, not COVERED and not NO EVIDENCE. Both of those would be lies: we are not
+    // accredited, and it is not true that there is nothing on file. PARTNER_HELD says the useful
+    // thing — the capability exists in the supply chain and cannot be claimed as ours.
+    else if (othersSufficient.length) status = 'PARTNER_HELD';
     else if (fixtures.length) status = 'FIXTURE_ONLY';
     else if (expired.length) status = 'EXPIRED';
     else if (unclassified.length) status = 'UNCLASSIFIED';
@@ -263,6 +329,14 @@ async function gapReport(q, companyId, { today } = {}) {
       business_line: area.business_line,
       status,
       sufficient_count: sufficient.length,
+      // Visible AND attributed. Excluded from counting is not the same as hidden: a partner-held
+      // certificate that appeared nowhere would send somebody hunting for a document already on
+      // file, and the honest report is "this exists, and it is not ours".
+      held_by_other_entity: heldByOthers.map((r) => ({
+        id: r.id, name: r.name, responsible_entity: r.responsible_entity,
+        evidence_class: r.evidence_class || null,
+        counts_for_us: false,
+      })),
       fixture_count: fixtures.length,
       pending_count: pending.length,
       expired_count: expired.length,
@@ -276,8 +350,35 @@ async function gapReport(q, companyId, { today } = {}) {
   });
 }
 
+/**
+ * Every credential row, whatever its status — the input to an eligibility profile.
+ *
+ * Deliberately NOT activeCapabilities(). That one answers "what may we rely on today", so it
+ * filters to verified and in-window before the caller sees anything. An eligibility profile needs
+ * the rows it rejects as well: a `planned` ISO 17025 for a laboratory under construction is the
+ * difference between telling the owner his accreditation is not yet usable and telling him it
+ * does not exist. The second is what a hard-coded exclusion says, and it was wrong.
+ *
+ * So the filtering happens in credentialProfile(), which keeps the rejected rows and reports them
+ * as planned, expired or held by another entity. Fixture-sourced evidence IS excluded here, for
+ * the same reason activeCapabilities excludes it: a demonstration run must not be able to confer
+ * eligibility, and the caller is where that would be forgotten.
+ */
+async function credentialRows(q, companyId) {
+  return (await q(
+    `SELECT code, name, kind, responsible_entity, verification_status,
+            valid_from, valid_to, evidence_source, verified_at
+       FROM verified_capabilities
+      WHERE company_id = $1
+        AND (evidence_source IS NULL OR evidence_source !~* '^[[:space:]]*FIXTURE\\M')
+      ORDER BY code, valid_from DESC NULLS LAST`,
+    [companyId],
+  )).rows;
+}
+
 module.exports = {
   CAPABILITY_AREAS,
+  credentialRows,
   AUTHORIZING_ROLES,
   RegistryRefused,
   propose,

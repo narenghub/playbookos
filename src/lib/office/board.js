@@ -29,7 +29,7 @@ const RANK = require('./opportunity-rank');
 const ADVICE = require('./contract-advice');
 const COMP = require('./award-comparables');
 const { relevantLines } = require('./opportunity-qualify');
-const { assessRelevance } = require('./opportunity-relevance');
+const { assessRelevance, credentialProfile } = require('./opportunity-relevance');
 const { isoDay } = require('./iso-day');
 
 const DEFAULT_HORIZON_DAYS = 90;
@@ -162,6 +162,17 @@ function shapeForBoard(r, benchmarksArg) {
       lines: r.relevance.lines,
       reasons: r.relevance.reasons,
       vetoes: r.relevance.vetoes,
+      // Why these reach the row, and are not left for the client to infer: the board groups a
+      // PARTNER_REQUIRED notice into its own bucket, and a browser re-deriving that judgement
+      // would hold a second definition of it. The two drift, and the one on screen is the one
+      // people act on. Also what the UI needs to say WHICH credential or capability is in the
+      // way — an unexplained bar is unarguable and therefore never gets corrected.
+      missing_credentials: r.relevance.missing_credentials || [],
+      missing_capabilities: r.relevance.missing_capabilities || [],
+      credentials_in_progress: r.relevance.credentials_in_progress || [],
+      capabilities_in_progress: r.relevance.capabilities_in_progress || [],
+      eligibility_barred: Boolean(r.relevance.eligibility_barred),
+      partner_required: Boolean(r.relevance.partner_required),
     } : null,
 
     pricing: pricingFor(r, benchmarks),
@@ -239,6 +250,9 @@ async function buildBoard(queryFn, companyId, {
   scope = 'actionable',
   horizonDays = DEFAULT_HORIZON_DAYS,
   now = new Date(),
+  // WHOSE credentials count. Defaults to the company's own display name, so a partner-held
+  // accreditation can never be read as ours by omission.
+  biddingEntity = null,
 } = {}) {
   if (!companyId) throw new Error('buildBoard requires a companyId: every kernel table is company-welded');
 
@@ -247,7 +261,23 @@ async function buildBoard(queryFn, companyId, {
   const caps = await REG.activeCapabilities(queryFn, companyId, { today });
   const horizon = new Date(now.getTime() + horizonDays * 24 * 60 * 60 * 1000);
 
-  const withRelevance = rows.map((r) => ({ ...r, relevance: assessRelevance(r) }));
+  // THE ELIGIBILITY PROFILE, READ FRESH ON EVERY BOARD BUILD.
+  //
+  // Not a constant and not cached. An accreditation recorded in `verified_capabilities` this
+  // morning changes which notices are barred this afternoon, and one that lapsed overnight stops
+  // counting today — both with no deploy. `biddingEntity` defaults to the company's own display
+  // name inside credentialProfile's caller contract, so a partner-held row cannot be mistaken for
+  // ours.
+  const credentialRowsAll = await REG.credentialRows(queryFn, companyId);
+  const entity = biddingEntity
+    || (await queryFn(`SELECT display_name FROM companies WHERE id = $1`, [companyId]))
+      .rows[0]?.display_name
+    || null;
+  const credentials = credentialProfile(credentialRowsAll, { biddingEntity: entity, asOf: now });
+
+  const withRelevance = rows.map((r) => ({
+    ...r, relevance: assessRelevance(r, { credentials }),
+  }));
   const onBoard = scope === 'all' ? withRelevance : withRelevance.filter((r) => {
     if (r.relevance.verdict !== 'RELEVANT') return false;
     if (r.status !== 'open') return false;
@@ -297,6 +327,26 @@ async function buildBoard(queryFn, companyId, {
         acc[r.relevance.verdict] = (acc[r.relevance.verdict] || 0) + 1;
         return acc;
       }, {}),
+
+      // WHY THE BOARD IS SHORT. Added 2026-12-01, when the honest answer to "where are the
+      // opportunities" turned out to be that most of what the harvest finds in Abiozen's own
+      // codes is work it is not licensed to supply — finished dosage drugs, radiopharmaceuticals,
+      // vaccines, a pharmacy formulary. A board showing a handful of rows and no explanation
+      // invites the conclusion that the harvest is broken, which is the wrong fix and the one that
+      // was attempted first.
+      //
+      // Each entry counts the notices that one missing credential bars. It is input to a licensing
+      // decision and nothing more: it does NOT assert that any credential is obtainable, worth
+      // obtaining, or that holding it would make Abiozen able to deliver the work. Capability
+      // remains the capability registry's question, answered against recorded evidence.
+      eligibility_barred: withRelevance.filter((r) => r.relevance.eligibility_barred).length,
+      blocked_by_credential: Object.entries(
+        withRelevance.reduce((acc, r) => {
+          for (const c of (r.relevance.missing_credentials || [])) acc[c] = (acc[c] || 0) + 1;
+          return acc;
+        }, {}),
+      ).sort((a, b) => b[1] - a[1]).map(([credential, notices]) => ({ credential, notices })),
+
       benchmarks_loaded: benchmarks.size,
     },
   };

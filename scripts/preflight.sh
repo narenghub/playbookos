@@ -607,6 +607,25 @@ pf_step "a failing verifier exits non-zero, and a skip still exits 3" node scrip
 # quietly wired into startup. Each is re-asserted against the code as it stands, every run.
 pf_step "the SSRF guard refuses metadata, private ranges and redirects into them" node scripts/check-url-guard.js
 pf_step "the opportunity tracker cannot hand Excel a formula or invent a value" node scripts/check-opportunity-tracker.js
+# ── THE WHOLE PIPELINE, END TO END, AGAINST THE LIVE INDEX ───────────────────
+#
+# Discovery -> relevance -> eligibility -> attachments -> requirements -> matching -> deadline
+# evidence -> bid decision, run against real SAM.gov notices and real attachments. It exits
+# non-zero when a stage breaks its own invariants, so it is a check and not a thing somebody
+# remembers to look at.
+#
+# It runs --offline here. The live path reaches an undocumented route and a preflight that fails
+# because somebody else's service is down is a preflight people learn to ignore; the live run is
+# `node scripts/federal-pipeline-demo.js`, deliberately a separate decision.
+pf_step "the federal pipeline reaches a reasoned verdict and cannot open the human gate" node scripts/federal-pipeline-demo.js --offline
+# Production runs opportunity-schema v4 and this release is v5. Every other schema harness applies
+# the DDL to an EMPTY database — the one state production will never be in — so none of them
+# exercised the upgrade. Skips with exit 0 where no Postgres is configured, and SAYS it skipped.
+pf_step "the schema upgrade over a populated previous version is additive and reversible" node scripts/check-opportunity-schema-upgrade.js
+# v6: who owns a bid task and by when, and the rule that missing evidence must stay missing. Starts
+# its own disposable cluster, so unlike the step above it cannot silently skip: it exits with the
+# not-executed code rather than 0 when no server binaries are found.
+pf_step "assignments and verification tasks hold in Postgres, every guard load-bearing" node scripts/check-opportunity-assignments-db.js
 # The date bug has shipped four times (qualification engine, deadline check, gap report, CSV export)
 # and was found a fifth time in contract-render.js, writing "Sat Nov 21" into a contract's payment
 # schedule. Fixing instances one at a time is what produced the fifth, so it is swept every run.
@@ -623,6 +642,18 @@ pf_step "no route path is declared in two routers" node scripts/check-prpa-route
 # 43 migrate-*.js scripts were only ever run by hand, so a fresh database was missing 57 tables and
 # the app 500'd on its own page load. The migrator must create everything any of them creates.
 pf_step "the migrator creates every table a migration script creates" node scripts/check-migration-coverage.js
+# A daily ceiling enforced by SUMming rows cannot be enforced at all: two harvests read the same
+# total, both find room, both proceed. Only real Postgres shows the row lock arbitrating — a stub
+# test of the same function passes against the broken version, so this has to be a cluster check.
+pf_step "the daily call ceiling holds across concurrent harvests" node scripts/check-call-budget-concurrency.js
+# A run that fetched 191 notices reported records_seen=0 for as long as this path has existed, and
+# the figure was confidently wrong rather than absent. Closing an abandoned run is easy; doing it
+# without discarding calls_made, the row, or the watermark rule is the part worth a check.
+pf_step "a run records what it saw, and an abandoned run closes without losing accounting" node scripts/check-stale-sync-recovery-db.js
+# Every other federal check proves the engine REFUSES. A constraint written a shade too wide
+# refuses the legitimate case just as firmly, and a suite made only of refusal tests passes while
+# the product cannot do its job. This is the only one that proves it ever says yes.
+pf_step "the engine APPROVES a real package and still refuses a fixture one" node scripts/check-approval-positive-path-db.js
 # ENG-003: boot no longer applies DDL, so the app must start and work as a restricted role.
 pf_step "the app starts and works with no superuser and no DDL (ENG-003)" node scripts/check-startup-without-ddl.js
 # The product, end to end over HTTP: import, documents, feasibility, deadline, decision, export.

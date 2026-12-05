@@ -22,8 +22,10 @@ const path = require('node:path');
 const SR = require('./schema-ready');
 
 // A stub that answers every readiness probe healthily, with hooks to break one thing at a time.
-function fakeQuery({ missingTable = null, missingColumn = null, constraintDef = undefined } = {}) {
+function fakeQuery({ missingTable = null, missingColumn = null, constraintDef = undefined,
+  triggerCount = 1, rowPresent = true } = {}) {
   return async (sql, params = []) => {
+    if (/pg_trigger/.test(sql)) return { rows: [{ n: triggerCount }] };
     if (/to_regclass/.test(sql)) {
       return { rows: [{ present: params[0] !== `public.${missingTable}` }] };
     }
@@ -32,6 +34,10 @@ function fakeQuery({ missingTable = null, missingColumn = null, constraintDef = 
       const hit = missingColumn && missingColumn[0] === t && missingColumn[1] === c;
       return { rows: [{ present: !hit }] };
     }
+    // AFTER the column branch, deliberately. The column probe is also a `SELECT EXISTS (...)`, so
+    // a looser test here shadowed it and made every missing column report as present — which the
+    // pre-existing column test caught immediately.
+    if (/SELECT EXISTS/.test(sql)) return { rows: [{ present: rowPresent }] };
     if (/pg_get_constraintdef/.test(sql)) {
       if (constraintDef === undefined) {
         // The migrated shape.
@@ -47,6 +53,96 @@ test('a fully migrated schema is ready', async () => {
   const r = await SR.check(fakeQuery());
   assert.strictEqual(r.ready, true);
   assert.deepStrictEqual(r.staleConstraints, []);
+});
+
+// ── THE TRIGGER BRANCH, ADDED 2026-12-02 ────────────────────────────────────
+//
+// The quietest failure in the file. CREATE OR REPLACE FUNCTION can have run — so the function
+// exists — while the TRIGGER is not attached, and then every assignment guard silently passes.
+// Nothing errors; rows just stop being checked, and the first evidence is an assignment due three
+// weeks after the bid closed.
+test('a DETACHED assignment guard refuses the boot', async () => {
+  const r = await SR.check(fakeQuery({ triggerCount: 0 }));
+  assert.strictEqual(r.ready, false);
+  assert.strictEqual(r.unguarded.length, 1);
+  assert.match(r.unguarded[0], /attached 0 time\(s\), expected exactly 1/);
+  // The reason travels with it: "missing trigger" sends a reader to a migration, while this needs
+  // a trigger re-attached to a table that already exists and is already accepting writes.
+  assert.match(r.unguarded[0], /departed user or fall due after the bid closes/);
+});
+
+test('a DOUBLY attached guard also refuses the boot', async () => {
+  // Not a harmless surplus. The same guard firing twice per row is how a migration that is
+  // supposed to be repeatable becomes one that duplicates its own effects, and it is the exact
+  // thing migrate-opportunities.js asserts after applying. Boot asserted neither until now.
+  const r = await SR.check(fakeQuery({ triggerCount: 2 }));
+  assert.strictEqual(r.ready, false);
+  assert.match(r.unguarded[0], /attached 2 time\(s\)/);
+});
+
+test('the v6 tables are required, so a database without them is not ready', async () => {
+  // The regression this whole change exists for: on 2026-12-02 these were absent and check()
+  // reported ready, because the LIST — not the gate — was incomplete.
+  for (const t of ['opportunity_assignments', 'opportunity_verification_tasks']) {
+    assert.ok(SR.REQUIRED_TABLES.includes(t), `${t} is not required`);
+    const r = await SR.check(fakeQuery({ missingTable: t }));
+    assert.strictEqual(r.ready, false, t);
+    assert.deepStrictEqual(r.missingTables, [t]);
+  }
+});
+
+test('a trigger is not probed on a table that is absent', async () => {
+  // "the guard is detached" is noise when the whole table is missing, and it would send a reader
+  // looking for a trigger on a relation that does not exist. Same rule the column branch follows.
+  const r = await SR.check(fakeQuery({ missingTable: 'opportunity_assignments', triggerCount: 0 }));
+  assert.deepStrictEqual(r.missingTables, ['opportunity_assignments']);
+  assert.deepStrictEqual(r.unguarded, []);
+});
+
+// ── THE ROW BRANCH, ADDED 2026-12-02 ────────────────────────────────────────
+//
+// The failure this file ITSELF reported as ready. Staging had every table, column, constraint and
+// trigger, and no `obj-abiozen-federal-contracts` row — so both federal harvests ran outside the
+// agent_run that carries the kill switch, five times on a three-hourly schedule, and this check
+// called that database ready.
+test('a MISSING advisory row is REPORTED and does NOT block the boot', async () => {
+  // Both halves matter, and the second half is a correction. The first version failed the boot,
+  // and preflight's ENG-003 check caught it: a freshly migrated database has no objective, so the
+  // app could not start. An objective is a GOVERNANCE decision — blocking a deploy on it pushes
+  // whoever is on call to seed it blindly to get the server up, which manufactures exactly the
+  // unconsidered decision the control exists to prevent.
+  const r = await SR.check(fakeQuery({ rowPresent: false }));
+  assert.strictEqual(r.ready, true, 'an advisory row blocked the boot');
+  assert.strictEqual(r.advisories.length, 1);
+  assert.match(r.advisories[0], /obj-abiozen-federal-contracts/);
+  // The remedy travels with it: a missing ROW is fixed by a seed script and a missing TABLE by a
+  // migration, and calling it "missing table" would send the next person to the wrong command.
+  assert.match(r.advisories[0], /seed-federal-objective\.js --apply/);
+  assert.match(r.advisories[0], /kill switch/);
+});
+
+test('the hard refusal lives in the harvest, not in the boot', async () => {
+  // Stated as an assertion so the split cannot be quietly undone. If someone later adds the row
+  // to the ready conjunction, this fails and says where the enforcement belongs.
+  const r = await SR.check(fakeQuery({ rowPresent: false }));
+  assert.strictEqual(r.ready, true,
+    'enforcement moved back into the boot — it belongs in sam-sgs-job.js openSyncRecord, which '
+    + 'refuses to harvest without an agent_run');
+});
+
+test('an advisory row is not probed on a table that is absent', async () => {
+  const r = await SR.check(fakeQuery({ missingTable: 'objectives', rowPresent: false }));
+  assert.deepStrictEqual(r.missingTables, ['objectives']);
+  assert.deepStrictEqual(r.advisories, []);
+});
+
+test('ADVISORY_ROWS stays short, because it is not a fixtures list', () => {
+  // A row belongs there only when its absence silently disables a control. If this grows into seed
+  // data the check becomes something people disable rather than something they trust.
+  assert.ok(SR.ADVISORY_ROWS.length <= 5, 'ADVISORY_ROWS is turning into a fixtures list');
+  for (const r of SR.ADVISORY_ROWS) {
+    assert.ok(r.because && r.remedy, `${r.table} has no reason or no remedy`);
+  }
 });
 
 test('an UNWIDENED direction constraint refuses the boot', async () => {

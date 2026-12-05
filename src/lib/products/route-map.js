@@ -284,9 +284,47 @@ const PRPA = [
   'GET /api/prpa/tracker/duplicates',
   'POST /api/prpa/tracker/duplicates/:id/resolve',
   'POST /api/prpa/tracker/assess',
+  // Reads SAM.gov and writes only our own federal tables — the same work the three-hourly cron
+  // does, triggered by a person looking at the board.
+  'POST /api/prpa/tracker/refresh',
   'GET /api/prpa/tracker/export.csv',
   'GET /api/prpa/tracker/audit',
   'GET /api/prpa/tracker/capabilities',
+
+  // ── the federal WORKFLOW surface (src/api/federal-workflow.routes.js) ──────
+  //
+  // Abiozen, for the same reason as everything above it, and for one more that is the owner's
+  // standing instruction: federal contracting is held exclusively under ABIOZEN LLC. A route here
+  // classified as anything else would be a route through which another product could reach the
+  // federal pipeline.
+  //
+  // Listed concretely. A 'POST /api/federal/*' wildcard would have covered all of these in one
+  // line — and would have absorbed, unreviewed, the next /api/federal route somebody adds,
+  // including one that submits something.
+  'GET /api/federal/capabilities',
+  'POST /api/federal/capabilities',
+  'POST /api/federal/capabilities/:id/activate',
+  'GET /api/federal/assignments',
+  'POST /api/federal/assignments',
+  'POST /api/federal/assignments/:id/acknowledge',
+  'POST /api/federal/assignments/:id/resolve',
+  'POST /api/federal/assignments/:id/escalate',
+  'GET /api/federal/verification-tasks',
+  'POST /api/federal/verification-tasks/:id/settle',
+  'GET /api/federal/opportunities/:id/pipeline',
+  'POST /api/federal/opportunities/:id/proposals',
+  'POST /api/federal/proposals/:id/ready',
+  'POST /api/federal/proposals/:id/approve',
+  'POST /api/federal/proposals/:id/close',
+  // RECORDS that a person submitted a bid. It does not submit one, and there is no outbound HTTP
+  // client in that file at all.
+  'POST /api/federal/opportunities/:id/submissions',
+  'POST /api/federal/submissions/:id/outcome',
+  'GET /api/federal/pipeline',
+  // Presolicitations and sources-sought notices: the stage BEFORE a bid, kept deliberately apart
+  // from the biddable board. Read-only, and it cannot return a biddable notice — the query filters
+  // on is_biddable, which the database computes rather than the query asserting.
+  'GET /api/federal/watch-list',
 ];
 
 const GOLFNEX = [

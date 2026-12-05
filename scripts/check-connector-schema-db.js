@@ -38,7 +38,7 @@ const { pgBin, INITDB_FLAGS, EXIT_NOT_EXECUTED } = require('./lib/pg-cluster');
 
 const fs = require('fs');
 const { execFileSync } = require('child_process');
-const { migrateConnectors, CONNECTOR_TABLES, GLOBAL_TABLES } = require('../src/lib/connectors/schema');
+const { migrateConnectors, CONNECTOR_TABLES, GLOBAL_TABLES, CONNECTOR_SEED } = require('../src/lib/connectors/schema');
 
 let fail = 0;
 const ok = (m) => console.log(`  ok    ${m}`);
@@ -698,11 +698,38 @@ const made = { companies: [], runs: [], syncs: [], awards: [], opps: [], vers: [
     } else bad('C7 sam_gov lands inert with an honest ceiling', JSON.stringify(byKey.sam_gov));
 
     const active = seeded.filter((r) => r.activated).map((r) => r.source_key);
-    // Ruling 2 authorized PR-4 ahead of PR-3, so grants_gov joins usaspending. Asserted exactly:
-    // "at least these" would let a future source switch itself on unnoticed.
-    if (active.sort().join(',') === 'grants_gov,usaspending') {
-      ok('C7 exactly grants_gov and usaspending are seeded active (rulings 2 and 7)');
-    } else bad('C7 exactly the two authorized sources are active', `active = ${active.join(', ')}`);
+    // Ruling 2 authorized PR-4 ahead of PR-3, so grants_gov joined usaspending; sam_sgs was
+    // authorized by the owner on 2026-12-01. Asserted exactly: "at least these" would let a future
+    // source switch itself on unnoticed, which is the entire purpose of the activated flag.
+    if (active.sort().join(',') === 'grants_gov,sam_sgs,usaspending') {
+      ok('C7 exactly the three authorized sources are seeded active');
+    } else bad('C7 exactly the authorized sources are active', `active = ${active.join(', ')}`);
+
+    // ── THE SEED DECLARES INTENT; THE DATABASE HOLDS STATE ─────────────────
+    //
+    // `activated` is deliberately absent from the seed upsert's DO UPDATE SET list, so running the
+    // migration can never switch a source on. That is the right design — a migration runs on every
+    // deploy, often unattended — and it has a consequence worth asserting rather than discovering:
+    // editing the seed does NOTHING to a database where the row already exists.
+    //
+    // Production has had a sam_sgs row since 2026-11-12. Flipping the seed and deploying would
+    // have changed the code, passed every test, and left discovery inert.
+    //
+    // So this checks the two separately. The seed must declare the authorization with its
+    // provenance; the database's own activated flag is REPORTED, not asserted, because only
+    // scripts/activate-connector.js moves it.
+    const seedRow = CONNECTOR_SEED.find((c) => c.source_key === 'sam_sgs');
+    if (/ACTIVATED 2026-12-01 by owner authorization/.test(seedRow.notes || '')) {
+      ok('C7 the sam_sgs SEED records when and by what it was authorized');
+    } else bad('C7 sam_sgs is declared active without its authorization on the seed',
+      String(seedRow.notes || '').slice(0, 120));
+
+    if (byKey.sam_sgs.activated === true) {
+      ok('C7 this database has sam_sgs ACTIVE (moved by activate-connector.js, not by migration)');
+    } else {
+      ok('C7 this database has sam_sgs inactive — the seed authorizes it, and '
+        + 'scripts/activate-connector.js is what applies that to a database. A migration cannot.');
+    }
 
     const manual = seeded.filter((r) => r.access_mode === 'manual_assisted').map((r) => r.source_key).sort();
     if (manual.join(',') === 'fedconnect,hhs_sbcx') ok('C7 fedconnect and hhs_sbcx land manual_assisted (ruling 3)');
@@ -717,6 +744,139 @@ const made = { companies: [], runs: [], syncs: [], awards: [], opps: [], vers: [
       ok('C7 re-running the migration does NOT reset activated — an operational decision survives a redeploy');
     } else bad('C7 the migration must not reset activated', 'the seed overwrote an operator\'s decision');
     await q(`UPDATE source_connectors SET activated = false WHERE source_key = 'sam_gov'`);
+
+    // ── THE DAILY BUDGET, AGAINST REAL POSTGRES ──────────────────────────
+    //
+    // dayBudget's unit tests use a stub query, so they prove the SHAPE of the question — a day
+    // rather than a run, UTC on both sides — and cannot prove the SQL. date_trunc semantics and
+    // the timestamptz conversion are exactly the parts a stub cannot check, and exactly where the
+    // sibling project's cost-dashboard bug lived.
+    //
+    // THE DEFECT THIS GUARDS. daily_call_ceiling was copied onto every run and compared against
+    // that run's own calls_made, with no per-day aggregation anywhere. 900/day was 900 PER RUN;
+    // at the three-hourly cadence the real allowance was eight times the agreed number, and every
+    // run reported itself comfortably inside budget.
+    // ── C16 the daily call budget, and the overrun ───────────────────────
+    {
+      const SYNC = require('../src/lib/connectors/sync-run');
+      const co = made.companies[0];
+      const run = made.runs[0];
+      const ctx = Object.freeze({ companyId: co, objectiveId: null, source: 'check' });
+
+      // Three runs TODAY, 120 calls each: every one inside a 900 per-run ceiling, 360 for the day.
+      const todayIds = [];
+      for (let i = 0; i < 3; i += 1) {
+        const id = `chk-budget-today-${i}-${Date.now()}`;
+        await q(`INSERT INTO source_sync_runs
+                   (id, company_id, source_key, run_id, status, calls_made, call_ceiling, started_at)
+                 VALUES ($1,$2,'sam_sgs',$3,'completed',120,900, NOW())`, [id, co, run]);
+        made.syncs.push(id); todayIds.push(id);
+      }
+      // And one TWO DAYS AGO with 5,000 calls, which must NOT count. A window that leaked into an
+      // earlier day would refuse every harvest for ever, and the symptom — "the quota is always
+      // spent" — reads as a quota that is too small rather than as a broken window.
+      //
+      // call_ceiling NULL, not 900. My first attempt wrote 5,000 against a 900 ceiling and
+      // source_sync_runs_calls_check REFUSED THE INSERT — the engine makes an over-ceiling row
+      // impossible to store at all. Worth recording, because it is precisely why an overrun has to
+      // be compensated by the caller rather than written down as it happened.
+      const oldId = `chk-budget-old-${Date.now()}`;
+      await q(`INSERT INTO source_sync_runs
+                 (id, company_id, source_key, run_id, status, calls_made, call_ceiling, started_at)
+               VALUES ($1,$2,'sam_sgs',$3,'completed',5000,NULL, NOW() - INTERVAL '2 days')`,
+        [oldId, co, run]);
+      made.syncs.push(oldId);
+
+      const b = await SYNC.dayBudget(ctx, 'sam_sgs', { query: q });
+      if (b.spent === 360 && b.runs === 3) {
+        ok(`C16 a day is summed ACROSS runs: 3 runs x 120 = ${b.spent} (the old check saw 120)`);
+      } else {
+        bad('C16 the daily aggregate is wrong',
+          `expected spent=360 runs=3, got spent=${b.spent} runs=${b.runs}`);
+      }
+      if (b.exhausted === false && b.remaining === 540) {
+        ok('C16 under budget, with the remainder stated');
+      } else bad('C16 a 360/900 day must not be exhausted', `remaining=${b.remaining}`);
+
+      // Push the day over the ceiling with runs that are each individually legal.
+      const overIds = [];
+      for (let i = 0; i < 5; i += 1) {
+        const id = `chk-budget-over-${i}-${Date.now()}`;
+        await q(`INSERT INTO source_sync_runs
+                   (id, company_id, source_key, run_id, status, calls_made, call_ceiling, started_at)
+                 VALUES ($1,$2,'sam_sgs',$3,'completed',120,900, NOW())`, [id, co, run]);
+        made.syncs.push(id); overIds.push(id);
+      }
+      const over = await SYNC.dayBudget(ctx, 'sam_sgs', { query: q });
+      if (over.exhausted === true && over.spent === 960) {
+        ok(`C16 EIGHT runs of 120 exhaust a 900/day budget (${over.spent}/900) — every one of them `
+          + 'passed the old per-run check');
+      } else {
+        bad('C16 a day spread across runs must exhaust the budget',
+          `spent=${over.spent} exhausted=${over.exhausted}`);
+      }
+
+      // NEGATIVE CONTROL: the per-run question, asked against the same rows. If it says
+      // "under budget" while the daily question says "exhausted", the two differ and the daily
+      // one is doing something the old one could not.
+      const { rows: perRun } = await q(
+        `SELECT calls_made, call_ceiling FROM source_sync_runs WHERE id = $1`, [overIds[0]]);
+      if (perRun[0].calls_made < perRun[0].call_ceiling && over.exhausted) {
+        ok('C16 the per-run check still reads 120/900 on the same data — the daily check is '
+          + 'measuring something it could not');
+      } else {
+        bad('C16 the negative control did not hold',
+          'the per-run and daily checks agreed, so this proves nothing');
+      }
+
+      // Another SOURCE's spend must not count against this one.
+      const otherId = `chk-budget-other-${Date.now()}`;
+      await q(`INSERT INTO source_sync_runs
+                 (id, company_id, source_key, run_id, status, calls_made, call_ceiling, started_at)
+               VALUES ($1,$2,'usaspending',$3,'completed',4000,NULL, NOW())`, [otherId, co, run]);
+      made.syncs.push(otherId);
+      const still = await SYNC.dayBudget(ctx, 'sam_sgs', { query: q });
+      if (still.spent === over.spent) {
+        ok('C16 another source\'s spend does not count against this one');
+      } else {
+        bad('C16 sources share a budget', `${over.spent} became ${still.spent}`);
+      }
+
+      // ── C16 AN OVERRUN MUST NOT RECORD ZERO ────────────────────────────
+      //
+      // chargeCalls is one arbitrated UPDATE with the ceiling in its WHERE clause, so a charge
+      // larger than the headroom is refused WHOLESALE. A run that made 1,000 requests against a
+      // 900 ceiling would therefore record 0 — which reads as a run that made no requests, the
+      // most misleading row available and worse than the literal 1 it replaced. Proven here rather
+      // than assumed, because the job's compensation depends on it.
+      const orId = `chk-overrun-${Date.now()}`;
+      await q(`INSERT INTO source_sync_runs
+                 (id, company_id, source_key, run_id, status, calls_made, call_ceiling)
+               VALUES ($1,$2,'sam_sgs',$3,'running',0,900)`, [orId, co, run]);
+      made.syncs.push(orId);
+
+      const refused = await SYNC.chargeCalls(ctx, orId, 1000, { query: q });
+      const { rows: afterRefusal } = await q(
+        `SELECT calls_made FROM source_sync_runs WHERE id = $1`, [orId]);
+      if (refused.allowed === false && afterRefusal[0].calls_made === 0) {
+        ok('C16 a 1,000-call charge against a 900 ceiling is refused WHOLESALE and records 0 — '
+          + 'which is why the job fills the headroom and logs the true figure');
+      } else {
+        bad('C16 the overrun refusal did not behave as the job assumes',
+          `allowed=${refused.allowed} calls_made=${afterRefusal[0].calls_made}`);
+      }
+      if (refused.remaining === 900) {
+        ok('C16 the refusal reports the headroom, so the caller can fill it');
+      } else bad('C16 the refusal must report the headroom', `remaining=${refused.remaining}`);
+
+      await SYNC.chargeCalls(ctx, orId, refused.remaining, { query: q });
+      const { rows: filled } = await q(
+        `SELECT calls_made FROM source_sync_runs WHERE id = $1`, [orId]);
+      if (filled[0].calls_made === 900) {
+        ok('C16 filling the headroom records 900/900 — "this run reached the ceiling", which is '
+          + 'true, instead of 0, which is not');
+      } else bad('C16 the headroom fill failed', `calls_made=${filled[0].calls_made}`);
+    }
 
     // ── cleanup: only what I made, by id ─────────────────────────────────
     for (const id of made.scopes) await q('DELETE FROM capability_scope_items WHERE id = $1', [id]);
