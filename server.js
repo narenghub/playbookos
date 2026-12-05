@@ -50,7 +50,8 @@ const { applyOneBrand, brandEnabled } = require('./src/lib/brand');
 const BRAND_ONE = brandEnabled();
 const path = require('path');
 const fs = require('fs');
-const cron = require('node-cron');
+// Every schedule is registered with the heartbeat watchdog (src/lib/heartbeats.js, C13).
+const cron = require('./src/lib/heartbeats').monitoredCron(require('node-cron'));
 const { withAlerts, sendCronAlert } = require('./src/lib/cron-alerts');
 const { syncGitHubAllDevs, runWeeklyAnalysis, scoreAllAndCoach } = require('./src/lib/jobs');
 const { analyzeRevenueTrends, getProcurementPriorities } = require('./src/lib/agents/revenue-agent');
@@ -348,6 +349,15 @@ cron.schedule('0 0 * * *', withAlerts('daily-0utc-metrics-snapshot', async () =>
   console.log('[CRON] Metrics snapshot starting...');
   const snap = await takeMetricsSnapshot();
   console.log(`[CRON] Metrics snapshot done — ${snap.snapshot_date}: rev=$${snap.revenue_actual} (${snap.revenue_pct}% of daily target), team=${snap.team_avg_score}, anomaly_seed_written`);
+}));
+
+// Every 15 minutes: the heartbeat watchdog (C13). Alerts once per MISSED slot of any scheduled job
+// (a job that never started, as opposed to one that failed, which withAlerts already reports) and
+// logs [WATCHDOG] ALERT CHANNEL DEGRADED when no recipient is set or an alert failed to send.
+cron.schedule('11,26,41,56 * * * *', withAlerts('heartbeat-watchdog', async () => {
+  const r = await require('./src/lib/heartbeats').watchdog();
+  console.log(`[CRON] heartbeat watchdog — checked=${r.checked} missed=${r.missed.length} `
+    + `alert_failures_24h=${r.channel.failures24h} recipient=${r.channel.recipient}`);
 }));
 
 // Every 15 minutes: triage sales@abiozen.com — classify, label, and DRAFT a reply.

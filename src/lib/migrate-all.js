@@ -475,9 +475,21 @@ const SCHEMA_STEPS = [
     run: (q) => q(require('./agents/draft-cleanup').DDL),
   },
   {
-    // LAST on purpose. This creates the table boot reads to decide whether a build may run, and
-    // the row recording a release is written only after every step above has succeeded. Creating
-    // it last keeps the sequence honest: the evidence cannot exist before the work it describes.
+    // C13: per-job heartbeats and the alert-delivery log read by the watchdog (src/lib/heartbeats.js).
+    name: 'job heartbeats + alert deliveries',
+    required: true,
+    run: (q) => q(require('./heartbeats').DDL),
+  },
+  {
+    // LAST on purpose, and it stays last through every merge. This creates the table boot reads to
+    // decide whether a build may run, and the row recording a release is written only after every
+    // step above has succeeded. Creating it last keeps the sequence honest: the evidence cannot
+    // exist before the work it describes.
+    //
+    // Both sides of this merge appended a step to the same slot. Keeping only one would have lost
+    // either the heartbeats table or the clearance gate; ordering them the other way round would
+    // have put the evidence before the work. So: heartbeats above, ledger here, and anything added
+    // later goes ABOVE this block.
     //
     // Its second statement re-applies the runtime REVOKE on every migration, because
     // prod-roles.sql re-grants on ALL TABLES and ALTER DEFAULT PRIVILEGES would otherwise hand
