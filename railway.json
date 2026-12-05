@@ -2,9 +2,6 @@
   "$schema": "https://railway.com/railway.schema.json",
   "deploy": {
     "startCommand": "node server.js",
-    "preDeployCommand": [
-      "node scripts/provision-if-empty.js && node scripts/migrate-inquiry-direction-check.js --apply"
-    ],
     "healthcheckPath": "/health",
     "healthcheckTimeout": 300,
     "restartPolicyType": "ON_FAILURE"

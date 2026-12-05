@@ -385,8 +385,17 @@ async function main() {
     const tables = (await su.query(
       `SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename`)).rows
       .map((r) => r.tablename);
+    // ── ONE TABLE IS SUPPOSED TO BE UNWRITABLE ───────────────────────────────
+    //
+    // release_migrations records that a migration succeeded for an exact commit, and boot refuses
+    // to start a build that has no row. A runtime holding INSERT on it could write itself
+    // permission to run, which would make the gate decorative — so prod-roles.sql revokes write on
+    // it. This sweep must therefore not count it as a table the role "cannot fully use"; it is
+    // asserted separately below, in the direction that matters.
+    const WRITE_DENIED = new Set(['release_migrations']);
     const missing = [];
     for (const t of tables) {
+      if (WRITE_DENIED.has(t)) continue;
       const r = (await su.query(
         `SELECT has_table_privilege('playbookos_app_shipped', $1, 'SELECT') s,
                 has_table_privilege('playbookos_app_shipped', $1, 'INSERT') i,
@@ -395,10 +404,34 @@ async function main() {
       const lack = ['SELECT', 'INSERT', 'UPDATE', 'DELETE'].filter((p, n) => !r[['s', 'i', 'u', 'd'][n]]);
       if (lack.length) missing.push(`${t} (${lack.join(',')})`);
     }
-    if (!missing.length) ok(`the runtime role holds SELECT/INSERT/UPDATE/DELETE on all ${tables.length} table(s)`);
+    const swept = tables.length - [...WRITE_DENIED].filter((t) => tables.includes(t)).length;
+    if (!missing.length) ok(`the runtime role holds SELECT/INSERT/UPDATE/DELETE on all ${swept} writable table(s)`);
     else {
       bad(`${missing.length} table(s) the runtime role cannot fully use`,
         `${missing.slice(0, 6).join('; ')}${missing.length > 6 ? ` … and ${missing.length - 6} more` : ''}`);
+    }
+
+    // ── AND THE LEDGER, IN THE DIRECTION THAT MATTERS ────────────────────────
+    //
+    // Readable, so boot can check it. Not writable, by any of the four routes — asserted
+    // individually rather than as one aggregate, because "cannot write" passing while UPDATE was
+    // quietly still granted is exactly the kind of half-true a single assertion hides.
+    if (!tables.includes('release_migrations')) {
+      bad('release_migrations is absent', 'the gate this role model protects does not exist in this database');
+    } else {
+      const g = (await su.query(
+        `SELECT has_table_privilege('playbookos_app_shipped', 'public.release_migrations', 'SELECT')   s,
+                has_table_privilege('playbookos_app_shipped', 'public.release_migrations', 'INSERT')   i,
+                has_table_privilege('playbookos_app_shipped', 'public.release_migrations', 'UPDATE')   u,
+                has_table_privilege('playbookos_app_shipped', 'public.release_migrations', 'DELETE')   d,
+                has_table_privilege('playbookos_app_shipped', 'public.release_migrations', 'TRUNCATE') t`)).rows[0];
+      if (g.s) ok('the runtime role CAN read release_migrations — boot needs to');
+      else bad('the runtime role cannot read release_migrations', 'boot would refuse every deployment');
+      for (const [flag, name] of [[g.i, 'INSERT'], [g.u, 'UPDATE'], [g.d, 'DELETE'], [g.t, 'TRUNCATE']]) {
+        if (!flag) ok(`…and CANNOT ${name} it — the application cannot manufacture its own clearance`);
+        else bad(`the runtime role holds ${name} on release_migrations`,
+          'it could write itself permission to run, which makes the release gate decorative');
+      }
     }
 
     const seqs = (await su.query(

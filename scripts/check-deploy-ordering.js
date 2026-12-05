@@ -114,17 +114,81 @@ if (!fs.existsSync(cfgPath)) {
     const deploy = cfg.deploy || {};
     const pre = deploy.preDeployCommand;
 
-    // Railway's reference gives this as an array of strings.
-    if (!Array.isArray(pre) || !pre.length) {
-      bad('deploy.preDeployCommand is absent or not a non-empty array',
-        'Railway\'s config reference gives this field as an array of strings, e.g. ["node scripts/migrate.js"]');
-    } else if (!preRunsAMigration(pre)) {
-      bad(`deploy.preDeployCommand does not run a migration entry point (${JSON.stringify(pre)})`,
-        'it must name a scripts/migrate*.js file');
-    } else if (preMigrationFaults(pre).length) {
-      for (const f of preMigrationFaults(pre)) bad(f.what, f.why);
+    // ── THE ASSERTION INVERTED ON 2026-12-04, AND THE REASON IS WORTH KEEPING ──
+    //
+    // This block used to REQUIRE a preDeployCommand naming a migration entry point. Owner
+    // directive 2026-12-04 item 1 approved option B: *"move the inquiry constraint into the
+    // migration chain, remove the privileged application pre-deploy command, and remove
+    // MIGRATION_DATABASE_URL from the normal application environment."*
+    //
+    // Three measurements supported that, and all three are re-runnable rather than recorded here
+    // as prose:
+    //
+    //   1. THERE WAS NOTHING TO MOVE. The widening was already in the chain —
+    //      src/lib/db.js:1021-1023, inside migrateSchemas(), SCHEMA_STEPS[2], required: true.
+    //      scripts/check-inquiry-constraint-in-chain.js takes a database holding production's
+    //      NARROW constraint with real rows, runs the chain, and measures the widening — with the
+    //      negative control that makes it mean anything, since "the insert succeeded afterwards"
+    //      is equally true of a CHECK that was dropped rather than widened.
+    //   2. BOOT ALREADY REFUSES WITHOUT IT. src/lib/schema-ready.js REQUIRED_CHECK_VALUES holds
+    //      ['inquiry_messages', 'inquiry_messages_direction_check', 'outbound_pending'], so the
+    //      race this file was written about now ends in a refusal to start rather than in a
+    //      half-migrated database serving traffic.
+    //   3. IT WOULD BREAK EVERY DEPLOY UNDER ENG-003. The restricted application role will not own
+    //      inquiry_messages, so the pre-deploy would correctly refuse — "ALTER TABLE requires
+    //      ownership" — and a failing preDeployCommand blocks the deploy. The privileged
+    //      pre-deploy is not merely redundant; it is incompatible with the role separation it
+    //      would have to run under, which is the whole point of ENG-003.
+    //
+    // So a pre-deploy is no longer required. DDL in one is now a FINDING: it would run on the
+    // application service, with the application's variables, on every deploy — including the ones
+    // that are not releases, such as the env-var redeploy during a credential rotation.
+    //
+    // A read-only pre-deploy is still allowed. The test is what the command DOES, not whether the
+    // field is present, because forbidding the field outright would be another proxy standing in
+    // for a property — which is the mistake the note above this one already records once.
+    if (pre == null) {
+      ok('deploy.preDeployCommand is absent — migrations run in the release path, not on deploy');
     } else {
-      ok(`deploy.preDeployCommand runs a bounded migration: ${JSON.stringify(pre)}`);
+      const cmds = Array.isArray(pre) ? pre : [String(pre)];
+      const ddl = cmds.filter((c) => MIGRATION_ENTRY.test(String(c))
+        || /--apply|ALTER\s+TABLE|CREATE\s+TABLE|DROP\s+CONSTRAINT/i.test(String(c)));
+      if (ddl.length) {
+        bad(`deploy.preDeployCommand applies schema changes on the application service: ${JSON.stringify(ddl)}`,
+          'Migrations belong in the release path — scripts/release.sh step 2 runs '
+          + 'scripts/release-migrate.js under MIGRATION_DATABASE_URL, once, as a separate decision. '
+          + 'A pre-deploy runs on EVERY deploy under the application\'s own credential, which under '
+          + 'ENG-003 does not own the tables and will refuse — blocking the deploy.');
+      } else {
+        ok(`deploy.preDeployCommand applies no schema changes: ${JSON.stringify(cmds)}`);
+      }
+    }
+
+    // ── AND THE PROPERTY THAT REPLACED IT ─────────────────────────────────────
+    //
+    // Removing the pre-deploy only improves anything if SOMETHING still applies migrations ahead
+    // of the new container, under the migrator credential. That is now the release path, so this
+    // asserts it exists rather than assuming the release script still does what it did. Without
+    // this, the inversion above would turn a check for "the ordering is declared" into a check
+    // for "nothing declares the ordering".
+    const relPath = path.join(ROOT, 'scripts', 'release.sh');
+    if (!fs.existsSync(relPath)) {
+      bad('scripts/release.sh is missing',
+        'nothing applies migrations ahead of the container now that the pre-deploy is gone');
+    } else {
+      const rel = fs.readFileSync(relPath, 'utf8');
+      /release-migrate\.js/.test(rel)
+        ? ok('scripts/release.sh runs release-migrate.js before the deploy step')
+        : bad('scripts/release.sh does not run release-migrate.js',
+          'the migration has no remaining entry point in the release sequence');
+      // Deploy AFTER migrate, in that order in the file. A release that deployed first would be
+      // the race this whole file exists to prevent, moved rather than removed.
+      const iMig = rel.indexOf('release-migrate.js');
+      const iDep = rel.indexOf('railway redeploy');
+      (iMig >= 0 && iDep >= 0 && iMig < iDep)
+        ? ok('the migration step precedes the deploy step in scripts/release.sh')
+        : bad('scripts/release.sh does not migrate before it deploys',
+          `migrate at ${iMig}, deploy at ${iDep} — the new container would serve an unmigrated schema`);
     }
 
     // The healthcheck is what makes a started-but-broken container visible. /health returns the
@@ -170,5 +234,5 @@ if (fail) {
   console.log(`FAIL  ${fail} finding(s). The deploy ordering is not declared. Do not push.\n`);
   process.exit(1);
 }
-console.log('PASS  the migration is a pre-deploy step, runs with its own credentials, and is not\n'
-  + '      chained into the start command.\n');
+console.log('PASS  the migration runs in the release path under its own credentials, ahead of the\n'
+  + '      deploy step, and is in neither the start command nor a privileged pre-deploy.\n');
