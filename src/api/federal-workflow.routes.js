@@ -846,6 +846,36 @@ router.post('/federal/proposals/:id/commercial-terms', write, async (req, res) =
       });
     }
 
+    // ── A VERIFICATION CANNOT HAVE HAPPENED IN THE FUTURE ─────────────────────
+    //
+    // Owner directive 2026-12-05 item 6: "Verify that approved commercial terms reference GENUINE
+    // supplier evidence and cannot be altered or bypassed at submission."
+    //
+    // The bypass half is handled at the submission route. This is the genuine half, and it had a
+    // hole: `CT.instant()` accepts any parseable date, so `supplier_quote_verified_at` could be set
+    // to next March. That is not a quotation someone has checked; it is a field satisfying a
+    // required-field test. The presence of a timestamp standing in for a verification having
+    // occurred — the same substitution this project keeps making.
+    //
+    // A FUTURE date is refused because it is falsifiable: nobody can have verified a quotation that
+    // has not happened yet. An OLD date is NOT refused, because "too old" is a commercial judgement
+    // and inventing a threshold here would be me deciding something that is yours — so the age is
+    // reported instead, on every response, where an approver will see it.
+    const verifiedAt = Date.parse(canon.supplier_quote_verified_at);
+    const SKEW_MS = 5 * 60 * 1000;   // tolerate a client clock that is a few minutes ahead
+    if (verifiedAt - Date.now() > SKEW_MS) {
+      return res.status(400).json({
+        error: 'the supplier quotation is verified in the future',
+        code: 'VERIFIED_AT_IN_FUTURE',
+        supplier_quote_verified_at: canon.supplier_quote_verified_at,
+        now: new Date().toISOString(),
+        because: 'nobody can have verified a quotation that has not happened yet, so this is a '
+          + 'timestamp satisfying a required field rather than a verification that occurred. '
+          + 'Record when the quotation was actually checked.',
+      });
+    }
+    const verifiedAgeDays = Math.floor((Date.now() - verifiedAt) / 86400000);
+
     const changes = CT.materialChanges(p, next);
     const wasApproved = p.state === 'approved';
     const invalidates = wasApproved && changes.length > 0;
@@ -906,6 +936,13 @@ router.post('/federal/proposals/:id/commercial-terms', write, async (req, res) =
       projected_profitability: projected,
       material_changes: changes,
       approval_invalidated: invalidates,
+      // Reported, not judged. How stale a quotation may be before it stops being evidence is a
+      // commercial decision; putting the number in front of the approver is not.
+      supplier_quote: {
+        ref: canon.supplier_quote_ref,
+        verified_at: canon.supplier_quote_verified_at,
+        verified_age_days: verifiedAgeDays,
+      },
       note: invalidates
         ? `The commercial terms changed materially (${changes.join(', ')}), so approval `
           + `${p.approval_id} no longer applies and this proposal is back to ready_for_approval. `

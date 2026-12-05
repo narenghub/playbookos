@@ -617,6 +617,44 @@ function realNoticesCsv(fx) {
       dbState && dbState.approved_at === null && dbState.state !== 'approved'
         ? ok(`the database agrees: state ${dbState.state}, approved_at NULL`)
         : bad('the proposal was approved in the database despite the refusals', JSON.stringify(dbState));
+
+      // ── GENUINE SUPPLIER EVIDENCE, OVER HTTP ────────────────────────────────
+      //
+      // Owner directive 2026-12-05 item 6: "Verify that approved commercial terms reference GENUINE
+      // supplier evidence and cannot be altered or bypassed at submission."
+      //
+      // `supplier_quote_ref` and `supplier_quote_verified_at` are required non-empty, which stops
+      // an absent quotation. It did NOT stop a verification dated in the FUTURE: `CT.instant()`
+      // accepts any parseable date, so the field could be set to next March and pass. A timestamp
+      // standing in for a verification having happened — the same substitution as everywhere else.
+      //
+      // Exercised here rather than as a unit test because the refusal lives in the route, and a
+      // guard that only holds in the library is not the one a user meets.
+      const future = new Date(Date.now() + 90 * 86400000).toISOString();
+      const ahead = await hit('POST', `/api/federal/proposals/${proposal.id}/commercial-terms`, {
+        currency: 'USD',
+        bid_price: 1500,
+        landed_cost: { unit_cost: 1000, quantity: 1, freight: 100 },
+        supplier_quote_ref: 'FIXTURE-QUOTE-1',
+        supplier_quote_verified_at: future,
+      });
+      ahead.status === 400 && ahead.body && ahead.body.code === 'VERIFIED_AT_IN_FUTURE'
+        ? ok('a supplier quotation verified in the FUTURE is refused — nobody can have checked it yet')
+        : bad(`a future supplier_quote_verified_at was accepted; got ${ahead.status}`, ahead.raw);
+
+      // And the refusal is about the DATE, not a blanket rejection of this fixture: the same body
+      // with a real past verification must get past this check. (It may still refuse later for
+      // being a fixture — that is a different control and the one asserted above.)
+      const past = await hit('POST', `/api/federal/proposals/${proposal.id}/commercial-terms`, {
+        currency: 'USD',
+        bid_price: 1500,
+        landed_cost: { unit_cost: 1000, quantity: 1, freight: 100 },
+        supplier_quote_ref: 'FIXTURE-QUOTE-1',
+        supplier_quote_verified_at: new Date(Date.now() - 2 * 86400000).toISOString(),
+      });
+      !(past.body && past.body.code === 'VERIFIED_AT_IN_FUTURE')
+        ? ok('a verification dated in the past is not refused by that check — it is about the date')
+        : bad('a past verification was refused as being in the future', past.raw);
     }
 
     hr('BUSINESS DEPENDENCIES — what must happen outside the application');

@@ -21,17 +21,51 @@ That is why this is a document rather than a report of an agreement.
 
 ## 1. What "chasing moving commits" actually cost
 
-Production moved **three times** while this candidate was being assembled:
+Production moved **five times** while this candidate was being assembled:
 
 | Production HEAD | What landed |
 |---|---|
 | `696bbcc` | PR #9 |
 | `0948bd9` | PR #10 — `feat/triage-anomaly-guard` |
 | `46304d8` | PR #11 — lease fencing (C8), crash reconciliation (C9), heartbeats + watchdog (C13) |
+| `b2a77c2` | PR #12 — `feat/gmail-cleanup-runner` |
+| **`35a0039`** | **PR #13 — `feat/gmail-cleanup-mailbox-credential` (`f71dd89`)** |
 
 Each move triggered a merge, and PR #11's merge produced **11 conflicts** and turned the gate red on
 a real defect. Nothing was lost — but the work is unbounded: a fourth move means a fourth merge, and
 the candidate is never "the thing that was tested" for longer than the interval between pushes.
+
+### ⚠️ VERIFIED 2026-12-05 19:03Z — production is NOT on the stated baseline, and the gap matters
+
+The freeze directive names `b2a77c2` as *"the last reported production baseline"*. Measured:
+
+```
+origin/main                      35a0039
+GET one.playnexa.ai/health       commit 35a0039f6df60d85980a0f09468e6f292b79727b
+```
+
+So **`main` and the deployed commit agree with each other** — there is no deploy drift — but both
+are **one merge ahead of the stated baseline**.
+
+| Question | Measured answer |
+|---|---|
+| Did production move forward or sideways? | **Forward.** `b2a77c2` is an ancestor of `35a0039`. No rollback happened. |
+| In `main`, not in the candidate | **2 commits** — `f71dd89` and its merge `35a0039` |
+| In the candidate, not in `main` | **103 commits** |
+| Does the candidate contain `f71dd89`? | **NO.** |
+
+**THE RELEASE MUST THEREFORE BE A MERGE, NEVER A PUSH.** `a8d0f67` does not contain PR #13's
+mailbox-scoped OAuth credential work — the change requiring every Gmail token to act as
+`sales@abiozen.com`. Fast-forwarding, resetting or force-pushing the candidate onto `main` would
+**silently revert a credential-scoping control that is live in production right now**, and it would
+look like a successful release while doing it.
+
+This is the standing warning in its exact form: *do not assume that pushing an older ancestor is a
+valid non-force rollback.* The candidate is not an ancestor of production and production is not an
+ancestor of the candidate — they have diverged, so only a merge preserves both.
+
+No merge has been made. The candidate branch is untouched at `a8d0f67` + today's commissioning work;
+`main` and the deploy branches have not been written to.
 
 **The merges were worth doing.** That is the part worth being precise about: merging found a defect
 that neither side could have found alone (a scheduled watchdog with no declared cadence, so the one
@@ -48,8 +82,13 @@ A release baseline is a **commit id**, not "current main". Right now:
 
 | | |
 |---|---|
-| Proposed baseline | `origin/main` = **`46304d8`** (verify before relying on it) |
-| Candidate | `release/rc-2026-12-05`, contains `46304d8` as a verified ancestor |
+| Baseline, verified 2026-12-05 19:03Z | `origin/main` = deployed = **`35a0039`** (re-verify before relying on it) |
+| Candidate | `release/rc-2026-12-05` = `a8d0f67` + today's commissioning commits |
+| Relationship | **diverged** — 2 commits in `main` not in the candidate, 103 the other way |
+
+⚠️ The earlier version of this table named `46304d8`. It was correct when written and wrong within
+hours, which is the argument for measuring the baseline at the moment of use rather than reading it
+from a document — **including this one.**
 
 Both sessions should state, in a message you relay, that the baseline is that id.
 

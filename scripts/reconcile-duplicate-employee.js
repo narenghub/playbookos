@@ -107,14 +107,91 @@ const exists = async (t) => (await query(
           console.log(`        ${d.ids[i]}  role=${d.roles[i]}  active=${d.actives[i]}  name=${JSON.stringify(d.names[i])}`);
         }
       }
+      // ── THE INVENTORY THAT DECIDES WHICH ID SURVIVES ──────────────────────
+      //
+      // Owner directive 2026-12-05 item 4: "Prepare a read-only inventory of Uraj's two records,
+      // their roles, activity and assignment counts so I can select the surviving identity."
+      //
+      // Section 2 below already counts rows per id — but ONLY once --keep and --supersede are
+      // supplied, which is backwards for the decision being made here: you cannot choose the
+      // surviving id from a report that requires you to have already chosen it. So the counts are
+      // printed per duplicate row, unconditionally, before any decision is asked for.
+      //
+      // Read-only. No flag enables a write in this block, and --apply does not reach it.
+      for (const d of dupes) {
+        h(`INVENTORY — ${d.email}`);
+        for (const id of d.ids) {
+          const u = (await query(
+            `SELECT id, email, name, role, coalesce(is_active,0) AS is_active,
+                    created_at, last_login
+               FROM users WHERE id = $1`, [id])).rows[0];
+          if (!u) { bad(`no users row with id ${id}`); continue; }
+
+          // ⚠️ THE COLUMN IS `last_login`, NOT `last_login_at`. This block was first written with
+          // `last_login_at` — a column that does not exist (src/lib/db.js:545 adds `last_login`) —
+          // and the query threw on the first row. It was caught by running it against a real
+          // Postgres, which is the only thing that could have caught it: the name is plausible, the
+          // surrounding columns are real, and no amount of re-reading the file would have shown it.
+          // The same mistake delivered as an owner-run command would have failed against production.
+          //
+          // ACTIVITY, not a guess at it. `last_login` is the only evidence in this table that a
+          // person has USED an account; `created_at` distinguishes the original row from the later
+          // one. Both printed raw — "more recent" is a judgement for the reader, because the newer
+          // row is not automatically the real one.
+          const iso = (t) => (t ? new Date(t).toISOString() : null);
+          console.log(`\n  ${u.id}`);
+          console.log(`    name          ${JSON.stringify(u.name)}`);
+          console.log(`    role          ${u.role}`);
+          console.log(`    is_active     ${u.is_active}${u.is_active ? '' : '   (cannot log in — authMiddleware refuses an inactive account)'}`);
+          console.log(`    created_at    ${iso(u.created_at) || '(null)'}`);
+          console.log(`    last_login    ${iso(u.last_login) || '(never logged in)'}`);
+
+          // Assignment counts split by whether the work is still LIVE. That split is the one that
+          // matters: live assignments are what reconciliation repoints; settled ones are history
+          // and stay exactly as they are.
+          let live = 0; let settled = 0;
+          if (await exists('opportunity_assignments')) {
+            const r = (await query(
+              `SELECT count(*) FILTER (WHERE status = ANY($2))::int AS live,
+                      count(*) FILTER (WHERE NOT (status = ANY($2)))::int AS settled
+                 FROM opportunity_assignments WHERE assigned_to = $1`,
+              [id, LIVE_ASSIGNMENT_STATUSES])).rows[0];
+            live = r.live; settled = r.settled;
+          }
+          console.log(`    assignments   ${live} live (open/blocked), ${settled} settled`);
+
+          // Every other actor column, so a row that looks idle by assignment count but carries real
+          // history is visible. A row naming audit events especially must not be discarded lightly:
+          // opportunity_audit_events is append-only and its actor strings cannot be repointed by
+          // anyone, which is why the row has to stay resolvable forever.
+          const appears = [];
+          for (const [t, c] of [...ACTOR_COLUMNS, ['opportunity_audit_events', 'actor']]) {
+            if (!(await exists(t))) continue;
+            const n = (await query(`SELECT count(*)::int n FROM ${t} WHERE ${c} = $1`, [id])).rows[0].n;
+            if (n) appears.push(`${t}.${c}=${n}`);
+          }
+          console.log(`    also named in ${appears.length ? appears.join(', ') : '(no other record names this id)'}`);
+        }
+        console.log('\n  Neither row is deleted by reconciliation, so this is a choice about which'
+          + '\n  identity NEW work routes to — not about which history to keep.');
+      }
+
       // A duplicate is a finding to act on, not a failure of this script.
       note(`${dupes.length} duplicate email(s). Re-run with --keep <id> --supersede <id> --apply.`);
     }
 
     // Same person entered under DIFFERENT emails cannot be found by email. Reported as a limit of
     // the method rather than left to look like a clean result.
-    note('NOTE: this finds one person entered twice under the SAME email. The same person under two '
-      + 'different addresses is not detectable from the users table and needs a human to name the pair.');
+    // ⚠️ The earlier wording here said "under the SAME email", which the schema makes impossible:
+    // `users_email_key` is a CASE-SENSITIVE unique index, so two rows can never hold byte-identical
+    // addresses. What this detector actually finds — because it groups by `lower(email)` — is a
+    // CASE or whitespace variant, which is the realistic way one person gets entered twice. Stated
+    // correctly because it tells the reader what to search for: a case-insensitive lookup. An
+    // owner running `WHERE email = '…'` would find one row and conclude there is no duplicate.
+    note('NOTE: this finds one person entered twice under addresses that differ only in CASE or '
+      + 'whitespace (a byte-identical repeat is impossible — users.email is uniquely indexed). The '
+      + 'same person under two genuinely different addresses is not detectable from the users table '
+      + 'and needs a human to name the pair.');
 
     // ── 2. WHERE EACH ID APPEARS, SO NOTHING IS MERGED BLIND ────────────────
     if (KEEP && SUPERSEDE) {

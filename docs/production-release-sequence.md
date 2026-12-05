@@ -35,7 +35,7 @@ one.
 scripts/preflight.sh ; echo $?
 ```
 
-**128 steps.** Three verdicts, not two: `0` passed, `1` a check failed, **`3` NOT EXECUTED**. The
+**129 steps.** Three verdicts, not two: `0` passed, `1` a check failed, **`3` NOT EXECUTED**. The
 summary line reports `N executed and passed · N failed · N did not execute`, and the third number is
 the one that catches a check which quietly stopped running — the defect that cost two acceptance
 assertions in this very release.
@@ -149,6 +149,6 @@ login`, or a project token scoped to Playbook OS). Precondition 2 is a credentia
 - It does not merge to `main` — stage 4's push is shown, not run.
 - It does not run a production migration.
 - It does not change a credential.
-- It does not treat a passing preflight as permission. **128/128 and exit 0 says the candidate is
+- It does not treat a passing preflight as permission. **129/129 and exit 0 says the candidate is
   internally sound. It says nothing about whether preconditions 1–6 are met**, and five of the six
   are not.

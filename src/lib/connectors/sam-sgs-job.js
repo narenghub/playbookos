@@ -142,7 +142,47 @@ async function openSyncRecord(q, { log, deps }) {
     }
     const today = await S.reservedToday(ctx, SOURCE_KEY, deps);
     const ceiling = conn.daily_call_ceiling;
-    if (ceiling != null && today.reserved >= ceiling) {
+
+    // ── A FINITE CEILING IS REQUIRED. NULL REFUSES. ───────────────────────────
+    //
+    // Owner directive 2026-12-05 item 7: "Verify the live SAM budget configuration before enabling
+    // discovery. Require a finite ceiling and preserve the harvest pause until activation is
+    // authorized."
+    //
+    // This block used to read `if (ceiling != null && ...)` and then LOG, on the NULL branch,
+    // "no published ceiling — metered, uncapped". That sentence was accurate and that is the
+    // problem: metering records what was spent, a ceiling decides whether to spend it, and the
+    // whole apparatus below — per-request reservation, cross-harvest contention, fail-closed
+    // accounting — arbitrates every call against a limit that did not exist. Production reached
+    // 193 import batches with 0 sync runs under exactly that arrangement.
+    //
+    // A measurement standing in for the property again: a budget that is *counted* standing in for
+    // a budget that is *bounded*.
+    //
+    // So: UNKNOWN is now a refusal, not a licence. The value is an operator decision — the
+    // SAM.gov documentation publishes no numeric limit for any role, so it cannot be derived and
+    // must not be guessed. Set `source_connectors.daily_call_ceiling` deliberately.
+    if (ceiling == null) {
+      log(`  REFUSING TO HARVEST — ${SOURCE_KEY} has no daily call ceiling, so there is no limit `
+        + 'to enforce. Metering records spend; it does not bound it.');
+      log('    Set source_connectors.daily_call_ceiling to a finite number chosen on purpose. '
+        + 'It is deliberately not defaulted: an invented limit is indistinguishable from a '
+        + 'measured one once it is in the column.');
+      return {
+        refused: `${SOURCE_KEY} has no daily_call_ceiling`,
+        refusedBecause: 'no finite daily call ceiling is configured',
+      };
+    }
+    if (!Number.isInteger(ceiling) || ceiling <= 0) {
+      log(`  REFUSING TO HARVEST — ${SOURCE_KEY}'s daily call ceiling is ${JSON.stringify(ceiling)}, `
+        + 'which is not a positive whole number of calls.');
+      return {
+        refused: `daily_call_ceiling is ${JSON.stringify(ceiling)}`,
+        refusedBecause: 'the configured daily call ceiling is not a positive integer',
+      };
+    }
+
+    if (today.reserved >= ceiling) {
       log(`  REFUSING TO HARVEST — today's budget for ${SOURCE_KEY} is spent: `
         + `${today.reserved}/${ceiling} reserved (UTC day).`);
       log('    This is the rate limit doing its job, not an outage. The next UTC day resets it.');
@@ -151,9 +191,8 @@ async function openSyncRecord(q, { log, deps }) {
         refusedBecause: "today's call budget is spent",
       };
     }
-    log(`  budget      : ${today.reserved}`
-      + `${ceiling == null ? ' reserved today (no published ceiling — metered, uncapped)'
-        : `/${ceiling} reserved today · ${ceiling - today.reserved} remaining`}`);
+    log(`  budget      : ${today.reserved}/${ceiling} reserved today · `
+      + `${ceiling - today.reserved} remaining`);
   } catch (e) {
     // Fail CLOSED. The old comment here argued that a quota check which can take the harvest down
     // is worse than an over-spend. That argument holds for a check; it does not hold for the

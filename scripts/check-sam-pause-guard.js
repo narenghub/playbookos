@@ -15,8 +15,8 @@
 //
 //   DATABASE_URL=postgresql://…  JWT_SECRET=…  ADMIN_EMAIL=…  node scripts/check-sam-pause-guard.js
 //
-// Exit status is the verdict. 0 means: the SAM schedule disappears, Grants.gov survives, and
-// nothing else moves.
+// Exit status is the verdict. 0 means: the SAM schedule appears ONLY on explicit activation, the
+// pause overrides it, Grants.gov survives all three states, and nothing else moves.
 
 'use strict';
 
@@ -54,30 +54,68 @@ function boot(label, extraEnv, port) {
   return fs.readFileSync(out, 'utf8').split('\n').filter(Boolean);
 }
 
-const off = boot('off', { SAM_HARVEST_PAUSED: '' }, 39201);
-const on = boot('on', { SAM_HARVEST_PAUSED: '1' }, 39202);
+// ── ⚠️ INVERTED 2026-12-05, NOT DELETED ─────────────────────────────────────
+//
+// This guard asserted `flag unset -> the SAM schedule IS registered`, and it went red on owner
+// directive 2026-12-05 item 7: "preserve the harvest pause until activation is authorized."
+//
+// That sentence could not be satisfied by the old arrangement. The pause was OPT-IN — the harvest
+// scheduled itself unless somebody had set SAM_HARVEST_PAUSED=1 — so "paused" was a property of a
+// variable being PRESENT rather than of a decision having been taken, and every way of losing that
+// variable resumed harvesting silently: a new environment created from a template (Railway's
+// variable Generator copies values by default), a rollback past the guard, a tidy-up, a new
+// service. The absence of a pause is not an authorization.
+//
+// So the assertion was inverted and NOT removed, exactly as check-deploy-ordering.js was when the
+// pre-deploy command was authorized away. The thing this guard is actually for survives untouched:
+// A CHANGE TO ONE SCHEDULE MOVES EXACTLY ONE SCHEDULE. That is the blast-radius property, it is
+// what a boot can measure and a source read cannot, and it is asserted three ways below.
+//
+// Three boots now, because there are three states and the override has to be proved to win:
+//
+//   nothing set        → NOT scheduled   (activation is required)
+//   ACTIVATED=1        → scheduled       (and exactly one registration appears)
+//   ACTIVATED=1+PAUSED=1 → NOT scheduled (the stop still works without unsetting the other)
+const none = boot('none', { SAM_HARVEST_PAUSED: '', SAM_HARVEST_ACTIVATED: '' }, 39201);
+const live = boot('live', { SAM_HARVEST_PAUSED: '', SAM_HARVEST_ACTIVATED: '1' }, 39202);
+const paused = boot('paused', { SAM_HARVEST_PAUSED: '1', SAM_HARVEST_ACTIVATED: '1' }, 39203);
 
 let fail = 0;
 const ok = (cond, msg) => { console.log((cond ? '  ok    ' : '  FAIL  ') + msg); if (!cond) fail += 1; };
 
-console.log('SAM HARVEST PAUSE GUARD');
-console.log(`  registrations, flag unset : ${off.length}`);
-console.log(`  registrations, flag set   : ${on.length}`);
+console.log('SAM HARVEST ACTIVATION GUARD');
+console.log(`  registrations, nothing set        : ${none.length}`);
+console.log(`  registrations, ACTIVATED=1        : ${live.length}`);
+console.log(`  registrations, ACTIVATED+PAUSED   : ${paused.length}`);
 
-if (!off.length) {
-  console.log('  FAIL  the unpaused boot registered NOTHING — it did not reach the cron section.');
+// The ACTIVATED boot is the one that must be non-empty: it is the only state in which the cron
+// section is expected to register the SAM schedule, so an empty result there means the boot never
+// got that far rather than that the guard passed.
+if (!live.length) {
+  console.log('  FAIL  the ACTIVATED boot registered NOTHING — it did not reach the cron section.');
   console.log('        Check the database is reachable and the schema is present.');
   process.exit(1);
 }
 
-ok(off.includes(SAM), 'flag unset -> the SAM schedule IS registered');
-ok(off.includes(GRANTS), 'flag unset -> Grants.gov IS registered');
-ok(!on.includes(SAM), 'flag set   -> the SAM schedule is NOT registered');
-ok(on.includes(GRANTS), 'flag set   -> Grants.gov IS STILL registered');
-ok(off.length - on.length === 1, `exactly ONE registration removed (${off.length - on.length})`);
-ok(off.filter((e) => e !== SAM).sort().join('|') === on.slice().sort().join('|'),
-  'every other cron is byte-identical across the two boots');
+ok(!none.includes(SAM), 'nothing set        -> the SAM schedule is NOT registered (activation required)');
+ok(none.includes(GRANTS), 'nothing set        -> Grants.gov IS registered — only SAM is gated');
+ok(live.includes(SAM), 'ACTIVATED=1        -> the SAM schedule IS registered');
+ok(live.includes(GRANTS), 'ACTIVATED=1        -> Grants.gov IS STILL registered');
+ok(!paused.includes(SAM), 'ACTIVATED+PAUSED   -> the pause still overrides activation');
+ok(paused.includes(GRANTS), 'ACTIVATED+PAUSED   -> Grants.gov IS STILL registered');
+
+// THE BLAST RADIUS, which is what this guard has always been for.
+ok(live.length - none.length === 1,
+  `activation adds exactly ONE registration (${live.length - none.length})`);
+ok(live.length - paused.length === 1,
+  `the pause removes exactly ONE registration (${live.length - paused.length})`);
+const others = live.filter((e) => e !== SAM).sort().join('|');
+ok(others === none.slice().sort().join('|'),
+  'every other cron is byte-identical between activated and unactivated');
+ok(others === paused.slice().sort().join('|'),
+  'every other cron is byte-identical between activated and paused');
 
 fs.rmSync(dir, { recursive: true, force: true });
-console.log(fail ? `  ${fail} failure(s).` : '  The pause removes the SAM schedule and nothing else.');
+console.log(fail ? `  ${fail} failure(s).`
+  : '  Activation is explicit, the pause overrides it, and nothing else moves.');
 process.exit(fail ? 1 : 0);

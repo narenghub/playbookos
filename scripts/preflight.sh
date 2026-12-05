@@ -840,7 +840,13 @@ pf_step "the release clearance gate cannot be talked past" \
 # exit 0 — a check that can never pass is worse than one nothing runs, because it trains people to
 # ignore the verdict.
 
-pf_step "the SAM pause removes exactly one schedule and leaves every other cron alone" \
+# ⚠️ This step's assertion was INVERTED on 2026-12-05, not removed. It read "the SAM pause removes
+# exactly one schedule", which encoded an OPT-IN pause as the desired property — and owner directive
+# item 7 requires the opposite: "preserve the harvest pause until activation is authorized". It now
+# boots three times (nothing set / activated / activated+paused) and keeps the thing it was always
+# for: a change to one schedule moves EXACTLY one schedule. It caught my own server.js change on the
+# first gate run after that change, which is the guard working.
+pf_step "the SAM harvest schedules only on explicit activation, and moves exactly one cron" \
   node scripts/with-app-server.js --db-only node scripts/check-sam-pause-guard.js
 
 # An approval is bound to the commercial terms it approved, and that is enforced by two CHECK
@@ -854,6 +860,21 @@ pf_step "the SAM pause removes exactly one schedule and leaves every other cron 
 # broken production on contact.
 pf_step "an approval is bound to the commercial terms it approved, at the database" \
   node scripts/with-app-server.js --db-only node scripts/check-commercial-terms-binding-db.js
+
+# The duplicate-employee inventory REPORTS and WRITES NOTHING. Owner directive 2026-12-05 item 4
+# asks for a read-only inventory of two records so the surviving identity can be chosen, and this
+# is the script that will be run against the production database by hand.
+#
+# Running it found two defects that reading it could not. It queried `users.last_login_at`, a column
+# that does not exist (db.js adds `last_login`), so the first row threw. And the fixture could not
+# even be built: `users_email_key` is a CASE-SENSITIVE unique index, so two rows can never share a
+# byte-identical address — a duplicate is necessarily a case or whitespace variant, which is why the
+# detector groups by `lower(email)` and why a `WHERE email = '…'` lookup would miss it.
+#
+# "Read-only" is MEASURED here, not inferred from the absence of --apply: both rows are snapshotted
+# before and after and compared.
+pf_step "the duplicate-employee inventory reports roles, activity and assignments, and writes nothing" \
+  node scripts/with-app-server.js --db-only node scripts/check-duplicate-inventory-db.js
 
 pf_step "the federal lifecycle reaches approval readiness and stops, with every named control exercised" \
   node scripts/with-app-server.js node scripts/federal-lifecycle-demo.js

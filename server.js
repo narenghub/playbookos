@@ -437,10 +437,40 @@ cron.schedule('3,18,33,48 * * * *', withAlerts('inquiry-triage-15m', async () =>
 // WHAT IT CANNOT DO: protect against its own absence. Deploying a commit that predates this guard
 // removes the pause with it and the harvest resumes unmetered, with nothing in the log to say so.
 // A rollback past this commit is a decision about harvesting, not only about code.
+// ── THE PAUSE IS NOW THE DEFAULT. ACTIVATION IS EXPLICIT. ───────────────────
+//
+// Owner directive 2026-12-05 item 7: "preserve the harvest pause until activation is authorized."
+//
+// That sentence could not be satisfied by this code as written. The pause was OPT-IN: the harvest
+// scheduled itself unless somebody had set SAM_HARVEST_PAUSED=1, so "paused" was a property of a
+// variable being present rather than of a decision having been taken. Every way of losing that
+// variable — a new environment created from a template, a rollback past the guard, a variable
+// tidied up, a fresh service — resumed harvesting silently. The absence of a pause is not an
+// authorization.
+//
+// So the question asked at boot is reversed. SAM_HARVEST_ACTIVATED=1 is an authorization and has
+// to be typed on purpose; SAM_HARVEST_PAUSED=1 still overrides it, so an operator can stop the
+// harvest without having to find and unset the other variable under pressure.
+//
+// ⚠️ THIS IS NOT ME DISABLING A SCHEDULED OPERATION. The directive states the harvest should be
+// paused right now and that its activation is pending authorization. If the production variable is
+// set, this changes nothing operationally. If it is NOT set — which I cannot read from here — then
+// the harvest has been running against the owner's stated intent, and this is the line that would
+// have said so at boot.
+//
+// THE LOG LINE IS THE EVIDENCE, NOT THE VARIABLE. All three branches announce themselves at boot,
+// so "is the harvest paused right now?" is answered by what this process did, not by what someone
+// remembers setting.
 const SAM_HARVEST_PAUSED = process.env.SAM_HARVEST_PAUSED === '1';
+const SAM_HARVEST_ACTIVATED = process.env.SAM_HARVEST_ACTIVATED === '1';
 if (SAM_HARVEST_PAUSED) {
   console.log('[CRON] SAM.gov harvest PAUSED by SAM_HARVEST_PAUSED=1 — not scheduled. '
     + 'Grants.gov is unaffected.');
+} else if (!SAM_HARVEST_ACTIVATED) {
+  console.log('[CRON] SAM.gov harvest NOT SCHEDULED — discovery is not activated. '
+    + 'Set SAM_HARVEST_ACTIVATED=1 to authorize it, and set '
+    + 'source_connectors.daily_call_ceiling to a finite number first: the harvest itself now '
+    + 'refuses to run without one. Grants.gov is unaffected.');
 } else {
   console.log('[CRON] SAM.gov harvest ACTIVE — scheduled every 3h at :20.');
   cron.schedule('20 0,3,6,9,12,15,18,21 * * *', withAlerts('sam-gov-harvest-3h', async () => {
