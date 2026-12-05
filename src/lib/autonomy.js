@@ -451,6 +451,7 @@ const CRON_SCOPES = {
   'hourly-send-reconciliation':              { company: null,      agent: null },
   // C13: platform watchdog for missed runs and alert-channel health. Stoppable like every cron.
   'heartbeat-watchdog':                      { company: null,      agent: null },
+  'daily-gmail-archive-retention':           { company: 'abiozen', agent: null },
   'daily-0utc-metrics-snapshot':             { company: null,      agent: null },
   // SAM.gov harvest. company-scoped: it writes federal_opportunities rows for ONE company, so
   // halting Abiozen must halt it. agent null — it reads a public index and files what it finds;
