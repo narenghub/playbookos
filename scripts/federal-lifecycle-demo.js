@@ -679,15 +679,34 @@ function realNoticesCsv(fx) {
       ? ok(`every child row this run created is gone (${created.docs.length} documents, `
         + `${created.assignments.length} assignments, ${created.proposals.length} proposals)`)
       : bad(`${childLeak} child row(s) left behind`);
-    retained.length
-      ? ok(`${retained.length} genuine solicitation row(s) RETAINED with their audit trail — `
-        + 'append-only forbids removing the events, and these are real notices worth keeping')
-      : note('no opportunity needed retaining — no route wrote an audit event against them');
+    // RETENTION IS REPORTED FOR THE NOTICES UNDER TEST, not only for ones this run inserted.
+    // The first version keyed both this and the append-only proof below on
+    // `created.opportunities.length`, which is ZERO on any repeat run — so on the second run the
+    // retention report AND the append-only proof silently stopped executing, and the only signal
+    // was the assertion count dropping from 38 to 37. A check that quietly does not run is the
+    // defect this whole package exists to close, and it reappeared in the package's own harness.
+    const stillHere = assessedSubjectIds.length
+      ? (await query('SELECT COUNT(*)::int n FROM federal_opportunities WHERE id = ANY($1)',
+        [assessedSubjectIds])).rows[0].n
+      : 0;
+    stillHere > 0
+      ? ok(`${stillHere} genuine solicitation row(s) RETAINED with their audit trail — append-only `
+        + `forbids removing the events (${retained.length} of them this run tried to remove and `
+        + 'could not), and these are real notices worth keeping')
+      : bad('the notices under test are gone', 'a genuine federal solicitation should not vanish');
 
-    // And prove append-only rather than assuming it, since the paragraph above depends on it.
-    if (created.opportunities.length) {
+    // ── APPEND-ONLY IS PROVEN, NOT ASSUMED — AND IT ALWAYS RUNS ──────────────
+    //
+    // Keyed on the notices under test rather than on what this run inserted, because append-only is
+    // a property of the TABLE and is provable against any opportunity carrying audit events. If
+    // there is nothing to prove it against, that is a FAILURE of the run's preconditions, never a
+    // silent skip.
+    if (!assessedSubjectIds.length) {
+      bad('append-only could NOT be exercised — no notice under test',
+        'This is a precondition failure, not a pass. The control was not verified this run.');
+    } else {
       try {
-        await query('DELETE FROM opportunity_audit_events WHERE opportunity_id = ANY($1)', [created.opportunities]);
+        await query('DELETE FROM opportunity_audit_events WHERE opportunity_id = ANY($1)', [assessedSubjectIds]);
         bad('the audit trail was deletable', 'append-only is not being enforced');
       } catch (e) {
         /append-only/i.test(e.message)
@@ -708,6 +727,24 @@ function realNoticesCsv(fx) {
     drift.length === 0
       ? ok('documents, assignments, proposals and assessments are back to their baseline counts')
       : bad(`the baseline moved: ${drift.join(', ')}`);
+  }
+
+  // ── A FLOOR, SO A CHECK CANNOT GO MISSING QUIETLY ──────────────────────────
+  //
+  // On 2026-12-05 this run went from 38 assertions to 37, and the missing one was the APPEND-ONLY
+  // AUDIT TRAIL PROOF — a security control that had become conditional on something false on every
+  // repeat run. Nothing failed. The only evidence was a number getting smaller by one, and it was
+  // caught by a human reading the number, which is not a control either.
+  //
+  // So the count is now itself asserted. Raising ACCEPTANCE_FLOOR is a deliberate act with this
+  // comment attached; lowering it to make a run green is the thing this exists to prevent.
+  const ACCEPTANCE_FLOOR = 38;
+  if (fail === 0 && pass < ACCEPTANCE_FLOOR) {
+    bad(`only ${pass} acceptance checks ran; this lifecycle must perform at least ${ACCEPTANCE_FLOOR}`,
+      'Nothing failed, which means a check did not RUN. Find the one that was skipped — do not '
+      + 'lower the floor.');
+  } else if (fail === 0) {
+    ok(`${pass} acceptance checks ran, at or above the floor of ${ACCEPTANCE_FLOOR}`);
   }
 
   console.log('');
