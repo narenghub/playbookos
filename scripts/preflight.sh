@@ -830,7 +830,22 @@ pf_step "a restored dump proves the release delta, not the release's own say-so"
 
 pf_step "the SAM pause removes exactly one schedule and leaves every other cron alone" node scripts/check-sam-pause-guard.js
 
-pf_step "the federal lifecycle reaches approval readiness and stops, with every named control exercised" scripts/check-federal-lifecycle.sh
+pf_step "the federal lifecycle reaches approval readiness and stops, with every named control exercised" \
+  scripts/with-app-server.sh node scripts/federal-lifecycle-demo.js
+
+# Owner directive 2026-12-05 item 6: "Do not treat a temporary write-role user as proof of tenant
+# isolation." Creating one restricted user and watching a page render proves that ONE identity can
+# read ONE thing; it says nothing about whether a DIFFERENT identity is refused, which is the
+# property. So every assertion in here is a refusal or a transition, made with a real token against
+# a listening server.
+#
+# Cross-company refusal is NOT re-proved there — check-office-isolation-db.js already does it
+# properly, by removing each mechanism, showing the leak, and restoring it by content hash. This
+# covers what nothing covered: revocation biting per request, the role being read from the database
+# rather than the JWT (asserted in BOTH directions, because a route that refuses everyone looks
+# identical to one that enforces roles), and session expiry.
+pf_step "revocation bites per request, and permissions come from the database not the token" \
+  scripts/with-app-server.sh node scripts/check-auth-boundary-db.js
 
 # The repository-artifact check. On 2026-12-05 a node_modules SYMLINK pointing at a build-host path
 # was committed to a release candidate and ALL 121 checks passed over it — on the machine that built
