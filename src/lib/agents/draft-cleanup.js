@@ -19,6 +19,8 @@
 'use strict';
 
 const TRIAGE_MINUTES = [3, 18, 33, 48];
+/** The model's whole answer when triage asked it to reply to its own draft. Exact, whole body. */
+const NO_REPLY = /^\s*no reply is needed\.?\s*$/i;
 /** The deploy that stopped the loop. A draft after this cannot be the loop's. */
 const FIX_AT_MS = Date.parse('2026-12-04T21:00:00Z');
 
@@ -41,6 +43,43 @@ CREATE TABLE IF NOT EXISTS gmail_draft_inventory (
   deleted_at     TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS gmail_draft_inventory_verdict ON gmail_draft_inventory (verdict, internal_at);
+-- What each draft actually says, as classification evidence (v4): a hash of the full body and its
+-- first 80 characters. Added in place; nullable, so rows from earlier runs stay valid.
+ALTER TABLE gmail_draft_inventory ADD COLUMN IF NOT EXISTS body_sha256 TEXT;
+ALTER TABLE gmail_draft_inventory ADD COLUMN IF NOT EXISTS body_80 TEXT;
+
+-- IMMUTABLE MANIFESTS. One row per frozen candidate list; the owner approves a manifest by its
+-- sha256. The trigger forbids DELETE and any change except recording the approval once, so the
+-- list that was approved is provably the list that is acted on.
+CREATE TABLE IF NOT EXISTS gmail_cleanup_manifests (
+  manifest_sha256  TEXT PRIMARY KEY,
+  mailbox          TEXT NOT NULL,
+  lines            TEXT NOT NULL,
+  candidates       INTEGER NOT NULL,
+  total_bytes      BIGINT NOT NULL,
+  with_attachments INTEGER NOT NULL,
+  created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  approved_at      TIMESTAMPTZ,
+  approved_by      TEXT
+);
+CREATE OR REPLACE FUNCTION gmail_cleanup_manifests_immutable() RETURNS trigger AS $fn$
+BEGIN
+  IF TG_OP IN ('DELETE', 'TRUNCATE') THEN RAISE EXCEPTION 'gmail_cleanup_manifests is immutable: % refused', TG_OP; END IF;
+  IF NEW.manifest_sha256 IS DISTINCT FROM OLD.manifest_sha256 OR NEW.lines IS DISTINCT FROM OLD.lines
+     OR NEW.mailbox IS DISTINCT FROM OLD.mailbox OR NEW.candidates IS DISTINCT FROM OLD.candidates
+     OR NEW.total_bytes IS DISTINCT FROM OLD.total_bytes OR NEW.created_at IS DISTINCT FROM OLD.created_at
+     OR (OLD.approved_at IS NOT NULL AND (NEW.approved_at IS DISTINCT FROM OLD.approved_at OR NEW.approved_by IS DISTINCT FROM OLD.approved_by)) THEN
+    RAISE EXCEPTION 'gmail_cleanup_manifests is immutable: only a first approval may be recorded';
+  END IF;
+  RETURN NEW;
+END $fn$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS gmail_cleanup_manifests_immutable ON gmail_cleanup_manifests;
+CREATE TRIGGER gmail_cleanup_manifests_immutable BEFORE UPDATE OR DELETE ON gmail_cleanup_manifests
+  FOR EACH ROW EXECUTE FUNCTION gmail_cleanup_manifests_immutable();
+-- Row triggers never fire on TRUNCATE.
+DROP TRIGGER IF EXISTS gmail_cleanup_manifests_no_truncate ON gmail_cleanup_manifests;
+CREATE TRIGGER gmail_cleanup_manifests_no_truncate BEFORE TRUNCATE ON gmail_cleanup_manifests
+  FOR EACH STATEMENT EXECUTE FUNCTION gmail_cleanup_manifests_immutable();
 `;
 
 function header(m, name) {
@@ -76,7 +115,10 @@ function byProvenance({ subject, snippet, internalDate }) {
   const checks = {
     cron_minute: TRIAGE_MINUTES.some((t) => Math.abs(min - t) <= 3),
     reply_subject: /^\s*re:/i.test(String(subject)),
-    triage_signature: /naren b\s*\/?\s*abiozen llc/i.test(String(snippet).replace(/\s+/g, ' ')),
+    // Triage produced exactly two kinds of body: a signed reply, or, when asked to reply to its own
+    // draft, the model's one-line "No reply is needed." (found by reading the loop drafts, 5 Dec).
+    triage_output: /naren b\s*\/?\s*abiozen llc/i.test(String(snippet).replace(/\s+/g, ' '))
+      || NO_REPLY.test(String(snippet)),
     before_fix: at < FIX_AT_MS,
   };
   const failed = Object.keys(checks).filter((k) => !checks[k]);
@@ -87,12 +129,15 @@ function classify(m, mailbox) {
   const to = header(m, 'To');
   const subject = header(m, 'Subject');
   const a = byRecipient(to, mailbox);
-  const b = byProvenance({ subject, snippet: bodyText(m), internalDate: m.internalDate });
+  const body = bodyText(m);
+  const b = byProvenance({ subject, snippet: body, internalDate: m.internalDate });
   const verdict = a && b.match ? 'loop' : (a || b.match ? 'review' : 'keep');
   return {
     verdict, by_recipient: a, by_provenance: b.match,
     reasons: [a ? 'to:self' : 'to:other', ...b.reasons].join(','),
     subject_80: subject.slice(0, 80),
+    body_80: body.replace(/\s+/g, ' ').trim().slice(0, 80),
+    body_sha256: require('node:crypto').createHash('sha256').update(body).digest('hex'),
   };
 }
 
@@ -102,15 +147,16 @@ async function record(q, { draftId, message, mailbox }) {
   const c = classify(message, mailbox);
   await q(
     `INSERT INTO gmail_draft_inventory
-       (draft_id, message_id, thread_id, mailbox, internal_at, verdict, by_recipient, by_provenance, reasons, subject_80)
-     VALUES ($1, $2, $3, $4, to_timestamp($5 / 1000.0), $6, $7, $8, $9, $10)
+       (draft_id, message_id, thread_id, mailbox, internal_at, verdict, by_recipient, by_provenance, reasons, subject_80, body_80, body_sha256)
+     VALUES ($1, $2, $3, $4, to_timestamp($5 / 1000.0), $6, $7, $8, $9, $10, $11, $12)
      ON CONFLICT (draft_id) DO UPDATE SET
        verdict = EXCLUDED.verdict, by_recipient = EXCLUDED.by_recipient,
        by_provenance = EXCLUDED.by_provenance, reasons = EXCLUDED.reasons,
-       subject_80 = EXCLUDED.subject_80, inventoried_at = NOW()`,
+       subject_80 = EXCLUDED.subject_80, body_80 = EXCLUDED.body_80,
+       body_sha256 = EXCLUDED.body_sha256, inventoried_at = NOW()`,
     [draftId, message.id, message.threadId || null, mailbox, Number(message.internalDate),
-      c.verdict, c.by_recipient, c.by_provenance, c.reasons, c.subject_80]);
+      c.verdict, c.by_recipient, c.by_provenance, c.reasons, c.subject_80, c.body_80, c.body_sha256]);
   return c;
 }
 
-module.exports = { DDL, classify, bodyText, byRecipient, byProvenance, record, FIX_AT_MS, TRIAGE_MINUTES };
+module.exports = { DDL, NO_REPLY, classify, bodyText, byRecipient, byProvenance, record, FIX_AT_MS, TRIAGE_MINUTES };

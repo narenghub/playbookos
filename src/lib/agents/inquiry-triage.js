@@ -278,6 +278,9 @@ ${String(msg.body || '').slice(0, 6000)}`,
  */
 async function run({
   maxMessages = 25, query: q = DEFAULT_QUERY, dryRun = false,
+  // HARD PER-RUN DRAFT LIMIT (engineering requirements §1). A human-paced inbox never needs more;
+  // on 4 Dec the loop produced 24 per run. Messages past the limit stay unclaimed for the next run.
+  maxDrafts = require('./triage-anomaly').limits().perRun,
   fetchImpl = fetch, claude = callClaude, log = () => {},
   ledger = LEDGER, tokenFn = token, holder = `triage-${process.pid}-${Date.now()}`,
 } = {}) {
@@ -302,13 +305,13 @@ async function run({
     if (!release) { out.skipped_run = 'another triage run holds the lease'; return out; }
   }
   try {
-    return await runLocked({ maxMessages, q, dryRun, fetchImpl, claude, log, ledger, tokenFn, out });
+    return await runLocked({ maxMessages, maxDrafts, q, dryRun, fetchImpl, claude, log, ledger, tokenFn, out });
   } finally {
     if (release) await release();
   }
 }
 
-async function runLocked({ maxMessages, q, dryRun, fetchImpl, claude, log, ledger, tokenFn, out }) {
+async function runLocked({ maxMessages, maxDrafts = Infinity, q, dryRun, fetchImpl, claude, log, ledger, tokenFn, out }) {
   const tok = await tokenFn();
   if (!tok || tok.error || !tok.access_token) {
     out.ok = false;
@@ -326,6 +329,12 @@ async function runLocked({ maxMessages, q, dryRun, fetchImpl, claude, log, ledge
   log(`  ${refs.length} message(s) in scope`);
 
   for (const ref of refs) {
+    if (out.drafted >= maxDrafts) {
+      // Checked BEFORE claiming, so the untouched messages are picked up by the next run.
+      out.draft_limit_reached = true;
+      log(`  draft limit ${maxDrafts} reached — remaining messages left for the next run`);
+      break;
+    }
     try {
       const full = await gapi(`/messages/${ref.id}?format=full`, { accessToken, fetchImpl });
       const msg = {

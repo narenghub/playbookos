@@ -280,6 +280,9 @@ cron.schedule('0 0 * * *', withAlerts('daily-0utc-metrics-snapshot', async () =>
 cron.schedule('3,18,33,48 * * * *', withAlerts('inquiry-triage-15m', async () => {
   const TRIAGE = require('./src/lib/agents/inquiry-triage');
   const r = await TRIAGE.run({ log: (s) => console.log(`[CRON]${s}`) });
+  // Rate-anomaly guard runs on every outcome, failed runs included: it reads the durable hourly
+  // draft count, trips the workflow's autonomy stop and alerts (src/lib/agents/triage-anomaly.js).
+  await require('./src/lib/agents/triage-anomaly').guard(r);
   if (!r.ok) throw new Error(r.errors.join(' · '));
   if (r.skipped_run) console.log(`[CRON] inquiry triage — skipped: ${r.skipped_run}`);
   if (r.checked || r.drafted) {

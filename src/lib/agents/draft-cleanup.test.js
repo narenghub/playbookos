@@ -22,6 +22,7 @@ test('a human note to self is NOT cleaned: recipient alone is not enough', () =>
   const c = classify(msg({ subject: 'Reminder: call supplier', snippet: 'call them', at: '2026-12-02T14:27:00Z' }), MB);
   assert.equal(c.verdict, 'review');
   assert.match(c.reasons, /not:cron_minute/);
+  assert.match(c.reasons, /not:triage_output/);
 });
 
 test('a real reply to a customer is kept even at a triage minute', () => {
@@ -82,4 +83,44 @@ test('POSTGRES: record() upserts by draft id and never touches clean-up columns'
     await c.query(`DROP SCHEMA ${schema} CASCADE`);
     await c.end();
   }
+});
+
+test('POSTGRES: manifests are immutable — no edit, no delete, no truncate; approval recorded once', { skip: !DB && 'set TRIAGE_TEST_DATABASE_URL' }, async () => {
+  const { Client } = require('pg');
+  const c = new Client({ connectionString: DB });
+  await c.connect();
+  const schema = 'dcm_t_' + process.pid;
+  await c.query(`CREATE SCHEMA ${schema}`);
+  await c.query(`SET search_path TO ${schema}`);
+  const refused = async (sql) => { try { await c.query(sql); return false; } catch (e) { return /immutable/.test(e.message); } };
+  try {
+    await c.query(DDL);
+    await c.query(`INSERT INTO gmail_cleanup_manifests (manifest_sha256, mailbox, lines, candidates, total_bytes, with_attachments)
+                   VALUES ('abc', 'm', 'd1 m1 h 10 0\n', 1, 10, 0)`);
+    assert.equal(await refused(`UPDATE gmail_cleanup_manifests SET lines = 'd2 m2 h 10 0\n'`), true, 'lines edit');
+    assert.equal(await refused(`UPDATE gmail_cleanup_manifests SET candidates = 2`), true, 'count edit');
+    assert.equal(await refused(`DELETE FROM gmail_cleanup_manifests`), true, 'delete');
+    assert.equal(await refused(`TRUNCATE gmail_cleanup_manifests`), true, 'truncate');
+    await c.query(`UPDATE gmail_cleanup_manifests SET approved_at = NOW(), approved_by = 'owner'`);   // first approval: allowed
+    assert.equal(await refused(`UPDATE gmail_cleanup_manifests SET approved_by = 'someone else'`), true, 're-approval');
+    assert.equal((await c.query(`SELECT count(*)::int n FROM gmail_cleanup_manifests`)).rows[0].n, 1);
+  } finally {
+    await c.query(`DROP SCHEMA ${schema} CASCADE`);
+    await c.end();
+  }
+});
+
+test('the production loop body ("No reply is needed.") is recognised as triage output', () => {
+  const m = msg({ snippet: 'No reply is needed.', at: '2026-11-29T16:18:30Z' });
+  m.payload.mimeType = 'text/plain';
+  m.payload.body = { data: Buffer.from('No reply is needed.').toString('base64url') };
+  const c = classify(m, MB);
+  assert.equal(c.verdict, 'loop');
+  assert.equal(c.body_80, 'No reply is needed.');
+  assert.match(c.body_sha256, /^[0-9a-f]{64}$/);
+});
+
+test('the no-reply sentinel must be the WHOLE body: a human sentence containing it is not triage output', () => {
+  const m = msg({ snippet: 'Thanks Raj — no reply is needed. I will call you Monday about the 5 kg order.' });
+  assert.equal(classify(m, MB).verdict, 'review');
 });
