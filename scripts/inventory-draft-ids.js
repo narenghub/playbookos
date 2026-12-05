@@ -52,7 +52,7 @@ async function main() {
   const CONC = 8;
   for (let i = 0; i < drafts.length; i += CONC) {
     await Promise.all(drafts.slice(i, i + CONC).map(async (d) => {
-      const m = await get(`/messages/${d.messageId}?format=metadata&metadataHeaders=To&metadataHeaders=Subject`);
+      const m = await get(`/messages/${d.messageId}?format=full`);   // body needed: the signature is at the end
       const c = await record(q, { draftId: d.draftId, message: m, mailbox });
       counts[c.verdict] += 1;
       matrix[c.by_recipient && c.by_provenance ? 'A+B' : c.by_recipient ? 'A only' : c.by_provenance ? 'B only' : 'neither'] += 1;

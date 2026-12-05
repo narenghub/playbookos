@@ -40,6 +40,16 @@ test('nothing after the fix is ever a loop draft', () => {
   assert.match(c.reasons, /not:before_fix/);
 });
 
+test('the signature is read from the BODY, not the 200-character snippet', () => {
+  const body = 'Thank you for your inquiry. '.repeat(20) + 'Best regards,\n\nNaren B\nAbiozen LLC';
+  const m = msg({ snippet: 'Thank you for your inquiry. Thank you for your inquiry.' });
+  m.payload.mimeType = 'multipart/alternative';
+  m.payload.parts = [{ mimeType: 'text/plain', body: { data: Buffer.from(body).toString('base64url') } }];
+  assert.equal(classify(m, MB).verdict, 'loop');
+  const noBody = msg({ snippet: 'Thank you for your inquiry.' });
+  assert.equal(classify(noBody, MB).verdict, 'review', 'snippet alone without signature stays review');
+});
+
 test('provenance never reads the recipient', () => {
   const p = byProvenance({ subject: 'Re: x', snippet: 'Naren B Abiozen LLC', internalDate: String(Date.parse('2026-12-04T10:18:00Z')) });
   assert.equal(p.match, true);
