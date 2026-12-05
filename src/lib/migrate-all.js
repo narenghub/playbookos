@@ -463,6 +463,12 @@ const SCHEMA_STEPS = [
     required: true,
     run: (q) => q(require('./agents/draft-cleanup').DDL),
   },
+  {
+    // C13: per-job heartbeats and the alert-delivery log read by the watchdog (src/lib/heartbeats.js).
+    name: 'job heartbeats + alert deliveries',
+    required: true,
+    run: (q) => q(require('./heartbeats').DDL),
+  },
 ];
 
 // Seeds are DML, not DDL — an application role could run them. They are here because they belong
