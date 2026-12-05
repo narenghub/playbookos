@@ -86,8 +86,24 @@ async function mintToken(env = process.env, fetchImpl = fetch) {
 }
 
 /** Gmail client for the runner. Every non-OK status other than 404 throws; 401/403 throw CleanupAuthError. */
+// gmail.compose ALSO permits sending mail. This client can never send: every request is checked
+// against an allowlist of the four draft operations the runner needs, and anything else — including
+// drafts.send (POST /drafts/send) and any /messages path — throws before a request is made.
+const ALLOWED = [
+  ['GET', /^\/drafts\?maxResults=500(&pageToken=[^&]+)?$/],
+  ['GET', /^\/drafts\/[A-Za-z0-9_-]+\?format=(raw|full)$/],
+  ['DELETE', /^\/drafts\/[A-Za-z0-9_-]+$/],
+  ['POST', /^\/drafts$/],
+];
+function assertAllowed(method, path) {
+  if (/\/send\b|\/messages\b|\/import\b|\/insert\b/.test(path) || !ALLOWED.some(([m, re]) => m === method && re.test(path))) {
+    throw new CleanupAuthError(`refused: ${method} ${path.split('?')[0]} is not a permitted clean-up operation (this client never sends mail)`);
+  }
+}
+
 function client({ token, fetchImpl = fetch } = {}) {
   const call = async (method, path, body, tries = 4) => {
+    assertAllowed(method, path);
     for (let i = 0; ; i++) {
       const r = await fetchImpl(`${API}/${encodeURIComponent(MAILBOX)}${path}`, {
         method, headers: { Authorization: `Bearer ${token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
@@ -127,4 +143,4 @@ function client({ token, fetchImpl = fetch } = {}) {
   };
 }
 
-module.exports = { ENV, OAUTH_ENV, mode, SCOPE, MAILBOX, CleanupAuthError, credentials, describe, mintToken, client };
+module.exports = { assertAllowed, ENV, OAUTH_ENV, mode, SCOPE, MAILBOX, CleanupAuthError, credentials, describe, mintToken, client };
