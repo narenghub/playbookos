@@ -19,7 +19,11 @@ function withAlerts(name, fn, deps = {}) {
   // fired, the ledger recorded it, the sync succeeded. Only the identity was missing.
   //
   // The wrapper must stay transparent: whatever the scheduler passes reaches the body.
-  return async (...args) => {
+  const wrapped = async (...args) => {
+    // C13 heartbeat: the scheduler fired. Recorded first, so a deliberate policy stop is not
+    // mistaken for a missed run; best-effort, never blocks the job.
+    const HB = deps.heartbeats || require('./heartbeats');
+    await HB.beat(name, 'start');
     // ── THE KILL SWITCH, AT THE ONE PLACE ALL 37 CRONS PASS THROUGH ──────────
     //
     // Checked before fn() is called, not inside it: the point is that the body never runs. A cron
@@ -69,7 +73,9 @@ function withAlerts(name, fn, deps = {}) {
 
     try {
       await fn(...args);
+      await HB.beat(name, 'finish', true);
     } catch (e) {
+      await HB.beat(name, 'finish', false);
       try {
         await sendCronAlert(name, e);
       } catch (alertErr) {
@@ -78,12 +84,15 @@ function withAlerts(name, fn, deps = {}) {
       console.error(`[CRON FAIL] ${name}:`, e.message);
     }
   };
+  wrapped.cronName = name;           // read by heartbeats.monitoredCron to register the schedule
+  return wrapped;
 }
 
 async function sendCronAlert(cronName, err) {
   const to = process.env.ALERT_EMAIL || process.env.ADMIN_EMAIL;
   if (!to) {
     console.error(`[CRON FAIL] ${cronName}: no ALERT_EMAIL/ADMIN_EMAIL configured, skipping alert email`);
+    await require('./heartbeats').recordDelivery(cronName, false, 'no ALERT_EMAIL/ADMIN_EMAIL configured');
     return;
   }
   const errClass = (err && err.constructor && err.constructor.name) || 'Error';
@@ -126,11 +135,19 @@ async function sendCronAlert(cronName, err) {
   // downgraded for every caller now — the exemption cannot be requested, only reached through
   // sendOperatorAlert, which builds the recipient, subject and body from a fixed template so no
   // caller can put chosen content in front of an operator under a hold.
-  const r = await sendOperatorAlert({
-    type: 'cron_failure',
-    fields: { cronName, startedAt, errClass, errMsg, stack },
-  });
+  let r;
+  try {
+    r = await sendOperatorAlert({
+      type: 'cron_failure',
+      fields: { cronName, startedAt, errClass, errMsg, stack },
+    });
+  } catch (e) {
+    await require('./heartbeats').recordDelivery(cronName, false, e.message);
+    throw e;
+  }
   const ok = r.ok;
+  // C13: every delivery outcome is recorded, so the watchdog can report a failing alert channel.
+  await require('./heartbeats').recordDelivery(cronName, ok !== false, ok === false ? 'refused by mail provider' : null);
   if (ok === false) {
     throw new Error(`alert email for "${cronName}" was refused by the mail provider — `
       + `the cron failure itself is above this line and reached nobody`);

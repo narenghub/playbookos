@@ -87,15 +87,18 @@ test('POSTGRES: concurrent claims of one message — exactly one wins; leases ar
   try {
     // Warm the pool so the race is real (see the PLAYNEXA Studio note on cold postgres pools).
     await Promise.all(Array.from({ length: 10 }, () => pool.query('select pg_sleep(0.05)')));
-    await L.ensureSchema({ query });
+    await pool.query(L.DDL);                                   // idempotent; adds the fencing columns
     await pool.query("DELETE FROM job_leases WHERE name = 'inquiry-triage'");   // a failed earlier run may have left one
+    const lease = await L.acquireLease('racer', {}, { query });
+    const tok = lease.token;
     const id = `test-${Date.now()}`;
-    const wins = await Promise.all(Array.from({ length: 10 }, () => L.claim(id, 't', { query })));
+    const wins = await Promise.all(Array.from({ length: 10 }, () => L.claim(id, 't', { query }, tok)));
     assert.equal(wins.filter(Boolean).length, 1);
-    await L.mark(id, 'retry', {}, { query });
-    assert.equal(await L.claim(id, 't', { query }), true, 'a retry may be re-claimed');
-    await L.mark(id, 'drafted', {}, { query });
-    assert.equal(await L.claim(id, 't', { query }), false, 'a drafted message is never re-claimed');
+    await L.mark(id, 'retry', {}, { query }, tok);
+    assert.equal(await L.claim(id, 't', { query }, tok), true, 'a retry may be re-claimed');
+    await L.mark(id, 'drafted', {}, { query }, tok);
+    assert.equal(await L.claim(id, 't', { query }, tok), false, 'a drafted message is never re-claimed');
+    await lease();
     const leases = await Promise.all(Array.from({ length: 10 }, (_, i) => L.acquireLease(`h${i}`, {}, { query })));
     const held = leases.filter(Boolean);
     assert.equal(held.length, 1);

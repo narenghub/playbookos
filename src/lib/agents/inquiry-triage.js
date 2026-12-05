@@ -305,13 +305,13 @@ async function run({
     if (!release) { out.skipped_run = 'another triage run holds the lease'; return out; }
   }
   try {
-    return await runLocked({ maxMessages, maxDrafts, q, dryRun, fetchImpl, claude, log, ledger, tokenFn, out });
+    return await runLocked({ maxMessages, maxDrafts, q, dryRun, fetchImpl, claude, log, ledger, tokenFn, out, fence: release && release.token });
   } finally {
     if (release) await release();
   }
 }
 
-async function runLocked({ maxMessages, maxDrafts = Infinity, q, dryRun, fetchImpl, claude, log, ledger, tokenFn, out }) {
+async function runLocked({ maxMessages, maxDrafts = Infinity, q, dryRun, fetchImpl, claude, log, ledger, tokenFn, out, fence = null }) {
   const tok = await tokenFn();
   if (!tok || tok.error || !tok.access_token) {
     out.ok = false;
@@ -322,6 +322,17 @@ async function runLocked({ maxMessages, maxDrafts = Infinity, q, dryRun, fetchIm
   const accessToken = tok.access_token;
 
   const labelIds = dryRun ? {} : await ensureLabels(accessToken, { fetchImpl });
+
+  // C9: settle what earlier crashed runs left ambiguous BEFORE taking new work (triage-ledger.js).
+  if (!dryRun && ledger.reconcileAmbiguous) {
+    const findDraftInThread = async (threadId, sinceMs) => {
+      if (!threadId) return null;
+      const t = await gapi(`/threads/${encodeURIComponent(threadId)}?format=minimal`, { accessToken, fetchImpl });
+      const d = (t.messages || []).find((m) => (m.labelIds || []).includes('DRAFT') && Number(m.internalDate) >= sinceMs - 60_000);
+      return d ? d.id : null;
+    };
+    out.reconciled = await ledger.reconcileAmbiguous({ findDraftInThread, token: fence });
+  }
 
   const list = await gapi(
     `/messages?q=${encodeURIComponent(q)}&maxResults=${maxMessages}`, { accessToken, fetchImpl });
@@ -352,17 +363,20 @@ async function runLocked({ maxMessages, maxDrafts = Infinity, q, dryRun, fetchIm
       // A message this run already has our label on has been triaged before. Re-drafting it would
       // pile duplicate drafts into the thread every fifteen minutes.
       const already = (full.labelIds || []).some((id) => Object.values(labelIds).includes(id));
-      if (already) { out.skipped += 1; continue; }
+      // A labelled message is finished UNLESS the ledger holds it as 'retry' (a reconciled crash
+      // before its draft existed); only then is it taken again, so a real inquiry is not lost.
+      const retrying = already && !dryRun && ledger.reclaimRetry && await ledger.reclaimRetry(msg.id, {}, fence);
+      if (already && !retrying) { out.skipped += 1; continue; }
 
       // DURABLE IDEMPOTENCY: only the run that claims this Gmail message id may classify and draft
       // it. Labels can be removed or fail to apply; this row cannot be skipped by either.
-      if (!dryRun && !(await ledger.claim(msg.id, msg.threadId))) { out.skipped += 1; out.already += 1; continue; }
+      if (!retrying && !dryRun && !(await ledger.claim(msg.id, msg.threadId, {}, fence))) { out.skipped += 1; out.already += 1; continue; }
 
       const { category, confidence, why } = await classify(msg, { claude });
       if (!category) {
         // No draft exists, so a bounded retry is safe and keeps a real inquiry from being lost to
         // one transient classifier failure.
-        if (!dryRun) await ledger.mark(msg.id, 'retry', { reason: String(why || 'unclassified').slice(0, 200) });
+        if (!dryRun) await ledger.mark(msg.id, 'retry', { reason: String(why || 'unclassified').slice(0, 200) }, {}, fence);
         out.skipped += 1;
         out.samples.push({ subject: msg.subject.slice(0, 60), category: null, note: why });
         continue;
@@ -374,17 +388,18 @@ async function runLocked({ maxMessages, maxDrafts = Infinity, q, dryRun, fetchIm
         });
       }
       out.labelled += 1;
-      if (!dryRun) await ledger.mark(msg.id, 'labelled', { category });
+      if (!dryRun) await ledger.mark(msg.id, 'labelled', { category }, {}, fence);
 
       const draft = await draftReply(msg, category, { claude });
       if (draft.skip) {
-        if (!dryRun) await ledger.mark(msg.id, 'no_draft', { category, reason: String(draft.reason).slice(0, 200) });
+        if (!dryRun) await ledger.mark(msg.id, 'no_draft', { category, reason: String(draft.reason).slice(0, 200) }, {}, fence);
         out.samples.push({ subject: msg.subject.slice(0, 60), category, note: draft.reason });
         continue;
       }
 
+      let draftId = null;
       if (!dryRun) {
-        await gapi('/drafts', {
+        const created = await gapi('/drafts', {
           accessToken, method: 'POST', fetchImpl,
           body: {
             message: {
@@ -399,14 +414,21 @@ async function runLocked({ maxMessages, maxDrafts = Infinity, q, dryRun, fetchIm
             },
           },
         });
+        draftId = (created && created.id) || null;
       }
       out.drafted += 1;
-      if (!dryRun) await ledger.mark(msg.id, 'drafted', { category });
+      if (!dryRun) await ledger.mark(msg.id, 'drafted', { category, draftId }, {}, fence);
       out.samples.push({
         subject: msg.subject.slice(0, 60), category, confidence, note: 'draft created',
       });
     } catch (e) {
       out.errors.push(`${ref.id}: ${e.message}`);
+      if (e && e.code === 'FENCED_OUT') {
+        // Another runner holds the lease now: stop at once, take no further action.
+        out.ok = false;
+        out.fenced_out = true;
+        break;
+      }
     }
   }
   return out;

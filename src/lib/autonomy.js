@@ -449,6 +449,8 @@ const CRON_SCOPES = {
   // belongs to no one business, and an operator halting Abiozen should not blind the channel that
   // says which supplier correspondence is in an unknown state.
   'hourly-send-reconciliation':              { company: null,      agent: null },
+  // C13: platform watchdog for missed runs and alert-channel health. Stoppable like every cron.
+  'heartbeat-watchdog':                      { company: null,      agent: null },
   'daily-0utc-metrics-snapshot':             { company: null,      agent: null },
   // SAM.gov harvest. company-scoped: it writes federal_opportunities rows for ONE company, so
   // halting Abiozen must halt it. agent null — it reads a public index and files what it finds;
