@@ -83,3 +83,28 @@ test('POSTGRES: record() upserts by draft id and never touches clean-up columns'
     await c.end();
   }
 });
+
+test('POSTGRES: manifests are immutable — no edit, no delete, no truncate; approval recorded once', { skip: !DB && 'set TRIAGE_TEST_DATABASE_URL' }, async () => {
+  const { Client } = require('pg');
+  const c = new Client({ connectionString: DB });
+  await c.connect();
+  const schema = 'dcm_t_' + process.pid;
+  await c.query(`CREATE SCHEMA ${schema}`);
+  await c.query(`SET search_path TO ${schema}`);
+  const refused = async (sql) => { try { await c.query(sql); return false; } catch (e) { return /immutable/.test(e.message); } };
+  try {
+    await c.query(DDL);
+    await c.query(`INSERT INTO gmail_cleanup_manifests (manifest_sha256, mailbox, lines, candidates, total_bytes, with_attachments)
+                   VALUES ('abc', 'm', 'd1 m1 h 10 0\n', 1, 10, 0)`);
+    assert.equal(await refused(`UPDATE gmail_cleanup_manifests SET lines = 'd2 m2 h 10 0\n'`), true, 'lines edit');
+    assert.equal(await refused(`UPDATE gmail_cleanup_manifests SET candidates = 2`), true, 'count edit');
+    assert.equal(await refused(`DELETE FROM gmail_cleanup_manifests`), true, 'delete');
+    assert.equal(await refused(`TRUNCATE gmail_cleanup_manifests`), true, 'truncate');
+    await c.query(`UPDATE gmail_cleanup_manifests SET approved_at = NOW(), approved_by = 'owner'`);   // first approval: allowed
+    assert.equal(await refused(`UPDATE gmail_cleanup_manifests SET approved_by = 'someone else'`), true, 're-approval');
+    assert.equal((await c.query(`SELECT count(*)::int n FROM gmail_cleanup_manifests`)).rows[0].n, 1);
+  } finally {
+    await c.query(`DROP SCHEMA ${schema} CASCADE`);
+    await c.end();
+  }
+});

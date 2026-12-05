@@ -41,6 +41,39 @@ CREATE TABLE IF NOT EXISTS gmail_draft_inventory (
   deleted_at     TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS gmail_draft_inventory_verdict ON gmail_draft_inventory (verdict, internal_at);
+
+-- IMMUTABLE MANIFESTS. One row per frozen candidate list; the owner approves a manifest by its
+-- sha256. The trigger forbids DELETE and any change except recording the approval once, so the
+-- list that was approved is provably the list that is acted on.
+CREATE TABLE IF NOT EXISTS gmail_cleanup_manifests (
+  manifest_sha256  TEXT PRIMARY KEY,
+  mailbox          TEXT NOT NULL,
+  lines            TEXT NOT NULL,
+  candidates       INTEGER NOT NULL,
+  total_bytes      BIGINT NOT NULL,
+  with_attachments INTEGER NOT NULL,
+  created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  approved_at      TIMESTAMPTZ,
+  approved_by      TEXT
+);
+CREATE OR REPLACE FUNCTION gmail_cleanup_manifests_immutable() RETURNS trigger AS $fn$
+BEGIN
+  IF TG_OP IN ('DELETE', 'TRUNCATE') THEN RAISE EXCEPTION 'gmail_cleanup_manifests is immutable: % refused', TG_OP; END IF;
+  IF NEW.manifest_sha256 IS DISTINCT FROM OLD.manifest_sha256 OR NEW.lines IS DISTINCT FROM OLD.lines
+     OR NEW.mailbox IS DISTINCT FROM OLD.mailbox OR NEW.candidates IS DISTINCT FROM OLD.candidates
+     OR NEW.total_bytes IS DISTINCT FROM OLD.total_bytes OR NEW.created_at IS DISTINCT FROM OLD.created_at
+     OR (OLD.approved_at IS NOT NULL AND (NEW.approved_at IS DISTINCT FROM OLD.approved_at OR NEW.approved_by IS DISTINCT FROM OLD.approved_by)) THEN
+    RAISE EXCEPTION 'gmail_cleanup_manifests is immutable: only a first approval may be recorded';
+  END IF;
+  RETURN NEW;
+END $fn$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS gmail_cleanup_manifests_immutable ON gmail_cleanup_manifests;
+CREATE TRIGGER gmail_cleanup_manifests_immutable BEFORE UPDATE OR DELETE ON gmail_cleanup_manifests
+  FOR EACH ROW EXECUTE FUNCTION gmail_cleanup_manifests_immutable();
+-- Row triggers never fire on TRUNCATE.
+DROP TRIGGER IF EXISTS gmail_cleanup_manifests_no_truncate ON gmail_cleanup_manifests;
+CREATE TRIGGER gmail_cleanup_manifests_no_truncate BEFORE TRUNCATE ON gmail_cleanup_manifests
+  FOR EACH STATEMENT EXECUTE FUNCTION gmail_cleanup_manifests_immutable();
 `;
 
 function header(m, name) {
