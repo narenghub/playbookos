@@ -197,10 +197,43 @@ async function main() {
     // SELECT and INSERT, and deliberately NOT UPDATE and NOT DELETE. Two independent refusals then
     // stand between an audit event and its alteration: the privilege does not exist, and the
     // trigger would refuse even if it did.
+    // ── EVERY FEDERAL TABLE, GRANTED WHAT ITS ROUTES ACTUALLY USE ────────────
+    //
+    // Measured from the routes rather than guessed — the SQL verbs each table is actually subjected
+    // to in src/api/*.js and src/lib/office/*.js. The result worth noticing: NOT ONE federal table
+    // needs DELETE, which is the same conclusion the BUSINESS list above reached for the rest of
+    // the schema. So no DELETE is granted anywhere, and a runtime credential cannot remove a
+    // federal record at all.
+    //
+    // opportunity_audit_events is the one asymmetry: SELECT and INSERT only, never UPDATE. A
+    // trigger already refuses an alteration, but a trigger is ONE mechanism guarding the record an
+    // audit reads — and, critically, a row trigger does NOT fire on TRUNCATE. Only the absence of
+    // the privilege stops that. See the refusals below, which prove all four.
+    const FEDERAL_GRANTS = [
+      ['federal_opportunities', 'SELECT, INSERT, UPDATE'],
+      ['opportunity_assessments', 'SELECT, INSERT'],
+      ['opportunity_assignments', 'SELECT, INSERT, UPDATE'],
+      ['opportunity_proposals', 'SELECT, INSERT, UPDATE'],
+      ['opportunity_submissions', 'SELECT, INSERT, UPDATE'],
+      ['opportunity_verification_tasks', 'SELECT, INSERT, UPDATE'],
+      ['opportunity_import_batches', 'SELECT, INSERT, UPDATE'],
+      ['opportunity_documents', 'SELECT, INSERT, UPDATE'],
+      ['opportunity_bid_reviews', 'SELECT, INSERT'],
+      ['opportunity_duplicate_candidates', 'SELECT, INSERT, UPDATE'],
+      // APPEND ONLY. No UPDATE, no DELETE, no TRUNCATE.
+      ['opportunity_audit_events', 'SELECT, INSERT'],
+    ];
     const auditTable = await tableExists(q, 'opportunity_audit_events');
-    if (auditTable) {
-      await q('GRANT SELECT, INSERT ON opportunity_audit_events TO playbookos_app');
+    let federalGranted = 0;
+    for (const [t, privs] of FEDERAL_GRANTS) {
+      if (!(await tableExists(q, t))) continue;
+      await q(`GRANT ${privs} ON ${t} TO playbookos_app`);
+      federalGranted += 1;
     }
+    federalGranted === FEDERAL_GRANTS.length
+      ? ok(`all ${federalGranted} federal tables granted exactly what their routes use — no DELETE on any`)
+      : bad(`only ${federalGranted} of ${FEDERAL_GRANTS.length} federal tables were present to grant`,
+        'this check asserted nothing about the absent ones');
     // intake_documents: UPDATE on everything EXCEPT the verdict columns.
     await q(`GRANT SELECT, INSERT ON intake_documents TO playbookos_app`);
     await q(`GRANT UPDATE (${APP_COLUMNS.join(', ')}) ON intake_documents TO playbookos_app`);
@@ -234,6 +267,32 @@ async function main() {
         bad('app INSERT into opportunity_audit_events → PERMISSION DENIED',
           'the application must be able to RECORD audit events; only altering them is forbidden');
       } else ok('app may INSERT into opportunity_audit_events — recording is allowed');
+
+      // ── TRUNCATE AND DISABLE TRIGGER, WHICH THE TRIGGER CANNOT STOP ────────
+      //
+      // A row-level trigger does NOT fire on TRUNCATE. So the append-only trigger — the thing the
+      // audit trail's integrity has been resting on — is NO PROTECTION AT ALL against
+      // `TRUNCATE opportunity_audit_events`. Only the absence of the privilege is. And
+      // `ALTER TABLE … DISABLE TRIGGER` would remove the trigger's protection outright; it requires
+      // table OWNERSHIP, which the application role must therefore not have.
+      //
+      // Both asserted by attempting them, because this is exactly the case where "it would be
+      // refused anyway" is a prediction about a mechanism that provably does not apply.
+      const trunc = await refused(app, 'TRUNCATE opportunity_audit_events');
+      if (trunc && /permission denied|must be owner/i.test(trunc)) {
+        ok(`app TRUNCATE on opportunity_audit_events → REFUSED (${/must be owner/i.test(trunc) ? 'not the owner' : 'permission denied'})`);
+      } else if (trunc && /append-only/i.test(trunc)) {
+        bad('TRUNCATE was refused by the trigger', 'a row trigger does not fire on TRUNCATE — this '
+          + 'refusal cannot be coming from where it appears to; investigate before trusting it');
+      } else {
+        bad('app TRUNCATE on opportunity_audit_events was NOT refused', trunc || 'it succeeded — '
+          + 'the append-only trigger does not fire on TRUNCATE, so the audit trail was erasable');
+      }
+
+      const disable = await refused(app, 'ALTER TABLE opportunity_audit_events DISABLE TRIGGER ALL');
+      (disable && /permission denied|must be owner|owner of/i.test(disable))
+        ? ok('app ALTER TABLE … DISABLE TRIGGER → REFUSED — the app does not own the table')
+        : bad('the application could DISABLE the append-only trigger', disable || 'it succeeded');
 
       for (const [label, sql] of [
         ['UPDATE', "UPDATE opportunity_audit_events SET action = 'rewritten'"],
