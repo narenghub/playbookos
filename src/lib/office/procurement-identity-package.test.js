@@ -615,3 +615,123 @@ test('narrowing did NOT weaken the evidenceBasis requirement', async () => {
     'a default basis is still refused, narrowed or not',
   );
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PROJECTED PROFITABILITY — the question that is answerable BEFORE submitting.
+//
+// grossMargin needs an AWARD VALUE, which does not exist until after an award, so "no margin yet"
+// was the correct and permanent answer right up to the moment of submission. A bid could be
+// assembled, approved and submitted with nobody having computed whether it made money.
+//
+// These assert the projection AND that it can never be confused with realized profit, which is the
+// failure mode that keeps recurring here: published list pricing arriving as "contract value".
+// ─────────────────────────────────────────────────────────────────────────────
+
+const BIDW = require('./bid-workflow');
+
+const completeLanded = () => LC.landedCost(
+  { unit_cost: 80, quantity: 10, freight: 150, duties: 60, packaging: 40 },
+  { applicable: ['duties', 'packaging'] },
+);
+
+test('a complete landed cost and a proposed bid price yield a projected profit and margin', () => {
+  const landed = completeLanded();
+  assert.equal(landed.complete, true, 'precondition: the landed cost must be complete');
+  const p = LC.projectedProfit({ bid_price: 1500, landed });
+  assert.equal(p.status, 'ok');
+  // 80*10 + 150 + 60 + 40 = 1050. 1500 - 1050 = 450. 450/1500 = 0.30
+  assert.equal(p.landed_total, 1050);
+  assert.equal(p.projected_gross_profit, 450);
+  assert.equal(Number(p.projected_margin.toFixed(4)), 0.3);
+});
+
+test('a PARTIAL landed cost yields no projection at all, not a smaller one', () => {
+  const partial = LC.landedCost({ unit_cost: 80, quantity: 10 });   // no freight
+  assert.equal(partial.complete, false, 'precondition: this landed cost is incomplete');
+  const p = LC.projectedProfit({ bid_price: 1500, landed: partial });
+  assert.equal(p.status, 'unknown');
+  assert.equal(p.projected_gross_profit, null, 'a number here would overstate profit');
+  assert.equal(p.projected_margin, null);
+  assert.match(p.because, /not subtracted/);
+});
+
+test('no proposed bid price yields no projection — and says a list price is not one', () => {
+  for (const price of [undefined, null, 0, -5, '', 'tbd']) {
+    const p = LC.projectedProfit({ bid_price: price, landed: completeLanded() });
+    assert.equal(p.status, 'unknown', `should be unknown for ${JSON.stringify(price)}`);
+    assert.equal(p.projected_gross_profit, null);
+    assert.deepStrictEqual(p.missing, ['bid_price']);
+  }
+});
+
+test('a bid at or below landed cost is BLOCKED, not merely a thin margin', () => {
+  for (const price of [1050, 1000, 1]) {
+    const p = LC.projectedProfit({ bid_price: price, landed: completeLanded() });
+    assert.equal(p.status, 'blocked', `${price} is at or below a landed cost of 1050`);
+    assert.ok(p.projected_gross_profit <= 0);
+    assert.match(p.because, /at or below|projected loss/);
+  }
+});
+
+test('a projection is never shaped like a realized margin — the fields do not collide', () => {
+  const landed = completeLanded();
+  const proj = LC.projectedProfit({ bid_price: 1500, landed });
+  const real = LC.grossMargin({ award_value: 1500, landed });
+  // The arithmetic is deliberately identical; the LABELLING is what must differ.
+  assert.equal(proj.basis, 'proposed_bid');
+  assert.equal(proj.is_realized, false);
+  assert.ok(!('margin' in proj), 'a projection must not expose the realized field name `margin`');
+  assert.ok(!('projected_margin' in real), 'a realized margin must not expose a projected field');
+  assert.ok(!('projected_gross_profit' in real));
+  assert.match(proj.because, /PROJECTION, not an award/);
+  assert.match(real.because, /award value/);
+});
+
+test('an award value is NOT accepted as a stand-in for a proposed bid price', () => {
+  // Passing the award-shaped key alone must leave the projection unknown, rather than quietly
+  // projecting off a number that describes a different thing.
+  const p = LC.projectedProfit({ award_value: 1500, landed: completeLanded() });
+  assert.equal(p.status, 'unknown');
+  assert.deepStrictEqual(p.missing, ['bid_price']);
+});
+
+test('canSubmit REFUSES a proposal with no projected profitability', () => {
+  const r = BIDW.canSubmit(
+    { id: 'prop-1', state: 'approved', evidence_basis: 'real_registry' },
+    { submittedBy: 'naren', method: 'piee' },
+  );
+  assert.equal(r.ok, false);
+  assert.equal(r.code, 'NO_PROJECTED_PROFIT');
+  assert.match(r.because, /projected gross profit and margin must exist and be positive/);
+});
+
+test('canSubmit REFUSES when the projection is blocked or unknown', () => {
+  const landed = completeLanded();
+  for (const projected of [
+    LC.projectedProfit({ bid_price: 1000, landed }),                                 // blocked
+    LC.projectedProfit({ bid_price: 1500, landed: LC.landedCost({ unit_cost: 1 }) }), // unknown
+  ]) {
+    const r = BIDW.canSubmit(
+      { id: 'prop-1', state: 'approved', evidence_basis: 'real_registry' },
+      { submittedBy: 'naren', method: 'piee', projected },
+    );
+    assert.equal(r.ok, false, `status ${projected.status} must refuse`);
+    assert.equal(r.code, 'NO_PROJECTED_PROFIT');
+  }
+});
+
+test('canSubmit allows it once the projection is positive — and the FIXTURE bar still wins', () => {
+  const projected = LC.projectedProfit({ bid_price: 1500, landed: completeLanded() });
+  assert.equal(projected.status, 'ok');
+  assert.equal(BIDW.canSubmit(
+    { id: 'prop-1', state: 'approved', evidence_basis: 'real_registry' },
+    { submittedBy: 'naren', method: 'piee', projected },
+  ).ok, true);
+  // A profitable projection must not buy a fixture proposal a way through.
+  const fx = BIDW.canSubmit(
+    { id: 'prop-2', state: 'approved', evidence_basis: 'fixture' },
+    { submittedBy: 'naren', method: 'piee', projected },
+  );
+  assert.equal(fx.ok, false);
+  assert.equal(fx.code, 'FIXTURE', 'the fixture bar is checked before profitability, and still holds');
+});

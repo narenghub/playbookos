@@ -58,6 +58,7 @@ const {
 const REG = require('../lib/office/capability-registry');
 const ASSIGN = require('../lib/office/assignment-workflow');
 const BID = require('../lib/office/bid-workflow');
+const LC = require('../lib/office/landed-cost');
 const AUDIT = require('../lib/office/opportunity-audit');
 const SCOPE = require('../lib/office/scope');
 const EARLY = require('../lib/office/early-signals');
@@ -810,7 +811,22 @@ router.post('/federal/opportunities/:id/submissions', owner, async (req, res) =>
     if (!p) {
       return res.status(404).json({ error: 'no such proposal for this opportunity and company' });
     }
-    const can = BID.canSubmit(p, { submittedBy: b.submitted_by || actorOf(req), method: b.method });
+    // ── PROJECTED PROFITABILITY, COMPUTED HERE AND NEVER ACCEPTED ───────────
+    //
+    // opportunity_proposals carries no cost or price column, so the landed-cost components and the
+    // proposed bid price arrive in the request. What does NOT arrive is the profit: the caller
+    // supplies inputs, this computes the result. A client-supplied margin is a number nobody
+    // checked, and the first time it is wrong is the time it mattered.
+    //
+    // Not persisted as columns — that would be a migration nobody authorized — but recorded in the
+    // audit detail below, so the projection a submission rested on is readable afterwards.
+    const projected = LC.projectedProfit({
+      bid_price: b.bid_price,
+      landed: LC.landedCost(b.landed_cost || {}, { currency: b.currency }),
+    });
+    const can = BID.canSubmit(p, {
+      submittedBy: b.submitted_by || actorOf(req), method: b.method, projected,
+    });
     if (!can.ok) return refuse(res, can);
 
     const id = newId('sub');
@@ -824,7 +840,20 @@ router.post('/federal/opportunities/:id/submissions', owner, async (req, res) =>
         b.method, b.confirmation_reference || null]);
     await audit(req, {
       action: 'submission.recorded', opportunityId: req.params.id,
-      detail: { submission_id: id, proposal_id: p.id, method: b.method },
+      detail: {
+        submission_id: id, proposal_id: p.id, method: b.method,
+        // The projection this submission rested on, kept with it. `projected_` throughout and
+        // is_realized: false, so no later reader can mistake it for money received.
+        projected_profitability: {
+          basis: projected.basis,
+          is_realized: projected.is_realized,
+          bid_price: projected.bid_price,
+          landed_total: projected.landed_total,
+          projected_gross_profit: projected.projected_gross_profit,
+          projected_margin: projected.projected_margin,
+          because: projected.because,
+        },
+      },
     });
     return res.status(201).json({
       submission: rows[0],

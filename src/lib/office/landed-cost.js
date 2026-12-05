@@ -161,7 +161,89 @@ function grossMargin({ award_value: awardValue, landed }) {
   };
 }
 
+// ── PROJECTED PROFITABILITY, WHICH IS A DIFFERENT QUESTION FROM REALIZED ────
+//
+// `grossMargin` above answers "what did we make", and it requires an AWARD VALUE — which, by
+// definition, does not exist until after an award. That is correct for realized profitability and it
+// left the only question that matters at decision time unanswerable: before submitting, is this bid
+// profitable AT THE PRICE WE ARE ABOUT TO PROPOSE?
+//
+// The lifecycle demonstration printed the consequence as a pass: "a COMPLETE landed cost still
+// yields no margin without an award value". True, and it meant a bid could be assembled, approved
+// and submitted with nobody having computed whether it made money.
+//
+// ── WHY THIS IS A SEPARATE FUNCTION AND NOT A PARAMETER ─────────────────────
+//
+// A proposed bid price and an award value are not interchangeable numbers wearing different labels.
+// One is our offer, the other is the Government's obligation; one is a projection, the other is
+// fact. Putting them in one function with an either/or argument is how a projection ends up in a
+// report as revenue — the same way published list pricing kept arriving as "contract value".
+//
+// So the two never share a field name. This returns `projected_gross_profit` and `projected_margin`
+// with `basis: 'proposed_bid'` and `is_realized: false`; `grossMargin` returns `margin`. A reader
+// who sees `projected_` cannot mistake it for money received, and a spreadsheet that drops the
+// prefix drops the only word that made it true.
+//
+/**
+ * Projected gross profit and margin from a COMPLETE landed cost and a PROPOSED bid price.
+ *
+ * Never returns a number from a partial cost, for the reason in this file's header: every omitted
+ * component is a cost that was not subtracted, so a partial cost overstates profit.
+ *
+ * @param {{bid_price:number|null|undefined, landed:object}} p
+ */
+function projectedProfit({ bid_price: bidPrice, landed }) {
+  const base = { basis: 'proposed_bid', is_realized: false, projected_gross_profit: null, projected_margin: null };
+
+  if (!landed || landed.complete !== true) {
+    const why = !landed ? 'no landed cost was assembled'
+      : `the landed cost is incomplete — ${landed.because}`;
+    return {
+      ...base,
+      status: 'unknown',
+      landed_total: null,
+      because: `${why}. No projected profit is returned from a partial cost, because every omitted `
+        + 'component is a cost that was not subtracted',
+      missing: landed ? [...(landed.missing || []), ...(landed.undeclared || [])] : ['landed_cost'],
+    };
+  }
+
+  if (!present(bidPrice) || !(Number(bidPrice) > 0)) {
+    return {
+      ...base,
+      status: 'unknown',
+      landed_total: landed.total,
+      because: 'the landed cost is complete, but no proposed bid price has been set. A projection '
+        + 'needs the price WE intend to offer — not a list price, not an estimate of the award',
+      missing: ['bid_price'],
+    };
+  }
+
+  const price = Number(bidPrice);
+  const profit = price - landed.total;
+  const margin = profit / price;
+  // A bid at or below landed cost is BLOCKED, not merely a small number. Submitting it is agreeing
+  // to lose money on delivery, which is a decision somebody must take deliberately rather than
+  // inherit from a rounding.
+  return {
+    ...base,
+    status: profit > 0 ? 'ok' : 'blocked',
+    projected_gross_profit: profit,
+    projected_margin: margin,
+    landed_total: landed.total,
+    bid_price: price,
+    because: profit > 0
+      ? `projected ${(margin * 100).toFixed(1)}% on a proposed bid of ${landed.currency} `
+        + `${price.toFixed(2)} against a complete landed cost of ${landed.currency} `
+        + `${landed.total.toFixed(2)} — a PROJECTION, not an award`
+      : `a proposed bid of ${landed.currency} ${price.toFixed(2)} is at or below the complete `
+        + `landed cost of ${landed.currency} ${landed.total.toFixed(2)}: projected loss of `
+        + `${landed.currency} ${Math.abs(profit).toFixed(2)}`,
+    missing: [],
+  };
+}
+
 module.exports = {
   REQUIRED, CONDITIONAL, OPTIONAL, ALL_COMPONENTS,
-  present, landedCost, grossMargin,
+  present, landedCost, grossMargin, projectedProfit,
 };

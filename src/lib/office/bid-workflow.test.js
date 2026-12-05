@@ -110,9 +110,32 @@ test('a submission names a person', () => {
   assert.match(r.because, /The system submitted it/);
 });
 
+// A positive PROJECTED profitability is now a precondition of recording a submission, so this test
+// supplies one. It used to pass without any profitability at all, which was the gap: a bid could be
+// approved and submitted with nobody having computed whether it made money at the offered price.
+// The shape is the real one — landedCost() + projectedProfit(), not a hand-written object — so a
+// change to either would surface here rather than being asserted around.
+const LCT = require('./landed-cost');
+const positiveProjection = () => LCT.projectedProfit({
+  bid_price: 1500,
+  landed: LCT.landedCost(
+    { unit_cost: 80, quantity: 10, freight: 150, duties: 60, packaging: 40 },
+    { applicable: ['duties', 'packaging'] },
+  ),
+});
+
 test('an approved real proposal may have a submission recorded', () => {
+  const projected = positiveProjection();
+  assert.strictEqual(projected.status, 'ok', 'precondition: the projection must be positive');
   assert.strictEqual(
-    B.canSubmit(proposal({ state: 'approved' }), { submittedBy: 'naren', method: 'piee' }).ok, true);
+    B.canSubmit(proposal({ state: 'approved' }),
+      { submittedBy: 'naren', method: 'piee', projected }).ok, true);
+});
+
+test('…and may NOT without one — the precondition is real, not decorative', () => {
+  const r = B.canSubmit(proposal({ state: 'approved' }), { submittedBy: 'naren', method: 'piee' });
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.code, 'NO_PROJECTED_PROFIT');
 });
 
 // ── OUTCOME ─────────────────────────────────────────────────────────────────

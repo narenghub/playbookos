@@ -166,7 +166,7 @@ function canApprove(proposal, actor, { approvalId } = {}) {
  *
  * Note the wording throughout. Nothing here sends anything.
  */
-function canSubmit(proposal, { submittedBy, method } = {}) {
+function canSubmit(proposal, { submittedBy, method, projected } = {}) {
   if (!proposal) return no('NO_PROPOSAL', 'There is no proposal to record a submission against.');
   if (proposal.evidence_basis === FIXTURE) {
     return no('FIXTURE', 'This is a FIXTURE proposal. A fixture can never reach a submission record.');
@@ -183,6 +183,30 @@ function canSubmit(proposal, { submittedBy, method } = {}) {
   }
   if (!SUBMISSION_METHODS.includes(method)) {
     return no('BAD_METHOD', `method must be one of: ${SUBMISSION_METHODS.join(', ')}`);
+  }
+  // ── PROJECTED PROFITABILITY IS A PRECONDITION OF SUBMITTING, NOT A REPORT ──
+  //
+  // A proposal could previously be assembled, approved and submitted with nobody having computed
+  // whether it made money at the price being offered. The reason was structural rather than
+  // careless: the only margin function took an AWARD VALUE, which does not exist before an award,
+  // so "no margin yet" was the correct and permanent answer right up to the moment of submission.
+  //
+  // `projected` is the result of landedCost + projectedProfit — a complete landed cost against the
+  // price WE propose. Absent, it refuses; at or below cost, it refuses. Neither is a judgement
+  // about whether a thin margin is worth bidding: that is the owner's call, and the refusal exists
+  // so the call is MADE rather than defaulted into.
+  //
+  // Deliberately NOT a check on award value: a submission has no award, and asking for one here
+  // would be the award/projection confusion this is built to keep apart.
+  if (!projected || projected.status !== 'ok') {
+    const why = !projected
+      ? 'no projected profitability has been computed for this proposal'
+      : `projected profitability is ${projected.status}: ${projected.because}`;
+    return no('NO_PROJECTED_PROFIT',
+      `${why}. A submission commits Abiozen to deliver at the proposed price, so the projected `
+      + 'gross profit and margin must exist and be positive before the submission is recorded. '
+      + 'Compute it with landedCost() + projectedProfit(); a partial cost does not count, and an '
+      + 'award value is not a substitute.');
   }
   return yes('record_submission');
 }
