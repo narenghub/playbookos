@@ -1,0 +1,75 @@
+'use strict';
+// node --test src/lib/agents/draft-cleanup.test.js
+//   TRIAGE_TEST_DATABASE_URL=postgres://… adds the real-Postgres upsert test.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { classify, byProvenance, record, DDL } = require('./draft-cleanup');
+
+const MB = 'sales@abiozen.com';
+const msg = ({ to = MB, subject = 'Re: New Bulk RFQ', snippet = 'Thanks — Naren B Abiozen LLC', at = '2026-12-04T20:48:10Z', id = 'm1' } = {}) => ({
+  id, threadId: 't1', internalDate: String(Date.parse(at)), snippet,
+  payload: { headers: [{ name: 'To', value: to }, { name: 'Subject', value: subject }] },
+});
+
+test('a loop draft is flagged by BOTH classifiers', () => {
+  const c = classify(msg(), MB);
+  assert.equal(c.verdict, 'loop');
+  assert.equal(c.by_recipient, true);
+  assert.equal(c.by_provenance, true);
+});
+
+test('a human note to self is NOT cleaned: recipient alone is not enough', () => {
+  const c = classify(msg({ subject: 'Reminder: call supplier', snippet: 'call them', at: '2026-12-02T14:27:00Z' }), MB);
+  assert.equal(c.verdict, 'review');
+  assert.match(c.reasons, /not:cron_minute/);
+});
+
+test('a real reply to a customer is kept even at a triage minute', () => {
+  const c = classify(msg({ to: 'buyer@pharma.example', subject: 'Quote for API', snippet: 'Best, Naren', at: '2026-12-03T10:03:00Z' }), MB);
+  assert.equal(c.verdict, 'keep');
+});
+
+test('a triage-signed reply to an external customer is review, never loop', () => {
+  const c = classify(msg({ to: 'buyer@pharma.example' }), MB);
+  assert.equal(c.verdict, 'review');   // B matches, A does not: a human decides
+});
+
+test('nothing after the fix is ever a loop draft', () => {
+  const c = classify(msg({ at: '2026-12-04T21:03:00Z' }), MB);
+  assert.equal(c.verdict, 'review');
+  assert.match(c.reasons, /not:before_fix/);
+});
+
+test('provenance never reads the recipient', () => {
+  const p = byProvenance({ subject: 'Re: x', snippet: 'Naren B Abiozen LLC', internalDate: String(Date.parse('2026-12-04T10:18:00Z')) });
+  assert.equal(p.match, true);
+});
+
+test('triage minute window is ±3', () => {
+  for (const [at, ok] of [['10:00', true], ['10:06', true], ['10:07', false], ['10:10', false], ['10:51', true], ['10:52', false]]) {
+    const p = byProvenance({ subject: 'Re: x', snippet: 'Naren B Abiozen LLC', internalDate: String(Date.parse(`2026-12-04T${at}:00Z`)) });
+    assert.equal(p.match, ok, at);
+  }
+});
+
+const DB = process.env.TRIAGE_TEST_DATABASE_URL;
+test('POSTGRES: record() upserts by draft id and never touches clean-up columns', { skip: !DB && 'set TRIAGE_TEST_DATABASE_URL' }, async () => {
+  const { Client } = require('pg');
+  const c = new Client({ connectionString: DB });
+  await c.connect();
+  const schema = 'dc_t_' + process.pid;
+  await c.query(`CREATE SCHEMA ${schema}`);
+  await c.query(`SET search_path TO ${schema}`);
+  const q = (s, p) => c.query(s, p);
+  try {
+    await q(DDL); await q(DDL);                          // idempotent
+    await record(q, { draftId: 'r-1', message: msg(), mailbox: MB });
+    await q(`UPDATE gmail_draft_inventory SET archived_at = NOW(), cleanup_batch = 'b1' WHERE draft_id = 'r-1'`);
+    await record(q, { draftId: 'r-1', message: msg(), mailbox: MB });   // re-inventory
+    const r = (await q(`SELECT count(*)::int n, max(cleanup_batch) b, bool_and(archived_at IS NOT NULL) a FROM gmail_draft_inventory`)).rows[0];
+    assert.deepEqual(r, { n: 1, b: 'b1', a: true });
+  } finally {
+    await c.query(`DROP SCHEMA ${schema} CASCADE`);
+    await c.end();
+  }
+});
