@@ -52,14 +52,31 @@ function byRecipient(to, mailbox) {
   return String(to).toLowerCase().includes(String(mailbox).toLowerCase());
 }
 
-/** Classifier B. Never reads the recipient. Returns { match, reasons[] } for the record. */
+/** Decoded text of a format=full message: every text/plain part, else the snippet. */
+function bodyText(m) {
+  const out = [];
+  const walk = (part) => {
+    if (!part) return;
+    if (/^text\/plain/i.test(part.mimeType || '') && part.body && part.body.data) {
+      out.push(Buffer.from(String(part.body.data).replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'));
+    }
+    (part.parts || []).forEach(walk);
+  };
+  walk(m.payload);
+  return out.length ? out.join('\n') : String(m.snippet || '');
+}
+
+/** Classifier B. Never reads the recipient. Returns { match, reasons[] } for the record.
+ *  The signature is the END of a triage draft, so it must be read from the body: Gmail's snippet
+ *  is only the first ~200 characters. (The first production run read the snippet and matched
+ *  nothing, which sent every draft to 'review' instead of cleaning anything.) */
 function byProvenance({ subject, snippet, internalDate }) {
   const at = Number(internalDate);
   const min = new Date(at).getUTCMinutes();
   const checks = {
     cron_minute: TRIAGE_MINUTES.some((t) => Math.abs(min - t) <= 3),
     reply_subject: /^\s*re:/i.test(String(subject)),
-    triage_signature: /naren b\s*abiozen llc/i.test(String(snippet).replace(/\s+/g, ' ')),
+    triage_signature: /naren b\s*\/?\s*abiozen llc/i.test(String(snippet).replace(/\s+/g, ' ')),
     before_fix: at < FIX_AT_MS,
   };
   const failed = Object.keys(checks).filter((k) => !checks[k]);
@@ -70,7 +87,7 @@ function classify(m, mailbox) {
   const to = header(m, 'To');
   const subject = header(m, 'Subject');
   const a = byRecipient(to, mailbox);
-  const b = byProvenance({ subject, snippet: m.snippet || '', internalDate: m.internalDate });
+  const b = byProvenance({ subject, snippet: bodyText(m), internalDate: m.internalDate });
   const verdict = a && b.match ? 'loop' : (a || b.match ? 'review' : 'keep');
   return {
     verdict, by_recipient: a, by_provenance: b.match,
@@ -96,4 +113,4 @@ async function record(q, { draftId, message, mailbox }) {
   return c;
 }
 
-module.exports = { DDL, classify, byRecipient, byProvenance, record, FIX_AT_MS, TRIAGE_MINUTES };
+module.exports = { DDL, classify, bodyText, byRecipient, byProvenance, record, FIX_AT_MS, TRIAGE_MINUTES };
