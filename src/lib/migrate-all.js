@@ -481,15 +481,25 @@ const SCHEMA_STEPS = [
     run: (q) => q(require('./heartbeats').DDL),
   },
   {
+    // Owner-approved Gmail clean-up: encrypted archive (immutable; purge only with an owner
+    // approval after 90 days), per-draft progress, append-only action log, purge approvals
+    // (src/lib/agents/draft-archive.js). Inert until scripts/draft-cleanup-run.js is run by hand.
+    name: 'gmail draft archive + cleanup progress',
+    required: true,
+    run: (q) => q(require('./agents/draft-archive').DDL),
+  },
+  {
     // LAST on purpose, and it stays last through every merge. This creates the table boot reads to
     // decide whether a build may run, and the row recording a release is written only after every
     // step above has succeeded. Creating it last keeps the sequence honest: the evidence cannot
     // exist before the work it describes.
     //
-    // Both sides of this merge appended a step to the same slot. Keeping only one would have lost
-    // either the heartbeats table or the clearance gate; ordering them the other way round would
-    // have put the evidence before the work. So: heartbeats above, ledger here, and anything added
-    // later goes ABOVE this block.
+    // TWO MERGES IN A ROW HAVE LANDED IN THIS SLOT, AND THE RULE HELD BOTH TIMES. PR #11 appended
+    // the heartbeats step here; PR #12 appended the gmail archive. Keeping only one side would have
+    // lost a table outright, and putting either below the ledger would have written the evidence
+    // before the work. The instruction in this comment — ANYTHING ADDED LATER GOES ABOVE THIS
+    // BLOCK — is what resolved both, which is why it is phrased as an instruction to the next
+    // person rather than as an explanation of a past decision.
     //
     // Its second statement re-applies the runtime REVOKE on every migration, because
     // prod-roles.sql re-grants on ALL TABLES and ALTER DEFAULT PRIVILEGES would otherwise hand
