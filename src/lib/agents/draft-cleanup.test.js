@@ -22,6 +22,7 @@ test('a human note to self is NOT cleaned: recipient alone is not enough', () =>
   const c = classify(msg({ subject: 'Reminder: call supplier', snippet: 'call them', at: '2026-12-02T14:27:00Z' }), MB);
   assert.equal(c.verdict, 'review');
   assert.match(c.reasons, /not:cron_minute/);
+  assert.match(c.reasons, /not:triage_output/);
 });
 
 test('a real reply to a customer is kept even at a triage minute', () => {
@@ -107,4 +108,19 @@ test('POSTGRES: manifests are immutable — no edit, no delete, no truncate; app
     await c.query(`DROP SCHEMA ${schema} CASCADE`);
     await c.end();
   }
+});
+
+test('the production loop body ("No reply is needed.") is recognised as triage output', () => {
+  const m = msg({ snippet: 'No reply is needed.', at: '2026-11-29T16:18:30Z' });
+  m.payload.mimeType = 'text/plain';
+  m.payload.body = { data: Buffer.from('No reply is needed.').toString('base64url') };
+  const c = classify(m, MB);
+  assert.equal(c.verdict, 'loop');
+  assert.equal(c.body_80, 'No reply is needed.');
+  assert.match(c.body_sha256, /^[0-9a-f]{64}$/);
+});
+
+test('the no-reply sentinel must be the WHOLE body: a human sentence containing it is not triage output', () => {
+  const m = msg({ snippet: 'Thanks Raj — no reply is needed. I will call you Monday about the 5 kg order.' });
+  assert.equal(classify(m, MB).verdict, 'review');
 });
