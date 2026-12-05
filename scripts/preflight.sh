@@ -824,11 +824,24 @@ pf_step "the release posture is still inert where it must be" node scripts/check
 # They go LAST, after the suite and every DB check, because three of them boot a server or apply a
 # migration chain and are the slowest things here. A failure in any one still fails the whole gate.
 
-pf_step "the release clearance gate cannot be talked past" node scripts/check-release-gate.js
+pf_step "the release clearance gate cannot be talked past" \
+  node scripts/with-app-server.js --db-only node scripts/check-release-gate.js
 
-pf_step "a restored dump proves the release delta, not the release's own say-so" node scripts/verify-release-delta-on-restore.js
+# verify-release-delta-on-restore.js is deliberately NOT here, and I had it wrong.
+#
+# I listed it as a gate that "ran in nothing" and wired it in. It then exited 3 — NOT EXECUTED —
+# because it needs a dump of the database being released TO, and there is none on a build machine.
+# release.sh:144 already says why, in writing: "The delta rehearsal cannot live there: it needs a
+# dump of the database being released to, and preflight has to pass on a laptop with no production
+# data on it. So it lives here, and for PRODUCTION it is required rather than suggested."
+#
+# It was never unwired. It runs in the RELEASE path, where a dump exists and where release.sh dies
+# if it exits non-zero. Leaving it in preflight would make the gate permanently unable to reach
+# exit 0 — a check that can never pass is worse than one nothing runs, because it trains people to
+# ignore the verdict.
 
-pf_step "the SAM pause removes exactly one schedule and leaves every other cron alone" node scripts/check-sam-pause-guard.js
+pf_step "the SAM pause removes exactly one schedule and leaves every other cron alone" \
+  node scripts/with-app-server.js --db-only node scripts/check-sam-pause-guard.js
 
 pf_step "the federal lifecycle reaches approval readiness and stops, with every named control exercised" \
   node scripts/with-app-server.js node scripts/federal-lifecycle-demo.js

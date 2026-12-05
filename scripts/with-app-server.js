@@ -55,9 +55,18 @@ const APP_PORT = Number(process.env.WITH_APP_SERVER_PORT || 3399);
 // nothing outside this process needs to know it.
 const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(24).toString('base64url');
 
-const cmd = process.argv.slice(2);
+// ── --db-only: A DATABASE, WITHOUT A SERVER ─────────────────────────────────
+//
+// Three gates (check-release-gate.js, verify-release-delta-on-restore.js,
+// check-sam-pause-guard.js) need a MIGRATED DATABASE and no listening server — the pause guard boots
+// server.js itself, twice, to compare what each boot registers. Wiring them into preflight without
+// one is how they went red on their first honest run: the pause guard's unpaused boot never reached
+// the cron section, registered nothing, and the guard correctly refused to call 0 == 0 a pass.
+const argv = process.argv.slice(2);
+const dbOnly = argv[0] === '--db-only';
+const cmd = dbOnly ? argv.slice(1) : argv;
 if (!cmd.length) {
-  console.error('NOT EXECUTED  usage: node scripts/with-app-server.js <command...>');
+  console.error('NOT EXECUTED  usage: node scripts/with-app-server.js [--db-only] <command...>');
   process.exit(EXIT_NOT_EXECUTED);
 }
 
@@ -166,6 +175,45 @@ async function healthy(url, ms = 1500) {
     }
   } else {
     console.log('  --    using the DATABASE_URL already in the environment');
+  }
+
+  // ── --db-only stops here: a migrated database, no server ─────────────────
+  //
+  // MIGRATION_DATABASE_URL is set to the same value deliberately. check-release-gate.js reads both,
+  // and on a throwaway cluster there is one role; the gate's job here is the CLEARANCE logic, not
+  // the credential split, which check-db-role-separation.js proves separately against real grants.
+  if (dbOnly) {
+    // RELEASE_GATE_CONFIRM is set ONLY when this process provisioned the cluster itself.
+    //
+    // check-release-gate.js refuses to run without it, because it writes ledger rows and RENAMES
+    // verified_capabilities — it wants a human to confirm the target is disposable. When the runner
+    // CREATED the target seconds ago, it is disposable by construction, and this process is the only
+    // thing that knows that. But if a human supplied DATABASE_URL, the runner knows nothing about
+    // what is in it, so the confirmation stays theirs to give. Setting it unconditionally would turn
+    // a safety question into a default answer, on somebody else's database.
+    const confirm = provisioned ? { RELEASE_GATE_CONFIRM: '1' } : {};
+    if (!provisioned) {
+      console.log('  --    DATABASE_URL was supplied, so RELEASE_GATE_CONFIRM is NOT set — a check '
+        + 'that rewrites rows must be confirmed by whoever owns the database');
+    }
+    const rcDb = await new Promise((resolve) => {
+      const child = spawn(cmd[0], cmd.slice(1), {
+        cwd: ROOT,
+        stdio: 'inherit',
+        env: {
+          ...process.env,
+          DATABASE_URL: dbUrl,
+          MIGRATION_DATABASE_URL: dbUrl,
+          PGSSLMODE: 'disable',
+          JWT_SECRET,
+          ...confirm,
+        },
+      });
+      child.on('error', (e) => { console.error(`FAIL  could not run ${cmd[0]}: ${e.message}`); resolve(1); });
+      child.on('close', (code, signal) => resolve(signal ? 1 : (code ?? 1)));
+    });
+    teardown();
+    process.exit(rcDb);
   }
 
   // ── the server ────────────────────────────────────────────────────────────
