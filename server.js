@@ -280,6 +280,17 @@ cron.schedule('11,26,41,56 * * * *', withAlerts('heartbeat-watchdog', async () =
     + `alert_failures_24h=${r.channel.failures24h} recipient=${r.channel.recipient}`);
 }));
 
+// Daily: retention sweep for the encrypted Gmail draft archive (owner-approved clean-up, 5 Dec 2026).
+// Decrypts a sample to prove the key still opens the archive, and reports rows past the 90-day
+// retention. It purges ONLY rows whose manifest has an owner purge approval; the database trigger
+// refuses any other purge. A non-empty alert list throws, so withAlerts tells the owner.
+cron.schedule('37 9 * * *', withAlerts('daily-gmail-archive-retention', async () => {
+  const r = await require('./src/lib/agents/draft-archive').retentionSweep(query);
+  console.log(`[CRON] gmail archive retention — live=${r.live} sampled=${r.sampled} failures=${r.sample_failures} `
+    + `due=${r.due} purged=${r.purged} awaiting_approval=${r.awaiting_approval}`);
+  if (r.alerts.length) throw new Error(r.alerts.join(' · '));
+}));
+
 // Every 15 minutes: triage sales@abiozen.com — classify, label, and DRAFT a reply.
 //
 // Owner decision 2026-11-09. Asked for an auto-responder, shown that inquiry-agent.js already is

@@ -469,6 +469,14 @@ const SCHEMA_STEPS = [
     required: true,
     run: (q) => q(require('./heartbeats').DDL),
   },
+  {
+    // Owner-approved Gmail clean-up: encrypted archive (immutable; purge only with an owner
+    // approval after 90 days), per-draft progress, append-only action log, purge approvals
+    // (src/lib/agents/draft-archive.js). Inert until scripts/draft-cleanup-run.js is run by hand.
+    name: 'gmail draft archive + cleanup progress',
+    required: true,
+    run: (q) => q(require('./agents/draft-archive').DDL),
+  },
 ];
 
 // Seeds are DML, not DDL — an application role could run them. They are here because they belong
