@@ -145,6 +145,23 @@ function runValidator(stub, extraEnv = {}) {
     const CO = 'co-rehearsal-abiozen';
     await query(`INSERT INTO companies (id, slug, display_name, status) VALUES ($1,'abiozen','Abiozen LLC','active')
                  ON CONFLICT (slug) DO NOTHING`, [CO]);
+
+    // ── THE AUTHORIZED PRINCIPAL ────────────────────────────────────────────
+    //
+    // Added 2026-12-05 with the owner's Option B policy. `u-dir` above keeps its
+    // procurement_director role, and under the new policy that role is NOT a signatory — so
+    // without an authorization row every scripted phase below stops at "no authorized signatory"
+    // and the phases measure that refusal instead of what they are about.
+    for (const stmt of require('../src/lib/office/signatory-schema').DDL) await query(stmt);
+    await query(`INSERT INTO users (id, email, name, role, is_active)
+                 VALUES ('u-principal','principal@rehearsal.invalid','Rehearsal Principal','super_admin',1)
+                 ON CONFLICT (id) DO UPDATE SET is_active = 1`);
+    await query(`INSERT INTO company_signatories
+                   (id, company_id, user_id, signature_name, signature_title, signature_email,
+                    authorized_email_domain, authorized_by)
+                 VALUES ('csig-rehearsal', $1, 'u-principal', 'Rehearsal Principal', 'Director',
+                         'principal@rehearsal.invalid', 'rehearsal.invalid', 'validator-rehearsal')
+                 ON CONFLICT (id) DO NOTHING`, [CO]);
     const seedObjective = (fields = {}) => query(
       `INSERT INTO objectives (id, company_id, objective, priority, kpi_metric, kpi_target, deadline,
                                budget_usd, autonomy_tier, approval_policy, status, created_by)
@@ -655,14 +672,27 @@ function runValidator(stub, extraEnv = {}) {
       ok('the signatory report names who a supplier would see');
     } else bad('the signatory report failed', sigOut.split('\n').slice(-12).join('\n'));
 
-    // An inactive director must be shown as skipped, not silently omitted.
+    // ⚠️ INVERTED 2026-12-05. This asserted that an inactive procurement_director is listed as
+    // "skipped: inactive" — a line the role ladder produced. There is no ladder, so a departed
+    // procurement employee is not a candidate at all and listing them as "skipped" would imply
+    // they were ever in contention.
+    //
+    // What must still be legible is the case that caused the original incident: an AUTHORIZED
+    // principal who is no longer active. The report has to show that the authorization exists AND
+    // that its user is inactive, because "nobody is authorized" and "the authorized person has
+    // left" need different people to do different things.
     await query(`INSERT INTO users (id, email, name, role, is_active)
                  VALUES ('u-gone','gone@abiozen.invalid','A Departed Director','procurement_director',0)
                  ON CONFLICT (id) DO UPDATE SET is_active = 0`);
+    await query(`UPDATE users SET is_active = 0 WHERE id = 'u-principal'`);
     const sig2 = (runScript('office-signatory.js').stdout || '');
-    if (/A Departed Director/.test(sig2) && /skipped: inactive/.test(sig2)) {
-      ok('and shows an inactive director as SKIPPED rather than hiding them');
-    } else bad('the inactive director was not shown as skipped', sig2.split('\n').slice(-14).join('\n'));
+    if (/user_inactive/.test(sig2) && /Rehearsal Principal/.test(sig2)) {
+      ok('and an INACTIVE authorized principal is reported as user_inactive, naming the authorization');
+    } else bad('the inactive principal was not reported', sig2.split('\n').slice(-16).join('\n'));
+    if (!/A Departed Director/.test(sig2)) {
+      ok('while a departed procurement employee is not listed as a candidate — there is no ladder');
+    } else bad('a procurement employee was presented as a signatory candidate');
+    await query(`UPDATE users SET is_active = 1 WHERE id = 'u-principal'`);
 
     // ── the decision itself ─────────────────────────────────────────────────
     const theApproval = (await query(`SELECT id FROM office_approvals LIMIT 1`)).rows[0];

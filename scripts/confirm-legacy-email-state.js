@@ -61,6 +61,15 @@ function nextTuesday9amChicago(now = new Date()) {
       + `${atParts.hour}:${atParts.minute} America/Chicago` };
 }
 
+// Owner policy 2026-12-05 (Option B): the signatory is company-scoped, so a company has to be
+// named. Resolved from the companies table by slug rather than typed in — a company id in a source
+// file is a guess that looks like a fact.
+async function abiozenCompanyId(query) {
+  const slug = process.env.PRPA_COMPANY_SLUG || 'abiozen';
+  const r = (await query('SELECT id FROM companies WHERE slug = $1', [slug])).rows[0];
+  return r ? r.id : null;
+}
+
 (async () => {
   try {
     const { query } = require('../src/lib/db');
@@ -145,13 +154,20 @@ function nextTuesday9amChicago(now = new Date()) {
     if (usesGoverned) ok('and the signatory comes from the same authority the governed kernel uses');
     else bad('the legacy path resolves authority separately from the kernel');
 
-    const sig = await require('../src/lib/office/procurement-rfq').resolveSignatory({ query });
+    const RFQ = require('../src/lib/office/procurement-rfq');
+    const coId = await abiozenCompanyId(query);
+    if (!coId) warn(`no company row for slug ${process.env.PRPA_COMPANY_SLUG || 'abiozen'} — the `
+      + 'signatory cannot be resolved without one, and the cron will refuse.');
+    const sig = coId ? await RFQ.resolveSignatory(coId, { query }) : null;
     if (!sig) {
-      warn('NOBODY currently resolves as a procurement signatory. The cron will refuse and send '
-        + 'nothing — safe, but it also means no RFQ can be sent until the role is filled.');
+      const why = require('../src/lib/office/procurement-rfq').resolveSignatoryWhy();
+      warn('NO AUTHORIZED SIGNATORY resolves. The cron will refuse and send nothing — safe, but it '
+        + 'also means no RFQ can be sent until a principal is authorized.');
+      if (why) field('refusal', `${why.reason} — ${why.detail}`);
     } else {
       field('resolves to', `${sig.name} <${sig.email}> (${sig.role})`);
-      field('fallback past procurement', sig.fallback ? 'YES' : 'no');
+      // There is no ladder left to fall down: the authorized principal is the only candidate.
+      field('authorization', `${sig.authorization_id} (authorized by ${sig.authorized_by})`);
       if (/palash/i.test(`${sig.name} ${sig.email}`)) {
         bad('THE RESOLVED SIGNATORY IS THE DEPARTED DIRECTOR — he is active in `users`');
       } else ok('and that person is not the departed director');

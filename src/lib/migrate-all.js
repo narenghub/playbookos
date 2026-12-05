@@ -453,6 +453,16 @@ const SCHEMA_STEPS = [
     run: (q) => applyVersioned(q, require('./office/opportunity-audit-schema')),
   },
   {
+    // Company-scoped authorized signatory for governed supplier RFQs (owner policy 2026-12-05).
+    // Replaces role-ladder selection — procurement_director -> procurement_team -> any active
+    // admin/super_admin — with a recorded authorization that carries a company on it. The table is
+    // INERT until a row exists: until one does, the renderer REFUSES rather than falling back, so
+    // applying this migration cannot by itself change who signs anything.
+    name: 'company authorized signatory (v1)',
+    required: true,
+    run: (q) => applyVersioned(q, require('./office/signatory-schema')),
+  },
+  {
     // Inquiry triage idempotency and its single-runner lease (4 Dec 2026 hotfix,
     // docs/AI_COST_AUDIT_2026-12-04.md). Registered here so the tables come from the migrator like
     // every other table (ENG-003), not from the application at runtime.

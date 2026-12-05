@@ -861,6 +861,34 @@ pf_step "the SAM harvest schedules only on explicit activation, and moves exactl
 pf_step "an approval is bound to the commercial terms it approved, at the database" \
   node scripts/with-app-server.js --db-only node scripts/check-commercial-terms-binding-db.js
 
+# The authorized signatory is company-scoped, and every refusal the policy names is EXERCISED.
+# Owner policy 2026-12-05 (Option B): governed RFQs resolve the explicitly authorized company
+# principal, never a procurement employee and never a generic super_admin.
+#
+# Against a real Postgres because three of the properties are DATABASE properties a fake `query`
+# cannot express: one active authorization per company (a partial unique index), a signature address
+# outside the declared domain (a CHECK), and a revocation that keeps its history (a CHECK on the
+# pair). And because a CHECK whose predicate evaluates to NULL passes — the defect that got through
+# on the commercial-terms binding, which only running it exposed.
+pf_step "the authorized signatory is company-scoped and every refusal is exercised" \
+  node scripts/with-app-server.js --db-only node scripts/check-signatory-isolation-db.js
+
+# One approved signature across the renderer, the authorization row and the one-pager. The
+# one-pager's title was changed to "Director" on 12 Oct 2026 and the renderer went on signing
+# "Chief Executive Officer" for nearly two months — two independently typed strings in one email,
+# with nothing comparing them. This compares the DATABASE ROW the renderer reads against the
+# one-pager, so a check that passes means the artifacts actually agree.
+pf_step "one approved signature across the renderer, the authorization row and the one-pager" \
+  node scripts/with-app-server.js --db-only node scripts/check-signature-consistency.js
+
+# The seed is what the owner runs against PRODUCTION to authorize the principal, and two of its
+# promises are owner instructions rather than conveniences: it never creates or activates a user to
+# make itself succeed ("do not modify any live employee records"), and it detects a case-variant
+# duplicate of the principal and refuses rather than authorizing the row nobody is watching.
+# Superseding deactivates with a revocation record; nothing is deleted.
+pf_step "the authorization seed refuses rather than creating an employee record, and keeps history" \
+  node scripts/with-app-server.js --db-only node scripts/check-signatory-seed-db.js
+
 # The duplicate-employee inventory REPORTS and WRITES NOTHING. Owner directive 2026-12-05 item 4
 # asks for a read-only inventory of two records so the surviving identity can be chosen, and this
 # is the script that will be run against the production database by hand.

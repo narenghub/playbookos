@@ -60,8 +60,28 @@ async function callClaude(prompt, { maxTokens = 1500, json = false } = {}) {
 // any name, is how a departed employee ends up writing to suppliers.
 const { resolveSignatory } = require('../office/procurement-rfq');
 
+// ── THE COMPANY IS NOW STATED, NOT INHERITED ────────────────────────────────
+//
+// Owner policy 2026-12-05 (Option B) made the resolver company-scoped: an authorization belongs to
+// a company, and `resolveSignatory` REQUIRES a company id. This is a PRE-KERNEL cron with no run
+// and therefore no company context of its own, so it has to say which company it speaks for.
+//
+// ⚠️ IT FAILED CLOSED BY ACCIDENT FOR ONE REVISION. The call was `resolveSignatory({ query })` —
+// the old one-argument shape — so once the signature changed, the DEPS OBJECT was being passed as
+// the COMPANY ID. It matched no row, the resolution refused, nothing was sent: the right outcome
+// reached for entirely the wrong reason, and it would have stopped being the right outcome the
+// moment that argument coerced differently. "Fails closed by accident" is the defect class this
+// project keeps finding, so the scoping is stated rather than left to a coincidence.
+//
+// If the company row cannot be resolved there is no signatory and nothing is sent — the same
+// fail-closed posture as the rest of this path, for the same reason: a supplier letter with no
+// established sender is worse than no letter.
+const COMPANY_SLUG = process.env.PRPA_COMPANY_SLUG || 'abiozen';
+
 async function getSignatory() {
-  return resolveSignatory({ query });
+  const co = (await query('SELECT id FROM companies WHERE slug = $1', [COMPANY_SLUG])).rows[0];
+  if (!co) return null;
+  return resolveSignatory(co.id, { query });
 }
 // Naresh gets the weekly brief.
 async function getNaresh() {

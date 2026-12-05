@@ -187,6 +187,28 @@ globalThis.fetch = async (u, opts) => {
              ON CONFLICT (id) DO NOTHING`);
     ids.users.push('sig-default');
 
+    // ── THE AUTHORIZATION STORE, AND THE DEFAULT AUTHORIZED PRINCIPAL ───────
+    //
+    // Added 2026-12-05 with the owner's Option B policy. The signatory is no longer resolved from a
+    // ROLE — a procurement_director is not a signatory and a platform super_admin is not an
+    // authorization — so this harness needs a real authorization row or every case below measures
+    // `config_unavailable` instead of the behaviour it is about.
+    //
+    // `sig-default` above keeps its procurement_director role deliberately: several assertions
+    // further down are that a role holder does NOT displace the authorized principal, and that
+    // needs a role holder to exist.
+    for (const stmt of require('../src/lib/office/signatory-schema').DDL) await q(stmt);
+    await q(`INSERT INTO users (id, email, name, role, is_active)
+             VALUES ('sig-principal','principal@fixture.invalid','Fixture Principal','super_admin',1)
+             ON CONFLICT (id) DO NOTHING`);
+    ids.users.push('sig-principal');
+    await q(`INSERT INTO company_signatories
+               (id, company_id, user_id, signature_name, signature_title, signature_email,
+                authorized_email_domain, authorized_by)
+             VALUES ('csig-default', $1, 'sig-principal', 'Fixture Principal', 'Director',
+                     'principal@fixture.invalid', 'fixture.invalid', 'governed-ai-check')
+             ON CONFLICT (id) DO NOTHING`, [A]);
+
     // ══ C4: CAPABILITY ALIASES, NO PROVIDER SHAPES LEAKING ══════════════════
     mode = 'normal';
     let r = await ai.governedCall(ctx, { capability: 'fast', prompt: 'hello', maxTokens: 50,
@@ -910,56 +932,100 @@ globalThis.fetch = async (u, opts) => {
       return freshRfq.renderGovernedRFQ(ctx, { approvedMol, supplier, rfqId: 'rfq-k56' }, deps);
     };
 
-    // 1. THE EXACT SITUATION: the director's row is still there but inactive.
+    // ⚠️ CASES 1-6 WERE INVERTED 2026-12-05, NOT DELETED.
+    //
+    // They encoded the role ladder — inactive director → CEO fallback, active director outranks the
+    // CEO, procurement_team before the CEO, "a fallback is flagged as a fallback" — and owner policy
+    // (Option B) replaced all of it: "Do not automatically select a procurement employee or generic
+    // super_admin as the official signatory."
+    //
+    // Each case is kept as the OPPOSITE assertion rather than removed, because the arrangements they
+    // described are the ones that must now be refused, and a guard that stops testing something is
+    // not a guard that tests the opposite. What they were FOR survives untouched: a departed person's
+    // name must never reach a supplier letter, and the render must refuse rather than invent.
+    // `companyId` defaults to A but is a PARAMETER, because the mutation controls further down
+    // build fixtures under a second company (C7) and an authorization is scoped to one company by
+    // design — hardcoding A here would have silently authorized the wrong company and the case
+    // would have refused for a reason unrelated to what it measures.
+    const authorize = async (userId, over = {}, companyId = A) => {
+      await q(`UPDATE company_signatories SET active = FALSE, revoked_at = NOW(),
+               revoked_by = 'governed-ai-check' WHERE company_id = $1 AND active`, [companyId]);
+      const id = `csig-${crypto.randomUUID()}`;
+      // ⚠️ THE DOMAIN IS DERIVED FROM THE ADDRESS, not hardcoded. The first version of this helper
+      // wrote 'fixture.invalid' for every row while case 1 passes an @abiozen.invalid address, and
+      // the `company_signatories_email_in_domain` CHECK refused the insert. The constraint was
+      // right and the fixture was wrong — which is the constraint doing its job on my own test
+      // data before it could do it on a real row.
+      const email = over.email || 'principal@fixture.invalid';
+      await q(`INSERT INTO company_signatories
+                 (id, company_id, user_id, signature_name, signature_title, signature_email,
+                  authorized_email_domain, authorized_by)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,'governed-ai-check')`,
+      [id, companyId, userId, over.name || 'Fixture Principal', over.title || 'Director',
+        email, email.split('@')[1]]);
+      return id;
+    };
+
+    // 1. THE EXACT SITUATION: the AUTHORIZED principal's row is still there but inactive.
+    //    It used to fall back to the CEO. It must now REFUSE — a fallback is a substitution, and
+    //    the policy forbids substitutions.
     await freshUsers([
       ['sig-gone', 'departed@abiozen.invalid', 'A Departed Director', 'procurement_director', 0],
-      ['sig-ceo', 'naren@abiozen.invalid', 'Naresh Boda', 'super_admin', 1],
+      ['sig-ceo', 'ceo@fixture.invalid', 'A Platform Admin', 'super_admin', 1],
     ]);
+    await authorize('sig-gone', { name: 'A Departed Director', email: 'departed@abiozen.invalid' });
     // ASSERT ON THE PROMPT, NOT ON THE STUB'S REPLY. The stubbed provider returns canned text, so
     // checking the rendered body would be checking the fixture — and the fixture's canned text
     // happens to contain the old hardcoded name, which would have read as the defect persisting.
     const promptSent = () => (lastBody && lastBody.messages && lastBody.messages[0]
       && lastBody.messages[0].content) || '';
     const r1 = await renderWith();
-    const p1 = promptSent();
-    if (!r1.ok) bad('the render failed outright when a director was inactive', r1.refusal);
-    else if (/A Departed Director|departed@abiozen\.invalid/.test(p1)) {
-      bad('A DEPARTED EMPLOYEE WAS PUT IN THE SIGNATURE BLOCK — is_active is not being honoured');
-    } else if (r1.signatory && r1.signatory.email === 'naren@abiozen.invalid') {
-      ok('an INACTIVE director is skipped and the active CEO signs instead');
-      if (/Naresh Boda/.test(p1) && /naren@abiozen\.invalid/.test(p1)) {
-        ok('and the signature block in the PROMPT carries the resolved signatory');
-      } else bad('the prompt does not carry the resolved signatory', p1.slice(-200));
-      if (!/Palash/.test(p1)) ok('no hardcoded name survives anywhere in the prompt');
-      else bad('a hardcoded name is still in the prompt', p1.slice(-200));
-    } else bad('unexpected signatory', JSON.stringify(r1.signatory));
+    if (r1.ok) {
+      bad('an RFQ was rendered for an INACTIVE authorized principal',
+        JSON.stringify(r1.signatory || {}));
+    } else if (r1.refusal === 'no_authorized_signatory' && r1.reason === 'user_inactive') {
+      ok('an INACTIVE authorized principal REFUSES — no fallback to a platform admin');
+      if (!/A Departed Director|departed@abiozen\.invalid/.test(promptSent())) {
+        ok('and the departed person reached no prompt — nothing was generated at all');
+      } else bad('A DEPARTED EMPLOYEE REACHED THE PROMPT', promptSent().slice(-200));
+    } else bad(`refused for the wrong reason: ${r1.refusal}/${r1.reason}`, r1.detail);
 
-    // 2. An ACTIVE director outranks the CEO.
+    // 2. An ACTIVE procurement director does NOT outrank the authorized principal.
+    //    This assertion used to be the exact opposite.
     await freshUsers([
       ['sig-dir', 'newdir@abiozen.invalid', 'A New Director', 'procurement_director', 1],
-      ['sig-ceo', 'naren@abiozen.invalid', 'Naresh Boda', 'super_admin', 1],
+      ['sig-principal', 'principal@fixture.invalid', 'Fixture Principal', 'super_admin', 1],
     ]);
+    await authorize('sig-principal');
     const r2 = await renderWith();
     const p2 = promptSent();
-    if (r2.ok && r2.signatory.email === 'newdir@abiozen.invalid'
-        && /A New Director/.test(p2) && /newdir@abiozen\.invalid/.test(p2)) {
-      ok('an ACTIVE procurement director signs in preference to the CEO');
-    } else bad('the active director did not sign', JSON.stringify(r2.signatory || r2.refusal));
+    if (r2.ok && r2.signatory.email === 'principal@fixture.invalid'
+        && /Fixture Principal/.test(p2) && !/A New Director|newdir@abiozen\.invalid/.test(p2)) {
+      ok('the AUTHORIZED principal signs; an active procurement director appears nowhere');
+    } else bad('a procurement role displaced the authorized principal',
+      JSON.stringify(r2.signatory || r2.refusal));
 
-    // 3. NOBODY active → refuse. It must not invent or inherit a name.
-    await freshUsers([['sig-gone', 'departed@abiozen.invalid', 'A Departed Director', 'procurement_director', 0]]);
+    // 3. NO AUTHORIZATION AT ALL → refuse, even with role holders available. It must not invent or
+    //    inherit a name.
+    await freshUsers([
+      ['sig-dir', 'newdir@abiozen.invalid', 'A New Director', 'procurement_director', 1],
+      ['sig-ceo', 'ceo@fixture.invalid', 'A Platform Admin', 'super_admin', 1],
+    ]);
+    await q(`UPDATE company_signatories SET active = FALSE, revoked_at = NOW(),
+             revoked_by = 'governed-ai-check' WHERE company_id = $1 AND active`, [A]);
     const r3 = await renderWith();
     if (r3.ok) {
-      bad('an RFQ was rendered with NO active signatory — it is signed by somebody who is gone',
-        String(r3.body).slice(-160));
-    } else if (r3.refusal === 'no_active_signatory') {
-      ok('with nobody active the render REFUSES — it does not sign a name it has no right to use');
-    } else bad(`refused for the wrong reason: ${r3.refusal}`);
+      bad('an RFQ was rendered with NO authorization — somebody was substituted',
+        JSON.stringify(r3.signatory || {}));
+    } else if (r3.refusal === 'no_authorized_signatory' && r3.reason === 'not_configured') {
+      ok('with no authorization the render REFUSES, though an active director and admin both exist');
+    } else bad(`refused for the wrong reason: ${r3.refusal}/${r3.reason}`, r3.detail);
 
     // 4. The prepared approval is OWNED by the signatory and the payload records them.
     await freshUsers([
-      ['sig-dir', 'newdir@abiozen.invalid', 'A New Director', 'procurement_director', 1],
+      ['sig-principal', 'principal@fixture.invalid', 'Fixture Principal', 'super_admin', 1],
     ]);
+    await authorize('sig-principal');
     const OSIG = `k56-sig-${crypto.randomUUID()}`;
     await scope.createObjective({ id: OSIG, companyId: A, objective: 'Signatory fixture',
       priority: 'P3', kpiMetric: 'q', kpiTarget: 1, deadline: '2026-12-31', budgetUsd: 5,
@@ -976,44 +1042,60 @@ globalThis.fetch = async (u, opts) => {
       ids.runs.push(sigPrep.runId); ids.approvals.push(sigPrep.approvalId);
       const row = (await q(`SELECT owner_user_id, action_payload FROM office_approvals WHERE id=$1`,
         [sigPrep.approvalId])).rows[0];
-      if (row && row.owner_user_id === 'sig-dir') ok('the approval is OWNED by the resolved signatory, not a hardcoded login');
+      if (row && row.owner_user_id === 'sig-principal') ok('the approval is OWNED by the authorized principal, not a hardcoded login');
       else bad('the approval owner is wrong', row && row.owner_user_id);
       const pl = row && row.action_payload;
-      if (pl && pl.signed_by_email === 'newdir@abiozen.invalid' && pl.signed_by_name === 'A New Director') {
+      if (pl && pl.signed_by_email === 'principal@fixture.invalid' && pl.signed_by_name === 'Fixture Principal') {
         ok('the immutable payload records WHO the supplier would reply to');
       } else bad('the payload does not record the signatory', JSON.stringify(pl || {}).slice(0, 160));
+      // NO AUTOMATIC CC. The copy list used to be an active super_admin resolved from the roster;
+      // the owner's policy removed it. An empty list that is CHECKED is the property.
+      const cc = pl && (pl.copy_to || pl.cc || []);
+      if (!cc || cc.length === 0) ok('and nobody was copied automatically');
+      else bad('somebody was copied onto a supplier letter', JSON.stringify(cc));
     }
 
-    // 5. TEAM FALLBACK: no director at all, but an active procurement_team member.
+    // 5. AN ACTIVE procurement_team MEMBER IS NOT A SIGNATORY.
+    //    This case used to assert that they sign "before the CEO is considered".
     await freshUsers([
       ['sig-team', 'team@abiozen.invalid', 'A Team Buyer', 'procurement_team', 1],
-      ['sig-ceo', 'naren@abiozen.invalid', 'Naresh Boda', 'super_admin', 1],
+      ['sig-ceo', 'ceo@fixture.invalid', 'A Platform Admin', 'super_admin', 1],
     ]);
+    await q(`UPDATE company_signatories SET active = FALSE, revoked_at = NOW(),
+             revoked_by = 'governed-ai-check' WHERE company_id = $1 AND active`, [A]);
     const r5 = await renderWith();
-    if (r5.ok && r5.signatory.role === 'procurement_team' && !r5.signatory.fallback) {
-      ok('an active procurement_team member signs before the CEO is considered');
-    } else bad('the team fallback did not apply', JSON.stringify(r5.signatory || r5.refusal));
+    if (!r5.ok && r5.reason === 'not_configured') {
+      ok('an active procurement_team member does NOT sign — the ladder is gone');
+    } else bad('a procurement_team member was selected as signatory',
+      JSON.stringify(r5.signatory || r5.refusal));
 
-    // 6. THE RESOLUTION EXPLAINS ITSELF (ruling §6).
+    // 6. THE REFUSAL EXPLAINS ITSELF (ruling §6, carried forward).
+    //    It used to check that a FALLBACK was flagged as a fallback. There are no fallbacks now, so
+    //    what has to be legible is WHICH condition refused — "nobody is authorized" and "the
+    //    authorized person has left" need different people to do different things.
     await freshUsers([
       ['sig-gone', 'departed@abiozen.invalid', 'A Departed Director', 'procurement_director', 0],
-      ['sig-ceo', 'naren@abiozen.invalid', 'Naresh Boda', 'super_admin', 1],
     ]);
+    const ghostAuth = await authorize('sig-nonexistent-user',
+      { name: 'Ghost', email: 'ghost@fixture.invalid' });
     const r6 = await renderWith();
-    if (r6.ok && r6.signatory.fallback === true && /fell back/.test(r6.signatory.why || '')) {
-      ok('a fallback past procurement is FLAGGED as a fallback and says why');
-      const sk = (r6.signatory.skipped || []).find((x) => x.email === 'departed@abiozen.invalid');
-      if (sk && sk.reason === 'not active') {
-        ok('and names the higher-priority candidate it skipped, and why');
-      } else bad('the skipped candidate was not reported', JSON.stringify(r6.signatory.skipped));
-    } else bad('the fallback was not flagged', JSON.stringify(r6.signatory));
+    if (!r6.ok && r6.reason === 'user_missing' && /does not exist in users/.test(r6.detail || '')) {
+      ok('an authorization pointing at no user refuses with user_missing, and says so');
+    } else bad('the refusal did not identify itself', JSON.stringify({ refusal: r6.refusal, reason: r6.reason }));
+    await q(`UPDATE company_signatories SET active = FALSE, revoked_at = NOW(),
+             revoked_by = 'governed-ai-check' WHERE id = $1`, [ghostAuth]);
 
     // 7. RELEASE REFUSES IF THE APPROVED SIGNATORY HAS SINCE LEFT (ruling §8).
     //
     // The letter was legitimately approved. Then the person it is from leaves. Releasing would send
     // it over the name of somebody gone — the original incident arriving by a different route,
     // after a human had correctly approved.
-    await freshUsers([['sig-dir2', 'dir2@abiozen.invalid', 'Second Director', 'procurement_director', 1]]);
+    // The principal is AUTHORIZED here so the preparation succeeds — under the 2026-12-05 policy a
+    // procurement_director could no longer sign, and without an authorization this fixture would
+    // refuse at preparation and never reach the release check it exists for. `fixture.invalid` so
+    // the address sits inside the authorization's declared domain.
+    await freshUsers([['sig-dir2', 'dir2@fixture.invalid', 'Second Principal', 'super_admin', 1]]);
+    await authorize('sig-dir2', { name: 'Second Principal', email: 'dir2@fixture.invalid' });
     const OREL = `k56-rel-${crypto.randomUUID()}`;
     await scope.createObjective({ id: OREL, companyId: A, objective: 'Release revalidation fixture',
       priority: 'P3', kpiMetric: 'q', kpiTarget: 1, deadline: '2026-12-31', budgetUsd: 5,
@@ -1053,7 +1135,7 @@ globalThis.fetch = async (u, opts) => {
       // THE FROZEN PAYLOAD MUST BE UNTOUCHED. Not re-derived, not "corrected".
       const frozen = (await q(`SELECT action_payload, status, released_at FROM office_approvals WHERE id=$1`,
         [relPrep.approvalId])).rows[0];
-      if (frozen.action_payload.signed_by_email === 'dir2@abiozen.invalid') {
+      if (frozen.action_payload.signed_by_email === 'dir2@fixture.invalid') {
         ok('the frozen payload still names the signatory who was approved — it was not rewritten');
       } else bad('the payload was rewritten during the refusal', frozen.action_payload.signed_by_email);
       if (frozen.released_at === null) ok('and the action remains unreleased');
@@ -1062,20 +1144,32 @@ globalThis.fetch = async (u, opts) => {
     }
 
     // Restore a sane signatory for everything that follows.
-    await freshUsers([['sig-dir', 'newdir@abiozen.invalid', 'A New Director', 'procurement_director', 1]]);
+    await freshUsers([['sig-principal', 'principal@fixture.invalid', 'Fixture Principal', 'super_admin', 1]]);
+    await authorize('sig-principal');
 
     // ══ THE COPY CONTACT IS ALSO RESOLVED, NOT HARDCODED ═══════════════════
     //
     // "Both of us handle it" — the signatory signs, the principal is copied. A hardcoded address
     // here would recreate the departed-director defect in a different field, so it is resolved
     // from role like the signatory, and frozen into the payload like everything else approved.
-    note('the copy contact is resolved from role, excluded of the signatory, and frozen');
+    // ⚠️ THIS SECTION WAS INVERTED 2026-12-05, NOT DELETED.
+    //
+    // It asserted that EXACTLY ONE copy contact is resolved and that it is the principal. Owner
+    // policy (Option B): "Do not automatically CC Uraj or another employee." So the resolver no
+    // longer reads the roster at all, and the assertion is now that NOBODY is copied.
+    //
+    // Keeping the section matters more than the individual assertions. What it is really for is
+    // the boundary checks underneath — an out-of-domain recipient is refused, a departed admin is
+    // not copied, no literal address is hardcoded — and those must keep running against an empty
+    // list, because "empty" has to be a MEASURED outcome rather than a call that disappeared.
+    note('nobody is copied automatically, and the recipient boundary still holds');
     {
       await freshUsers([
         ['sig-dir', 'newdir@abiozen.invalid', 'A New Director', 'procurement_director', 1],
-        ['sig-ceo', 'naren@abiozen.invalid', 'Naresh Boda', 'super_admin', 1],
+        ['sig-principal', 'principal@fixture.invalid', 'Fixture Principal', 'super_admin', 1],
         ['sig-gone-admin', 'goneadmin@abiozen.invalid', 'A Departed Admin', 'admin', 0],
       ]);
+      await authorize('sig-principal');
       // A SECOND admin, at a different company's domain — the exact shape that reached the first
       // real preparation, where `.slice(0, 2)` copied an adificetechnologies.com address onto an
       // Abiozen supplier letter nobody had asked to include.
@@ -1084,31 +1178,26 @@ globalThis.fetch = async (u, opts) => {
                ON CONFLICT (id) DO UPDATE SET is_active = 1`);
       if (!ids.users.includes('sig-other-admin')) ids.users.push('sig-other-admin');
 
+      // THE ROSTER IS POPULATED WITH EVERY SHAPE THAT USED TO BE SELECTABLE — an active
+      // super_admin, an active admin at another domain, a departed admin — and the answer must
+      // still be nobody.
       const cc = await freshRfq.resolveCopyContacts(deps, null);
-      if (cc.length === 1) ok('EXACTLY ONE copy contact — not a list that grows with admin roles');
-      else bad(`${cc.length} copy contacts resolved; exactly 1 expected`, JSON.stringify(cc));
-      if (cc.some((c) => c.email === 'naren@abiozen.invalid')) ok('and it is the principal (super_admin)');
-      else bad('the principal was not resolved as the copy contact', JSON.stringify(cc));
-      if (!cc.some((c) => c.email === 'other@elsewhere.invalid')) {
-        ok('a plain platform admin is NOT copied — administrative authority is not recipient authority');
-      } else bad('a second admin was copied onto a supplier letter');
-      if (!cc.some((c) => c.email === 'goneadmin@abiozen.invalid')) {
-        ok('an INACTIVE admin is not copied — is_active applies here too');
-      } else bad('a departed admin was copied');
+      if (Array.isArray(cc) && cc.length === 0) {
+        ok('NOBODY is copied — the roster is not read, so no role grant can add a recipient');
+      } else bad(`${cc.length} copy contact(s) were inferred; none may be`, JSON.stringify(cc));
 
-      // The signatory must not also be the copy.
       const ccSelf = await freshRfq.resolveCopyContacts(deps,
-        { id: 'sig-ceo', email: 'naren@abiozen.invalid' });
-      if (!ccSelf.some((c) => c.email === 'naren@abiozen.invalid')) {
-        ok('the signatory is excluded from the copy list — nobody signs and copies themselves');
-      } else bad('the signatory appears in their own copy list');
+        { id: 'sig-principal', email: 'principal@fixture.invalid' });
+      if (ccSelf.length === 0) {
+        ok('and passing a signatory does not produce one either');
+      } else bad('a copy contact appeared when a signatory was supplied', JSON.stringify(ccSelf));
 
-      // ── A super_admin AT ANOTHER COMPANY'S DOMAIN ────────────────────────
+      // ── THE BOUNDARY CHECK IS STILL LOAD-BEARING ─────────────────────────
       //
-      // The role filter alone is not enough. If the principal happened to hold super_admin at a
-      // different company's domain, the resolver would return them and the role check would be
-      // satisfied — which is why the boundary is checked SEPARATELY, against the signatory's own
-      // domain, rather than being assumed to follow from the role.
+      // An empty resolver is not the same as a safe one: a copy list can still arrive through
+      // `deps.copyContacts`, which is the only remaining route and exists so this gate can be
+      // exercised. If the verification were skipped because the list is "always empty now", a
+      // future caller supplying one would face no check at all.
       {
         const foreign = [{ id: 'cc-foreign', name: 'An Admin Elsewhere',
           email: 'admin@someothercompany.invalid', role: 'super_admin' }];
@@ -1117,7 +1206,7 @@ globalThis.fetch = async (u, opts) => {
           signatory: { id: 'sig-dir', email: 'newdir@abiozen.invalid' },
           supplier: { contact_email: 'info@supplier.invalid' } });
         if (v && v.reason === 'copied_recipient_outside_company_boundary') {
-          ok('a super_admin at ANOTHER domain is refused on the company boundary, not just the role');
+          ok('an out-of-domain recipient is still refused on the company boundary');
         } else bad('an out-of-domain recipient passed the policy', JSON.stringify(v));
       }
 
@@ -1133,13 +1222,17 @@ globalThis.fetch = async (u, opts) => {
       const nextSection = rfqSrc.indexOf('\n// ── ', resolverStart);
       const resolver = rfqSrc.slice(resolverStart, nextSection === -1 ? undefined : nextSection);
       if (resolverStart === -1 || nextSection === -1) bad('the copy-resolver slice anchors are stale');
-      if (!resolver || resolver.length < 200) bad('the copy-resolver slice is stale — this control is reading nothing');
+      if (!resolver || resolver.length < 80) bad('the copy-resolver slice is stale — this control is reading nothing');
       if (resolver.includes('async function renderGovernedRFQ')) bad('the slice overran the resolver');
       if (/@abiozen\.com|@adificetechnologies\.com/.test(resolver)) {
         bad('a literal company address is hardcoded in the copy resolver — the same defect, new field');
       } else ok('no literal address appears in the copy resolver');
+      // It must also not read the roster. A SELECT here is how a recipient creeps back in.
+      if (!/FROM users/.test(resolver)) {
+        ok('and the resolver issues no query at all — there is nothing left to get wrong');
+      } else bad('the copy resolver reads the users roster again', resolver.slice(0, 200));
 
-      // Frozen into the payload, and the executor must use the FROZEN list.
+      // Frozen into the payload — and what is frozen is an EMPTY list.
       const OCC = `k56-cc-${crypto.randomUUID()}`;
       await scope.createObjective({ id: OCC, companyId: A, objective: 'CC fixture', priority: 'P3',
         kpiMetric: 'q', kpiTarget: 1, deadline: '2026-12-31', budgetUsd: 5,
@@ -1156,15 +1249,16 @@ globalThis.fetch = async (u, opts) => {
         ids.runs.push(ccPrep.runId); ids.approvals.push(ccPrep.approvalId);
         const pl = (await q(`SELECT action_payload FROM office_approvals WHERE id=$1`,
           [ccPrep.approvalId])).rows[0].action_payload;
-        if (Array.isArray(pl.cc) && pl.cc.includes('naren@abiozen.invalid')) {
-          ok('the copy list is FROZEN into the immutable payload');
-        } else bad('the payload does not carry the copy list', JSON.stringify(pl.cc));
-        if (pl.signed_by_email === 'newdir@abiozen.invalid' && !pl.cc.includes('newdir@abiozen.invalid')) {
-          ok('and the signatory signs while the principal is copied — not the same person twice');
-        } else bad('signatory/copy overlap in the frozen payload', JSON.stringify({ s: pl.signed_by_email, cc: pl.cc }));
+        if (Array.isArray(pl.cc) && pl.cc.length === 0) {
+          ok('the frozen payload carries an EMPTY copy list — recorded, not absent');
+        } else bad('the payload copy list is not empty', JSON.stringify(pl.cc));
+        if (pl.signed_by_email === 'principal@fixture.invalid') {
+          ok('and the authorized principal is the only person on the letter');
+        } else bad('the frozen signatory is wrong', JSON.stringify(pl.signed_by_email));
       }
     }
-    await freshUsers([['sig-dir', 'newdir@abiozen.invalid', 'A New Director', 'procurement_director', 1]]);
+    await freshUsers([['sig-principal', 'principal@fixture.invalid', 'Fixture Principal', 'super_admin', 1]]);
+    await authorize('sig-principal');
 
     // K8 must recognize the workflow by name, independent of which modules are loaded.
     {
@@ -1478,11 +1572,15 @@ globalThis.fetch = async (u, opts) => {
       // had left the users table without an active super_admin. That is the gate-contamination
       // pattern in its quietest form: the gate under test was never the thing being measured.
       await freshUsers([
-        ['sig-dir', 'newdir@abiozen.invalid', 'A New Director', 'procurement_director', 1],
-        ['sig-ceo', 'naren@abiozen.invalid', 'Naresh Boda', 'super_admin', 1],
+        ['sig-principal', 'principal@fixture.invalid', 'Fixture Principal', 'super_admin', 1],
       ]);
+      await authorize('sig-principal');
+      // ⚠️ The precondition INVERTED with the policy: it used to require exactly one resolved copy
+      // contact, and now requires NONE. The precondition itself is the point — this case feeds a
+      // deliberately bad recipient through `deps.copyContacts`, and if the resolver were quietly
+      // producing one of its own the case would be measuring a mixture.
       const ccNow = await freshRfq.resolveCopyContacts(deps, null);
-      if (ccNow.length !== 1 || ccNow[0].email !== 'naren@abiozen.invalid') {
+      if (ccNow.length !== 0) {
         bad('the recipient fixture is not set up as this case assumes — it would measure nothing',
           JSON.stringify(ccNow));
       }
@@ -1556,21 +1654,26 @@ globalThis.fetch = async (u, opts) => {
 
         const fr = (await q(`SELECT action_payload FROM office_approvals WHERE id = $1`,
           [allowed.approvalId])).rows[0].action_payload;
-        if (Array.isArray(fr.recipients) && fr.recipients.length === 2) {
-          ok('the frozen payload records every recipient explicitly');
+        // ⚠️ ONE recipient now, not two. There is no automatic copy contact (owner policy
+        // 2026-12-05), so the supplier is the only person on the letter. The property that
+        // survives — and is the reason this block exists — is that EVERY recipient is recorded
+        // explicitly WITH A REASON, and that the absence of a blind copy is stated rather than
+        // implied. An empty list that is recorded is auditable; an absent field is not.
+        if (Array.isArray(fr.recipients) && fr.recipients.length === 1) {
+          ok('the frozen payload records every recipient explicitly — one, the supplier');
         } else bad('the frozen payload does not record the recipient set', JSON.stringify(fr.recipients));
         const toRec = (fr.recipients || []).find((r) => r.kind === 'to');
         const ccRec = (fr.recipients || []).find((r) => r.kind === 'cc');
-        if (toRec && toRec.why && ccRec && ccRec.why) ok('and WHY each recipient is on the letter');
+        if (toRec && toRec.why) ok('and WHY that recipient is on the letter');
         else bad('a recipient is recorded without a reason', JSON.stringify(fr.recipients));
-        if (ccRec && ccRec.relationship) ok('and its company relationship');
-        else bad('the copied recipient has no recorded relationship');
+        if (!ccRec) ok('and no copied recipient is recorded, because none was added');
+        else bad('a copied recipient appeared in the frozen payload', JSON.stringify(ccRec));
         if (Array.isArray(fr.bcc) && fr.bcc.length === 0) {
           ok('and that there is no blind copy — absence stated, not implied');
         } else bad('bcc is not explicitly empty in the frozen payload', JSON.stringify(fr.bcc));
-        if (ccRec && ccRec.email === 'naren@abiozen.invalid') {
-          ok('the copied recipient is the resolved principal, inside the signatory\'s own domain');
-        } else bad('the copied recipient is not the principal', JSON.stringify(ccRec));
+        if (Array.isArray(fr.cc) && fr.cc.length === 0) {
+          ok('and the copy list is explicitly empty too');
+        } else bad('the frozen cc list is not empty', JSON.stringify(fr.cc));
       }
     }
 
@@ -1585,9 +1688,9 @@ globalThis.fetch = async (u, opts) => {
     note('the sender is frozen into the payload, and a rejected attempt leaves the intent alive');
     {
       await freshUsers([
-        ['sig-dir', 'newdir@abiozen.invalid', 'A New Director', 'procurement_director', 1],
-        ['sig-ceo', 'naren@abiozen.invalid', 'Naresh Boda', 'super_admin', 1],
+        ['sig-principal', 'principal@fixture.invalid', 'Fixture Principal', 'super_admin', 1],
       ]);
+      await authorize('sig-principal');
       const OS1 = `k56-sender-${crypto.randomUUID()}`;
       await scope.createObjective({ id: OS1, companyId: A, objective: 'Sender fixture', priority: 'P3',
         kpiMetric: 'q', kpiTarget: 1, deadline: '2026-12-31', budgetUsd: 5,
@@ -1683,20 +1786,34 @@ globalThis.fetch = async (u, opts) => {
     const RFQF2 = path.join(__dirname, '..', 'src', 'lib', 'office', 'procurement-rfq.js');
     const APPRF = path.join(__dirname, '..', 'src', 'lib', 'office', 'approval.js');
 
-    // M6 — remove the is_active filter: a departed employee must become selectable again.
+    // M6 — remove the is_active check: a departed principal must become selectable again.
+    //
+    // ⚠️ THE ANCHOR MOVED 2026-12-05. It used to be the role ladder's loop
+    // (`if (Number(r.is_active) === 1 && r.name && r.email) return r;`), which no longer exists —
+    // the ladder was replaced by a company-scoped authorization. The control reported
+    // "could not locate the is_active filter — the control is stale" rather than passing on a
+    // string it could not find, which is exactly the behaviour wanted from a mutation control
+    // whose subject has been refactored: it said so instead of going quietly green.
+    //
+    // The property is unchanged and is the one the whole signatory design exists for: AN
+    // AUTHORIZATION ALONE IS NOT ENOUGH. The authorized principal must also be active right now,
+    // because an authorization outlives the person's employment — that is the Palash Das case.
     let before6 = sha(RFQF2); let src6 = fs.readFileSync(RFQF2, 'utf8');
-    const n6 = 'if (Number(r.is_active) === 1 && r.name && r.email) return r;';
-    if (!src6.includes(n6)) bad('M6 could not locate the is_active filter — the control is stale');
+    const n6 = 'if (Number(u.is_active) !== 1) {';
+    if (!src6.includes(n6)) bad('M6 could not locate the active-principal check — the control is stale');
     else {
-      fs.writeFileSync(RFQF2, src6.replace(n6, 'if (r.name && r.email) return r;'));
+      fs.writeFileSync(RFQF2, src6.replace(n6, 'if (false) {'));
       try {
         fresh(path.join('src', 'lib', 'office', 'procurement-rfq.js'));
-        await freshUsers([['sig-gone', 'departed@abiozen.invalid', 'A Departed Director', 'procurement_director', 0]]);
+        await freshUsers([['sig-gone', 'departed@fixture.invalid', 'A Departed Principal', 'super_admin', 0]]);
+        // AUTHORIZED, and inactive. With the check intact this refuses with user_inactive; with it
+        // removed the authorization alone carries them onto the letter.
+        await authorize('sig-gone', { name: 'A Departed Principal', email: 'departed@fixture.invalid' });
         const mutated = require('../src/lib/office/procurement-rfq');
-        const who = await mutated.resolveSignatory(deps);
-        if (who && who.email === 'departed@abiozen.invalid') {
-          ok('M6 without the is_active filter a DEPARTED employee is selected again — the filter is load-bearing');
-        } else bad('M6 the departed employee was still not selected, so the filter was not measured', JSON.stringify(who));
+        const who = await mutated.resolveSignatory(A, deps);
+        if (who && who.email === 'departed@fixture.invalid') {
+          ok('M6 without the active check a DEPARTED principal signs again — the check is load-bearing');
+        } else bad('M6 the departed principal was still not selected, so the check was not measured', JSON.stringify(who));
       } finally {
         fs.writeFileSync(RFQF2, src6);
         fresh(path.join('src', 'lib', 'office', 'procurement-rfq.js'));
@@ -1724,7 +1841,9 @@ globalThis.fetch = async (u, opts) => {
         await q(`INSERT INTO companies (id, slug, display_name) VALUES ($1,$1,$1)`, [C7]);
         ids.companies.push(C7);
         const ORL2 = `k56-rel2-${crypto.randomUUID()}`;
-        await freshUsers([['sig-dir3', 'dir3@abiozen.invalid', 'Third Director', 'procurement_director', 1]]);
+        // Authorized under C7, not A — see the note on `authorize`'s companyId parameter.
+        await freshUsers([['sig-dir3', 'dir3@fixture.invalid', 'Third Principal', 'super_admin', 1]]);
+        await authorize('sig-dir3', { name: 'Third Principal', email: 'dir3@fixture.invalid' }, C7);
         await scope.createObjective({ id: ORL2, companyId: C7, objective: 'M7 fixture', priority: 'P3',
           kpiMetric: 'q', kpiTarget: 1, deadline: '2026-12-31', budgetUsd: 5,
           autonomyTier: 'supervised', approvalPolicy: 'all_consequential', createdBy: 'test' }, deps);
@@ -1795,9 +1914,9 @@ globalThis.fetch = async (u, opts) => {
                  VALUES ('sup-m12','M12 Labs','India','m12@sup.invalid') ON CONFLICT (id) DO NOTHING`);
         mode = 'normal';
         await freshUsers([
-          ['sig-dir', 'newdir@abiozen.invalid', 'A New Director', 'procurement_director', 1],
-          ['sig-ceo', 'naren@abiozen.invalid', 'Naresh Boda', 'super_admin', 1],
+          ['sig-principal', 'principal@fixture.invalid', 'Fixture Principal', 'super_admin', 1],
         ]);
+        await authorize('sig-principal');
         const leak = await mutated.runGovernedProcurement(
           { objectiveId: OM12, rfqId: 'rfq-k56', supplierId: 'sup-m12' },
           { ...deps, guard: allowingGuard,
@@ -1847,6 +1966,14 @@ globalThis.fetch = async (u, opts) => {
       if (!trg || trg.tgenabled === 'D') bad('the append-only trigger was left DISABLED after cleanup');
       for (const id of ids.users) await q(`DELETE FROM users WHERE id = $1`, [id]).catch(() => {});
       for (const id of ids.objectives) await q(`DELETE FROM objectives WHERE id = $1`, [id]);
+      // BEFORE the companies, because company_signatories has an FK to them. Scoped to THIS run's
+      // companies rather than by pattern, so it can only remove authorizations this fixture made.
+      // Added 2026-12-05 with the authorization store: without it the company delete failed on the
+      // FK and the run reported "cleanup failed" rather than leaking silently — which is the
+      // behaviour to want, and is how this was found.
+      for (const id of ids.companies) {
+        await q(`DELETE FROM company_signatories WHERE company_id = $1`, [id]).catch(() => {});
+      }
       for (const id of ids.companies) await q(`DELETE FROM companies WHERE id = $1`, [id]);
 
       const leaks = [];

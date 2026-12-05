@@ -33,7 +33,9 @@
 const { governedCall } = require('./ai');
 const { assertContext } = require('./context');
 const scope = require('./scope');
-const { excludeExternalSql } = require('../roles');
+// ⚠️ `excludeExternalSql` was imported here for the copy-contact roster read. That read is gone
+// (owner policy 2026-12-05: no automatic CC), so the import is too — a roster helper left imported
+// in a module that no longer reads the roster is an invitation to start reading it again.
 
 const AGENT = 'procurement-agent';
 const WORKFLOW = 'governed-rfq-generation';
@@ -90,79 +92,224 @@ function identityContainment(text, { approvedCas, filedCas }) {
  *
  * Returns { ok, subject, body, refusal, ai } — on a refusal `body` is null and nothing may be sent.
  */
-// ── THE SIGNATORY: THE ACTIVE HOLDER OF THE ROLE, OR NOBODY ─────────────────
+// ── THE SIGNATORY: THE AUTHORIZED COMPANY PRINCIPAL, OR NOBODY ───────────────
 //
-// Preference order, and each step is deliberate:
-//   1. the active procurement_director — whoever actually holds the job today
-//   2. the active procurement team lead — procurement work still has an owner if the directorship
-//      is vacant
-//   3. the active admin/super_admin (the CEO) — a letter from the company's principal is honest
-//   4. NOBODY → the render refuses
+// Owner policy, 2026-12-05, Option B:
 //
-// `is_active = 1` is the whole point: a row left behind for a departed employee is not a
-// signatory. It never falls back to a literal name, because that is the defect this replaces.
-// ⚠️ "Director", NOT "Chief Executive Officer", for admin/super_admin.
+//   "Official governed supplier RFQs must resolve the explicitly authorized ABIOZEN company
+//    principal as the signatory. Do not automatically select a procurement employee or generic
+//    super_admin as the official signatory. Resolve the authorized principal dynamically from
+//    company-scoped configuration and active identity records. Do not hardcode a personal identity
+//    in the renderer. If the authorized principal is missing, inactive, ambiguous or belongs to
+//    another company, refuse generation rather than selecting an unauthorized substitute."
 //
-// The one-pager's signature was changed from "Chief Executive Officer" to "Director" on 12 Oct 2026
-// to match Naren's business card — `scripts/build-one-pager.js` records that change in writing — and
-// THIS renderer was never updated with it. So a governed RFQ has been signing him with a title his
-// card does not carry, and one that contradicts the one-pager attached to the same email.
+// ── WHAT THE ROLE LADDER WAS, AND THE THREE THINGS WRONG WITH IT ────────────
 //
-// Restated by the owner 2026-12-05: "Narenb, Director, ABIOZEN LLC". An outreach signature matches
-// the card, not the corporate title.
-const SIGNATORY_TITLES = Object.freeze({
-  procurement_director: 'Procurement Director',
-  procurement_team: 'Procurement',
-  admin: 'Director',
-  super_admin: 'Director',
+// It read `users` by role: procurement_director → procurement_team → any active admin/super_admin
+// → refuse. Only the first fault is obvious.
+//
+//   1. IT SELECTED AN EMPLOYEE. Uraj is procurement team, so a governed RFQ resolved to him and
+//      copied the owner — the arrangement the owner has now reversed.
+//
+//   2. "ANY ACTIVE ADMIN OR SUPER_ADMIN" IS NOT AN AUTHORIZATION, it is a PLATFORM role. The
+//      copy-contact note below this records what that already cost once: a preparation copied an
+//      `adificetechnologies.com` address onto an Abiozen procurement letter purely because that
+//      user is a platform admin. Administrative authority over software is not authority to sign
+//      a commercial letter on a company's behalf.
+//
+//   3. IT CONTAINED A HARDCODED PERSONAL IDENTITY, TWICE — the thing this policy forbids:
+//
+//          ORDER BY is_active DESC, CASE WHEN LOWER(email) LIKE 'naren%' THEN 0 ELSE 1 END, …
+//
+//      A PREFIX match, so `naren.somebodyelse@another-company.com` would have sorted first too,
+//      and the decision about who signs a supplier letter sat inside an ORDER BY where nobody
+//      would think to look for it. Both occurrences are gone.
+//
+// ── TWO SOURCES, BECAUSE EITHER ALONE HAS ALREADY FAILED ────────────────────
+//
+// The CONFIG says who is authorized and under what signature. The `users` row says whether they
+// are active right now. Both are required:
+//
+//   · config alone keeps signing for a principal who has left — the Palash Das defect, which is
+//     exactly what the active-row check was introduced for
+//   · an active users row alone is what produced an employee signing a letter the owner meant to
+//     sign himself
+//
+// ── EVERY REFUSAL IS DISTINGUISHABLE ───────────────────────────────────────
+//
+// `no_authorized_signatory` carries a `reason` naming which of the five conditions fired. One
+// opaque refusal would make "nobody is configured" and "the configured person has left" look
+// identical, and those need different people to do different things.
+const SIGNATORY_REFUSALS = Object.freeze({
+  NOT_CONFIGURED: 'not_configured',          // no active authorization row for this company
+  AMBIGUOUS: 'ambiguous',                    // more than one active row — never silently pick
+  USER_MISSING: 'user_missing',              // the authorized user_id resolves to no users row
+  USER_INACTIVE: 'user_inactive',            // the row exists and is deactivated
+  DOMAIN_MISMATCH: 'domain_mismatch',        // the identity sits outside the company's own domain
+  INCOMPLETE: 'incomplete_authorization',    // the row is missing a name, title or email
+  // The authorization store itself cannot be read — the table is absent, or the database refused.
+  // Distinct from NOT_CONFIGURED because the two need different people to do different things:
+  // "run the migration" versus "authorize a principal".
+  //
+  // ⚠️ THIS EXISTS BECAUSE THE FIRST VERSION THREW. The query ran unguarded, so on a database
+  // where the migration had not been applied the resolver raised `relation
+  // "company_signatories" does not exist` out of the top of a scheduled job — an unhandled error
+  // where a REFUSAL was the correct behaviour. A missing authorization store is the most extreme
+  // form of "the authorized principal is missing", and the policy's answer to that is to refuse
+  // generation. Found by the gate, in the legacy cron's own check.
+  CONFIG_UNAVAILABLE: 'config_unavailable',
 });
 
-// Returns null, or { id, name, email, title, role, why, skipped[], fallback }.
-//
-// `why` and `skipped` exist because of ruling §6: "the human identity must be understandable
-// before money is spent on generation." A resolver that returns only a name leaves the operator
-// unable to tell a correct selection from a lucky one — and the case that matters is precisely
-// when a HIGHER-priority candidate was passed over because they are no longer active.
-const PROCUREMENT_ROLES = Object.freeze(['procurement_director', 'procurement_team']);
-
-async function resolveSignatory(deps = {}) {
-  const query = (deps && deps.query) || require('../db').query;
+/**
+ * Resolve the authorized principal for ONE company.
+ *
+ * Returns null on refusal, with the reason on `deps.__signatoryRefusal` — see resolveSignatoryWhy
+ * below, which is what callers report. Null rather than a throw because every caller already
+ * treats "no signatory" as a refusal to render, and a throw would turn a governed refusal into an
+ * unhandled error at the top of a run.
+ */
+async function resolveAuthorizedPrincipal(companyId, deps = {}) {
   if (deps && deps.signatory) return deps.signatory;   // injectable for fixtures only
-
-  const skipped = [];
-  const consider = (rows, role) => {
-    for (const r of rows) {
-      if (Number(r.is_active) === 1 && r.name && r.email) return r;
-      skipped.push({ name: r.name, email: r.email, role,
-        reason: Number(r.is_active) === 1 ? 'no name or email on the user row' : 'not active' });
-    }
+  const query = (deps && deps.query) || require('../db').query;
+  const refuse = (reason, detail, extra = {}) => {
+    lastRefusal = { reason, detail, ...extra };
     return null;
   };
 
-  for (const role of PROCUREMENT_ROLES) {
-    const rows = (await query(
-      `SELECT id, name, email, role, is_active FROM users WHERE role = $1
-        ORDER BY is_active DESC, created_at`, [role])).rows;
-    const hit = consider(rows, role);
-    if (hit) {
-      return { id: hit.id, name: hit.name, email: hit.email,
-        title: SIGNATORY_TITLES[hit.role] || 'Procurement', role: hit.role,
-        why: `active ${hit.role}`, skipped, fallback: false };
-    }
+  if (!companyId) {
+    return refuse(SIGNATORY_REFUSALS.NOT_CONFIGURED,
+      'no company was supplied, so there is no authorization to look up. A signatory is '
+      + 'authorized BY a company; resolving one without a company is the cross-company hole this '
+      + 'replaces.');
   }
 
-  const rows = (await query(
-    `SELECT id, name, email, role, is_active FROM users WHERE role IN ('admin','super_admin')
-      ORDER BY is_active DESC, CASE WHEN LOWER(email) LIKE 'naren%' THEN 0 ELSE 1 END, created_at`)).rows;
-  const ceo = consider(rows, 'admin/super_admin');
-  if (ceo) {
-    return { id: ceo.id, name: ceo.name, email: ceo.email,
-      title: SIGNATORY_TITLES[ceo.role] || 'Director', role: ceo.role,
-      why: `no active procurement_director or procurement_team, so the resolution fell back to an `
-        + `active ${ceo.role}`,
-      skipped, fallback: true };
+  // ALL active rows for the company, not `LIMIT 1`. The limit is what makes an ambiguous
+  // authorization look like a resolved one.
+  //
+  // FAILS CLOSED on an unreadable store. See CONFIG_UNAVAILABLE above: this was unguarded, and a
+  // database without the migration threw out of the top of a scheduled job instead of refusing.
+  let rows;
+  try {
+    rows = (await query(
+      `SELECT id, user_id, signature_name, signature_title, signature_email, signature_locality,
+              authorized_email_domain, authorized_by, authorized_at
+         FROM company_signatories
+        WHERE company_id = $1 AND active
+        ORDER BY authorized_at DESC, id`, [companyId])).rows;
+  } catch (e) {
+    return refuse(SIGNATORY_REFUSALS.CONFIG_UNAVAILABLE,
+      `the authorized-signatory store could not be read, so no signatory can be confirmed: `
+      + `${e.message}. Refusing rather than falling back — a store that cannot be read is not `
+      + 'permission to pick somebody.');
   }
-  return null;
+
+  if (!rows.length) {
+    return refuse(SIGNATORY_REFUSALS.NOT_CONFIGURED,
+      `no active authorized signatory is configured for company ${companyId}. Nothing is signed `
+      + 'on a guess: authorize a principal explicitly.');
+  }
+  if (rows.length > 1) {
+    // The partial unique index normally prevents this. The refusal exists for the database that
+    // has lost it, or never had it — a resolver that picks the first of two authorizations is
+    // choosing who signs, which is not its decision to make.
+    return refuse(SIGNATORY_REFUSALS.AMBIGUOUS,
+      `${rows.length} active authorized signatories are configured for company ${companyId}. `
+      + 'Which one signs is not a tie this code may break.',
+      { candidates: rows.map((r) => ({ id: r.id, user_id: r.user_id })) });
+  }
+
+  const a = rows[0];
+  if (!a.signature_name || !a.signature_title || !a.signature_email) {
+    return refuse(SIGNATORY_REFUSALS.INCOMPLETE,
+      `authorization ${a.id} is missing a signature name, title or email, so the letter would be `
+      + 'signed with a blank. Complete the authorization.');
+  }
+
+  // The identity record. Read by id — never by name, email pattern or role. Also fails closed:
+  // an unreadable users table is not permission to skip the active check.
+  let u;
+  try {
+    u = (await query(
+      'SELECT id, name, email, role, is_active FROM users WHERE id = $1', [a.user_id])).rows[0];
+  } catch (e) {
+    return refuse(SIGNATORY_REFUSALS.CONFIG_UNAVAILABLE,
+      `the identity record for the authorized principal could not be read: ${e.message}. The `
+      + 'authorization alone does not establish that they are still active.');
+  }
+  if (!u) {
+    return refuse(SIGNATORY_REFUSALS.USER_MISSING,
+      `authorization ${a.id} names user ${a.user_id}, which does not exist in users. An `
+      + 'authorization pointing at nothing is not an authorization.');
+  }
+  if (Number(u.is_active) !== 1) {
+    return refuse(SIGNATORY_REFUSALS.USER_INACTIVE,
+      `the authorized principal for company ${companyId} is not an active user. This is the `
+      + 'Palash Das case: a row left behind for someone who has gone must never sign a letter.');
+  }
+
+  // ── CROSS-COMPANY. What this checks, and what it honestly cannot. ─────────
+  //
+  // ⚠️ `users` HAS NO company_id — measured, not assumed. So a user's company cannot be read from
+  // their row, and the check is made on the one piece of company evidence a user row carries: the
+  // email domain, declared per company in the authorization. That is the signal that would have
+  // caught the real incident above, where an `adificetechnologies.com` address reached an Abiozen
+  // letter.
+  //
+  // It cannot detect someone at another company holding an address in this company's domain.
+  // Establishing that needs company identity on the authentication table, which is out of scope
+  // under the freeze. Stated here so nobody later reads this check as more than it is.
+  const domain = String(a.authorized_email_domain || '').toLowerCase();
+  const suffix = `@${domain}`;
+  const userEmail = String(u.email || '').toLowerCase();
+  const sigEmail = String(a.signature_email).toLowerCase();
+  if (!domain || !userEmail.endsWith(suffix) || !sigEmail.endsWith(suffix)) {
+    return refuse(SIGNATORY_REFUSALS.DOMAIN_MISMATCH,
+      `the authorized principal's identity does not sit inside company ${companyId}'s own email `
+      + `domain (${domain || 'none declared'}). A letter signed from outside the company's domain `
+      + 'is the cross-company defect this check exists for.',
+      { user_email_domain: userEmail.split('@')[1] || null,
+        signature_email_domain: sigEmail.split('@')[1] || null });
+  }
+
+  lastRefusal = null;
+  return {
+    id: u.id,
+    // THE SIGNATURE COMES FROM THE AUTHORIZATION, NOT THE PROFILE. Renaming a user must not
+    // silently change how a supplier letter is signed; an authorization is an act, and its text is
+    // part of what was authorized.
+    name: a.signature_name,
+    title: a.signature_title,
+    email: a.signature_email,
+    locality: a.signature_locality || null,
+    role: u.role,
+    authorization_id: a.id,
+    authorized_by: a.authorized_by,
+    authorized_at: a.authorized_at,
+    company_id: companyId,
+    why: `explicitly authorized principal for company ${companyId} (authorization ${a.id})`,
+    // Retained for the existing callers that read them. There is no ladder any more, so nothing is
+    // ever "skipped" in favour of something else and nothing is ever a "fallback" — which is the
+    // point of this change, and saying so is more useful than dropping the fields.
+    skipped: [],
+    fallback: false,
+  };
+}
+
+// The reason the last resolution refused, so a caller can report WHICH condition fired. Module
+// scope rather than a thrown error or an out-parameter: every caller already treats null as a
+// refusal, and this keeps that contract while making the refusal legible.
+let lastRefusal = null;
+const resolveSignatoryWhy = () => lastRefusal;
+
+/**
+ * Kept as the name the rest of the module calls, now company-scoped.
+ *
+ * ⚠️ companyId is REQUIRED and there is no default. An optional company would be a cross-company
+ * hole with a convenient signature: the one caller that forgot it would resolve against whatever
+ * row came first.
+ */
+async function resolveSignatory(companyId, deps = {}) {
+  return resolveAuthorizedPrincipal(companyId, deps);
 }
 
 // ── WHO ELSE AT ABIOZEN IS ON THE LETTER ────────────────────────────────────
@@ -178,46 +325,39 @@ async function resolveSignatory(deps = {}) {
 //   · release revalidates the SIGNATORY only; a copied colleague who has left means an internal
 //     bounce, not a letter sent over the name of someone who is gone
 //
-// The signatory is excluded, so nobody is both signer and copy.
+// ── NO AUTOMATIC COPY CONTACT. ALWAYS EMPTY. ────────────────────────────────
+//
+// Owner policy, 2026-12-05: "Do not automatically CC Uraj or another employee."
+//
+// The paragraphs above describe what this used to do and are kept because they are the reasoning
+// that produced the rule now replacing them. It read the roster for an active `super_admin`,
+// excluded the signatory, and copied exactly one person — a design that existed because the
+// instruction at the time was "both of us handle it": the signatory signs, the principal is
+// copied.
+//
+// That instruction has been reversed. The principal now SIGNS, so under the old logic the
+// signatory-exclusion would have made the copy list empty in the ordinary case anyway — and
+// non-empty in exactly the case that must not happen: some OTHER active super_admin, selected by
+// an `ORDER BY ... LIKE 'naren%'` tie-break, copied onto a supplier letter nobody chose them for.
+// Two prior incidents on this path were both of that shape, one of them an
+// `adificetechnologies.com` address on an Abiozen letter.
+//
+// So the roster read is gone rather than filtered. There is no query here to get wrong, no
+// tie-break to decide a recipient, and no role whose grant later adds somebody to outbound
+// supplier mail. A copy contact is now something a human adds deliberately, not something the
+// system infers.
+//
+// ⚠️ IT STILL TAKES AND IGNORES ITS ARGUMENTS, and the signature is unchanged on purpose: the
+// recipient-policy verification downstream is written against this contract, and narrowing the
+// signature here would silently skip that verification instead of running it against an empty
+// list. An empty list that is CHECKED is the property; a call that disappeared would not be.
+//
+// `deps.copyContacts` remains honoured so a test can still exercise the recipient-policy gate
+// with a deliberately bad list. It is the only way a copy contact can appear at all.
+// eslint-disable-next-line no-unused-vars
 async function resolveCopyContacts(deps = {}, signatory = null) {
-  const query = (deps && deps.query) || require('../db').query;
   if (deps && deps.copyContacts) return deps.copyContacts;   // fixtures only
-
-  // ── PLATFORM ADMINISTRATIVE AUTHORITY ≠ COMMUNICATION-RECIPIENT AUTHORITY ──
-  //
-  // `super_admin` ONLY, and no fallback to `admin`. Holding an administrative role on the platform
-  // is not authority to appear on a supplier letter: the first real preparation copied an
-  // `adificetechnologies.com` address onto an Abiozen procurement communication purely because
-  // that user is a platform admin. Multiple active administrators are not permission to copy
-  // multiple people.
-  //
-  // If no active super_admin exists there is NO copy contact. That is correct rather than
-  // unfortunate — a letter with one contact is valid, and inferring a recipient is the defect.
-  // excludeExternalSql() is REDUNDANT against the role filter and included anyway. A partner is
-  // never super_admin, so this changes no row today — but the roster sweep in
-  // external-roles.test.js flagged this query, and the honest response to "you are reading the
-  // whole roster to pick a recipient" is to state the exclusion rather than to add an exemption.
-  // An external collaborator on a supplier letter is the SAME defect this gate exists for, one
-  // role away.
-  const rows = (await query(
-    `SELECT id, name, email, role FROM users
-      WHERE is_active = 1 AND role = 'super_admin' AND email IS NOT NULL
-      ${excludeExternalSql()}
-      ORDER BY CASE WHEN LOWER(email) LIKE 'naren%' THEN 0 ELSE 1 END, created_at`)).rows;
-
-  // EXACTLY ONE. The first version took `.slice(0, 2)` — "the principal, and at most one more" —
-  // and on the first real preparation that copied a second admin at a DIFFERENT COMPANY'S DOMAIN
-  // onto an Abiozen letter to a supplier. The instruction was "both of us handle it": the
-  // signatory signs, the principal is copied. Two people, not a distribution list that grows
-  // whenever somebody is given an admin role.
-  const eligible = rows.filter((r) => !signatory || (r.id !== signatory.id
-    && String(r.email).toLowerCase() !== String(signatory.email).toLowerCase()));
-  const principal = eligible[0] || null;
-  return principal
-    ? [{ id: principal.id, name: principal.name, email: principal.email, role: principal.role,
-        why: 'the company principal (active super_admin), copied so supplier replies reach both '
-          + 'the signatory and the CEO' }]
-    : [];
+  return [];
 }
 
 // ── A STABLE BUSINESS INTENT, AND SEPARATE PREPARATION ATTEMPTS ─────────────
@@ -437,11 +577,18 @@ async function renderGovernedRFQ(ctx, { approvedMol, supplier, rfqId, filedCas =
   // Accepted pre-resolved so the caller can verify the recipient set BEFORE any provider call —
   // the ruled order is signatory → recipients → generation. Resolved here when absent, so this
   // function is still usable on its own and cannot be made to render without a signatory.
-  const signatory = preResolved || await resolveSignatory(deps);
+  // ⚠️ SCOPED TO ctx.companyId. assertContext above guarantees it is present, so there is no
+  // branch here in which a signatory is resolved without a company — which is what made the role
+  // ladder reachable across companies.
+  const signatory = preResolved || await resolveSignatory(ctx.companyId, deps);
   if (!signatory) {
-    return { ok: false, refusal: 'no_active_signatory', body: null, subject: null,
-      detail: 'no active procurement_director (or admin fallback) exists in users, so there is '
-        + 'nobody this RFQ can honestly be from — refusing rather than signing a name' };
+    const why = resolveSignatoryWhy();
+    return { ok: false, refusal: 'no_authorized_signatory', body: null, subject: null,
+      reason: (why && why.reason) || null,
+      detail: (why && why.detail)
+        || `no authorized signatory could be resolved for company ${ctx.companyId}, so there is `
+           + 'nobody this RFQ can honestly be from — refusing rather than selecting a substitute',
+      candidates: (why && why.candidates) || undefined };
   }
   if (!supplier || !supplier.name) {
     return { ok: false, refusal: 'no_supplier', body: null, subject: null };
@@ -592,11 +739,15 @@ async function prepareGovernedRFQ(ctx, { rfqId, supplier, attempt: knownAttempt 
   // then could not be influenced by it, which is true but is enforced by never passing it to the
   // renderer, not by call order. Resolving after meant an unexpected recipient was only visible
   // once the tokens were spent and a human had an artefact to read; it is now visible for free.
-  const signatory = await resolveSignatory(deps);
+  const signatory = await resolveSignatory(ctx.companyId, deps);
   if (!signatory) {
-    return { ok: false, refusal: 'no_active_signatory', rfqId,
-      detail: 'no active procurement signatory exists in users, so there is nobody this RFQ can '
-        + 'honestly be from — refusing rather than signing a name' };
+    const why = resolveSignatoryWhy();
+    return { ok: false, refusal: 'no_authorized_signatory', rfqId,
+      reason: (why && why.reason) || null,
+      detail: (why && why.detail)
+        || `no authorized signatory could be resolved for company ${ctx.companyId}, so there is `
+           + 'nobody this RFQ can honestly be from — refusing rather than selecting a substitute',
+      candidates: (why && why.candidates) || undefined };
   }
 
   // ── THE SENDER, DERIVED FROM THE SIGNATORY AND VERIFIED ─────────────────
@@ -899,6 +1050,7 @@ async function runGovernedProcurement({ objectiveId, rfqId, supplierId, trigger 
 
 module.exports = { renderGovernedRFQ, prepareGovernedRFQ, runGovernedProcurement,
   verifyRecipientPolicy, verifySenderPolicy, senderOf, intentBlockedBy, nextAttempt,
-  resolveSignatory, resolveCopyContacts,
+  resolveSignatory, resolveAuthorizedPrincipal, resolveSignatoryWhy, SIGNATORY_REFUSALS,
+  resolveCopyContacts,
   identityContainment, casTokens, fileException,
   AGENT, WORKFLOW };

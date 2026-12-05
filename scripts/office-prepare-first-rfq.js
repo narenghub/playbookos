@@ -59,6 +59,15 @@ const stop = (why, detail) => {
   process.exit(1);
 };
 
+// Owner policy 2026-12-05 (Option B): the signatory is company-scoped, so a company has to be
+// named. Resolved from the companies table by slug rather than typed in — a company id in a source
+// file is a guess that looks like a fact.
+async function abiozenCompanyId(query) {
+  const slug = process.env.PRPA_COMPANY_SLUG || 'abiozen';
+  const r = (await query('SELECT id FROM companies WHERE slug = $1', [slug])).rows[0];
+  return r ? r.id : null;
+}
+
 (async () => {
   try {
     console.log('\n══ §15 · PREPARE ONE GOVERNED SUPPLIER RFQ (PREPARES, DOES NOT SEND) ══\n');
@@ -149,13 +158,18 @@ const stop = (why, detail) => {
     // Shown here rather than only in the report, because on 2 Nov 2026 two real RFQs were prepared
     // signed by a Procurement Director who had left the organisation. Seeing the signature block
     // before the provider is called is the difference between noticing and paying to notice.
-    const signatory = await rfqMod.resolveSignatory({});
+    const coId = await abiozenCompanyId(query);
+    const signatory = coId ? await rfqMod.resolveSignatory(coId, {}) : null;
     console.log('');
     if (!signatory) {
-      stop('there is no active signatory, so nobody this RFQ could honestly be from.',
-        'renderGovernedRFQ would refuse with no_active_signatory. Someone active must hold\n'
-        + 'procurement_director, procurement_team, admin or super_admin in `users`.\n\n'
-        + "  railway ssh 'node scripts/office-signatory.js'   — who the system considers");
+      const why = rfqMod.resolveSignatoryWhy();
+      stop('there is no AUTHORIZED signatory, so nobody this RFQ could honestly be from.',
+        `renderGovernedRFQ would refuse with no_authorized_signatory`
+        + (why ? ` (${why.reason}): ${why.detail}` : '') + '\n\n'
+        + 'A procurement role is no longer a signatory: the company principal must be authorized\n'
+        + 'in company_signatories.\n\n'
+        + "  node scripts/seed-company-signatory.js            — plan the authorization\n"
+        + "  railway ssh --service playbookos 'node /app/scripts/office-signatory.js'   — who signs today");
     }
     field('would be signed by', `${signatory.name}, ${signatory.title} <${signatory.email}>`);
     field('resolved from role', `${signatory.role} (user ${signatory.id})`);
