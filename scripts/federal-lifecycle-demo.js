@@ -74,7 +74,11 @@ const TODAY = new Date().toISOString().slice(0, 10);
 
 let pass = 0;
 let fail = 0;
-const ok = (m) => { pass += 1; console.log(`  ok    ${m}`); };
+// Every passing message is RECORDED, not just counted. The floor below catches a check that stops
+// running; the named list catches WHICH one, which a count cannot — 39 is still 39 if a security
+// control is replaced by a cosmetic assertion.
+const ranMessages = [];
+const ok = (m) => { pass += 1; ranMessages.push(String(m)); console.log(`  ok    ${m}`); };
 const bad = (m, d) => { fail += 1; console.error(`  FAIL  ${m}${d ? `\n        ${d}` : ''}`); };
 const note = (m) => console.log(`  --    ${m}`);
 const hr = (t) => { console.log(`\n${'─'.repeat(78)}\n${t}\n${'─'.repeat(78)}`); };
@@ -383,6 +387,16 @@ function realNoticesCsv(fx) {
         + 'narrowing assessAll to this run\'s own rows by explicit id, so nothing else is written to');
     }
     const subjectIds = rows.map((r) => r.id);
+    // assessAll now REFUSES an empty id list rather than widening into a company-wide write, so an
+    // empty subject set has to be caught and reported here as the precondition failure it is. The
+    // old behaviour would have swept the board and still printed a green assessment stage, which is
+    // the shape of failure this whole script exists to make impossible.
+    if (!subjectIds.length) {
+      bad('no notices under test, so the assessment stage cannot run',
+        'This is a precondition failure, not a pass. assessAll would refuse an empty filter, and it '
+        + 'should — a sweep here would write a verdict against every opportunity on the board.');
+      throw new Error('no subject ids: refusing to continue the assessment stage');
+    }
     assessedSubjectIds = subjectIds;
     const assessed = await T.assessAll(query, {
       companyId: COMPANY, assessedBy: ACTOR, capabilities: [],
@@ -745,6 +759,46 @@ function realNoticesCsv(fx) {
       + 'lower the floor.');
   } else if (fail === 0) {
     ok(`${pass} acceptance checks ran, at or above the floor of ${ACCEPTANCE_FLOOR}`);
+  }
+
+  // ── NAMED MANDATORY ASSERTIONS ──────────────────────────────────────────────
+  //
+  // A count is necessary and not sufficient. Thirty-nine is still thirty-nine if the append-only
+  // proof is deleted and a cosmetic assertion is added in the same change — the floor would stay
+  // green through exactly the substitution it exists to catch. So the controls that matter are named
+  // here, and a run that does not EXERCISE one of them fails naming it.
+  //
+  // What belongs on this list: a control whose silent absence would let something through. Not
+  // every assertion — a list that includes everything is a second, more brittle copy of the floor.
+  // Each entry is matched against the recorded pass messages, so renaming an assertion's text is a
+  // deliberate act that shows up here rather than a silent loss of coverage.
+  const MANDATORY = [
+    ['tenant resolution', /exactly one active company/i],
+    ['anonymous writes refused', /refuse an anonymous write/i],
+    ['assessment narrowed to this run\'s own rows', /every assessment written belongs to/i],
+    ['a fixture verdict is never stored as QUALIFIED', /no fixture assessment was stored as QUALIFIED/i],
+    ['approved-source restriction blocks the bid', /approved_source_restriction BLOCKED/i],
+    ['no CAS number is invented', /no CAS invented/i],
+    ['list price is not an award value', /list price is not an award value/i],
+    ['no employee acknowledgment is fabricated', /acknowledgment is ABSENT/i],
+    ['only the assignee may acknowledge', /refuses a third-party acknowledgment/i],
+    ['the FIXTURE bar refuses approval', /refused again on the FIXTURE bar/i],
+    ['a fixture can never reach a submission record', /fixture can never reach a submission record/i],
+    ['the submission route refuses it', /the submission route refuses it/i],
+    ['cleanup removed this run\'s rows by id', /every child row this run created is gone/i],
+    ['genuine solicitations are retained', /genuine solicitation row\(s\) RETAINED/i],
+    ['the audit trail refuses deletion', /the audit trail refuses deletion/i],
+    ['baselines are restored', /back to their baseline counts/i],
+  ];
+  const missing = MANDATORY.filter(([, re]) => !ranMessages.some((m) => re.test(m)));
+  if (missing.length) {
+    for (const [name] of missing) {
+      bad(`MANDATORY assertion did not run: ${name}`,
+        'A count floor cannot see this. Restore the assertion — do not remove it from MANDATORY to '
+        + 'make the run green, which is the substitution this list exists to refuse.');
+    }
+  } else {
+    ok(`all ${MANDATORY.length} named mandatory assertions were exercised, not merely counted`);
   }
 
   console.log('');

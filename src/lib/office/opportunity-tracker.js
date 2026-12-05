@@ -199,14 +199,41 @@ async function assessAll(q, {
   // board held anything the verifier had not inserted itself — which is every real board.
   //
   // `opportunityIds` NARROWS ONLY: it is ANDed with the company's own current set, so it cannot
-  // widen scope or reach another tenant's row, and omitting it leaves the previous behaviour
-  // byte-for-byte unchanged.
-  const narrowed = Array.isArray(opportunityIds) && opportunityIds.length > 0;
+  // widen scope or reach another tenant's row, and OMITTING THE KEY leaves the previous behaviour
+  // byte-for-byte unchanged — which is what POST /prpa/tracker/assess relies on.
+  //
+  // ── AN INVALID FILTER IS A REFUSAL, NOT A SWEEP ────────────────────────────
+  //
+  // The first version of this read `Array.isArray(ids) && ids.length > 0` and treated everything
+  // else as "no filter supplied". That inverts the caller's intent in the most expensive direction
+  // available: a caller that computed a filter and got nothing back would silently WRITE an
+  // assessment row against EVERY current opportunity in the company. assessAll is not a read — the
+  // loop below writes one row per opportunity — so a wrong sweep is not a wasted query, it is rows,
+  // under an `assessed_by` that did not ask for them.
+  //
+  // It is not hypothetical either. The only caller that passes this key derives its list from a
+  // board (scripts/federal-lifecycle-demo.js), so an empty list is reachable there by ordinary
+  // means: a board with nothing under test yields [], which used to mean "assess the company".
+  //
+  // So the contract is: key ABSENT -> the documented sweep. Key PRESENT -> it must be a non-empty
+  // array of non-empty strings, or this throws. `null` throws too; a caller that means "no filter"
+  // must say so by not passing the key, because the two intentions are not the same request and the
+  // difference between them is a company-wide write.
+  const filterSupplied = opportunityIds !== undefined;
+  if (filterSupplied && !(Array.isArray(opportunityIds)
+      && opportunityIds.length > 0
+      && opportunityIds.every((x) => typeof x === 'string' && x.length > 0))) {
+    throw new Error('assessAll: opportunityIds was supplied but is not a non-empty array of '
+      + `non-empty strings (got ${JSON.stringify(opportunityIds) ?? String(opportunityIds)}). `
+      + 'Refusing rather than falling back to a company-wide sweep, because this function WRITES an '
+      + 'assessment row per opportunity and a silent widening would assess the whole company. '
+      + 'Omit the key entirely if a sweep is what you want.');
+  }
   const opps = (await q(
     'SELECT * FROM federal_opportunities WHERE company_id = $1 AND is_current'
-    + (narrowed ? ' AND id = ANY($2)' : '')
+    + (filterSupplied ? ' AND id = ANY($2)' : '')
     + ' ORDER BY response_deadline NULLS LAST',
-    narrowed ? [companyId, opportunityIds] : [companyId])).rows;
+    filterSupplied ? [companyId, opportunityIds] : [companyId])).rows;
   const results = [];
   for (const opp of opps) {
     const a = assess(opp, capabilities, opts);

@@ -813,5 +813,34 @@ pf_step "an uncleared release never serves, and a cleared one stays up" node scr
 
 pf_step "the release posture is still inert where it must be" node scripts/check-release-safety-posture.js
 
+# ── FOUR GATES THAT PASSED BY HAND AND RAN IN NOTHING ────────────────────────
+#
+# Owner directive 2026-12-05 item 2. Each of the four below was written, tested, and left wired into
+# no automation: they passed whenever somebody remembered to type them, which is not a gate. Found
+# while VERIFYING the claim "three gates run in no CI" rather than repeating it — there were four,
+# and the fourth is the one carrying the lifecycle's own acceptance floor. A checker nothing runs is
+# the same defect as a checker that cannot fail: a correct signal with no consumer.
+#
+# They go LAST, after the suite and every DB check, because three of them boot a server or apply a
+# migration chain and are the slowest things here. A failure in any one still fails the whole gate.
+
+pf_step "the release clearance gate cannot be talked past" node scripts/check-release-gate.js
+
+pf_step "a restored dump proves the release delta, not the release's own say-so" node scripts/verify-release-delta-on-restore.js
+
+pf_step "the SAM pause removes exactly one schedule and leaves every other cron alone" node scripts/check-sam-pause-guard.js
+
+pf_step "the federal lifecycle reaches approval readiness and stops, with every named control exercised" scripts/check-federal-lifecycle.sh
+
+# The repository-artifact check. On 2026-12-05 a node_modules SYMLINK pointing at a build-host path
+# was committed to a release candidate and ALL 121 checks passed over it — on the machine that built
+# it, the target resolved. Every other gate here asks whether the CODE is correct; none asked what
+# the repository CONTAINS. It reads the git INDEX, not the working tree, because the original defect
+# survived its own fix in exactly that gap: the symlink was replaced on disk while the index held it.
+pf_step "the tracked tree holds nothing vendored, machine-specific or credential-shaped" node scripts/check-repo-artifacts.js
+
+# …and the checker is itself checked. A validator nobody has watched fail is an assumption.
+pf_step "the artifact checker refuses every violation it claims to" node scripts/check-repo-artifacts.js --self-test
+
 pf_verdict
 exit $?

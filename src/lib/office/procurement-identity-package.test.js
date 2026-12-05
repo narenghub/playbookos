@@ -550,20 +550,62 @@ test('assessAll without ids is byte-for-byte the previous behaviour', async () =
   assert.deepStrictEqual(params, ['co-x'], 'one parameter only, exactly as before');
 });
 
-test('an empty id list is not a filter — it would otherwise match nothing and look like a clean run', async () => {
+// ─────────────────────────────────────────────────────────────────────────────
+// AN EXPLICIT FILTER THAT IS EMPTY OR MALFORMED MUST REFUSE, NOT SWEEP.
+//
+// The earlier version of these two tests asserted the OPPOSITE — that a bad filter was ignored and
+// the run fell back to company-wide. That was wrong, and wrong in the expensive direction: assessAll
+// WRITES one assessment row per opportunity, so "ignored" meant a caller whose filter came back
+// empty silently assessed the entire company. The tests encoded the defect, so they are inverted
+// here rather than extended.
+//
+// Each case asserts BOTH that it throws AND that no query was issued — a refusal that still ran the
+// SELECT would mean the sweep happened and the error arrived afterwards.
+// ─────────────────────────────────────────────────────────────────────────────
+
+test('an EXPLICIT empty id list is refused, and no query is issued', async () => {
   const q = spyQuery();
-  await TRACKER.assessAll(q, { ...BASE, opportunityIds: [] });
+  await assert.rejects(
+    () => TRACKER.assessAll(q, { ...BASE, opportunityIds: [] }),
+    /non-empty array|company-wide sweep/,
+  );
+  assert.equal(q.calls.length, 0, 'it must refuse BEFORE selecting — otherwise the sweep already ran');
+});
+
+test('a malformed opportunityIds is refused rather than interpolated or ignored', async () => {
+  for (const bad of ['opp-a', 42, {}, null, true, [''], ['opp-a', ''], ['opp-a', 42], ['opp-a', null], [[]]]) {
+    const q = spyQuery();
+    await assert.rejects(
+      () => TRACKER.assessAll(q, { ...BASE, opportunityIds: bad }),
+      /non-empty array|company-wide sweep/,
+      `should have refused: ${JSON.stringify(bad)}`,
+    );
+    assert.equal(q.calls.length, 0, `no query may be issued for ${JSON.stringify(bad)}`);
+  }
+});
+
+test('the refusal says why, so a caller is not tempted to pass [] again', async () => {
+  await assert.rejects(
+    () => TRACKER.assessAll(spyQuery(), { ...BASE, opportunityIds: [] }),
+    (e) => /WRITES/.test(e.message) && /Omit the key/.test(e.message),
+    'the message must name the consequence and the correct way to ask for a sweep',
+  );
+});
+
+test('a sweep is still reachable — by omitting the key, which is the documented route', async () => {
+  const q = spyQuery();
+  await TRACKER.assessAll(q, { ...BASE });               // no opportunityIds key at all
   assert.doesNotMatch(q.calls[0].sql, /id = ANY/);
   assert.deepStrictEqual(q.calls[0].params, ['co-x']);
 });
 
-test('a non-array opportunityIds is ignored rather than interpolated', async () => {
-  for (const bad of ['opp-a', 42, {}, null]) {
-    const q = spyQuery();
-    await TRACKER.assessAll(q, { ...BASE, opportunityIds: bad });
-    assert.doesNotMatch(q.calls[0].sql, /id = ANY/, `rejected: ${JSON.stringify(bad)}`);
-    assert.deepStrictEqual(q.calls[0].params, ['co-x']);
-  }
+test('an explicitly undefined key is treated as absent, so spread callers still sweep', async () => {
+  // `{ ...opts, opportunityIds: undefined }` is a normal shape when a caller builds options
+  // conditionally. It must mean the sweep, not a refusal.
+  const q = spyQuery();
+  await TRACKER.assessAll(q, { ...BASE, opportunityIds: undefined });
+  assert.doesNotMatch(q.calls[0].sql, /id = ANY/);
+  assert.deepStrictEqual(q.calls[0].params, ['co-x']);
 });
 
 test('narrowing did NOT weaken the evidenceBasis requirement', async () => {
