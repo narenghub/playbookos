@@ -48,7 +48,7 @@ test('seal/open: round-trips; tampering, a wrong key, or a row re-bound to anoth
 });
 
 // ── credential isolation ───────────────────────────────────────────────────────────────────────
-test('CREDENTIAL: only src/lib/gmail/cleanup-client.js reads GMAIL_CLEANUP_SA_JSON', () => {
+test('CREDENTIAL: only src/lib/gmail/cleanup-client.js reads GMAIL_CLEANUP_SA_JSON / GMAIL_CLEANUP_OAUTH_JSON', () => {
   const root = path.resolve(__dirname, '../../..');
   const hits = [];
   const walk = (d) => {
@@ -57,7 +57,7 @@ test('CREDENTIAL: only src/lib/gmail/cleanup-client.js reads GMAIL_CLEANUP_SA_JS
       const p = path.join(d, f.name);
       if (f.isDirectory()) walk(p);
       else if (/\.(js|mjs|cjs|ts|sh)$/.test(f.name) && !/\.test\.js$/.test(f.name)
-        && fs.readFileSync(p, 'utf8').includes('GMAIL_CLEANUP_SA_JSON')) hits.push(path.relative(root, p));
+        && /GMAIL_CLEANUP_(SA|OAUTH)_JSON/.test(fs.readFileSync(p, 'utf8'))) hits.push(path.relative(root, p));
     }
   };
   walk(root);
@@ -70,6 +70,40 @@ test('CREDENTIAL: requests exactly gmail.compose, never falls back to the shared
   const src = fs.readFileSync(require.resolve('../gmail/cleanup-client'), 'utf8').replace(/\/\/.*$/gm, '');
   assert.ok(!/google-auth|GOOGLE_SERVICE_ACCOUNT_JSON|GOOGLE_REFRESH_TOKEN|gmail\.modify|mail\.google\.com\//.test(src));
   assert.throws(() => G.credentials({}), G.CleanupAuthError);
+  assert.throws(() => G.mode({ GMAIL_CLEANUP_SA_JSON: '{}', GMAIL_CLEANUP_OAUTH_JSON: '{}' }), /exactly one/);
+  assert.equal(G.mode({ GMAIL_CLEANUP_OAUTH_JSON: '{}' }), 'oauth');
+});
+
+test('NEVER SENDS: gmail.compose permits sending, so the client refuses everything but the four draft operations', async () => {
+  const G = require('../gmail/cleanup-client');
+  const seen = [];
+  const fetchImpl = async (url, init) => { seen.push(`${init.method} ${url}`); return { ok: true, status: 200, text: async () => '{"id":"x","message":{"id":"m","threadId":"t","raw":""},"drafts":[]}' }; };
+  const c = G.client({ token: 't', fetchImpl });
+  for (const [m, p] of [['POST', '/drafts/send'], ['POST', '/messages/send'], ['POST', '/messages/import'], ['POST', '/messages'],
+    ['GET', '/messages/abc?format=raw'], ['PUT', '/drafts/abc'], ['GET', '/drafts/abc/send?format=raw']]) {
+    assert.throws(() => G.assertAllowed(m, p), /never sends mail/, `${m} ${p}`);
+  }
+  await c.getRaw('r123'); await c.remove('r123'); await c.create({ raw: Buffer.from('x') }); await c.listAll();
+  assert.equal(seen.length, 4);
+  // a crafted id cannot smuggle a send path through the client: refused before any request
+  await assert.rejects(c.remove('abc/send'), /never sends mail/);
+  await assert.rejects(c.getRaw('../messages/send'), /never sends mail/);
+  assert.equal(seen.length, 4, 'no request was made for the refused calls');
+  assert.ok(seen.every((x) => !/\/send|\/messages/.test(x)));
+  const src = fs.readFileSync(require.resolve('../gmail/cleanup-client'), 'utf8').replace(/\/\/.*$/gm, '');
+  assert.ok(!/['"`]\/(drafts\/send|messages)/.test(src.replace(/ALLOWED[\s\S]*?\];/, '')), 'no send/messages path literal outside the guard');
+});
+
+test('CREDENTIAL: a token that does not act as sales@abiozen.com is refused', async () => {
+  const G = require('../gmail/cleanup-client');
+  const env = { GMAIL_CLEANUP_OAUTH_JSON: JSON.stringify({ client_id: 'c', client_secret: 's', refresh_token: 'r' }) };
+  const fetchAs = (email) => async (url) => (String(url).includes('oauth2')
+    ? { ok: true, status: 200, json: async () => ({ access_token: 'tok' }) }
+    : { ok: true, status: 200, json: async () => ({ emailAddress: email }) });
+  assert.equal(await G.mintToken(env, fetchAs('sales@abiozen.com')), 'tok');
+  await assert.rejects(G.mintToken(env, fetchAs('naren@abiozen.com')), /does not act as sales@abiozen.com/);
+  const refused = async () => ({ ok: false, status: 400, json: async () => ({ error: 'invalid_grant' }) });
+  await assert.rejects(G.mintToken(env, refused), /token refused: 400 invalid_grant/);
 });
 
 // ── fake Gmail ─────────────────────────────────────────────────────────────────────────────────
