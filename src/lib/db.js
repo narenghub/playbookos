@@ -685,6 +685,27 @@ async function migrateSchemas() {
       -- email, and the escalation digest. Other emails (briefings) still send.
       -- Set via SQL only; no admin UI.
       ALTER TABLE users ADD COLUMN IF NOT EXISTS excluded_from_scoring BOOLEAN DEFAULT FALSE;
+      -- invited_products: the products CHOSEN for an invited account, held on the row until the
+      -- invite is accepted, at which point /auth/accept-invite grants them into user_products and
+      -- sets this back to NULL in the same transaction. Chosen is not granted, which is why this
+      -- is a separate column and not an early write to user_products.
+      --
+      -- THIS COLUMN WAS MISSING FROM THE CHAIN AND PRESENT ON PRODUCTION, so production worked and
+      -- every freshly provisioned database did not: GET /api/users selects it (routes.js:401) and
+      -- returned
+      --     500 {"error":"column u.invited_products does not exist"}
+      -- on a database built from empty. Found by capturing operational evidence against a
+      -- throwaway cluster, not by a test -- nothing asserted that the columns the API reads are
+      -- the columns the schema builds. scripts/check-users-column-drift-db.js now does, so the
+      -- next hand-applied column fails the gate instead of waiting to be discovered as a 500 in a
+      -- new environment.
+      --
+      -- NOTE FOR ANYONE EDITING THIS BLOCK: it is a JS template literal, so a backtick inside it
+      -- terminates the string. Writing this comment with Markdown backticks around the identifiers
+      -- broke db.js with "missing ) after argument list" on first load.
+      --
+      -- Additive and idempotent: a no-op on production, where the column already exists.
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS invited_products TEXT[];
       CREATE TABLE IF NOT EXISTS whatsapp_log (
         id TEXT PRIMARY KEY,
         user_id TEXT,

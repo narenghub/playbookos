@@ -889,6 +889,23 @@ pf_step "no demo figure or unverified quantity appears in a supplier letter" \
 pf_step "the authorized signatory is company-scoped and every refusal is exercised" \
   node scripts/with-app-server.js --db-only node scripts/check-signatory-isolation-db.js
 
+# EVERY `users` COLUMN THE API SELECTS MUST EXIST ON THE TABLE THE CHAIN BUILDS.
+#
+# Found by capturing operational evidence, not by a test: GET /api/users returned
+#   500 {"error":"column u.invited_products does not exist"}
+# against a database built from empty. The column is read at routes.js:401 and written by the
+# invite path, and no DDL anywhere in src/lib/ created it — production had it because somebody
+# added it by hand, and this repo has no numbered migration scheme to notice.
+#
+# So production worked and every NEW environment was broken, which makes it a blocker for staging
+# commissioning specifically: staging is the one place a database gets built from empty.
+#
+# This asserts the whole set rather than the one column that happened to 500, because a column the
+# application reads and the schema never creates is a class, not an incident. It reads the built
+# schema from information_schema — a parse of the DDL would agree with the DDL by construction.
+pf_step "every users column the API selects is created by the migration chain" \
+  node scripts/with-app-server.js --db-only node scripts/check-users-column-drift-db.js
+
 # One approved signature across the renderer, the authorization row and the one-pager. The
 # one-pager's title was changed to "Director" on 12 Oct 2026 and the renderer went on signing
 # "Chief Executive Officer" for nearly two months — two independently typed strings in one email,
