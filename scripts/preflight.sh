@@ -861,6 +861,22 @@ pf_step "the SAM harvest schedules only on explicit activation, and moves exactl
 pf_step "an approval is bound to the commercial terms it approved, at the database" \
   node scripts/with-app-server.js --db-only node scripts/check-commercial-terms-binding-db.js
 
+# A DEMO'S NUMBERS MUST NOT REACH A SUPPLIER.
+#
+# `federal-lifecycle-demo.js` used "4 x 265mL / 2 x 50mL" as a synthetic fixture. The real
+# solicitation schedule says 32 Each and 250 Each. The demo's figures were copied into a letter
+# addressed to a manufacturer, carried forward into a second package, and survived TWO reviews —
+# because a number in a sentence looks the same whatever its provenance. The owner caught them.
+#
+# So this compares the blockquoted LETTER BODIES against the captured solicitation text, and reports
+# a failure to verify rather than a pass when there is no captured text to compare against.
+#
+# ⚠️ Its first version had a FALSE NEGATIVE that its own negative control caught: an exemption for
+# documents explaining the error also exempted the corrected letter's live quantities, so restoring
+# "4" left the check green. The exemption is gone; only letter bodies are read.
+pf_step "no demo figure or unverified quantity appears in a supplier letter" \
+  node scripts/check-no-demo-figures.js
+
 # The authorized signatory is company-scoped, and every refusal the policy names is EXERCISED.
 # Owner policy 2026-12-05 (Option B): governed RFQs resolve the explicitly authorized company
 # principal, never a procurement employee and never a generic super_admin.

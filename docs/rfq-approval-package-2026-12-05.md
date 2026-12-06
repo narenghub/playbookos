@@ -1,3 +1,15 @@
+> # ⚠️ SUPERSEDED — DO NOT SEND. THE QUANTITIES IN THIS DOCUMENT WERE WRONG.
+>
+> Superseded by **`docs/rfq-approval-package-2026-12-06.md`**.
+>
+> This document stated **4 × MSMC265101TH and 2 × MSMC50101THG**. The solicitation's own schedule
+> says **32 Each** (line 0001, 265 mL BLACK) and **250 Each** (line 0002, 50 mL GREY). The figures
+> here were **invented for a demo** — `scripts/federal-lifecycle-demo.js` used "4 x 265mL / 2 x
+> 50mL" as a synthetic fixture, and they were copied into this letter and read as fact for two days.
+>
+> The quantity table below has been emptied so that nothing here can be lifted and sent. The error
+> is kept on the record; the sendable numbers are not. Use the 2026-12-06 package.
+
 # Supplier RFQs — final texts, contact routes and sender identities, for your approval
 
 **2026-12-05 · NOTHING HAS BEEN SENT · no supplier has been contacted**
@@ -119,8 +131,8 @@ address patterns. An inferred address is a fabricated contact and will not be us
 >
 > | Part number | Description | Quantity as specified |
 > |---|---|---|
-> | MSMC265101TH | Microset 101TH, 265 mL | 4 |
-> | MSMC50101THG | Microset 101TH grey, 50 mL | 2 |
+> | MSMC265101TH | 101TH cartridge, 265 mL BLACK | *see the 2026-12-06 package* |
+> | MSMC50101THG | 101TH cartridge, 50 mL GREY | *see the 2026-12-06 package* |
 >
 > Could you please confirm, in writing:
 >
