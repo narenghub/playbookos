@@ -716,8 +716,21 @@ async function main() {
   let s15 = true;
   try {
     const pipeline = await api('GET', '/api/federal/pipeline');
-    if (pipeline.status === 200) ok('GET /api/federal/pipeline → 200');
-    else { bad(`pipeline → ${pipeline.status}`, JSON.stringify(pipeline.body)); s15 = false; }
+    if (pipeline.status === 200) {
+      ok('GET /api/federal/pipeline → 200');
+      // "SUPPLIER QUOTATIONS REQUIRED" — owner directive 2026-12-06 item 5. This opportunity HAS
+      // a recorded quotation, and it is labelled test evidence, so it must still appear as needing
+      // one. A panel that counted any quotation would say the work was done.
+      const need = pipeline.body.supplier_quotations_required || [];
+      const mine = need.find((n) => n.opportunity_id === oppId);
+      if (mine) {
+        ok(`the board lists this opportunity as needing a supplier quotation `
+          + `(${mine.quotations_recorded} recorded, ${mine.approval_grade_quotations} approval grade)`);
+        if (mine.quotations_recorded === 1 && mine.approval_grade_quotations === 0) {
+          ok('…and the counts distinguish "one recorded but not evidence" from "none asked for"');
+        } else { bad(`counts were ${mine.quotations_recorded}/${mine.approval_grade_quotations}`); s15 = false; }
+      } else { bad('a biddable opportunity with no approval-grade quotation is not on the board'); s15 = false; }
+    } else { bad(`pipeline → ${pipeline.status}`, JSON.stringify(pipeline.body)); s15 = false; }
 
     const watch = await api('GET', '/api/federal/watch-list');
     if (watch.status === 200) ok('GET /api/federal/watch-list → 200');

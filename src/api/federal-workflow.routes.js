@@ -1275,7 +1275,7 @@ router.post('/federal/submissions/:id/outcome', owner, async (req, res) => {
 router.get('/federal/pipeline', read, async (req, res) => {
   try {
     const cid = req.ctx.companyId;
-    const [opps, tasks, props, subs, asses] = await Promise.all([
+    const [opps, tasks, props, subs, asses, quotes] = await Promise.all([
       // source_detail and source live on opportunity_import_batches, NOT on
       // federal_opportunities. Selecting them from the opportunity table returned HTTP 500 from
       // the deployed build on 2026-12-02 — `column "source_detail" does not exist` — and nothing
@@ -1295,6 +1295,22 @@ router.get('/federal/pipeline', read, async (req, res) => {
       query(`SELECT * FROM opportunity_submissions WHERE company_id = $1`, [cid]),
       query(`SELECT DISTINCT opportunity_id, verdict, evidence_basis
                FROM opportunity_assessments WHERE company_id = $1`, [cid]),
+      // ── "SUPPLIER QUOTATIONS REQUIRED" (owner directive 2026-12-06 item 5) ──
+      //
+      // Answerable only now that quotations are RECORDS rather than a free-text reference. The
+      // question is not "has somebody typed a quote ref" but "is there a quotation this company
+      // could actually price a bid from" — so test evidence and published prices are excluded
+      // here by the same rule the approval bar uses, rather than by a second, drifting one.
+      query(`SELECT opportunity_id,
+                    COUNT(*)::int AS total,
+                    COUNT(*) FILTER (
+                      WHERE is_test = false
+                        AND evidence_kind = ANY($2::text[])
+                        AND verified_by IS NOT NULL
+                    )::int AS approval_grade
+               FROM federal_supplier_quotations
+              WHERE company_id = $1
+              GROUP BY opportunity_id`, [cid, QE.APPROVAL_GRADE_KINDS]),
     ]);
     const byOpp = (rows) => rows.reduce((m, r) => {
       (m[r.opportunity_id] = m[r.opportunity_id] || []).push(r); return m;
@@ -1329,12 +1345,36 @@ router.get('/federal/pipeline', read, async (req, res) => {
           || String(o.source_detail || '').startsWith('FIXTURE:'),
       };
     });
+    // A biddable opportunity with no approval-grade quotation cannot be priced, and that is the
+    // single most actionable line on a procurement board: it names the work to do today. Reported
+    // with the counts it rests on, so "0 of 2" reads differently from "0 of 0" — one means the
+    // quotations received are not evidence, the other that nobody has asked a supplier yet.
+    const Q = quotes.rows.reduce((m, r) => { m[r.opportunity_id] = r; return m; }, {});
+    const quotationsRequired = opps.rows
+      .filter((o) => o.is_biddable === true)
+      .map((o) => ({
+        opportunity_id: o.id,
+        solicitation_number: o.solicitation_number,
+        title: o.title,
+        response_deadline: o.response_deadline,
+        quotations_recorded: (Q[o.id] && Q[o.id].total) || 0,
+        approval_grade_quotations: (Q[o.id] && Q[o.id].approval_grade) || 0,
+      }))
+      .filter((o) => o.approval_grade_quotations === 0);
+
     return res.json({
       as_of: new Date().toISOString(),
       counts,
       stages: ['discovered', 'verifying', 'assemblable', 'assembling', 'awaiting_approval',
         'approved', 'submitted', 'decided'],
       opportunities: rows,
+      supplier_quotations_required: quotationsRequired,
+      supplier_quotations_note: quotationsRequired.length === 0
+        ? undefined
+        : `${quotationsRequired.length} biddable opportunity/ies have no supplier quotation that `
+          + 'could price a bid. A recorded quotation that is labelled test evidence, or a published '
+          + 'schedule price, is counted but is not approval grade: it tells us what the market pays '
+          + 'rather than what we can buy at.',
     });
   } catch (e) { return schemaMissing(res, e) || bad(res, e, 500); }
 });
