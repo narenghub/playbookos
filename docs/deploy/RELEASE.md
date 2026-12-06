@@ -88,7 +88,7 @@ scripts/verify-prod-dump.sh ~/Downloads/<the-backup-file>
 echo $?
 ```
 
-It builds a disposable local database from your backup, runs all 63 migration steps against
+It builds a disposable local database from your backup, runs all 64 migration steps against
 **production's real schema**, and reports what changed. **It cannot reach production** — there is no
 connection string in it and it reads none from the environment.
 
@@ -263,7 +263,7 @@ echo $?
 #    cphi_reconcile_runs records target 'production' with the database identity hash — so a
 #    rehearsal and the real thing stay distinguishable afterwards.
 
-# ── CHECKPOINT 3 — the 63-step migration, as the migrator, app still serving the OLD release.
+# ── CHECKPOINT 3 — the 64-step migration, as the migrator, app still serving the OLD release.
 #    Safe in this order because the schema is additive: the old release runs against it unchanged.
 railway ssh 'node scripts/migrate.js'
 echo $?                            # must be 0, or stop — do NOT merge on a failed migration
