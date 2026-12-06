@@ -453,6 +453,19 @@ const SCHEMA_STEPS = [
     run: (q) => applyVersioned(q, require('./office/opportunity-audit-schema')),
   },
   {
+    // Stage 8 of the owner's workflow — supplier quotation recording — which did not exist. The
+    // commercial-terms route already REFUSED terms carrying no `supplier_quote_ref`, and then
+    // accepted any non-empty string: the reference pointed at nothing, so nobody could check that
+    // the quotation it named had ever been received. A required field standing in for the evidence.
+    //
+    // Runs AFTER the v4 opportunity schema: the tenant FK is MATCH FULL on
+    // federal_opportunities(id, company_id), and the module declares that as a precondition so a
+    // mis-ordering says so rather than surfacing as a bare missing-relation error.
+    name: 'federal supplier quotations (v6)',
+    required: true,
+    run: (q) => applyVersioned(q, require('./office/quotation-schema')),
+  },
+  {
     // Company-scoped authorized signatory for governed supplier RFQs (owner policy 2026-12-05).
     // Replaces role-ladder selection — procurement_director -> procurement_team -> any active
     // admin/super_admin — with a recorded authorization that carries a company on it. The table is

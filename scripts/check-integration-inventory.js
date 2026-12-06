@@ -215,6 +215,17 @@ const CAPABILITIES = [
     why: 'refuses a margin while any cost component is missing',
   },
   {
+    // STAGE 8 of the owner's chain, which did not exist. `commercial-terms` demanded a
+    // supplier_quote_ref and then accepted any non-empty string, so the reference named nothing
+    // checkable — a required field standing in for the evidence. The table is what the reference
+    // now points at, and the inventory tracks BOTH the module and the table because a quotation
+    // record nobody writes to is the same defect in a new place.
+    name: 'supplier quotation evidence',
+    module: 'src/lib/office/quotation-evidence.js',
+    table: 'federal_supplier_quotations',
+    why: 'a quote reference that names nothing is refused; labelled test evidence cannot approve',
+  },
+  {
     name: 'capability registry',
     module: 'src/lib/office/capability-registry.js',
     // `verified_capabilities`, not `company_capabilities`. My first list named the latter, which

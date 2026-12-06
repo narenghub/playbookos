@@ -919,6 +919,20 @@ pf_step "every users column the API selects is created by the migration chain" \
 pf_step "every essential capability has a real application caller, not a demo one" \
   node scripts/check-integration-inventory.js
 
+# ── THE CONNECTED CHAIN, THROUGH THE REAL APPLICATION ────────────────────────
+#
+# The inventory above proves each capability HAS A CALLER. That is not the same claim as "stage N's
+# output reaches stage N+1", and the difference is the defect class this project keeps finding — a
+# measurement standing in for the property. acceptance-e2e.js covers discovery through the
+# dashboard and then kills the server; everything from supplier quotation onward had never run
+# over HTTP at all.
+#
+# This drives all fifteen stages against a real server on a real database with two REAL sam.gov
+# solicitations, and asserts the handoff at each boundary. It also carries a genuine 8(a)
+# sole-source notice that must be refused, so the chain is proven to stop as well as to run.
+pf_step "the federal chain connects end to end through the real application" \
+  node scripts/acceptance-federal-chain.js
+
 # One approved signature across the renderer, the authorization row and the one-pager. The
 # one-pager's title was changed to "Director" on 12 Oct 2026 and the renderer went on signing
 # "Chief Executive Officer" for nearly two months — two independently typed strings in one email,

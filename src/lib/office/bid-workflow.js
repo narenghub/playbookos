@@ -37,6 +37,7 @@
 
 // Pure, no I/O — this module stays testable without a database, and commercial-terms.js is the same.
 const CT = require('./commercial-terms');
+const QE = require('./quotation-evidence');
 
 const PROPOSAL_STATES = Object.freeze(['draft', 'ready_for_approval', 'approved', 'rejected', 'withdrawn']);
 const OUTCOMES = Object.freeze(['pending', 'won', 'lost', 'no_award', 'withdrawn']);
@@ -134,7 +135,7 @@ function canAssemble({ assessed = false, openVerificationTasks = 0, deadlinePass
  * Three independent bars, each mirroring a database constraint, each reported in its own words so
  * the screen can say which one.
  */
-function canApprove(proposal, actor, { approvalId } = {}) {
+function canApprove(proposal, actor, { approvalId, quotation } = {}) {
   if (!proposal) return no('NO_PROPOSAL', 'There is no proposal to approve.');
   if (proposal.state === 'approved') return no('ALREADY', 'This proposal is already approved.');
   if (!['draft', 'ready_for_approval'].includes(proposal.state)) {
@@ -161,6 +162,29 @@ function canApprove(proposal, actor, { approvalId } = {}) {
       + 'the package a person approves must be the package that was checked.',
       'reassemble');
   }
+
+  // ── THE SUPPLIER-QUOTATION BAR ─────────────────────────────────────────────
+  //
+  // Owner directive 2026-12-06 item 4: "Distinguish historical award pricing from current supplier
+  // quotations." This is where that distinction has money behind it.
+  //
+  // ONLY FIRES WHEN THE PROPOSAL CLAIMS A QUOTATION. A proposal with no commercial terms yet is
+  // unchanged — terms are enforced at SUBMISSION by canSubmit's projected-profitability
+  // precondition, and moving that gate earlier would be a regression, not a fix. What changes is
+  // that a proposal which NAMES a quotation must have one.
+  //
+  // THE OMISSION CASE IS A REFUSAL, NOT A PASS. If `supplier_quote_ref` is set and no resolved
+  // `quotation` row is handed in, this refuses. A caller cannot skip the bar by not asking —
+  // which is the shape every bypass in this project has taken.
+  if (proposal.supplier_quote_ref) {
+    const verdict = QE.canApproveOn(quotation || null);
+    if (!verdict.ok) {
+      return no('QUOTATION_NOT_EVIDENCE',
+        `This proposal names supplier quotation "${proposal.supplier_quote_ref}" and ${verdict.because}.`,
+        'record a verified supplier quotation and reference it by its id');
+    }
+  }
+
   return yes('approve');
 }
 

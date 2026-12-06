@@ -191,3 +191,70 @@ test('attention returns the same shape the assignment board uses', () => {
   }
   assert.strictEqual(B.attention({ assessed: true, proposals: [proposal()] }).next_actor, 'owner');
 });
+
+// ── THE SUPPLIER-QUOTATION BAR (owner directive 2026-12-06 item 4) ──────────
+//
+// "Distinguish historical award pricing from current supplier quotations." These lock the
+// distinction at the approval gate, where it has money behind it.
+
+const QREF = require('./quotation-schema').REF_PREFIX;
+
+const named = {
+  state: 'ready_for_approval', evidence_basis: 'real_registry', unmet_requirements: [],
+  supplier_quote_ref: `${QREF}abc`,
+};
+const goodQuote = {
+  id: `${QREF}abc`, supplier_name: 'INTEK Marine Technology, LLC', is_test: false,
+  evidence_kind: 'supplier_email', verified_by: 'naren@abiozen.com',
+  verified_at: '2026-12-06T10:00:00Z',
+};
+
+test('a proposal naming NO quotation is unchanged — the bar only fires on a claim', () => {
+  // Commercial terms are enforced at SUBMISSION by the projected-profitability precondition.
+  // Moving that gate earlier would be a regression, not a fix.
+  const r = B.canApprove({ ...named, supplier_quote_ref: null }, 'naren@abiozen.com',
+    { approvalId: 'appr-1' });
+  assert.equal(r.ok, true);
+});
+
+test('a proposal naming a quotation is approved when the quotation is evidence', () => {
+  const r = B.canApprove(named, 'naren@abiozen.com', { approvalId: 'appr-1', quotation: goodQuote });
+  assert.equal(r.ok, true);
+});
+
+test('OMITTING the quotation is a REFUSAL, not a pass', () => {
+  // The shape every bypass in this project has taken: a check that can be skipped by not asking.
+  const r = B.canApprove(named, 'naren@abiozen.com', { approvalId: 'appr-1' });
+  assert.equal(r.ok, false);
+  assert.equal(r.code, 'QUOTATION_NOT_EVIDENCE');
+});
+
+test('labelled test evidence cannot carry an approval through canApprove either', () => {
+  const r = B.canApprove(named, 'naren@abiozen.com', {
+    approvalId: 'appr-1',
+    quotation: { ...goodQuote, is_test: true, evidence_kind: 'isolated_test' },
+  });
+  assert.equal(r.code, 'QUOTATION_NOT_EVIDENCE');
+  assert.match(r.because, /test evidence/i);
+});
+
+test('an unverified quotation cannot carry an approval', () => {
+  const r = B.canApprove(named, 'naren@abiozen.com', {
+    approvalId: 'appr-1', quotation: { ...goodQuote, verified_by: null, verified_at: null },
+  });
+  assert.equal(r.code, 'QUOTATION_NOT_EVIDENCE');
+});
+
+test('an award history cannot carry an approval — it prices a competitor, not us', () => {
+  const r = B.canApprove(named, 'naren@abiozen.com', {
+    approvalId: 'appr-1', quotation: { ...goodQuote, evidence_kind: 'published_price' },
+  });
+  assert.equal(r.code, 'QUOTATION_NOT_EVIDENCE');
+});
+
+test('the fixture bar still precedes the quotation bar', () => {
+  // A demonstration run must be told what it actually hit.
+  const r = B.canApprove({ ...named, evidence_basis: 'fixture' }, 'naren@abiozen.com',
+    { approvalId: 'appr-1' });
+  assert.equal(r.code, 'FIXTURE');
+});

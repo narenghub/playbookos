@@ -60,6 +60,8 @@ const ASSIGN = require('../lib/office/assignment-workflow');
 const BID = require('../lib/office/bid-workflow');
 const LC = require('../lib/office/landed-cost');
 const CT = require('../lib/office/commercial-terms');
+const QE = require('../lib/office/quotation-evidence');
+const { isoDay } = require('../lib/office/iso-day');
 const AUDIT = require('../lib/office/opportunity-audit');
 const SCOPE = require('../lib/office/scope');
 const EARLY = require('../lib/office/early-signals');
@@ -730,7 +732,16 @@ router.post('/federal/proposals/:id/approve', owner, async (req, res) => {
     }
     // Pre-checked WITHOUT an approval id, so a fixture or a gap is reported before an approval
     // record is created for a decision that cannot be made.
-    const dry = BID.canApprove(p, actorOf(req), { approvalId: 'preflight' });
+    // The quotation the proposal NAMES is resolved here and handed to the bar. Omitting it is a
+    // refusal rather than a pass (see canApprove), so this lookup cannot be skipped to get a yes.
+    let quotation = null;
+    if (p.supplier_quote_ref && String(p.supplier_quote_ref).startsWith(QE.REF_PREFIX)) {
+      const { rows: q } = await query(
+        `SELECT * FROM federal_supplier_quotations WHERE company_id = $1 AND id = $2`,
+        [req.ctx.companyId, p.supplier_quote_ref]);
+      quotation = q[0] || null;
+    }
+    const dry = BID.canApprove(p, actorOf(req), { approvalId: 'preflight', quotation });
     if (!dry.ok) return refuse(res, dry);
 
     const approvalId = newId('appr');
@@ -774,6 +785,135 @@ router.post('/federal/proposals/:id/approve', owner, async (req, res) => {
       detail: { proposal_id: p.id, approval_id: approvalId },
     });
     return res.json({ proposal: rows[0], approval_id: approvalId });
+  } catch (e) { return schemaMissing(res, e) || constraintFell(res, e) || bad(res, e, 500); }
+});
+
+// ── SUPPLIER QUOTATIONS — STAGE 8 OF THE WORKFLOW ───────────────────────────
+//
+// Owner directive 2026-12-06 item 1 lists the chain stage by stage. Stage 8 is "Supplier
+// quotation recording", and it did not exist: `commercial-terms` demanded a `supplier_quote_ref`
+// and then accepted any non-empty string, so the reference named nothing checkable. These routes
+// are the record the reference points at.
+//
+// `write` rather than `owner`: receiving and transcribing a supplier's price is procurement work.
+// Approving a bid built on it is the owner's, and that gate has not moved.
+
+// POST /federal/opportunities/:id/quotations — record one supplier quotation.
+router.post('/federal/opportunities/:id/quotations', write, async (req, res) => {
+  const b = req.body || {};
+  try {
+    const { rows: opp } = await query(
+      `SELECT id FROM federal_opportunities WHERE company_id = $1 AND id = $2`,
+      [req.ctx.companyId, req.params.id]);
+    if (!opp[0]) return res.status(404).json({ error: 'no such opportunity for this company' });
+
+    const candidate = {
+      opportunity_id: req.params.id,
+      supplier_name: b.supplier_name,
+      supplier_contact: b.supplier_contact || null,
+      quoted_at: b.quoted_at,
+      currency: (b.currency || 'USD').toUpperCase(),
+      unit_price: b.unit_price,
+      unit_of_issue: b.unit_of_issue,
+      quantity_quoted: b.quantity_quoted ?? null,
+      freight: b.freight ?? null,
+      duties: b.duties ?? null,
+      packaging: b.packaging ?? null,
+      incoterms: b.incoterms || null,
+      lead_time_days: b.lead_time_days ?? null,
+      evidence_kind: b.evidence_kind,
+      evidence_ref: b.evidence_ref || null,
+      is_test: b.is_test === true,
+      notes: b.notes || null,
+    };
+
+    // The application says WHY; the CHECK constraints make the bad state unrepresentable even for
+    // a caller that forgets to ask. Both, deliberately.
+    const verdict = QE.canRecord(candidate, { today: isoDay(new Date()) });
+    if (!verdict.ok) {
+      return res.status(400).json({
+        error: verdict.because, code: verdict.refused.toUpperCase(),
+      });
+    }
+
+    const id = `${QE.REF_PREFIX}${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+    const { rows } = await query(
+      `INSERT INTO federal_supplier_quotations
+         (id, company_id, opportunity_id, supplier_name, supplier_contact, quoted_at, recorded_by,
+          currency, unit_price, unit_of_issue, quantity_quoted, freight, duties, packaging,
+          incoterms, lead_time_days, evidence_kind, evidence_ref, is_test, notes)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+       RETURNING *`,
+      [id, req.ctx.companyId, req.params.id, String(candidate.supplier_name).trim(),
+        candidate.supplier_contact, candidate.quoted_at, actorOf(req), candidate.currency,
+        candidate.unit_price, String(candidate.unit_of_issue).trim(), candidate.quantity_quoted,
+        candidate.freight, candidate.duties, candidate.packaging, candidate.incoterms,
+        candidate.lead_time_days, candidate.evidence_kind, candidate.evidence_ref,
+        candidate.is_test, candidate.notes]);
+
+    await audit(req, {
+      action: 'quotation.recorded', opportunityId: req.params.id,
+      detail: { quotation_id: id, supplier: candidate.supplier_name, is_test: candidate.is_test },
+    });
+    return res.json({
+      quotation: rows[0],
+      reference: id,
+      note: candidate.is_test
+        ? 'LABELLED ISOLATED TEST EVIDENCE. It may carry the workflow end to end and can never '
+          + 'carry an approval.'
+        : 'reference this id as supplier_quote_ref on the proposal commercial terms',
+    });
+  } catch (e) { return schemaMissing(res, e) || constraintFell(res, e) || bad(res, e, 500); }
+});
+
+// GET /federal/opportunities/:id/quotations — what has been received, and what it can carry.
+router.get('/federal/opportunities/:id/quotations', read, async (req, res) => {
+  try {
+    const { rows } = await query(
+      `SELECT * FROM federal_supplier_quotations
+        WHERE company_id = $1 AND opportunity_id = $2
+        ORDER BY quoted_at DESC, recorded_at DESC`,
+      [req.ctx.companyId, req.params.id]);
+    return res.json({
+      quotations: rows.map((q) => {
+        const bar = QE.canApproveOn(q);
+        return { ...q, approval_grade: bar.ok, approval_note: bar.because };
+      }),
+    });
+  } catch (e) { return schemaMissing(res, e) || bad(res, e, 500); }
+});
+
+// POST /federal/quotations/:id/verify — a person vouches for the transcription.
+//
+// Recording is transcription; verification is somebody saying they have read the document and it
+// says what the row says. Kept separate because the two are done by different people at different
+// times, and collapsing them would make the row self-certifying.
+router.post('/federal/quotations/:id/verify', write, async (req, res) => {
+  try {
+    const { rows } = await query(
+      `UPDATE federal_supplier_quotations
+          SET verified_by = $3, verified_at = NOW()
+        WHERE company_id = $1 AND id = $2 AND is_test = false
+        RETURNING *`,
+      [req.ctx.companyId, req.params.id, actorOf(req)]);
+    if (!rows[0]) {
+      const { rows: exists } = await query(
+        `SELECT is_test FROM federal_supplier_quotations WHERE company_id = $1 AND id = $2`,
+        [req.ctx.companyId, req.params.id]);
+      if (exists[0] && exists[0].is_test) {
+        return res.status(409).json({
+          error: 'this is labelled isolated test evidence. There is no document to have read, so '
+            + 'there is nothing to vouch for.',
+          code: 'TEST_EVIDENCE',
+        });
+      }
+      return res.status(404).json({ error: 'no such quotation for this company' });
+    }
+    await audit(req, {
+      action: 'quotation.verified', opportunityId: rows[0].opportunity_id,
+      detail: { quotation_id: rows[0].id },
+    });
+    return res.json({ quotation: rows[0] });
   } catch (e) { return schemaMissing(res, e) || constraintFell(res, e) || bad(res, e, 500); }
 });
 
@@ -843,6 +983,32 @@ router.post('/federal/proposals/:id/commercial-terms', write, async (req, res) =
         error: 'incomplete commercial terms', code: 'INCOMPLETE_TERMS', missing,
         because: 'a landed cost with no supplier quotation behind it is a number somebody typed. '
           + 'WHICH quotation and WHEN it was verified are what make it evidence.',
+      });
+    }
+
+    // ── AND NOW THE REFERENCE IS RESOLVED, WHICH IT NEVER WAS ─────────────────
+    //
+    // The refusal above has been right since it was written and was enforced by a non-empty-string
+    // test, so `supplier_quote_ref: 'Q-2026-001'` satisfied it whether or not such a quotation had
+    // ever been received. A required field standing in for the evidence it names.
+    //
+    // Three states, and only one of them is evidence. A ref SHAPED like a record id that names
+    // nothing is REFUSED rather than warned about: a plausible id is worse than no reference at
+    // all, because it stops the next person asking the question. Free text is kept — a genuine
+    // emailed quotation commonly arrives before anyone records it — but it cannot carry an
+    // approval, and the response says so at the time the terms are set rather than at the gate.
+    let quoteRow = null;
+    if (canon.supplier_quote_ref && String(canon.supplier_quote_ref).startsWith(QE.REF_PREFIX)) {
+      const { rows: q } = await query(
+        `SELECT * FROM federal_supplier_quotations WHERE company_id = $1 AND id = $2`,
+        [req.ctx.companyId, canon.supplier_quote_ref]);
+      quoteRow = q[0] || null;
+    }
+    const refState = QE.classifyRef(canon.supplier_quote_ref, quoteRow);
+    if (refState.state === 'names_nothing') {
+      return res.status(400).json({
+        error: refState.because, code: 'QUOTE_REF_NAMES_NOTHING',
+        next_action: 'record the quotation at POST /federal/opportunities/:id/quotations',
       });
     }
 
