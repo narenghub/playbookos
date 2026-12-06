@@ -89,7 +89,23 @@ lookup returns them.
 **24 days from today**. That is worth checking on its own merits whatever happens with the
 verification route.
 
-## G. Confirm one column exists on production — one read-only query
+## G. Authorize the briefing email, or just let an instance run past 7am CST
+
+The management-briefing surface renders correctly but is **empty**: the briefing, the metrics
+snapshot and the weekly KPIs are each written by a scheduled job, and none has fired in a cluster
+seconds old.
+
+It was not forced, because `generateDailyBriefing()` writes its row and **emails the Director** in
+the same call — and `dryRun: true` suppresses the email but suppresses the insert too, so it leaves
+the surface just as empty. Sending that email is an external communication and is not authorized.
+That `RESEND_API_KEY` is absent from the build sandbox is not a safeguard, only a prediction about
+one run.
+
+**Either** authorize the briefing email on a named environment, **or** simply let staging run across
+one 7am CST boundary — the schedule does the rest and needs no authorization at all. The second is
+almost certainly what you want.
+
+## H. Confirm one column exists on production — one read-only query
 
 The candidate adds `users.invited_products` to the migration chain. **Production is believed to
 already have it** (added by hand at some point), which would make the change a no-op there. That

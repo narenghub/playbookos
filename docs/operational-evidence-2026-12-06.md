@@ -50,9 +50,51 @@ All eleven named in the directive, plus five more that carry the evidence better
 | 8 | Decision Queue | `04-decisions.png` |
 | 9 | Approvals | `05-approvals.png` |
 | 10 | Proposal and profitability assessment | `14-opportunity-detail-proposal.png` |
-| 11 | Management briefing | `08-command-center.png` |
+| 11 | Management briefing | `08-command-center.png` — ⚠️ **renders, but EMPTY. See §2.1.** |
 
 16 files, 16 distinct sha256. Every request behind every surface returned < 400. No console errors.
+
+### 2.1 ⚠️ Surface 11 is captured but NOT populated
+
+The directive asked for screenshots demonstrating *populated* workflows. Ten of the eleven are
+populated. **The management briefing is not**, and counting it as satisfied would be the kind of
+claim this whole exercise exists to prevent.
+
+What it actually shows:
+
+> Today's briefing (7am Command Center) — *No briefing generated yet — fires daily at 7am UTC.*
+> Top warm leads — *No warm leads — buyer_engagement empty.*
+> Latest metrics snapshot — *No snapshot yet — midnight UTC cron writes the first row.*
+> Current week team KPIs — *No KPIs assigned for this week — Monday 8am cron creates these.*
+
+These are good empty states: each names **why** it is empty and **what** would fill it, rather than
+rendering a blank panel. An honest empty state is still not a populated workflow.
+
+**Why it is empty:** the cluster is seconds old and every one of those panels is filled by a
+scheduled job — 7am briefing, midnight metrics snapshot, Monday 8am KPI cascade. None has fired in
+it.
+
+**Why it was NOT forced:** `generateDailyBriefing()` takes a `dryRun` flag, but `dryRun: true` also
+skips the `ai_analyses` insert, so a dry run leaves the surface exactly as empty. A real run
+inserts the row **and emails the Director**:
+
+```js
+const recipient = admin?.email || 'naren@abiozen.com';
+const sent = await sendEmail({ to: recipient, subject: `Daily Briefing — …` });
+```
+
+That is an external communication and it is not authorized. `RESEND_API_KEY` is absent here so the
+send would probably fail — but **"it will be refused anyway" is a prediction, not a safeguard**,
+and the one run where the guard does not fire is the run nobody is expecting. The function was not
+called.
+
+**What would populate it honestly:** an instance that has been up across a 7am CST boundary, or a
+run on an environment where the briefing email is authorized. Both are owner actions.
+
+⚠️ One detail not glossed: this capture reported **exactly 1276 characters** — the same number every
+page reported during the byte-identical-screenshot bug. It is a coincidence here (its sha256 differs
+from all fifteen others, and the image plainly shows the Command Center), but it was checked rather
+than assumed, because that number is what gave the earlier bug away.
 
 ## 3. Counters reconcile with their underlying records
 
