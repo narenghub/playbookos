@@ -85,8 +85,15 @@ aggregators are not verification.
 > We would be grateful for a written response.
 >
 > With thanks,
-> *(sender to be named by ABIOZEN)*
-> ABIOZEN LLC, Illinois, United States
+>
+> **Naren B**
+> Director, ABIOZEN LLC
+> naren@abiozen.com
+> Chicago, Illinois, United States
+
+**Signature applied 2026-12-06** from the approved block in `src/lib/office/approved-signature.js`
+(owner directive 2026-12-05, Option B), replacing the `(sender to be named)` placeholder. No CC.
+Uraj (Raj) Janapurkar is not a signatory on governed supplier correspondence.
 
 ---
 
