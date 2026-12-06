@@ -113,7 +113,14 @@ const EVENT_KINDS = Object.freeze([
   'contact_verified', 'sent', 'response_received', 'withdrawn',
 ]);
 
-const PRECONDITIONS = Object.freeze(['companies', 'federal_opportunities']);
+// applyVersioned checks each of these before running a single statement, and each entry must
+// declare either a `table` to look for or a `sql` to run. A bare string declares neither, and the
+// migrator rejected it: "precondition undefined ... declares neither sql nor table". Same shape as
+// quotation-schema.js, which is the module this one was modelled on.
+const PRECONDITIONS = Object.freeze([
+  { name: 'P1', what: 'companies exists (migrateOffice has run)', table: 'companies' },
+  { name: 'P2', what: 'federal_opportunities exists (opportunity schema v4 has run)', table: 'federal_opportunities' },
+]);
 
 const CREATED_TABLES = Object.freeze(['federal_rfq_letters', 'federal_rfq_letter_events']);
 
