@@ -83,6 +83,39 @@ const UNITS = Object.freeze({
 const QTY = new RegExp(
   `\\b(\\d{1,3}(?:,\\d{3})+|\\d+(?:\\.\\d+)?)\\s*(${Object.keys(UNITS).join('|')})\\b`, 'gi');
 
+// ── DIBBS / DLA UNIT-OF-ISSUE NOTATION ─────────────────────────────────────
+//
+// The vocabulary above is laboratory and chemical — mg, mL, vial, each. It reads the flattened
+// SF-1449 schedule correctly (SPMYM227Q0262 yields 32 each and 250 each, with source spans).
+//
+// It reads a DIBBS notice as NOTHING. Measured on SPE4A627T226M, whose entire requirement is one
+// line:
+//
+//     Line 0001 Qty 427    UI BX  Deliver To: W1A8 DLA DIST SAN JOAQUIN By: 0334 DAYS ADO
+//
+// Two independent reasons it missed, and both had to be fixed:
+//   1. `BX` is a DLA unit-of-issue code and is absent from UNITS entirely.
+//   2. QTY requires the unit ADJACENT to the number (`\s*`), and here `UI ` sits between them —
+//      so even adding BX above would still have matched nothing.
+//
+// Hence a separate pattern rather than a widened one. The codes are NOT merged into UNITS because
+// two of them collide with the laboratory vocabulary in a way that would silently corrupt it:
+// `GL` (gallon) against `g`/`L`, and `LB` against `L`. A unit-of-issue code is only meaningful
+// inside the `Qty N UI XX` notation that declares it, so that is the only place it is read.
+//
+// A UI code that is not recognised yields NO quantity rather than a defaulted one. A defaulted
+// unit is how 427 boxes silently becomes 427 each — which is the same class of error as the 4 and
+// 2 that reached a supplier on 2026-12-05, and the reason this file exists.
+const UI_CODES = Object.freeze({
+  EA: 'each', BX: 'box', KT: 'kit', PR: 'pair', PG: 'package', CN: 'can', BT: 'bottle',
+  DR: 'drum', GL: 'gallon', LB: 'pound', QT: 'quart', PT: 'pint', OZ: 'ounce',
+  RO: 'roll', SH: 'sheet', SE: 'set', TU: 'tube', FT: 'foot', YD: 'yard',
+  HD: 'hundred', TO: 'ton', LO: 'lot', AY: 'assembly', CY: 'cylinder', JR: 'jar',
+});
+// `Line 0001 Qty 427 UI BX` — the CLIN is captured too, because unlike the flattened table this
+// notation states which line a quantity belongs to rather than leaving it to be inferred.
+const DIBBS_QTY = /\bLine\s+(\d{3,4})\s+Qty\s+([\d,]+)\s*(?:UI\s+([A-Z]{2}))?/gi;
+
 // ── CERTIFICATIONS AND REGULATORY REGIMES ──────────────────────────────────
 //
 // Each entry is a thing a notice can REQUIRE of an offeror. Phrases are matched literally; nothing
@@ -223,6 +256,34 @@ function extractRequirements(record = {}) {
         // ("stored in 50 mL vials"), and which one it is needs a human.
         confidence: 0.6,
       }), `${value}-${unit}`);
+    }
+
+    // ── quantities, DIBBS notation ───────────────────────────────────────
+    for (const m of text.matchAll(DIBBS_QTY)) {
+      const value = Number(String(m[2]).replace(/,/g, ''));
+      if (!Number.isFinite(value) || value <= 0) continue;
+      const code = m[3] ? String(m[3]).toUpperCase() : null;
+      const unit = code ? UI_CODES[code] : null;
+      // An unrecognised UI code is skipped, not defaulted. 427 of an unknown unit is not 427 each,
+      // and a plausible wrong unit is worse here than no row at all.
+      if (code && !unit) continue;
+      add(candidate({
+        kind: 'quantity',
+        description: unit
+          ? `Line ${m[1]}: ${value} ${unit} (unit of issue ${code})`
+          : `Line ${m[1]}: ${value}, unit of issue not stated`,
+        quantityValue: value,
+        quantityUnit: unit,
+        field,
+        start: m.index,
+        end: m.index + m[0].length,
+        text: text.slice(Math.max(0, m.index - 60), m.index + m[0].length + 60),
+        // HIGHER than the 0.6 above, and the difference is the point. In the flattened table a
+        // quantity and its line are in separate column runs and their pairing is inferred from
+        // order. Here the document itself puts line, quantity and unit on one line — the
+        // association is STATED, not reconstructed, so there is materially less to be wrong about.
+        confidence: 0.85,
+      }), `line${m[1]}-${value}-${unit || 'nounit'}`);
     }
 
     // ── certifications ───────────────────────────────────────────────────

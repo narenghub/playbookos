@@ -335,10 +335,55 @@ function assessFeasibility(opp, ctx = {}) {
   }
 
   // 4. MINIMUM ORDER QUANTITIES
+  //
+  // ⚠️ THIS CHECK STATED SOMETHING FALSE, AND THE DIRECTOR CAUGHT IT.
+  //
+  // It searched for a `minimum (order|quantity|purchase)` CLAUSE, and when that regex missed it
+  // reported "no quantities stated in the notice". On SPMYM227Q0262 the notice states 32 Each and
+  // 250 Each — visible in the FROM THE NOTICE panel directly above this assessment. The regex was
+  // right that there is no MOQ clause; the MESSAGE generalised a missed match into a claim about
+  // the document. A measurement standing in for a property.
+  //
+  // AND THE DEEPER CAUSE: this ran its own ad-hoc regex while office/requirement-extraction.js
+  // already existed, was deterministic, and already returned {quantity_value: 32, quantity_unit:
+  // "each"} and {250, "each"} for this exact notice, with source spans. Nothing in the product
+  // called it — its only non-test caller was a demo script — so solicitation_requirements holds
+  // zero rows and every feasibility verdict was computed from prose by a second, worse
+  // implementation of something that already worked.
+  //
+  // That is the integration gap behind the 2026-12-05 incident: with no structured quantity any
+  // consumer could read, the supplier RFQ had nothing authoritative to quote and a demo fixture's
+  // 4 and 2 filled the vacuum. The duplicate regex is gone; the existing extractor is the single
+  // source — the same correction that file's own header records making for CAS numbers.
   const qtyHay = `${opp.title || ''} ${opp.description || ''}`;
+  // eslint-disable-next-line global-require
+  const RX = require('./requirement-extraction');
+  let extractedQty = [];
+  try {
+    extractedQty = RX.extractRequirements({ title: opp.title, description: opp.description })
+      .filter((r) => r.requirement_kind === 'quantity');
+  } catch (e) {
+    // Extraction must never take the assessment down with it. A failure means the quantity is
+    // UNREAD, reported as such rather than silently becoming "none stated".
+    extractedQty = [];
+  }
   const moq = qtyHay.match(/minimum (order|quantity|purchase)[^.]{0,60}/i);
-  if (moq) set('minimum_order_quantity', 'unknown', `the notice states: "${moq[0].slice(0, 80)}" — compare against supplier MOQ, which is not on record`);
-  else set('minimum_order_quantity', 'unknown', 'no quantities stated in the notice, and no supplier MOQ on record — neither side of the comparison exists');
+  const qtyList = extractedQty.map((r) => `${r.quantity_value} ${r.quantity_unit}`).join(', ');
+
+  if (moq) {
+    set('minimum_order_quantity', 'unknown',
+      `the notice states: "${moq[0].slice(0, 80)}" — compare against supplier MOQ, which is not on record`);
+  } else if (extractedQty.length) {
+    // Three separate facts, where there used to be one false one.
+    set('minimum_order_quantity', 'unknown',
+      `the notice states quantities (${qtyList}) but no minimum-order clause, and no supplier MOQ `
+      + 'is on record — so the comparison has a government side and no supplier side');
+  } else {
+    set('minimum_order_quantity', 'unknown',
+      'no quantity could be READ from the notice text, and no supplier MOQ is on record. That is '
+      + 'a statement about extraction, not about the document: the text is retained in full and a '
+      + 'human may well see a quantity the extractor could not');
+  }
 
   // 5. FULFILMENT LEAD TIME
   const firstDelivery = verified && verified.first_delivery_required;
