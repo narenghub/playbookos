@@ -27,6 +27,7 @@
 'use strict';
 
 const { isoDay } = require('./iso-day');
+const KINDS = require('./capability-kinds');
 
 // Manufacturers whose clinical-diagnostic consumables are OEM-proprietary. Appearing in a notice
 // does not prove a restriction — it proves the deliverable is that manufacturer's product, which
@@ -595,7 +596,27 @@ function assessFeasibility(opp, ctx = {}) {
 
   // 6. REQUIRED CERTIFICATIONS
   const certText = qtyHay.match(/\b(ISO[\s/]?\d{4,5}|CLIA|CAP[- ]accredit|NELAP|ELAP|GLP|GCP|cGMP|FDA[- ]approved|510\(k\)|DEA registration|state licen[cs]e)\b/i);
-  const heldCerts = caps.filter((c) => ['accreditation', 'certification', 'regulatory_authorization'].includes(c.kind));
+  // ── OWNER DIRECTIVE 2026-12-06 (15:59) ITEM 4 ─────────────────────────────
+  //
+  // "Complete the previously authorized capability-to-feasibility integration. Verify that
+  //  supplier quotations cannot substitute for required certifications or regulatory
+  //  authorization."
+  //
+  // THIS FILTER WAS BROKEN AND THE BREAK WAS INVISIBLE. It read:
+  //
+  //     ['accreditation', 'certification', 'regulatory_authorization'].includes(c.kind)
+  //
+  // and `verified_capabilities` is constrained `CHECK (kind IN ('capability','accreditation'))`.
+  // TWO OF THOSE THREE VALUES CANNOT EXIST IN THE TABLE, so the filter advertised three kinds of
+  // evidence and matched one. Nothing failed. A consumer listing values the producer cannot emit.
+  //
+  // It now goes through capability-kinds.js, which holds the rule and the refusals: a
+  // certification requirement is met by a VERIFIED, IN-DATE ACCREDITATION WITH EVIDENCE — never by
+  // a self-declared capability, and never by a supplier quotation. A capability is what we say we
+  // can do; an accreditation is a third party attesting to it, and that is what a notice
+  // referencing ISO 17025 or a DEA registration is asking for.
+  const evid = KINDS.certificationEvidence(caps, { today });
+  const heldCerts = evid.satisfying.map((e) => e.row);
   if (certText && !heldCerts.length) {
     // PHRASING, AND IT IS NOT COSMETIC. This said "and Abiozen holds NO verified certification or
     // accreditation of any kind" — a claim about the COMPANY, stated as a settled fact, written by

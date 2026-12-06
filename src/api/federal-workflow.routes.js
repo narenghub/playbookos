@@ -61,6 +61,10 @@ const BID = require('../lib/office/bid-workflow');
 const LC = require('../lib/office/landed-cost');
 const CT = require('../lib/office/commercial-terms');
 const QE = require('../lib/office/quotation-evidence');
+const RFQG = require('../lib/office/rfq-letter-gate');
+const PR = require('../lib/office/procurement-rfq');
+const { createHash } = require('node:crypto');
+const sha256 = (v) => createHash('sha256').update(String(v), 'utf8').digest('hex');
 const { isoDay } = require('../lib/office/iso-day');
 const AUDIT = require('../lib/office/opportunity-audit');
 const SCOPE = require('../lib/office/scope');
@@ -1446,4 +1450,438 @@ router.get('/federal/watch-list', read, async (req, res) => {
   } catch (e) { return schemaMissing(res, e) || bad(res, e, 500); }
 });
 
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+// FEDERAL RFQ LETTERS — owner directive 2026-12-06 (15:59) items 1 and 2
+//
+// "Implement persistent federal RFQ records using the existing authorization, signature and audit
+//  mechanisms." · "Connect the federal RFQ approval queue to the existing dashboard. The INTEK
+//  letter must be visible and actionable without being automatically sent."
+//
+// NOTHING HERE SENDS ANYTHING. There is no transport in this file — no SES client, no queue a
+// scheduler drains, no outbound HTTP at all. `POST /record-sent` RECORDS that a human sent a
+// letter, and it refuses unless the Director has approved that exact text and the recipient has
+// been verified from a named authoritative source. The same distinction this router already draws
+// for bid submission, enforced the same way.
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+
+/** One letter, scoped to the caller's company. Null rather than a throw when it is not theirs. */
+async function letterOf(req, id) {
+  const { rows } = await query(
+    'SELECT * FROM federal_rfq_letters WHERE company_id = $1 AND id = $2',
+    [req.ctx.companyId, id]);
+  return rows[0] || null;
+}
+
+/** Append to the communication history. Same posture as audit(): reported, never fatal. */
+async function letterEvent(req, letterId, kind, detail, opts) {
+  const o = opts || {};
+  try {
+    await query(
+      `INSERT INTO federal_rfq_letter_events
+         (id, company_id, letter_id, kind, actor, direction, detail, quotation_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+      [newId('frle'), req.ctx.companyId, letterId, kind, actorOf(req),
+        o.direction || 'internal', detail, o.quotationId || null]);
+  } catch (e) {
+    console.error(`[federal] RFQ EVENT WRITE FAILED letter=${letterId} kind=${kind}: ${e.message}`);
+  }
+}
+
+// ── THE QUEUE (item 2) ──────────────────────────────────────────────────────────────────────────
+//
+// Replaces the stub that reported `available: false`. Grouped by what each letter is waiting on,
+// because "not sent" covers four situations needing opposite actions and a flat list hides which
+// rows are the owner's.
+router.get('/federal/rfq-letters', read, async (req, res) => {
+  try {
+    const { rows } = await query(
+      `SELECT * FROM federal_rfq_letters WHERE company_id = $1
+        ORDER BY prepared_at DESC, id`, [req.ctx.companyId]);
+    const q = RFQG.approvalQueue(rows, { today: isoDay(new Date()) });
+    return res.json({
+      ...q,
+      guidance: 'A letter approved but lacking a verified recipient is NOT waiting on you — '
+        + 'approving it again changes nothing. It needs an address from an authoritative source.',
+    });
+  } catch (e) { return schemaMissing(res, e) || bad(res, e, 500); }
+});
+
+// One letter with its full communication history.
+router.get('/federal/rfq-letters/:id', read, async (req, res) => {
+  try {
+    const letter = await letterOf(req, req.params.id);
+    if (!letter) return res.status(404).json({ error: 'no such letter for this company' });
+    const { rows: history } = await query(
+      `SELECT * FROM federal_rfq_letter_events
+        WHERE company_id = $1 AND letter_id = $2 ORDER BY occurred_at, id`,
+      [req.ctx.companyId, req.params.id]);
+    const contact = RFQG.classifyContact(letter);
+    const send = RFQG.canSend(letter);
+    return res.json({
+      letter,
+      history,
+      contact_state: contact.state,
+      contact_because: contact.because,
+      waiting_on: RFQG.waitingOn(letter),
+      sendable: send.ok,
+      send_because: send.because,
+      send_remedy: send.remedy,
+    });
+  } catch (e) { return schemaMissing(res, e) || bad(res, e, 500); }
+});
+
+// ── PREPARE ─────────────────────────────────────────────────────────────────────────────────────
+//
+// The signatory is RESOLVED, never supplied by the caller. procurement-rfq.js::resolveSignatory
+// reads company_signatories and refuses when the principal is missing, inactive, ambiguous or
+// out-of-company — so a letter cannot be prepared under a name somebody typed.
+router.post('/federal/opportunities/:id/rfq-letters', write, async (req, res) => {
+  const b = req.body || {};
+  try {
+    const { rows: opp } = await query(
+      'SELECT id FROM federal_opportunities WHERE company_id = $1 AND id = $2',
+      [req.ctx.companyId, req.params.id]);
+    if (!opp[0]) return res.status(404).json({ error: 'no such opportunity for this company' });
+
+    if (!b.supplier_name || !b.subject || !b.body) {
+      return res.status(400).json({
+        error: 'supplier_name, subject and body are all required — a letter with no text is a '
+          + 'status row',
+      });
+    }
+
+    const signatory = await PR.resolveSignatory(req.ctx.companyId, { query });
+    if (!signatory) {
+      return res.status(409).json({
+        error: 'no authorized signatory could be resolved, so nothing can be prepared. A governed '
+          + 'supplier letter goes out under an authorization or not at all.',
+        code: 'NO_SIGNATORY',
+      });
+    }
+
+    const id = newId('frl');
+    const bodySha = sha256(b.body);
+    const { rows } = await query(
+      `INSERT INTO federal_rfq_letters
+         (id, company_id, opportunity_id, supplier_name, supplier_cage, subject, body,
+          body_sha256, asks_for, requirement_summary, signatory_id, prepared_by, is_test)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
+      [id, req.ctx.companyId, req.params.id, b.supplier_name,
+        // The CAGE is recorded only as stated. Owner item 5: do not reintroduce an unverified
+        // attribution — absent is a fact, and an inferred CAGE is not.
+        b.supplier_cage || null,
+        b.subject, b.body, bodySha,
+        Array.isArray(b.asks_for) ? b.asks_for : [],
+        b.requirement_summary || null,
+        signatory.id, actorOf(req), b.is_test === true]);
+
+    await letterEvent(req, id, 'prepared',
+      `prepared under signatory ${signatory.id} (${signatory.signature_name}, `
+      + `${signatory.signature_title})${b.is_test === true ? ' — LABELLED ISOLATED TEST EVIDENCE' : ''}`);
+    await audit(req, {
+      action: 'rfq.prepared', opportunityId: req.params.id,
+      detail: { letter_id: id, supplier: b.supplier_name, signatory_id: signatory.id, is_test: b.is_test === true },
+    });
+    return res.status(201).json({
+      letter: rows[0],
+      signatory: {
+        id: signatory.id,
+        name: signatory.signature_name,
+        title: signatory.signature_title,
+        email: signatory.signature_email,
+      },
+      note: 'DRAFT. Nothing is sent by preparing a letter. Submit it for approval when the text is '
+        + 'final; the recipient address can be verified independently and in parallel.',
+    });
+  } catch (e) { return schemaMissing(res, e) || constraintFell(res, e) || bad(res, e, 500); }
+});
+
+// ── REVISE ──────────────────────────────────────────────────────────────────────────────────────
+//
+// A revision bumps the version and CLEARS any approval, because the approval was for different
+// words. Done in one statement on the states that may be revised, so two editors cannot both read
+// 'approved' and both proceed.
+router.post('/federal/rfq-letters/:id/revise', write, async (req, res) => {
+  const b = req.body || {};
+  try {
+    const letter = await letterOf(req, req.params.id);
+    if (!letter) return res.status(404).json({ error: 'no such letter for this company' });
+    if (letter.state === 'sent') {
+      return res.status(409).json({
+        error: 'this letter was sent. A sent letter is a record of what went out and is not edited '
+          + '— prepare a follow-up instead.',
+        code: 'ALREADY_SENT',
+      });
+    }
+    if (!b.body || String(b.body).trim().length < 40) {
+      return res.status(400).json({ error: 'body is required and must be a letter, not a line' });
+    }
+    const bodySha = sha256(b.body);
+    const { rows } = await query(
+      `UPDATE federal_rfq_letters
+          SET body = $3, body_sha256 = $4, subject = COALESCE($5, subject),
+              version = version + 1,
+              state = 'draft',
+              approval_id = NULL, approved_by = NULL, approved_at = NULL,
+              approved_body_sha256 = NULL
+        WHERE company_id = $1 AND id = $2
+          AND state IN ('draft','ready_for_approval','approved')
+        RETURNING *`,
+      [req.ctx.companyId, req.params.id, b.body, bodySha, b.subject || null]);
+    if (!rows[0]) {
+      return res.status(409).json({ error: 'this letter is not in a revisable state', code: 'WRONG_STATE' });
+    }
+
+    await letterEvent(req, req.params.id, 'revised',
+      `revised to version ${rows[0].version}${letter.approval_id
+        ? ' — the previous approval fell away, because it was for different words' : ''}`);
+    await audit(req, {
+      action: 'rfq.revised', opportunityId: letter.opportunity_id,
+      detail: { letter_id: letter.id, version: rows[0].version, cleared_approval: letter.approval_id || null },
+    });
+    return res.json({ letter: rows[0] });
+  } catch (e) { return schemaMissing(res, e) || constraintFell(res, e) || bad(res, e, 500); }
+});
+
+// ── SUBMIT FOR APPROVAL ─────────────────────────────────────────────────────────────────────────
+router.post('/federal/rfq-letters/:id/submit', write, async (req, res) => {
+  try {
+    const letter = await letterOf(req, req.params.id);
+    if (!letter) return res.status(404).json({ error: 'no such letter for this company' });
+    const v = RFQG.canSubmitForApproval(letter);
+    if (!v.ok) return refuse(res, { because: v.because, code: v.code, next_action: v.remedy });
+
+    const { rows } = await query(
+      `UPDATE federal_rfq_letters SET state = 'ready_for_approval'
+        WHERE company_id = $1 AND id = $2 AND state = 'draft' RETURNING *`,
+      [req.ctx.companyId, req.params.id]);
+    if (!rows[0]) return res.status(409).json({ error: 'somebody moved this letter first', code: 'ALREADY' });
+
+    await letterEvent(req, letter.id, 'submitted_for_approval',
+      `submitted for the Director's approval at version ${letter.version}`);
+    await audit(req, {
+      action: 'rfq.submitted', opportunityId: letter.opportunity_id,
+      detail: { letter_id: letter.id, version: letter.version },
+    });
+    return res.json({ letter: rows[0], note: "in the Director's approval queue. Still not sent." });
+  } catch (e) { return schemaMissing(res, e) || constraintFell(res, e) || bad(res, e, 500); }
+});
+
+// ── DIRECTOR APPROVAL ───────────────────────────────────────────────────────────────────────────
+//
+// `owner` (adminOnly), reusing office_approvals exactly as the proposal route does — one approval
+// mechanism, not two. The caller must pass the body hash it read, so an approval cannot attach to
+// text nobody reviewed.
+router.post('/federal/rfq-letters/:id/approve', owner, async (req, res) => {
+  const b = req.body || {};
+  try {
+    const letter = await letterOf(req, req.params.id);
+    if (!letter) return res.status(404).json({ error: 'no such letter for this company' });
+
+    const dry = RFQG.canApprove(letter, actorOf(req), { expectedBodySha: b.body_sha256 });
+    if (!dry.ok) return refuse(res, { because: dry.because, code: dry.code, next_action: dry.remedy });
+
+    const resolution = String(b.resolution || '').trim();
+    if (!resolution) {
+      return res.status(400).json({
+        error: 'a decision with no recorded reason is not an audit trail — say why you approved it',
+      });
+    }
+
+    const approvalId = newId('appr');
+    await SCOPE.requestApproval(req.ctx, {
+      id: approvalId,
+      runId: null,
+      actionKind: 'federal_rfq_letter_approval',
+      actionPayload: {
+        letter_id: letter.id, opportunity_id: letter.opportunity_id, supplier: letter.supplier_name,
+      },
+      reason: `approve federal supplier letter ${letter.id} to ${letter.supplier_name}`,
+      ownerUserId: req.user && req.user.id,
+    }, { query });
+    const decided = await SCOPE.decideApproval(req.ctx, {
+      id: approvalId, decision: 'approved', resolvedBy: actorOf(req), resolution,
+    }, { query });
+    if (!decided) return bad(res, new Error('the approval could not be recorded'), 500);
+
+    // `approved_body_sha256 = body_sha256` is set FROM THE ROW'S OWN COLUMN inside the same
+    // statement, never from a value this handler read a moment ago — a revision landing between
+    // the SELECT and the UPDATE would otherwise be approved without anyone seeing it. The same
+    // reasoning as opportunity_proposals.commercial_approved_hash.
+    const { rows } = await query(
+      `UPDATE federal_rfq_letters
+          SET state = 'approved', approval_id = $3, approved_by = $4, approved_at = NOW(),
+              approved_body_sha256 = body_sha256
+        WHERE company_id = $1 AND id = $2 AND state = 'ready_for_approval'
+        RETURNING *`,
+      [req.ctx.companyId, req.params.id, approvalId, actorOf(req)]);
+    if (!rows[0]) {
+      return res.status(409).json({
+        error: 'somebody else decided this letter first', code: 'ALREADY',
+        note: `approval ${approvalId} was recorded and is now unattached — it is kept, not deleted, `
+          + 'because an approval a person really gave is a fact even when it lost a race.',
+      });
+    }
+
+    await letterEvent(req, letter.id, 'approved', `approved by ${actorOf(req)}: ${resolution}`);
+    await audit(req, {
+      action: 'rfq.approved', opportunityId: letter.opportunity_id,
+      detail: { letter_id: letter.id, approval_id: approvalId, version: rows[0].version },
+    });
+
+    const send = RFQG.canSend(rows[0]);
+    return res.json({
+      letter: rows[0],
+      approval_id: approvalId,
+      sendable: send.ok,
+      // Said on the response so the owner is not left believing approval was the last step.
+      note: send.ok
+        ? 'Approved and addressed to a verified contact. A person may now send it; nothing here does.'
+        : `Approved, and NOT sendable: ${send.because}${send.remedy ? ` Remedy: ${send.remedy}.` : ''}`,
+    });
+  } catch (e) { return schemaMissing(res, e) || constraintFell(res, e) || bad(res, e, 500); }
+});
+
+// ── DIRECTOR REJECTION ──────────────────────────────────────────────────────────────────────────
+router.post('/federal/rfq-letters/:id/reject', owner, async (req, res) => {
+  const b = req.body || {};
+  try {
+    const reason = String(b.resolution || '').trim();
+    if (!reason) return res.status(400).json({ error: 'a rejection needs a reason' });
+    const { rows } = await query(
+      `UPDATE federal_rfq_letters SET state = 'draft'
+        WHERE company_id = $1 AND id = $2 AND state = 'ready_for_approval' RETURNING *`,
+      [req.ctx.companyId, req.params.id]);
+    if (!rows[0]) {
+      return res.status(409).json({ error: 'this letter is not awaiting approval', code: 'WRONG_STATE' });
+    }
+    await letterEvent(req, req.params.id, 'rejected', `rejected by ${actorOf(req)}: ${reason}`);
+    await audit(req, {
+      action: 'rfq.rejected', opportunityId: rows[0].opportunity_id,
+      detail: { letter_id: rows[0].id, reason },
+    });
+    return res.json({ letter: rows[0], note: 'returned to the author as a draft.' });
+  } catch (e) { return schemaMissing(res, e) || constraintFell(res, e) || bad(res, e, 500); }
+});
+
+// ── VERIFY THE RECIPIENT ────────────────────────────────────────────────────────────────────────
+//
+// The four columns are written TOGETHER or not at all, and the source must be one this workflow
+// recognises. An aggregator record, an inferred address or a pattern match is refused BY NAME —
+// the refusal says which, rather than failing on a generic constraint.
+router.post('/federal/rfq-letters/:id/verify-contact', write, async (req, res) => {
+  const b = req.body || {};
+  try {
+    const email = String(b.recipient_email || '').trim();
+    const source = String(b.contact_source || '').trim();
+    if (!email || !source) {
+      return res.status(400).json({
+        error: 'recipient_email and contact_source are both required. An address with no recorded '
+          + 'source is not a verified address.',
+        recognised_sources: RFQG.VERIFYING_SOURCES,
+      });
+    }
+    if (RFQG.REFUSED_SOURCES.includes(source)) {
+      return res.status(409).json({
+        error: `"${source}" is not verification. A lead-broker aggregator record, an inferred `
+          + 'pattern or a guess cannot establish a supplier contact.',
+        code: 'REFUSED_SOURCE',
+        recognised_sources: RFQG.VERIFYING_SOURCES,
+      });
+    }
+    if (!RFQG.VERIFYING_SOURCES.includes(source)) {
+      return res.status(400).json({
+        error: `"${source}" is not a source this workflow recognises as verification.`,
+        code: 'UNKNOWN_SOURCE',
+        recognised_sources: RFQG.VERIFYING_SOURCES,
+      });
+    }
+    const { rows } = await query(
+      `UPDATE federal_rfq_letters
+          SET recipient_email = $3, contact_source = $4,
+              contact_verified_at = NOW(), contact_verified_by = $5
+        WHERE company_id = $1 AND id = $2 AND state <> 'sent' RETURNING *`,
+      [req.ctx.companyId, req.params.id, email, source, actorOf(req)]);
+    if (!rows[0]) return res.status(409).json({ error: 'no such unsent letter for this company' });
+
+    await letterEvent(req, req.params.id, 'contact_verified',
+      `recipient ${email} verified from ${source} by ${actorOf(req)}`);
+    await audit(req, {
+      action: 'rfq.contact_verified', opportunityId: rows[0].opportunity_id,
+      detail: { letter_id: rows[0].id, contact_source: source },
+    });
+    const send = RFQG.canSend(rows[0]);
+    return res.json({ letter: rows[0], sendable: send.ok, note: send.because });
+  } catch (e) { return schemaMissing(res, e) || constraintFell(res, e) || bad(res, e, 500); }
+});
+
+// ── RECORD THAT A HUMAN SENT IT ─────────────────────────────────────────────────────────────────
+//
+// This does NOT send. It records. `owner` because recording an external communication on the
+// company's behalf is the owner's act, and the database refuses the row unless an approval and a
+// verified contact are both already on it.
+router.post('/federal/rfq-letters/:id/record-sent', owner, async (req, res) => {
+  try {
+    const letter = await letterOf(req, req.params.id);
+    if (!letter) return res.status(404).json({ error: 'no such letter for this company' });
+    const v = RFQG.canSend(letter);
+    if (!v.ok) return refuse(res, { because: v.because, code: v.code, next_action: v.remedy });
+
+    const { rows } = await query(
+      `UPDATE federal_rfq_letters
+          SET state = 'sent', sent_at = NOW(), sent_by = $3
+        WHERE company_id = $1 AND id = $2 AND state = 'approved' RETURNING *`,
+      [req.ctx.companyId, req.params.id, actorOf(req)]);
+    if (!rows[0]) return res.status(409).json({ error: 'somebody moved this letter first', code: 'ALREADY' });
+
+    await letterEvent(req, letter.id, 'sent',
+      `${actorOf(req)} recorded sending this letter to ${letter.recipient_email}`,
+      { direction: 'outbound' });
+    await audit(req, {
+      action: 'rfq.sent', opportunityId: letter.opportunity_id,
+      detail: { letter_id: letter.id, recipient: letter.recipient_email, approval_id: letter.approval_id },
+    });
+    return res.json({
+      letter: rows[0],
+      note: 'RECORDED, not transmitted. This endpoint has no transport — it writes down that you '
+        + 'sent the letter yourself.',
+    });
+  } catch (e) { return schemaMissing(res, e) || constraintFell(res, e) || bad(res, e, 500); }
+});
+
+// ── RECORD A SUPPLIER RESPONSE ──────────────────────────────────────────────────────────────────
+router.post('/federal/rfq-letters/:id/record-response', write, async (req, res) => {
+  const b = req.body || {};
+  try {
+    const letter = await letterOf(req, req.params.id);
+    if (!letter) return res.status(404).json({ error: 'no such letter for this company' });
+    const detail = String(b.detail || '').trim();
+    if (!detail) {
+      return res.status(400).json({
+        error: 'say what the supplier said — an event with no account of itself is a timestamp',
+      });
+    }
+    // A quotation reference is optional and, when given, must resolve. Most replies carry none.
+    if (b.quotation_id) {
+      const { rows: q } = await query(
+        'SELECT id FROM federal_supplier_quotations WHERE company_id = $1 AND id = $2',
+        [req.ctx.companyId, b.quotation_id]);
+      if (!q[0]) {
+        return res.status(409).json({
+          error: `quotation "${b.quotation_id}" names nothing on record`,
+          code: 'QUOTE_REF_NAMES_NOTHING',
+        });
+      }
+    }
+    await letterEvent(req, letter.id, 'response_received', detail,
+      { direction: 'inbound', quotationId: b.quotation_id || null });
+    await audit(req, {
+      action: 'rfq.response_recorded', opportunityId: letter.opportunity_id,
+      detail: { letter_id: letter.id, quotation_id: b.quotation_id || null },
+    });
+    return res.json({ recorded: true, letter_id: letter.id });
+  } catch (e) { return schemaMissing(res, e) || constraintFell(res, e) || bad(res, e, 500); }
+});
+
 module.exports = router;
+

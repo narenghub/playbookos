@@ -326,6 +326,21 @@ const PRPA = [
   'POST /api/federal/opportunities/:id/quotations',
   'GET /api/federal/opportunities/:id/quotations',
   'POST /api/federal/quotations/:id/verify',
+  // Persistent federal RFQ letters (owner directive 2026-12-06, 15:59, items 1 and 2). Same
+  // product as the rest of the federal lifecycle. NONE of these sends anything: that file has no
+  // outbound HTTP client, no SES call and no queue a scheduler drains. `record-sent` writes down
+  // that a HUMAN sent a letter, and the database refuses the row unless the Director's approval
+  // and a verified recipient are both already on it.
+  'GET /api/federal/rfq-letters',
+  'GET /api/federal/rfq-letters/:id',
+  'POST /api/federal/opportunities/:id/rfq-letters',
+  'POST /api/federal/rfq-letters/:id/revise',
+  'POST /api/federal/rfq-letters/:id/submit',
+  'POST /api/federal/rfq-letters/:id/approve',
+  'POST /api/federal/rfq-letters/:id/reject',
+  'POST /api/federal/rfq-letters/:id/verify-contact',
+  'POST /api/federal/rfq-letters/:id/record-sent',
+  'POST /api/federal/rfq-letters/:id/record-response',
   'POST /api/federal/proposals/:id/close',
   // RECORDS that a person submitted a bid. It does not submit one, and there is no outbound HTTP
   // client in that file at all.

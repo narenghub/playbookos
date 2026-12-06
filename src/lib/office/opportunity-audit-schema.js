@@ -93,6 +93,21 @@ const AUDIT_ACTIONS = Object.freeze([
   // enumeration with a drift check and one without.
   'quotation.recorded',        // a supplier quotation was written down, with its evidence kind
   'quotation.verified',        // a person vouched that the row says what the document says
+  // ── FEDERAL RFQ LETTERS (owner directive 2026-12-06, 15:59, item 1) ──────
+  //
+  // Registered here, in the allowlist, BEFORE the routes that log them. The CHECK refuses an
+  // unlisted action and the audit helper logs-and-carries-on, so an unregistered action is a write
+  // that silently does not happen. That is precisely what `quotation.recorded` did earlier today:
+  // the route ran, the audit row never appeared, and nothing failed.
+  'rfq.prepared',              // a supplier letter was written, under a named signatory
+  'rfq.submitted',             // the author finished and put it in the Director's queue
+  'rfq.approved',              // the Director approved THIS TEXT, bound by hash
+  'rfq.rejected',              // the Director declined it, with a reason
+  'rfq.revised',               // the text changed, so any approval on it fell away
+  'rfq.contact_verified',      // an address was established from a named authoritative source
+  'rfq.sent',                  // a person recorded that they sent it
+  'rfq.response_recorded',     // a supplier wrote back
+  'rfq.withdrawn',             // abandoned before sending
 ]);
 
 const PRECONDITIONS = Object.freeze([

@@ -466,6 +466,20 @@ const SCHEMA_STEPS = [
     run: (q) => applyVersioned(q, require('./office/quotation-schema')),
   },
   {
+    // Persistent federal RFQ letters and their communication history (owner directive 2026-12-06,
+    // 15:59, item 1). The "RFQs awaiting approval" panel had no source: a federal supplier letter
+    // was a rendered markdown document rather than a row, so the INTEK letter could sit prepared,
+    // signed and unsent while the dashboard had no way to show it — and a panel reading zero there
+    // would have been worse than no panel, because zero reads as "nothing is waiting".
+    //
+    // Same ordering requirement as the quotations step above: the tenant FK is MATCH FULL on
+    // federal_opportunities(id, company_id), declared as a precondition so a mis-ordering reports
+    // itself rather than surfacing as a bare missing-relation error.
+    name: 'federal RFQ letters (v1)',
+    required: true,
+    run: (q) => applyVersioned(q, require('./office/rfq-letter-schema')),
+  },
+  {
     // Company-scoped authorized signatory for governed supplier RFQs (owner policy 2026-12-05).
     // Replaces role-ladder selection — procurement_director -> procurement_team -> any active
     // admin/super_admin — with a recorded authorization that carries a company on it. The table is

@@ -3619,11 +3619,11 @@ async 'command-center'() {
 
   const briefingBlock = `
     <div class="card">
-      <div class="card-title">Today's briefing (7am Command Center)</div>
+      <div class="card-title">Today's briefing (7:00 AM Chicago, weekdays)</div>
       ${briefing && briefing.available
         ? `<div style="font-size:11px;color:var(--gray);margin-bottom:8px">Generated ${new Date(briefing.generated_at).toLocaleString()}</div>
            <div style="white-space:pre-wrap;font-family:Georgia,serif;line-height:1.7;color:#333;font-size:13px">${escapeHtml(briefing.briefing_text || '(empty)')}</div>`
-        : `<div style="color:var(--gray);font-size:13px">No briefing generated yet — fires daily at 7am UTC.${briefing && briefing.error ? ' Error: ' + briefing.error : ''}</div>`}
+        : `<div style="color:var(--gray);font-size:13px">No briefing generated yet — fires 7:00 AM America/Chicago, weekdays only (cron '0 7 * * 1-5', timezone America/Chicago).${briefing && briefing.error ? ' Error: ' + briefing.error : ''}</div>`}
     </div>`;
 
   const warmLeadsBlock = `
@@ -4269,6 +4269,7 @@ function fwShell() {
 
   var watchCount = (d.watch && d.watch.count) || 0;
   var tabs = [['pipeline', 'Pipeline'], ['assignments', 'Assignments'],
+    ['letters', 'Supplier letters'],
     ['gaps', 'Verification gaps'], ['capabilities', 'Capabilities'],
     ['watch', 'Watch list' + (watchCount ? ' (' + watchCount + ')' : '')]];
   var tabBar = tabs.map(function (t) {
@@ -4399,6 +4400,17 @@ window.fwRenderTab = function fwRenderTab() {
   if (!host) return;
   var t = window._fwState.tab;
   if (t === 'assignments') host.innerHTML = fwAssignments();
+  else if (t === 'letters') {
+    // Its own fetch rather than part of the page's initial Promise.all: an unapplied letters
+    // migration must not keep the whole federal page from rendering. The queue reports the
+    // schema_missing remedy itself.
+    host.innerHTML = '<div class="card"><div class="card-title">Supplier letters (RFQ)</div>'
+      + '<p style="color:var(--gray);font-size:12px;margin:0 0 10px">Prepared under the authorized '
+      + 'signature, approved by the Director against that exact text, sent by a person. This page '
+      + 'has no transport: &ldquo;Record that I sent it&rdquo; writes down what you did.</p>'
+      + '<div id="fw-letters"></div></div>';
+    window.fwLetters();
+  }
   else if (t === 'gaps') host.innerHTML = fwGaps();
   else if (t === 'capabilities') host.innerHTML = fwCapabilities();
   else if (t === 'watch') host.innerHTML = fwWatchList();
@@ -4565,6 +4577,23 @@ function fwDetail(p) {
     + '<div style="margin:8px 0">'
     + '<button onclick="fwQuotes(\'' + fwEsc(o.id) + '\')">Show quotations…</button></div>'
     + '<div id="fw-quotes-' + fwEsc(o.id) + '"></div>'
+    + '<h4 style="margin:16px 0 4px">Supplier letter (RFQ)</h4>'
+    + '<div style="font-size:12px;color:var(--gray)">Persistent and governed. A letter is prepared '
+    + 'under the authorized signature, approved by the Director against THAT TEXT, and sent by a '
+    + 'person. Nothing on this page transmits anything. An approved letter with no verified '
+    + 'recipient is not waiting on the Director — approving it again changes nothing.</div>'
+    + '<div style="margin:8px 0">'
+    + '<input id="fw-l-sup" placeholder="supplier company (as the notice names it)" style="width:300px;margin-right:6px">'
+    + '<input id="fw-l-cage" placeholder="CAGE, only if stated" style="width:140px;margin-right:6px">'
+    + '<select id="fw-l-test"><option value="no">real letter</option>'
+    + '<option value="yes">isolated TEST evidence (can never be sent)</option></select>'
+    + '<div style="margin-top:6px">'
+    + '<input id="fw-l-subj" placeholder="subject" style="width:100%;margin-bottom:6px">'
+    + '<input id="fw-l-req" placeholder="the requirement as published, e.g. 427 BX, 334 days ADO" style="width:100%;margin-bottom:6px">'
+    + '<textarea id="fw-l-body" rows="6" style="width:100%" placeholder="the letter"></textarea>'
+    + '</div>'
+    + '<button onclick="fwLetterPrepare(\'' + fwEsc(o.id) + '\')" style="margin-top:6px">Prepare letter</button>'
+    + '</div>'
 
     + '<h4 style="margin:16px 0 4px">Proposal</h4>'
     + (asm.ok
@@ -4682,6 +4711,225 @@ window.fwQuoteRecord = async function fwQuoteRecord(oppId) {
   if (fwToast(res, res && res.note ? res.note : 'Quotation recorded.')) {
     await window.fwQuotes(oppId);
   }
+};
+
+// ── FEDERAL RFQ LETTERS (owner directive 2026-12-06, 15:59, items 1 and 2) ──
+//
+// "The INTEK letter must be visible and actionable without being automatically sent."
+//
+// The queue groups by WHAT EACH LETTER IS WAITING ON, because "not sent" covers four situations
+// that need opposite actions:
+//
+//   the author · the Director · a verified address · a person to send it
+//
+// A flat list renders all four the same, and the one that matters most is the third: a letter the
+// Director has already approved, blocked on an address nobody has verified. Shown as "awaiting
+// approval" it would send him round a loop doing work he has already done.
+//
+// NOTHING ON THIS PAGE SENDS ANYTHING. "Record sent" writes down that a human sent a letter.
+
+window.fwLetters = async function fwLetters() {
+  var host = document.getElementById('fw-letters');
+  if (!host) return;
+  host.innerHTML = '<p style="color:var(--gray);font-size:12px">Loading…</p>';
+  var r = await API('/federal/rfq-letters').catch(function (e) { return { error: e.message }; });
+  if (r && r.error) { host.innerHTML = fwErr(r, 'Supplier letters could not load'); return; }
+
+  var WAIT = {
+    director_approval: ['YOUR APPROVAL', 'var(--warn)'],
+    send: ['READY TO SEND', 'var(--ok)'],
+    verified_contact: ['NEEDS A VERIFIED ADDRESS', 'var(--bad)'],
+    author: ['with the author', 'var(--gray)'],
+    supplier_response: ['sent — awaiting reply', 'var(--gray)'],
+    nothing_test_evidence: ['TEST EVIDENCE — can never be sent', 'var(--gray)'],
+    blocked: ['blocked', 'var(--bad)'],
+    nobody: ['closed', 'var(--gray)']
+  };
+
+  var rows = (r.items || []).map(function (L) {
+    var w = WAIT[L.waiting_on] || ['—', 'var(--gray)'];
+    return '<div style="border:1px solid var(--line);border-radius:6px;padding:10px;margin:8px 0">'
+      + '<div style="display:flex;justify-content:space-between;gap:10px">'
+      + '<div><b>' + fwEsc(L.supplier_name) + '</b>'
+      + (L.supplier_cage ? ' <span style="color:var(--gray);font-size:12px">CAGE '
+        + fwEsc(L.supplier_cage) + '</span>' : '')
+      + (L.is_test ? ' <span style="color:var(--warn);font-size:11px">[TEST]</span>' : '')
+      + '<div style="font-size:12px;color:var(--gray)">' + fwEsc(L.subject) + '</div>'
+      + '<div style="font-size:11px;color:var(--gray)">' + fwEsc(L.opportunity_id)
+      + ' · v' + fwEsc(String(L.version)) + ' · prepared ' + fwEsc(L.prepared_on || '—')
+      + (L.requirement_summary ? ' · ' + fwEsc(L.requirement_summary) : '') + '</div></div>'
+      + '<div style="text-align:right;white-space:nowrap">'
+      + '<b style="color:' + w[1] + ';font-size:12px">' + w[0] + '</b></div>'
+      + '</div>'
+      + '<div style="font-size:12px;color:var(--gray);margin-top:6px">' + fwEsc(L.send_because || '') + '</div>'
+      + '<div style="margin-top:8px">'
+      + '<button onclick="fwLetterOpen(\'' + fwEsc(L.id) + '\')">Read it…</button> '
+      + (L.state === 'draft'
+        ? '<button onclick="fwLetterSubmit(\'' + fwEsc(L.id) + '\')">Submit for approval</button> ' : '')
+      + (L.waiting_on === 'verified_contact' || L.contact_state !== 'verified'
+        ? '<button onclick="fwLetterVerify(\'' + fwEsc(L.id) + '\')">Verify the address…</button> ' : '')
+      + (L.waiting_on === 'send'
+        ? '<button onclick="fwLetterRecordSent(\'' + fwEsc(L.id) + '\')" '
+          + 'style="background:var(--ok);color:#fff">Record that I sent it</button> ' : '')
+      + '</div>'
+      + '<div id="fw-letter-' + fwEsc(L.id) + '"></div>'
+      + '</div>';
+  }).join('');
+
+  host.innerHTML =
+    '<div style="font-size:12px;color:var(--gray);margin-bottom:6px">'
+    + fwEsc(r.guidance || '') + '</div>'
+    + '<div style="margin:6px 0;font-size:13px">'
+    + '<b style="color:var(--warn)">' + (r.awaiting_director || 0) + '</b> awaiting your approval · '
+    + '<b style="color:var(--ok)">' + (r.ready_to_send || 0) + '</b> ready to send · '
+    + '<b style="color:var(--bad)">' + (r.blocked_no_verified_contact || 0) + '</b> blocked on an address · '
+    + (r.with_author || 0) + ' with the author · '
+    + (r.awaiting_supplier || 0) + ' awaiting a reply'
+    + '</div>'
+    + (rows || '<p style="color:var(--gray);font-size:12px">' + fwEsc(r.note || 'No open supplier letter.') + '</p>');
+};
+
+// Read the letter, its history, and — for the owner — approve or reject THE TEXT HE JUST READ.
+// The body hash goes back with the approval so it cannot attach to words nobody reviewed.
+window.fwLetterOpen = async function fwLetterOpen(letterId) {
+  var host = document.getElementById('fw-letter-' + letterId);
+  if (!host) return;
+  host.innerHTML = '<p style="color:var(--gray);font-size:12px">Loading…</p>';
+  var r = await API('/federal/rfq-letters/' + encodeURIComponent(letterId))
+    .catch(function (e) { return { error: e.message }; });
+  if (r && r.error) { host.innerHTML = fwErr(r, 'Letter could not load'); return; }
+  var L = r.letter || {};
+  var hist = (r.history || []).map(function (h) {
+    return '<li>' + fwEsc(String(h.occurred_at).slice(0, 16).replace('T', ' ')) + ' · <b>'
+      + fwEsc(h.kind) + '</b> · ' + fwEsc(h.actor) + ' — ' + fwEsc(h.detail) + '</li>';
+  }).join('');
+
+  host.innerHTML =
+    '<div style="margin-top:8px;border-top:1px solid var(--line);padding-top:8px">'
+    + '<div style="font-size:12px;color:var(--gray)">Subject</div>'
+    + '<div style="font-weight:600;margin-bottom:6px">' + fwEsc(L.subject || '') + '</div>'
+    + '<pre style="white-space:pre-wrap;background:#fafafa;border:1px solid var(--line);'
+    + 'border-radius:4px;padding:10px;font-size:12px;max-height:340px;overflow:auto">'
+    + fwEsc(L.body || '') + '</pre>'
+    + '<div style="font-size:11px;color:var(--gray)">version ' + fwEsc(String(L.version))
+    + ' · text sha256 ' + fwEsc(String(L.body_sha256 || '').slice(0, 16)) + '…'
+    + ' · signatory ' + fwEsc(L.signatory_id || '(none)') + '</div>'
+    + '<div style="font-size:12px;margin-top:6px">Recipient: <b>'
+    + fwEsc(r.contact_state || '') + '</b> — ' + fwEsc(r.contact_because || '') + '</div>'
+    + (L.state === 'ready_for_approval'
+      ? '<div style="margin-top:10px;padding:8px;border:1px solid var(--warn);border-radius:4px">'
+        + '<div style="font-size:12px;color:var(--gray)">You are approving THIS text. A later edit '
+        + 'invalidates the approval automatically.</div>'
+        + '<input id="fw-l-res-' + fwEsc(letterId) + '" placeholder="why you approve or reject it" '
+        + 'style="width:100%;margin:6px 0">'
+        + '<button onclick="fwLetterApprove(\'' + fwEsc(letterId) + '\',\''
+        + fwEsc(L.body_sha256 || '') + '\')" style="background:var(--ok);color:#fff">Approve this text</button> '
+        + '<button onclick="fwLetterReject(\'' + fwEsc(letterId) + '\')">Reject</button>'
+        + '</div>'
+      : '')
+    + (hist ? '<div style="font-size:12px;color:var(--gray);margin-top:10px">Communication history</div>'
+      + '<ul style="font-size:12px;margin:4px 0 0 16px">' + hist + '</ul>' : '')
+    + '</div>';
+};
+
+window.fwLetterSubmit = async function fwLetterSubmit(letterId) {
+  var res = await API('/federal/rfq-letters/' + encodeURIComponent(letterId) + '/submit',
+    { method: 'POST' }).catch(function (e) { return { error: e.message }; });
+  if (fwToast(res, res && res.note ? res.note : 'Submitted for approval.')) { await window.fwLetters(); }
+};
+
+window.fwLetterApprove = async function fwLetterApprove(letterId, bodySha) {
+  var res = await API('/federal/rfq-letters/' + encodeURIComponent(letterId) + '/approve', {
+    method: 'POST',
+    // The hash of the text actually rendered above. The server refuses if it has changed.
+    body: JSON.stringify({ resolution: fwVal('fw-l-res-' + letterId), body_sha256: bodySha })
+  }).catch(function (e) { return { error: e.message }; });
+  if (fwToast(res, res && res.note ? res.note : 'Approved. Nothing has been sent.')) {
+    await window.fwLetters();
+  }
+};
+
+window.fwLetterReject = async function fwLetterReject(letterId) {
+  var res = await API('/federal/rfq-letters/' + encodeURIComponent(letterId) + '/reject', {
+    method: 'POST', body: JSON.stringify({ resolution: fwVal('fw-l-res-' + letterId) })
+  }).catch(function (e) { return { error: e.message }; });
+  if (fwToast(res, 'Returned to the author.')) { await window.fwLetters(); }
+};
+
+// The source list is the server's, not a second copy here: an address attributed to an aggregator
+// or a guess is refused by name, and the page must not offer an option the server will reject.
+window.fwLetterVerify = async function fwLetterVerify(letterId) {
+  var host = document.getElementById('fw-letter-' + letterId);
+  if (!host) return;
+  host.innerHTML =
+    '<div style="margin-top:8px;padding:8px;border:1px solid var(--line);border-radius:4px">'
+    + '<div style="font-size:12px;color:var(--gray)">An address with no recorded source is not a '
+    + 'verified address. A lead-broker aggregator record, an inferred pattern or a guess is refused.</div>'
+    + '<input id="fw-l-email-' + fwEsc(letterId) + '" placeholder="recipient@supplier.example" '
+    + 'style="width:280px;margin:6px 6px 6px 0">'
+    + '<select id="fw-l-src-' + fwEsc(letterId) + '">'
+    + '<option value="government_notice">the Government notice states it</option>'
+    + '<option value="supplier_website">the supplier\'s own published contact</option>'
+    + '<option value="supplier_reply">they wrote to us first</option>'
+    + '<option value="direct_confirmation">a person confirmed it with them</option>'
+    + '</select> '
+    + '<button onclick="fwLetterVerifyGo(\'' + fwEsc(letterId) + '\')">Record the verification</button>'
+    + '</div>';
+};
+
+window.fwLetterVerifyGo = async function fwLetterVerifyGo(letterId) {
+  var res = await API('/federal/rfq-letters/' + encodeURIComponent(letterId) + '/verify-contact', {
+    method: 'POST',
+    body: JSON.stringify({
+      recipient_email: fwVal('fw-l-email-' + letterId),
+      contact_source: fwVal('fw-l-src-' + letterId)
+    })
+  }).catch(function (e) { return { error: e.message }; });
+  if (fwToast(res, res && res.note ? res.note : 'Verification recorded.')) { await window.fwLetters(); }
+};
+
+window.fwLetterRecordSent = async function fwLetterRecordSent(letterId) {
+  var res = await API('/federal/rfq-letters/' + encodeURIComponent(letterId) + '/record-sent',
+    { method: 'POST' }).catch(function (e) { return { error: e.message }; });
+  if (fwToast(res, res && res.note ? res.note : 'Recorded. Nothing was transmitted by this page.')) {
+    await window.fwLetters();
+  }
+};
+
+window.fwLetterPrepare = async function fwLetterPrepare(oppId) {
+  var res = await API('/federal/opportunities/' + encodeURIComponent(oppId) + '/rfq-letters', {
+    method: 'POST',
+    body: JSON.stringify({
+      supplier_name: fwVal('fw-l-sup'),
+      // Recorded only as stated. An absent CAGE is a fact; an inferred one is not.
+      supplier_cage: fwVal('fw-l-cage') || null,
+      subject: fwVal('fw-l-subj'),
+      body: fwVal('fw-l-body'),
+      requirement_summary: fwVal('fw-l-req') || null,
+      is_test: fwVal('fw-l-test') === 'yes'
+    })
+  }).catch(function (e) { return { error: e.message }; });
+  if (fwToast(res, res && res.note ? res.note : 'Letter prepared as a draft.')) { await window.fwLetters(); }
+};
+
+window.fwLetterRevise = async function fwLetterRevise(letterId) {
+  var res = await API('/federal/rfq-letters/' + encodeURIComponent(letterId) + '/revise', {
+    method: 'POST', body: JSON.stringify({ body: fwVal('fw-l-newbody-' + letterId) })
+  }).catch(function (e) { return { error: e.message }; });
+  if (fwToast(res, 'Revised. Any approval on the previous text has fallen away.')) {
+    await window.fwLetters();
+  }
+};
+
+window.fwLetterRecordResponse = async function fwLetterRecordResponse(letterId) {
+  var res = await API('/federal/rfq-letters/' + encodeURIComponent(letterId) + '/record-response', {
+    method: 'POST',
+    body: JSON.stringify({
+      detail: fwVal('fw-l-resp-' + letterId),
+      quotation_id: fwVal('fw-l-respq-' + letterId) || null
+    })
+  }).catch(function (e) { return { error: e.message }; });
+  if (fwToast(res, 'Response recorded.')) { await window.fwLetters(); }
 };
 
 window.fwQuoteVerify = async function fwQuoteVerify(oppId, quoteId) {
