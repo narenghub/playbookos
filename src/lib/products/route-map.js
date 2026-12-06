@@ -319,6 +319,13 @@ const PRPA = [
   // supplier quotation they came from. Same product as the rest of the proposal lifecycle — it
   // writes only to opportunity_proposals, makes no outbound call, and contacts no supplier.
   'POST /api/federal/proposals/:id/commercial-terms',
+  // Stage 8 of the workflow: the supplier quotation the commercial terms above now have to
+  // RESOLVE against rather than merely name. Same product as the rest of the proposal lifecycle.
+  // These write only to federal_supplier_quotations, make no outbound call, and contact no
+  // supplier — recording what a supplier quoted is not asking them for a quote.
+  'POST /api/federal/opportunities/:id/quotations',
+  'GET /api/federal/opportunities/:id/quotations',
+  'POST /api/federal/quotations/:id/verify',
   'POST /api/federal/proposals/:id/close',
   // RECORDS that a person submitted a bid. It does not submit one, and there is no outbound HTTP
   // client in that file at all.

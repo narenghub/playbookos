@@ -35,7 +35,7 @@ deploy and is nothing of the kind; it cost a round of debugging on 2026-11-10.
 
 **Procedure:** `docs/staging-commissioning-sequence.md` Stage 2 for taking the dump (and the reason
 "it is additive" is not grounds to skip it: additive is a property of the migration, not of the
-run — 62 steps against a database nobody has a copy of is a decision with no undo).
+run — 63 steps against a database nobody has a copy of is a decision with no undo).
 
 What is still missing and only you can produce: **a measured restore duration.** The commissioning
 report records that the rehearsal was not performed and no recovery time was measured, which is

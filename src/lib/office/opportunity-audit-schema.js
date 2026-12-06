@@ -79,6 +79,20 @@ const AUDIT_ACTIONS = Object.freeze([
   // RECORDED, NOT PERFORMED. Nothing in this system transmits a bid; this says a person did.
   'submission.recorded',
   'outcome.recorded',          // won / lost / no_award / withdrawn, once, with an account
+
+  // ── v6 ADDITION, 2026-12-06: SUPPLIER QUOTATIONS ──────────────────────────
+  //
+  // Stage 8 of the owner's workflow. Added here in the same change as the routes that record
+  // them, because the drift test's own history says what happens otherwise: 'discovery.refresh'
+  // was recorded by a route for weeks while absent from this list, so every audit write returned
+  // { ok: false }, the route logged it and carried on — correctly, since an audit failure must not
+  // fail the operation — and the manual harvest button never wrote an audit row. The harvest
+  // worked; the record of who asked for it did not exist.
+  //
+  // The drift test caught these two before they shipped, which is the difference between a closed
+  // enumeration with a drift check and one without.
+  'quotation.recorded',        // a supplier quotation was written down, with its evidence kind
+  'quotation.verified',        // a person vouched that the row says what the document says
 ]);
 
 const PRECONDITIONS = Object.freeze([

@@ -4548,6 +4548,15 @@ function fwDetail(p) {
     + '<input id="fw-asg-due" type="date" style="margin-right:6px">'
     + '<button onclick="fwAssign(\'' + fwEsc(o.id) + '\')">Assign</button></div>'
 
+    + '<h4 style="margin:16px 0 4px">Supplier quotations</h4>'
+    + '<div style="font-size:12px;color:var(--gray)">Stage 8 of the workflow. Commercial terms '
+    + 'must RESOLVE against one of these, not merely name one: a landed cost with no quotation '
+    + 'behind it is a number somebody typed. A published schedule price or an award history tells '
+    + 'us what the market pays, not what we can buy at, so neither can carry an approval.</div>'
+    + '<div style="margin:8px 0">'
+    + '<button onclick="fwQuotes(\'' + fwEsc(o.id) + '\')">Show quotations…</button></div>'
+    + '<div id="fw-quotes-' + fwEsc(o.id) + '"></div>'
+
     + '<h4 style="margin:16px 0 4px">Proposal</h4>'
     + (asm.ok
       ? '<div style="margin:8px 0">'
@@ -4565,6 +4574,114 @@ function fwDetail(p) {
     + subs
     + '</div>';
 }
+
+// ── SUPPLIER QUOTATIONS (stage 8) ───────────────────────────────────────────
+//
+// These exist because the route-reachability test refused the build without them, and it was
+// right to: three endpoints had shipped that nothing on the page could call, which is the exact
+// condition this page was built to fix.
+
+window.fwQuotes = async function fwQuotes(oppId) {
+  var host = document.getElementById('fw-quotes-' + oppId);
+  if (!host) return;
+  host.innerHTML = '<p style="color:var(--gray);font-size:12px">Loading…</p>';
+  var r = await API('/federal/opportunities/' + encodeURIComponent(oppId) + '/quotations')
+    .catch(function (e) { return { error: e.message }; });
+  if (r && r.error) { host.innerHTML = fwErr(r, 'Quotations could not load'); return; }
+  var rows = (r.quotations || []).map(function (q) {
+    // The approval verdict is the SERVER's, read off the row rather than recomputed here. Two
+        // implementations of the same rule drift, and the one on the screen is the one people trust.
+    var badge = q.approval_grade
+      ? '<span style="color:var(--teal)">approval grade</span>'
+      : '<span style="color:var(--warn)">not approval grade</span>';
+    var verify = (!q.is_test && !q.verified_by)
+      ? '<button onclick="fwQuoteVerify(\'' + fwEsc(oppId) + '\',\'' + fwEsc(q.id) + '\')">Vouch for this</button>'
+      : '';
+    return '<tr><td style="padding:6px">' + fwEsc(q.id) + '</td>'
+      + '<td style="padding:6px">' + fwEsc(q.supplier_name || '—') + '</td>'
+      + '<td style="padding:6px">' + fwEsc(String(q.unit_price)) + ' ' + fwEsc(q.currency || '')
+      + ' / ' + fwEsc(q.unit_of_issue || '?') + '</td>'
+      + '<td style="padding:6px">' + fwEsc(q.evidence_kind || '')
+      + (q.is_test ? ' <b>(TEST)</b>' : '') + '</td>'
+      + '<td style="padding:6px">' + badge + '</td>'
+      + '<td style="padding:6px">' + verify + '</td></tr>';
+  }).join('');
+  host.innerHTML = '<table style="width:100%;font-size:12px;border-collapse:collapse">'
+    + '<tr style="text-align:left;color:var(--gray)"><th style="padding:6px">reference</th>'
+    + '<th style="padding:6px">supplier</th><th style="padding:6px">price</th>'
+    + '<th style="padding:6px">evidence</th><th style="padding:6px">approval</th>'
+    + '<th style="padding:6px"></th></tr>'
+    + (rows || '<tr><td colspan="6" style="padding:6px;color:var(--gray)">No quotation has been '
+      + 'recorded for this requirement.</td></tr>')
+    + '</table>'
+    + '<div style="margin-top:10px;padding:8px;border:1px solid var(--border);border-radius:6px">'
+    + '<div style="font-size:12px;color:var(--gray);margin-bottom:6px">Record what a supplier '
+    + 'quoted. The unit of issue is REQUIRED: one BX of a cased product can be six containers, so '
+    + 'a defaulted unit is a six-fold pricing error made silently.</div>'
+    + '<input id="fw-q-sup" placeholder="supplier name" style="width:200px;margin-right:6px">'
+    + '<input id="fw-q-con" placeholder="supplier contact" style="width:200px;margin-right:6px">'
+    + '<input id="fw-q-at" type="date" style="margin-right:6px">'
+    + '<div style="margin-top:6px">'
+    + '<input id="fw-q-cur" placeholder="currency" value="USD" style="width:80px;margin-right:6px">'
+    + '<input id="fw-q-price" placeholder="unit price" style="width:110px;margin-right:6px">'
+    + '<input id="fw-q-ui" placeholder="unit of issue (BX, EA…)" style="width:160px;margin-right:6px">'
+    + '<input id="fw-q-qty" placeholder="quantity quoted" style="width:130px;margin-right:6px">'
+    + '<input id="fw-q-frt" placeholder="freight" style="width:100px">'
+    + '</div>'
+    + '<div style="margin-top:6px">'
+    + '<select id="fw-q-kind" style="margin-right:6px">'
+    + '<option value="written_quotation">written quotation</option>'
+    + '<option value="supplier_email">supplier email</option>'
+    + '<option value="supplier_portal">supplier portal</option>'
+    + '<option value="published_price">published price (NOT approval grade)</option>'
+    + '<option value="isolated_test">isolated TEST evidence (NOT approval grade)</option>'
+    + '</select>'
+    + '<input id="fw-q-ref" placeholder="where the document is (message id, file, URL)" '
+    + 'style="width:320px;margin-right:6px">'
+    + '</div>'
+    + '<button onclick="fwQuoteRecord(\'' + fwEsc(oppId) + '\')" style="margin-top:6px">'
+    + 'Record quotation</button>'
+    + '</div>';
+};
+
+window.fwQuoteRecord = async function fwQuoteRecord(oppId) {
+  // An empty box is ABSENT, not zero — the same rule the commercial-terms form follows. Sending 0
+  // for an unquoted freight would declare that freight was costed and came to nothing.
+  var n = function (id) {
+    var v = fwVal(id);
+    return (v === '' || v === null || v === undefined) ? null : Number(v);
+  };
+  var kind = fwVal('fw-q-kind');
+  var res = await API('/federal/opportunities/' + encodeURIComponent(oppId) + '/quotations', {
+    method: 'POST',
+    body: JSON.stringify({
+      supplier_name: fwVal('fw-q-sup'),
+      supplier_contact: fwVal('fw-q-con') || null,
+      quoted_at: fwVal('fw-q-at') || null,
+      currency: fwVal('fw-q-cur') || 'USD',
+      unit_price: n('fw-q-price'),
+      unit_of_issue: fwVal('fw-q-ui'),
+      quantity_quoted: n('fw-q-qty'),
+      freight: n('fw-q-frt'),
+      evidence_kind: kind,
+      evidence_ref: fwVal('fw-q-ref') || null,
+      // Sent from the SAME control that chose the kind, so the two cannot disagree. The database
+      // also refuses a mismatch in both directions, which is what makes this safe to derive.
+      is_test: kind === 'isolated_test',
+    }),
+  }).catch(function (e) { return { error: e.message }; });
+  if (fwToast(res, res && res.note ? res.note : 'Quotation recorded.')) {
+    await window.fwQuotes(oppId);
+  }
+};
+
+window.fwQuoteVerify = async function fwQuoteVerify(oppId, quoteId) {
+  var res = await API('/federal/quotations/' + encodeURIComponent(quoteId) + '/verify',
+    { method: 'POST' }).catch(function (e) { return { error: e.message }; });
+  if (fwToast(res, 'Verified. Recording is transcription; this says a person read the document.')) {
+    await window.fwQuotes(oppId);
+  }
+};
 
 window.fwAssign = async function fwAssign(oppId) {
   var res = await API('/federal/assignments', {
