@@ -62,12 +62,25 @@ const SUPPLY_CHANNEL = Object.freeze({
     // Requires an NRC or Agreement State radioactive materials licence, and an isotope with a
     // half-life measured in hours cannot be shipped through a catalogue supply chain at all.
     'radiopharmaceutical',
+    // Owner directive 2026-12-06 item 1. A finished drug product — a tablet, a capsule, an
+    // injection, an inhaler — is manufactured under an approved ANDA or NDA and distributed through
+    // pharmaceutical wholesalers. Abiozen's own scope statement puts finished pharmaceutical
+    // distribution outside current priority, and the supply channel is small-molecule and
+    // research-chemical: it reaches the API, not the dosage form made from it.
+    'finished_dosage_form',
+    // A separate bar with a separate reason, deliberately not folded into the one above. A DEA
+    // registration is required to purchase, store or ship a scheduled substance IN ANY FORM —
+    // bulk API, reference standard or finished dose alike. ABIOZEN holds no DEA registration;
+    // that is recorded as NOT ON RECORD and is updateable by evidence, never as a permanent
+    // exclusion.
+    'controlled_substance',
   ],
 });
 
 const PRODUCT_CLASSES = Object.freeze([
   'research_chemical', 'generic_api', 'reference_standard', 'lab_consumable_generic',
   'oem_diagnostic_consumable', 'clinical_diagnostic_consumable', 'radiopharmaceutical',
+  'finished_dosage_form', 'controlled_substance',
   'instrument_hardware', 'analytical_service', 'cro_service', 'facility_service',
   'unrelated', 'unknown',
 ]);
@@ -79,6 +92,86 @@ const DECLARED_BUSINESS = Object.freeze([
   'molecule_commerce', 'custom_synthesis', 'scientific_fulfillment',
   'analytical_services', 'cro_services',
 ]);
+
+// ── DEA-SCHEDULED SUBSTANCES ─────────────────────────────────────────────────
+//
+// Owner directive 2026-12-06 item 1. ABIOZEN holds no DEA registration, and one is required to
+// purchase, store or ship a scheduled substance IN ANY FORM — bulk API, USP reference standard or
+// finished dose alike. So this bar deliberately DOMINATES reference_standard: a morphine sulfate
+// reference standard is exactly as unobtainable as a morphine tablet, and classifying it as an
+// in-scope reference standard would be a false pass on the expensive side.
+//
+// Conservative on purpose. Real scheduled drug names and explicit DEA language only. The bare
+// token `Schedule II` is NOT here: a federal solicitation says "Schedule" about contract line
+// items far more often than about drugs, and a false NOT_FEASIBLE removes a real opportunity from
+// the board. The directive says preserve legitimate chemicals, APIs and reference standards, and
+// that is a constraint on this list, not an afterthought.
+const CONTROLLED_SUBSTANCE = new RegExp(
+  '\\b('
+  // Explicit DEA language — unambiguous wherever it appears.
+  + 'controlled substance|DEA (registrat|registrant|licen[cs]|number|form 222)|'
+  + 'schedule I{1,3}V? (controlled|substance|drug)|'
+  // Schedule II opioids and stimulants.
+  + 'morphine|oxycodone|oxymorphone|hydrocodone|hydromorphone|fentanyl|sufentanil|remifentanil|'
+  + 'methadone|meperidine|codeine|amphetamine|methylphenidate|lisdexamfetamine|cocaine|'
+  + 'secobarbital|pentobarbital|'
+  // Schedule III–V.
+  + 'ketamine|buprenorphine|nandrolone|oxandrolone|stanozolol|'
+  + 'alprazolam|diazepam|lorazepam|midazolam|clonazepam|temazepam|triazolam|'
+  + 'zolpidem|phenobarbital|tramadol|pregabalin|diphenoxylate|'
+  // Schedule I.
+  + 'heroin|psilocybin|lysergic acid diethylamide|\\bLSD\\b|\\bMDMA\\b'
+  + ')\\b', 'i',
+);
+
+// ── FINISHED DOSAGE FORMS ────────────────────────────────────────────────────
+//
+// TWO SIGNALS REQUIRED, never one. A dosage-form word alone is not a drug: "tablet" is a computer
+// and PSC 7021 buys them by the pallet. A pharmacopeial marker alone is not a dosage form either —
+// "USP" is what a reference standard says about itself.
+//
+// So a finished drug product is a DOSAGE FORM plus a PHARMACEUTICAL CONTEXT, and the context may
+// be a pharmacopeial reference, a dose strength, or the notice's own PSC 6505 / NAICS 3254xx
+// classification. Requiring both is what keeps "Tablet Computer, Rugged" out of a pharmaceutical
+// class and keeps "Ibuprofen API, bulk drug substance" in generic_api where it belongs.
+const DOSAGE_FORM = new RegExp(
+  // `injections?`, NOT `injection,`. The alternatives sit inside \b(...)\b, and a \b after a
+  // COMMA requires a word character next — so `injection,` never matched "Injection, USP", which
+  // has a space. It silently failed closed and "Sodium Chloride Injection, USP" fell through to
+  // the weak title token `chloride` and came back research_chemical. The negative lookahead keeps
+  // plastic injection moulding out; the two-signal requirement would anyway, but cheaply.
+  '\\b(tablets?|caplets?|capsules?|injections?(?! ?mold|ing| ?mould)|injectable|prefilled syringe|'
+  + 'oral (solution|suspension|susp)|syrup|elixir|inhalers?|metered[ -]dose|suppositor|'
+  + 'transdermal patch|ophthalmic (solution|drops|ointment)|otic (solution|drops)|'
+  + 'topical (cream|ointment|gel)|lozenge|troche|sublingual|chewable|'
+  + 'extended[ -]release|delayed[ -]release|enteric[ -]coated|film[ -]coated|unit[ -]dose|'
+  + 'blister pack)\\b', 'i',
+);
+const PHARMA_CONTEXT = new RegExp(
+  '\\b(USP|NF|BP|Ph\\.? ?Eur|pharmacopeia|pharmacopoeia|'
+  + '\\d+\\s?(mg|mcg|g|mL)\\s?\\/\\s?\\d*\\s?(mg|mcg|mL|L)|\\d+\\s?(mg|mcg)\\b|'
+  + 'NDC|prescription|dosage form|drug product|FDA[ -]approved|\\bANDA\\b|\\bNDA\\b)\\b', 'i',
+);
+
+/**
+ * Is this a finished drug product? Dosage form AND pharmaceutical context.
+ *
+ * Returns the two matched signals so the basis can name both — "matched tablets" alone would not
+ * say why a tablet was read as a drug rather than as a computer.
+ */
+function finishedDosageSignals(opp, hay) {
+  const form = hay.match(DOSAGE_FORM);
+  if (!form) return null;
+  const ctx = hay.match(PHARMA_CONTEXT);
+  const psc = String(opp.psc_code || '');
+  const naics = String(opp.naics_code || '');
+  const classified = psc === '6505' || /^3254/.test(naics);
+  if (!ctx && !classified) return null;
+  return {
+    form: form[0],
+    context: ctx ? ctx[0] : (psc === '6505' ? 'PSC 6505 (drugs and biologicals)' : `NAICS ${naics}`),
+  };
+}
 
 const CLASS_PATTERNS = [
   // Radiopharmaceuticals before everything: FDG and the diagnostic isotopes read as "6505
@@ -99,7 +192,12 @@ const CLASS_PATTERNS = [
   // of UNKNOWN rows sitting high on the board.
   ['facility_service', /\b(medical gas (testing|certification)|husbandry|animal (care|facility) service|boiler|steam (and|&) water testing|HVAC|elevator|pest control|grounds maintenance|janitorial|calibration services for (facility|plant)|fire (alarm|suppression)|deicer|de-icing|snow removal)/i],
   ['reference_standard', /\b(reference standard|USP (reference|standard)|certified reference material|\bCRM\b|calibration standard|proficiency (test|sample))/i],
-  ['generic_api', /\b(active pharmaceutical ingredient|\bAPI\b|bulk drug substance|injection, USP|ophthalmic solution|tablets?, USP|generic drug)/i],
+  // `injection, USP`, `ophthalmic solution` and `tablets?, USP` USED TO BE ON THIS LINE. They are
+  // dosage forms, not active ingredients, and on 2026-12-06 that put "Sodium Chloride Injection,
+  // USP" and "Fentanyl Citrate Injection" into generic_api — a class SUPPLY_CHANNEL.reaches. The
+  // API and the dosage form made from it are different products with different buyers; this class
+  // is the bulk substance only.
+  ['generic_api', /\b(active pharmaceutical ingredient|\bAPI\b|bulk drug substance|drug substance, bulk|generic drug)/i],
   // The single generic tokens that used to live on this line — `solvent`, `\bacid\b`,
   // `\bhydroxide\b` — have moved to WEAK_CLASS_PATTERNS below, which is matched against the TITLE
   // ONLY. On 2026-12-04 the word "solvent", appearing once inside a FAR clause in a 57-page
@@ -155,6 +253,40 @@ function classifyProduct(opp) {
   if (instrument) {
     return { product_class: 'instrument_hardware', manufacturer: instrument, basis: `names instrument manufacturer ${instrument}` };
   }
+  // ── DEA SCHEDULE FIRST ────────────────────────────────────────────────────
+  //
+  // Before every other pattern, because the licence bar does not care what form the substance is
+  // in. On 2026-12-06 "Morphine Sulfate Oral Solution" classified as `research_chemical` — the
+  // weak title token `sulfate` matched — and `research_chemical` is a class SUPPLY_CHANNEL
+  // REACHES. A Schedule II opioid sat on the board as something a research-chemical catalogue
+  // could ship.
+  const sched = hay.match(CONTROLLED_SUBSTANCE);
+  if (sched) {
+    return {
+      product_class: 'controlled_substance',
+      manufacturer: oem || null,
+      basis: `names the scheduled substance or DEA requirement "${String(sched[0]).slice(0, 40)}"`,
+    };
+  }
+
+  // ── THEN A FINISHED DRUG PRODUCT ──────────────────────────────────────────
+  //
+  // After the controlled-substance bar and before the pattern loop, so a dosage form cannot be
+  // read as an API, a reference standard or a research chemical. The clinical-diagnostic and
+  // radiopharmaceutical checks are inside CLASS_PATTERNS below and would otherwise lose to this,
+  // which is why those two are tested first, further down, on the OEM/instrument short-circuits
+  // above and by pattern order — a diagnostic test kit is not a dosage form and matches neither
+  // of these two signals anyway.
+  const dose = finishedDosageSignals(opp, hay);
+  if (dose && !/\b(reference standard|certified reference material|calibration standard)\b/i.test(hay)) {
+    return {
+      product_class: 'finished_dosage_form',
+      manufacturer: oem || null,
+      basis: `dosage form "${dose.form}" with pharmaceutical context "${dose.context}" — a finished `
+        + 'drug product, not the active ingredient',
+    };
+  }
+
   for (const [cls, re] of CLASS_PATTERNS) {
     if (re.test(hay)) {
       const m = hay.match(re);
@@ -170,6 +302,10 @@ function classifyProduct(opp) {
       return {
         product_class: cls,
         manufacturer: null,
+        // AMBIGUOUS. One generic word in a title is enough to rank a notice and is not enough to
+        // bid on. Owner directive 2026-12-06 item 1: "Unknown or ambiguous classifications must
+        // require human verification." This flag is what carries that to the verdict.
+        ambiguous: true,
         basis: `the TITLE names "${String(m[0]).slice(0, 32)}" — a weak signal, accepted only from `
           + 'the title',
       };
@@ -215,7 +351,8 @@ function assessFeasibility(opp, ctx = {}) {
   const caps = ctx.capabilities || [];
   const verified = (ctx.verification && ctx.verification[opp.solicitation_number]) || null;
   const quotes = ctx.supplierQuotes || {};
-  const { product_class, manufacturer, basis } = classifyProduct(opp);
+  const classified = classifyProduct(opp);
+  const { product_class, manufacturer, basis } = classified;
   const checks = {};
   const blockers = [];
   const unknowns = [];
@@ -245,6 +382,26 @@ function assessFeasibility(opp, ctx = {}) {
       'the deliverable is a radiopharmaceutical. Two independent barriers: it requires an NRC or '
       + 'Agreement State radioactive materials licence, which is not on record, and a '
       + 'short half-life isotope must be produced near the point of use — neither is a sourcing problem');
+  } else if (product_class === 'controlled_substance') {
+    // Blocked here AND by the supply-channel check below, which already refuses anything in
+    // does_not_reach. Deliberately both: the channel check says "no partner reaches this class",
+    // which is true and is not the reason. The reason is a licence ABIOZEN does not hold, and a
+    // reader deciding whether to pursue the opportunity needs the one that names the remedy.
+    set('proprietary_oem', 'blocked',
+      'the deliverable is a DEA-scheduled controlled substance. A DEA registration is required to '
+      + 'purchase, store or ship one IN ANY FORM — bulk active ingredient, reference standard or '
+      + 'finished dose alike — and NO DEA REGISTRATION IS ON RECORD. Phrased as the record rather '
+      + 'than as a fact about the company on purpose: "holds no registration" would still read as '
+      + 'true after one was obtained, whereas this sentence stops being true the moment the '
+      + 'registration is recorded, which is what reopens the whole class. Nothing else about the '
+      + `requirement would need to change. ${basis}`);
+  } else if (product_class === 'finished_dosage_form') {
+    set('proprietary_oem', 'blocked',
+      'the deliverable is a FINISHED DRUG PRODUCT in a dosage form, not the active ingredient. It '
+      + 'is manufactured under an approved ANDA or NDA and distributed through pharmaceutical '
+      + 'wholesalers. Abiozen\'s declared scope puts finished pharmaceutical distribution outside '
+      + 'current priority, and the supply channel reaches the API rather than the dose made from '
+      + `it. ${basis}`);
   } else if (product_class === 'facility_service' || product_class === 'unrelated') {
     set('proprietary_oem', 'blocked',
       `the deliverable is ${product_class === 'unrelated' ? 'in another industry' : 'a facility or site service'}, `
@@ -508,8 +665,31 @@ function assessFeasibility(opp, ctx = {}) {
   const verdict = blockers.length ? 'NOT_FEASIBLE'
     : unknowns.length ? 'UNPROVEN' : 'FEASIBLE';
 
+  // ── OWNER DIRECTIVE 2026-12-06 ITEM 1 ─────────────────────────────────────
+  //
+  // "Unknown or ambiguous classifications must require human verification."
+  //
+  // Its own field rather than something to infer from unknowns.length. UNPROVEN already meant
+  // "needs capability evidence", which is a DIFFERENT claim from "nobody has established what
+  // this notice is buying" — and the two were indistinguishable on the board. A reader who cannot
+  // tell them apart treats the second as the first, because the first is the one that resolves by
+  // registering a capability.
+  //
+  // `ambiguous` is set by classifyProduct when the class rests on one generic word in the title.
+  // That is enough to RANK a notice and not enough to bid on it.
+  const ambiguous = classified.ambiguous === true;
+  const requiresHumanVerification = product_class === 'unknown' || ambiguous;
+
   return {
     verdict, product_class, manufacturer, classification_basis: basis,
+    requires_human_verification: requiresHumanVerification,
+    human_verification_because: !requiresHumanVerification ? null
+      : product_class === 'unknown'
+        ? 'the notice does not say what is being bought in terms any product pattern recognises. A '
+          + 'person must read it and record the class before this is bid: UNPROVEN here means '
+          + 'unclassified, not merely unevidenced.'
+        : `the class rests on a single generic word in the title — ${basis}. Enough to rank this `
+          + 'notice, not enough to commit to it. A person must confirm the class.',
     checks, blockers, unknowns,
     // A score in [0,1] for ranking. Blocked collapses it; unknowns hold it well below the top.
     confidence: blockers.length ? 0

@@ -24,6 +24,10 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { assessFeasibility } = require('./fulfillment-feasibility');
+// Namespaced too, because the pharmaceutical block below asserts on SUPPLY_CHANNEL and
+// PRODUCT_CLASSES: a class that is named and not barred is the condition that fix exists to end,
+// and checking the verdict alone would not catch a class quietly moved back into `reaches`.
+const FF = require('./fulfillment-feasibility');
 const EXT = require('./requirement-extraction');
 const FIXTURE = require('../../../fixtures/federal-identity-regression-2026-12-04.json');
 
@@ -198,4 +202,178 @@ test('a delivery requirement never displaces the response deadline', () => {
   assert.ok(deliveries.length > 0);
   assert.notEqual(r.response_deadline, null);
   assert.ok(!deliveries.some((d) => d.required_by === r.response_deadline));
+});
+
+// ── FINISHED PHARMACEUTICALS AND CONTROLLED SUBSTANCES ─────────────────────
+//
+// Owner directive 2026-12-06 item 1. Measured before the fix, through this same function:
+//
+//   Morphine Sulfate Oral Solution  → research_chemical   ← a class SUPPLY_CHANNEL REACHES
+//   Sodium Chloride Injection, USP  → generic_api         ← also reaches
+//   Fentanyl Citrate Injection      → generic_api         ← also reaches
+//   Oxycodone HCl Tablets           → unknown
+//   Roflumilast Tablets             → unknown
+//
+// Three finished dosage forms, two of them Schedule II, in classes the supply channel reaches.
+// The mechanism for the first was the weak title token `sulfate`.
+//
+// HALF OF THIS BLOCK IS NEGATIVE CONTROLS, because the expensive failure here is not missing a
+// drug — it is barring ABIOZEN's actual business. Sodium bicarbonate is both an API the company
+// could supply and a finished drug the VA buys.
+
+const pharma = (title, description, psc = '6505', naics = '325412') =>
+  FF.assessFeasibility({ title, description, psc_code: psc, naics_code: naics });
+
+test('a DEA-scheduled substance is refused, whatever form it is in', () => {
+  for (const [title, desc] of [
+    ['6505--Morphine Sulfate Oral Solution', 'morphine sulfate oral solution 100mg/5mL'],
+    ['6505--Oxycodone Hydrochloride Tablets', 'oxycodone hydrochloride tablets USP 5mg'],
+    ['6505--Fentanyl Citrate Injection', 'fentanyl citrate injection, USP 50mcg/mL'],
+    ['6505--Ketamine Hydrochloride Injection', 'ketamine hydrochloride injection USP'],
+    ['Alprazolam Tablets', 'alprazolam tablets USP 0.25mg'],
+  ]) {
+    const r = pharma(title, desc);
+    assert.equal(r.product_class, 'controlled_substance', `${title} must be controlled_substance`);
+    assert.equal(r.verdict, 'NOT_FEASIBLE', `${title} must be refused`);
+  }
+});
+
+test('the controlled-substance refusal names the licence, not the catalogue', () => {
+  // The supply-channel check also blocks it, and "no partner reaches this class" is true and is
+  // not the reason. A reader deciding whether to pursue needs the one that names the remedy.
+  const r = pharma('6505--Morphine Sulfate Oral Solution', 'morphine sulfate oral solution');
+  assert.match(r.checks.proprietary_oem.detail, /DEA registration/);
+  assert.match(r.checks.proprietary_oem.detail, /IN ANY FORM/);
+  // Recorded as absent and updateable, never as a permanent exclusion.
+  assert.match(r.checks.proprietary_oem.detail, /NO DEA REGISTRATION IS ON RECORD/);
+});
+
+test('a DEA-scheduled REFERENCE STANDARD is refused too, and that is intentional', () => {
+  // A morphine sulfate reference standard needs the same registration as a morphine tablet, so
+  // the licence bar dominates reference_standard on purpose. Locked as a decision, not an
+  // accident, because the obvious "fix" later would be to let reference standards through.
+  const r = pharma('Morphine Sulfate USP Reference Standard',
+    'USP reference standard 100 mg for analytical use', '6810', '325411');
+  assert.equal(r.product_class, 'controlled_substance');
+  assert.equal(r.verdict, 'NOT_FEASIBLE');
+});
+
+test('a finished dosage form is refused and distinguished from its active ingredient', () => {
+  for (const [title, desc] of [
+    ['6505--Sodium Chloride Injection, USP', 'sodium chloride injection, USP 0.9% 1000mL'],
+    ['6505--Pantoprazole Sodium DR Tablets', 'pantoprazole sodium delayed-release tablets 40mg'],
+    ['6505--Albuterol Oral Inhaler', 'albuterol oral inhaler CFC free 17g'],
+    ['6505--Nitroglycerin Sublingual Tablets', 'nitroglycerin sublingual tablets 0.4mg'],
+    ['6505--Roflumilast Tablets', 'roflumilast tablets 500mcg'],
+  ]) {
+    const r = pharma(title, desc);
+    assert.equal(r.product_class, 'finished_dosage_form', `${title} must be finished_dosage_form`);
+    assert.equal(r.verdict, 'NOT_FEASIBLE', `${title} must be refused`);
+    assert.match(r.checks.proprietary_oem.detail, /ANDA or NDA/);
+  }
+});
+
+// ── NEGATIVE CONTROLS: THE BUSINESS MUST SURVIVE THE FIX ───────────────────
+
+test('NEGATIVE CONTROL: an API stays in scope', () => {
+  const r = pharma('Ibuprofen active pharmaceutical ingredient', 'bulk drug substance, 25 kg',
+    '6810', '325411');
+  assert.equal(r.product_class, 'generic_api');
+  assert.notEqual(r.verdict, 'NOT_FEASIBLE');
+  assert.ok(FF.SUPPLY_CHANNEL.reaches.includes('generic_api'));
+});
+
+test('NEGATIVE CONTROL: a non-scheduled reference standard stays in scope', () => {
+  const r = pharma('Caffeine USP Reference Standard', 'USP reference standard 200 mg',
+    '6810', '325411');
+  assert.equal(r.product_class, 'reference_standard');
+  assert.notEqual(r.verdict, 'NOT_FEASIBLE');
+});
+
+test('NEGATIVE CONTROL: research chemicals stay in scope', () => {
+  for (const [title, desc] of [
+    ['68--POTASSIUM CHROMATE', 'potassium chromate 8 percent solution'],
+    ['68--SODIUM HYDROXIDE', 'sodium hydroxide pellets ACS reagent grade'],
+    ['68--CHARCOAL, ACTIVATED', 'activated charcoal, granular'],
+  ]) {
+    const r = pharma(title, desc, '6810', '325199');
+    assert.notEqual(r.verdict, 'NOT_FEASIBLE', `${title} must NOT be refused`);
+    assert.notEqual(r.product_class, 'finished_dosage_form');
+    assert.notEqual(r.product_class, 'controlled_substance');
+  }
+});
+
+test('NEGATIVE CONTROL: a TABLET COMPUTER is not a drug', () => {
+  // `tablets?` is a dosage form and also a computer. PSC 7021 buys them by the pallet, which is
+  // why a dosage form requires a pharmaceutical context and never stands alone.
+  const r = FF.assessFeasibility({
+    title: 'Tablet Computer, Rugged',
+    description: 'rugged tablet computer with docking station',
+    psc_code: '7021', naics_code: '334111',
+  });
+  assert.notEqual(r.product_class, 'finished_dosage_form');
+});
+
+test('NEGATIVE CONTROL: injection MOULDING is not an injection', () => {
+  const r = FF.assessFeasibility({
+    title: 'Injection Molding Services',
+    description: 'plastic injection molding of equipment housings',
+    psc_code: '3690', naics_code: '326199',
+  });
+  assert.notEqual(r.product_class, 'finished_dosage_form');
+});
+
+test('NEGATIVE CONTROL: a contract "Schedule II" line is not a controlled substance', () => {
+  // The bare token `Schedule II` is deliberately absent from the pattern: a federal solicitation
+  // says "Schedule" about contract line items far more often than about drugs, and a false
+  // NOT_FEASIBLE removes a real opportunity from the board.
+  const r = FF.assessFeasibility({
+    title: '68--SODIUM HYDROXIDE',
+    description: 'See Schedule II for the delivery schedule and Schedule III for pricing. '
+      + 'sodium hydroxide pellets, ACS reagent grade.',
+    psc_code: '6810', naics_code: '325199',
+  });
+  assert.notEqual(r.product_class, 'controlled_substance');
+});
+
+// ── UNKNOWN AND AMBIGUOUS REQUIRE A PERSON ─────────────────────────────────
+
+test('an UNKNOWN class requires human verification, and says why', () => {
+  const r = FF.assessFeasibility({
+    title: '68--SCALE PREVENTION COMPO',
+    description: 'Proposed procurement for NSN 6850015748506 SCALE PREVENTION COMPO: '
+      + 'Line 0001 Qty 427 UI BX',
+    psc_code: '6810', naics_code: '325998',
+  });
+  assert.equal(r.product_class, 'unknown');
+  assert.equal(r.requires_human_verification, true);
+  // UNPROVEN must not be allowed to read as "merely unevidenced" when it means "unclassified".
+  assert.match(r.human_verification_because, /unclassified, not merely unevidenced/);
+});
+
+test('an AMBIGUOUS class — one generic word in the title — requires human verification', () => {
+  const r = pharma('68--POTASSIUM CHROMATE', 'potassium chromate 8 percent', '6810', '325199');
+  assert.equal(r.requires_human_verification, true);
+  assert.match(r.human_verification_because, /single generic word in the title/);
+});
+
+test('a confidently classified requirement does NOT require human verification', () => {
+  // Otherwise the flag means nothing: a field that is always true is not a signal.
+  for (const r of [
+    pharma('Ibuprofen active pharmaceutical ingredient', 'bulk drug substance', '6810', '325411'),
+    pharma('Caffeine USP Reference Standard', 'USP reference standard 200 mg', '6810', '325411'),
+    pharma('6505--Roflumilast Tablets', 'roflumilast tablets 500mcg'),
+  ]) {
+    assert.equal(r.requires_human_verification, false);
+    assert.equal(r.human_verification_because, null);
+  }
+});
+
+test('both new classes are barred in the supply channel, not merely classified', () => {
+  // A class that is named and not barred is the condition this fix exists to end.
+  for (const c of ['finished_dosage_form', 'controlled_substance']) {
+    assert.ok(FF.PRODUCT_CLASSES.includes(c), `${c} must be a declared class`);
+    assert.ok(FF.SUPPLY_CHANNEL.does_not_reach.includes(c), `${c} must be barred`);
+    assert.ok(!FF.SUPPLY_CHANNEL.reaches.includes(c), `${c} must not be reachable`);
+  }
 });
