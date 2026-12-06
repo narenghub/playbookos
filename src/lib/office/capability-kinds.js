@@ -55,14 +55,11 @@ const REGISTRY_KINDS = Object.freeze(['capability', 'accreditation']);
 // The table's own CHECK enforces that; this is the reader's half of the same rule.
 const VERIFIED_STATUS = 'verified';
 
-const blank = (v) => v === null || v === undefined || String(v).trim() === '';
+// The ONE date coercion. A private copy here is how the five String(x).slice(0,10) defects
+// spread in the first place.
+const { isoDay } = require('./iso-day');
 
-function isoDay(v) {
-  if (blank(v)) return null;
-  if (v instanceof Date) return Number.isNaN(v.getTime()) ? null : v.toISOString().slice(0, 10);
-  const m = String(v).match(/^(\d{4}-\d{2}-\d{2})/);
-  return m ? m[1] : null;
-}
+const blank = (v) => v === null || v === undefined || String(v).trim() === '';
 
 const kindOf = (c) => (c && !blank(c.kind) ? String(c.kind) : null);
 

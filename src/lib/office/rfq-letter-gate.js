@@ -27,6 +27,8 @@
 // week looking like it is waiting on somebody who has already done their part.
 //
 
+const { isoDay } = require('./iso-day');
+
 const REFUSED_SOURCES = Object.freeze(['aggregator', 'inferred', 'guessed', 'pattern_match']);
 const VERIFYING_SOURCES = Object.freeze([
   'government_notice', 'supplier_website', 'supplier_reply', 'direct_confirmation',
@@ -208,12 +210,7 @@ function waitingOn(row) {
 // grouped by what it is waiting on, because that is the only grouping that tells the owner which
 // rows are his.
 function approvalQueue(rows, { today } = {}) {
-  const t = (() => {
-    if (!today) return new Date().toISOString().slice(0, 10);
-    if (today instanceof Date) return today.toISOString().slice(0, 10);
-    const m = String(today).match(/^(\d{4}-\d{2}-\d{2})/);
-    return m ? m[1] : new Date().toISOString().slice(0, 10);
-  })();
+  const t = isoDay(today) || isoDay(new Date());
 
   const open = (rows || []).filter((r) => !['withdrawn', 'superseded'].includes(String(r.state)));
 
@@ -236,8 +233,13 @@ function approvalQueue(rows, { today } = {}) {
       send_because: send.because,
       requirement_summary: blank(r.requirement_summary) ? null : String(r.requirement_summary),
       asks_for: Array.isArray(r.asks_for) ? r.asks_for : [],
-      prepared_on: blank(r.prepared_at) ? null : String(r.prepared_at).slice(0, 10),
-      approved_on: blank(r.approved_at) ? null : String(r.approved_at).slice(0, 10),
+      // isoDay(), not String(x).slice(0,10). Postgres returns a TIMESTAMPTZ as a Date, and
+      // String(new Date(...)).slice(0,10) yields "Sat Nov 21" — which displays wrongly and sorts
+      // by weekday name, because 'S' > '2'. Five defects in this repository came from exactly
+      // that, I wrote a test against it this morning, and then wrote it again here. The gate
+      // caught it.
+      prepared_on: isoDay(r.prepared_at),
+      approved_on: isoDay(r.approved_at),
     };
   });
 
