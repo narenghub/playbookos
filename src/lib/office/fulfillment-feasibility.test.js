@@ -377,3 +377,15 @@ test('both new classes are barred in the supply channel, not merely classified',
     assert.ok(!FF.SUPPLY_CHANNEL.reaches.includes(c), `${c} must not be reachable`);
   }
 });
+
+test('the verification requirement reaches the BOARD, not just the engine', () => {
+  // A field computed and dropped is an orphan, and an orphan field cannot "require" anything of
+  // anybody. This is the same defect the gate refused this release for two commits ago — three
+  // routes the dashboard could not call — in a quieter form, so it is locked here.
+  const src = require('fs').readFileSync(
+    require('path').join(__dirname, 'board.js'), 'utf8');
+  for (const field of ['requires_human_verification', 'human_verification_because', 'product_class']) {
+    assert.match(src, new RegExp(`${field}:`),
+      `board.js must carry ${field} — computing it and dropping it shows nobody anything`);
+  }
+});

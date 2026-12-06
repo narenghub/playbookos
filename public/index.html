@@ -3234,7 +3234,16 @@ window.prpaOpen = async function prpaOpen(id) {
     + row('Set-aside', prpaSetAsideCell(o))
     + row('Requested', prpaRequestedCell(o))
     + row('Feasibility', prpaFeasChip(o.feasibility) + ' <span style="color:var(--gray);font-size:12px">('
-      + 'confidence ' + o.feasibility.confidence + ')</span>')
+      + 'confidence ' + o.feasibility.confidence
+      + (o.feasibility.product_class ? ', class ' + prpaEsc(o.feasibility.product_class) : '')
+      + ')</span>')
+    // The verification requirement, on the row, with its reason. A flag with no reason is
+    // unarguable and therefore never gets corrected.
+    + (o.feasibility.requires_human_verification
+      ? row('Verification', '<b style="color:var(--warn)">A PERSON MUST CONFIRM THE CLASS</b>'
+        + '<div style="font-size:12px;color:var(--gray);margin-top:4px">'
+        + prpaEsc(o.feasibility.human_verification_because || '') + '</div>')
+      : '')
     + row('Qualification', o.qualification.verdict
       ? prpaEsc(o.qualification.verdict) + ' <span style="color:var(--gray);font-size:11px">on '
         + prpaEsc(o.qualification.evidence_basis || 'unknown basis') + '</span>'

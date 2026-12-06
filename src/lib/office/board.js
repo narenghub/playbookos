@@ -151,6 +151,17 @@ function shapeForBoard(r, benchmarksArg) {
       confidence: feas.confidence,
       blockers: feas.blockers,
       checks: feas.checks,
+      // THE CLASS, carried because the verdict alone does not say what was decided. NOT_FEASIBLE
+      // on a controlled substance and NOT_FEASIBLE on a facility service are the same word about
+      // different problems, and only one of them reopens if a registration is obtained.
+      product_class: feas.product_class,
+      // Owner directive 2026-12-06 item 1: "Unknown or ambiguous classifications must require
+      // human verification." Carried to the row rather than left in the engine, because UNPROVEN
+      // means "needs capability evidence" AND "nobody has established what this notice is buying",
+      // and a reader who cannot tell those apart will treat the second as the first — the first
+      // being the one that resolves by registering a capability.
+      requires_human_verification: feas.requires_human_verification === true,
+      human_verification_because: feas.human_verification_because || null,
     },
     missing_evidence: feas.unknowns || [],
 
