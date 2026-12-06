@@ -116,6 +116,28 @@ const UI_CODES = Object.freeze({
 // notation states which line a quantity belongs to rather than leaving it to be inferred.
 const DIBBS_QTY = /\bLine\s+(\d{3,4})\s+Qty\s+([\d,]+)\s*(?:UI\s+([A-Z]{2}))?/gi;
 
+// ── DELIVERY REQUIREMENT, WHICH IS NOT A RESPONSE DEADLINE ─────────────────
+//
+// Owner directive 2026-12-06 item 1: *"Parse delivery requirements such as 334 DAYS ADO separately
+// from solicitation response deadlines."*
+//
+// Two different obligations that both look like dates, and conflating them is expensive in both
+// directions — quote late and the bid is dead; promise the response date as a delivery date and
+// the contract is unperformable.
+//
+//   RESPONSE DEADLINE   when OUR QUOTE is due to the Government. An absolute timestamp, already a
+//                       column (`federal_opportunities.response_deadline`, with `deadline_has_time`
+//                       so a date-only deadline is not silently given a midnight time).
+//   DELIVERY REQUIREMENT when the GOODS are due. On SPE4A627T226M it is `By: 0334 DAYS ADO` —
+//                       334 days After Date of Order.
+//
+// ⚠️ ADO IS RELATIVE AND MUST STAY RELATIVE. It is measured from an order that does not exist yet,
+// so there is no absolute date to compute and `required_by` is deliberately left NULL. Anchoring
+// it to today, or to the response deadline, would manufacture a date the notice never stated —
+// and a delivery date that is wrong by months is exactly the kind of confident number this file
+// exists to refuse.
+const DELIVERY_ADO = /\bBy:\s*(\d{1,4})\s*DAYS?\s*(ADO|ARO)\b/gi;
+
 // ── CERTIFICATIONS AND REGULATORY REGIMES ──────────────────────────────────
 //
 // Each entry is a thing a notice can REQUIRE of an offeror. Phrases are matched literally; nothing
@@ -238,11 +260,68 @@ function extractRequirements(record = {}) {
       }), whole);
     }
 
-    // ── quantities ───────────────────────────────────────────────────────
+    // ── quantities, and what is NOT one ──────────────────────────────────
+    //
+    // Owner directive 2026-12-06 item 1: *"Distinguish order quantities, units of issue, package
+    // sizes, specifications, manufacturer part numbers and CLINs. Do not treat 265 mL and 50 mL as
+    // order quantities."*
+    //
+    // He is right, and the text makes the distinction cleanly once you look at WHERE each number
+    // sits. In the flattened SF-1449 schedule:
+    //
+    //     Quantity\n\nUnit\n\n32\n\nEach\n\n250\n\nEach     ← the column run: ORDER QUANTITIES
+    //     ...CARTRIDGE 101TH (265ML) BLACK...               ← inside a description: PACKAGE SIZE
+    //     ...CARTRIDGE 101TH (50ML)...                      ← same
+    //
+    // An order quantity stands alone in the quantity column, with its unit on the following line,
+    // so the match spans a newline. A package size is parenthesised inside prose describing the
+    // item. 265 mL is not how many to send; it is how big one cartridge is — and ordering 265 of
+    // anything because of it is the same failure as the 4 and 2, arrived at from the other end.
+    //
+    // Both are kept, because a package size is a real requirement a supplier must meet. They are
+    // simply not the same KIND, and only `quantity` may feed a commercial commitment.
     for (const m of text.matchAll(QTY)) {
       const value = Number(String(m[1]).replace(/,/g, ''));
       if (!Number.isFinite(value) || value <= 0) continue;
       const unit = UNITS[String(m[2]).toLowerCase()];
+
+      // Look back past any spaces to the first real character. `(` means this number describes
+      // the item rather than counting it.
+      let i = m.index - 1;
+      while (i >= 0 && /[ \t]/.test(text[i])) i -= 1;
+      const parenthesised = i >= 0 && text[i] === '(';
+
+      // ⚠️ MY FIRST VERSION ALSO TESTED `/\n/.test(m[0])`, reasoning that an order quantity sits
+      // in the column run with its unit on the next line while a package size is inline. True of
+      // the raw notice — and useless here, because `clean()` at line 210 has already collapsed all
+      // whitespace by the time this loop runs. `32\n\nEach` is `32 Each`, so the test was false
+      // for EVERY match and all four numbers, 32 and 250 included, were filed as package sizes.
+      // Caught by running it against the real fixture rather than reasoning about the raw text I
+      // had read earlier.
+      //
+      // So the discriminator is the parenthesis alone, which does survive cleaning and is exactly
+      // the case the directive names. A broader rule was considered and rejected: "volume and mass
+      // units are package sizes, countable units are order quantities" would correctly file 265 mL
+      // and misfile a genuine "500 g of compound", which is an ordinary chemical order for this
+      // business. The narrow rule is right; the broad one trades a named bug for an unnamed one.
+      if (parenthesised) {
+        add(candidate({
+          kind: 'specification',
+          description: `Package size stated in the notice: ${m[1]} ${unit}`
+            + `${parenthesised ? ' (parenthesised within an item description)' : ''}`,
+          specification: `${value} ${unit}`,
+          field,
+          start: m.index,
+          end: m.index + m[0].length,
+          text: text.slice(Math.max(0, m.index - 60), m.index + m[0].length + 60),
+          // A package size is a requirement to MEET, not a count to fulfil. Deliberately carries
+          // no quantityValue, so nothing downstream can mistake it for an order quantity by
+          // reading the field rather than the kind.
+          confidence: 0.6,
+        }), `pkg-${value}-${unit}`);
+        continue;
+      }
+
       add(candidate({
         kind: 'quantity',
         description: `Quantity stated in the notice: ${m[1]} ${unit}`,
@@ -256,6 +335,31 @@ function extractRequirements(record = {}) {
         // ("stored in 50 mL vials"), and which one it is needs a human.
         confidence: 0.6,
       }), `${value}-${unit}`);
+    }
+
+    // ── delivery requirement, kept apart from the response deadline ──────
+    for (const m of text.matchAll(DELIVERY_ADO)) {
+      const days = Number(m[1]);
+      if (!Number.isFinite(days) || days <= 0) continue;
+      const basis = String(m[2]).toUpperCase();
+      const basisWords = basis === 'ADO' ? 'after date of order' : 'after receipt of order';
+      add(candidate({
+        kind: 'delivery',
+        description: `Delivery required ${days} days ${basisWords} (${basis}). This is a DELIVERY `
+          + 'obligation, not the solicitation response deadline — the two are different dates and '
+          + 'the response deadline is held separately on the opportunity',
+        deliveryTerms: `${days} days ${basis}`,
+        // requiredBy stays NULL on purpose: ADO is measured from an order that does not exist yet,
+        // so there is no absolute date to state without inventing one.
+        requiredBy: null,
+        field,
+        start: m.index,
+        end: m.index + m[0].length,
+        text: text.slice(Math.max(0, m.index - 60), m.index + m[0].length + 60),
+        // The notation is unambiguous where it appears, so this is as certain as the DIBBS
+        // quantity beside it.
+        confidence: 0.85,
+      }), `delivery-${days}-${basis}`);
     }
 
     // ── quantities, DIBBS notation ───────────────────────────────────────

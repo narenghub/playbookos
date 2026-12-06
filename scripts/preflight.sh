@@ -906,6 +906,19 @@ pf_step "the authorized signatory is company-scoped and every refusal is exercis
 pf_step "every users column the API selects is created by the migration chain" \
   node scripts/with-app-server.js --db-only node scripts/check-users-column-drift-db.js
 
+# IS EACH CAPABILITY WIRED, OR DOES IT MERELY EXIST?
+#
+# Twice in two days a module was found that was correct, tested, and called by nothing in the
+# product: `office/requirement-extraction.js`, whose only non-test caller was a demo script while
+# the board reported "no quantities stated in the notice" with the quantities on screen above it;
+# and `connectors/source-state.js`, written and honestly labelled unwired.
+#
+# A prose audit finds those by accident. This finds them on purpose, and keeps finding them — a
+# capability that becomes orphaned again fails the build rather than waiting to be noticed in a
+# screenshot.
+pf_step "every essential capability has a real application caller, not a demo one" \
+  node scripts/check-integration-inventory.js
+
 # One approved signature across the renderer, the authorization row and the one-pager. The
 # one-pager's title was changed to "Director" on 12 Oct 2026 and the renderer went on signing
 # "Chief Executive Officer" for nearly two months — two independently typed strings in one email,

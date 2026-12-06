@@ -143,10 +143,77 @@ async function describeLive(q, now = new Date()) {
   // The schedule is every three hours. Twice that with nothing new means the harvester is not
   // running, and the board must say so rather than quietly ageing.
   const stale = hours > 6.5;
+
+  // ── IS IT ACTUALLY LIVE? ───────────────────────────────────────────────────
+  //
+  // Owner directive 2026-12-06 item 1: *"Connect the six-state source classifier to the actual API
+  // and UI."* This is where it belongs, because `describeLive` is what four endpoints already put
+  // in front of the Director.
+  //
+  // ⚠️ AND IT WAS DOING THE EXACT THING THE DIRECTIVE FORBIDS. `is_live_feed: true` and the label
+  // "LIVE — … harvested automatically every three hours" were returned on the strength of ONE
+  // fact: that an import batch exists. No check that any sync run ever completed. A feed whose
+  // every run failed, or which was harvested once and never again, read as LIVE.
+  //
+  // The label was also stating a schedule that may not exist: the harvest is now opt-in via
+  // SAM_HARVEST_ACTIVATED, so "automatically every three hours" is false whenever that flag is
+  // unset. A board that tells you it is refreshing itself when nothing is scheduled is worse than
+  // one that admits it does not know.
+  //
+  // So `is_live_feed` is now EARNED from run evidence via the classifier, and the per-source
+  // states travel with it.
+  let sources = [];
+  let anyOperational = false;
+  try {
+    // eslint-disable-next-line global-require
+    const { classifySource } = require('../connectors/source-state');
+    const conns = (await q('SELECT source_key, activated, daily_call_ceiling FROM source_connectors')).rows;
+    const runs = (await q(
+      `SELECT source_key,
+              count(*)::int                                     AS total,
+              count(*) FILTER (WHERE status = 'completed')::int  AS completed,
+              count(*) FILTER (WHERE status = 'failed')::int     AS failed,
+              count(*) FILTER (WHERE status = 'ceiling_reached')::int AS ceiling_reached,
+              count(*) FILTER (WHERE status = 'refused')::int    AS refused,
+              max(started_at) FILTER (WHERE status = 'completed') AS last_success_at
+         FROM source_sync_runs GROUP BY source_key`)).rows;
+    const byKey = new Map(runs.map((r) => [r.source_key, r]));
+    sources = conns.map((c) => {
+      const r = byKey.get(c.source_key) || {};
+      const cls = classifySource({
+        sourceKey: c.source_key,
+        activated: c.activated,
+        dailyCallCeiling: c.daily_call_ceiling,
+        stop: null, // a policy stop is checked at the point of running, not of describing
+        runs: {
+          total: r.total || 0,
+          completed: r.completed || 0,
+          failed: r.failed || 0,
+          ceiling_reached: r.ceiling_reached || 0,
+          refused: r.refused || 0,
+          lastSuccessAt: r.last_success_at || null,
+        },
+        freshness: null,
+      });
+      return { source_key: c.source_key, state: cls.state, because: cls.because, displayable: cls.displayable };
+    });
+    anyOperational = sources.some((s) => s.displayable);
+  } catch {
+    // The connector tables are missing (fresh database). Unknown is not the same as live, so the
+    // absence of evidence leaves `anyOperational` false rather than defaulting the board to LIVE.
+    sources = [];
+  }
+
   return {
     mode: 'live_harvest',
-    is_live_feed: true,
-    label: 'LIVE — real SAM.gov solicitations, harvested automatically every three hours',
+    // Earned, never inherited. An import batch is evidence that a harvest once wrote something;
+    // it is not evidence that a source is live now.
+    is_live_feed: anyOperational,
+    sources,
+    label: anyOperational
+      ? 'LIVE — real SAM.gov solicitations, from a source with a completed harvest on record'
+      : 'NOT LIVE — real SAM.gov records are on this board, but no source currently has a '
+        + 'completed harvest on record. The data is real; the feed is not confirmed running',
     as_of: isoDay(new Date(row.last_at)),
     last_harvest_at: new Date(row.last_at).toISOString(),
     harvest_runs: row.runs,
@@ -156,8 +223,17 @@ async function describeLive(q, now = new Date()) {
         + 'three. The harvester may have stopped — check the deploy logs before trusting this board '
         + 'to be current.'
       : null,
-    refresh: 'automatic — every three hours, via the SAM.gov web interface (undocumented route; '
-      + 'it can change without notice, and the job fails loudly rather than returning an empty board)',
+    // ⚠️ THIS LINE ALSO STATED A SCHEDULE THAT MAY NOT EXIST. It read "automatic — every three
+    // hours" unconditionally, while the harvest is opt-in: server.js registers the cron only when
+    // SAM_HARVEST_ACTIVATED is set, so with it unset there is no schedule at all and the board was
+    // telling the Director it refreshes itself. Read from the environment, which is where the
+    // answer actually lives.
+    refresh: process.env.SAM_HARVEST_ACTIVATED === '1'
+      ? 'automatic — every three hours, via the SAM.gov web interface (undocumented route; it can '
+        + 'change without notice, and the job fails loudly rather than returning an empty board)'
+      : 'MANUAL ONLY — the scheduled harvest is not activated in this environment '
+        + '(SAM_HARVEST_ACTIVATED is unset), so nothing refreshes this board on a timer. Refresh '
+        + 'Now still works and is still budget-bounded and stop-honouring',
     // Deadline confirmation is unchanged and still required: harvesting a deadline is not the same
     // as a person checking it against the official notice.
     unconfirmed_fields: UNCONFIRMED_FIELDS,

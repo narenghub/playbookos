@@ -235,6 +235,35 @@ router.get('/prpa/tracker/opportunities', read, async (req, res) => {
 const shapeForBoard = BOARD.shapeForBoard;
 
 // ── 3. ONE OPPORTUNITY, WITH ITS WHOLE HISTORY ───────────────────────────────
+// ── WHAT THE NOTICE ASKS FOR, AND WHAT WE HOLD AGAINST IT ────────────────────
+//
+// Owner directive 2026-12-06 item 1: *"Ensure feasibility assessments, supplier RFQs, profitability
+// calculations and proposals consume the same authoritative requirements."*
+//
+// `office/requirement-matching.js` decides what we hold against what a solicitation asks for. Its
+// only caller was `scripts/federal-pipeline-demo.js`, so catalogue matching did not happen in the
+// product and `requirement_matches` held zero rows. This composes the two existing pure modules —
+// extraction and matching — rather than adding a third that does either job again.
+//
+// ⚠️ ABSENT IS NOT EMPTY, and the matcher depends on the difference. It reads
+// `Array.isArray(sources.abiozenProducts)` to decide whether the authoritative marketplace was
+// CONSULTED: `[]` means we asked and it holds nothing, `undefined` means we never asked. So a
+// query that fails yields `undefined` here, never `[]` — collapsing those two is how an unasked
+// question gets reported as a negative answer.
+async function catalogueSources(q) {
+  const get = async (sql) => {
+    try { return (await q(sql)).rows; } catch { return undefined; }
+  };
+  return {
+    pricing: await get('SELECT * FROM molecule_pricing LIMIT 1000'),
+    skus: await get('SELECT * FROM skus WHERE is_active = 1 LIMIT 1000'),
+    supplierProducts: await get('SELECT * FROM supplier_products LIMIT 1000'),
+    // The authoritative marketplace is reached through a separate, production-only connector. In
+    // staging and local it is genuinely absent, and `undefined` says exactly that.
+    abiozenProducts: undefined,
+  };
+}
+
 router.get('/prpa/tracker/opportunities/:id', read, async (req, res) => {
   try {
     const h = await AUDIT.history(query, req.prpaCompany.id, String(req.params.id));
@@ -243,9 +272,40 @@ router.get('/prpa/tracker/opportunities/:id', read, async (req, res) => {
     const caps = await REG.activeCapabilities(query, req.prpaCompany.id, { today });
     const o = { ...h.opportunity, business_lines: relevantLines(h.opportunity).lines };
     const ranking = RANK.rank(o, { today, capabilities: caps, supplierQuotes: {} });
+
+    // Extraction and matching, defensively: a catalogue that cannot be read must not 500 the
+    // detail page, and a failure is reported as a failure to CHECK rather than silently becoming
+    // "nothing matched".
+    let requirements = [];
+    let matches = [];
+    let verificationTasks = [];
+    let matchingNote = null;
+    try {
+      // eslint-disable-next-line global-require
+      const RX = require('../lib/office/requirement-extraction');
+      // eslint-disable-next-line global-require
+      const MATCH = require('../lib/office/requirement-matching');
+      requirements = RX.extractRequirements({ title: o.title, description: o.description });
+      const material = requirements.filter((r) => r.requirement_kind === 'material');
+      if (material.length) {
+        const sources = await catalogueSources(query);
+        matches = material.map((r) => MATCH.matchRequirement(r, sources, { today }));
+        verificationTasks = matches.flatMap((m) => m.verification_tasks || []);
+      }
+    } catch (e) {
+      matchingNote = `requirements could not be matched against the catalogue: ${e.message}. `
+        + 'That is a failure to check, not a finding that nothing matches.';
+    }
+
     res.json({
       dataset: await DATASET.describeLive(query),
       opportunity: shapeForBoard({ ...o, ranking }),
+      // The structured reading of the notice, so the board can show what it extracted instead of
+      // leaving a reader to compare prose against a verdict.
+      requirements,
+      requirement_matches: matches,
+      verification_tasks: verificationTasks,
+      matching_note: matchingNote,
       versions: h.versions,
       assessments: h.assessments,
       reviews: h.reviews,

@@ -142,3 +142,60 @@ test('unit-of-issue codes do not leak into the laboratory vocabulary', () => {
   }).filter((x) => x.requirement_kind === 'quantity' && ['gallon', 'pound'].includes(x.quantity_unit));
   assert.equal(out.length, 0);
 });
+
+// ── item 1: order quantities are not package sizes ─────────────────────────
+
+test('265 mL and 50 mL are package sizes, not order quantities', () => {
+  // Directive 2026-12-06: "Do not treat 265 mL and 50 mL as order quantities." They are how big a
+  // cartridge is, not how many to send. Ordering 265 of anything because of it is the 4-and-2
+  // failure arrived at from the other end.
+  const out = EXT.extractRequirements({
+    title: FIXTURE.microset.title, description: FIXTURE.microset.item_schedule,
+  });
+  const qty = out.filter((x) => x.requirement_kind === 'quantity');
+  const pkg = out.filter((x) => /Package size/.test(x.description || ''));
+
+  assert.deepEqual(qty.map((x) => `${x.quantity_value} ${x.quantity_unit}`).sort(),
+    ['250 each', '32 each'], 'only the column-run quantities are order quantities');
+  assert.ok(pkg.some((x) => /265 mL/.test(x.specification)));
+  assert.ok(pkg.some((x) => /50 mL/.test(x.specification)));
+  // A package size must carry NO quantityValue, so nothing downstream can mistake it for a count
+  // by reading the field instead of the kind.
+  for (const p of pkg) assert.equal(p.quantity_value, null);
+});
+
+test('the feasibility message lists order quantities only', () => {
+  const moq = moqOf(oppFrom(FIXTURE.microset, 'item_schedule'));
+  assert.match(moq.detail, /32 each/);
+  assert.match(moq.detail, /250 each/);
+  assert.doesNotMatch(moq.detail, /265 mL/, 'a package size in a quantity sentence invites an order for 265');
+  assert.doesNotMatch(moq.detail, /50 mL/);
+});
+
+// ── item 1: delivery requirement is not a response deadline ────────────────
+
+test('334 DAYS ADO is a delivery requirement and stays relative', () => {
+  const out = EXT.extractRequirements({
+    title: FIXTURE.intek.title, description: FIXTURE.intek.description,
+  }).filter((x) => x.requirement_kind === 'delivery');
+
+  assert.equal(out.length, 1);
+  assert.match(out[0].delivery_terms, /334 days ADO/);
+  // ADO is measured from an order that does not exist yet. Anchoring it to today or to the
+  // response deadline would manufacture a date the notice never stated.
+  assert.equal(out[0].required_by, null,
+    'a relative delivery term must not be resolved into an absolute date');
+  assert.match(out[0].description, /not the solicitation response deadline/);
+});
+
+test('a delivery requirement never displaces the response deadline', () => {
+  // The two live in different places by design: response_deadline is a column on the opportunity;
+  // the delivery obligation is an extracted requirement. Quoting late kills the bid; promising the
+  // response date as a delivery date makes the contract unperformable.
+  const r = FIXTURE.intek;
+  const deliveries = EXT.extractRequirements({ title: r.title, description: r.description })
+    .filter((x) => x.requirement_kind === 'delivery');
+  assert.ok(deliveries.length > 0);
+  assert.notEqual(r.response_deadline, null);
+  assert.ok(!deliveries.some((d) => d.required_by === r.response_deadline));
+});
