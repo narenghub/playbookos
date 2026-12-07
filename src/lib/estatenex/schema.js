@@ -61,7 +61,12 @@ const LIEN_TYPES = ['mortgage', 'tax', 'judgment', 'mechanics', 'hoa', 'municipa
 const EVENT_TYPES = ['first_seen', 'listed', 'delisted', 'price_changed', 'auction_scheduled',
   'auction_postponed', 'auction_cancelled', 'auction_sold', 'status_changed', 'removed_at_source',
   'code_violation', 'tax_delinquency', 'probate_filing', 'land_bank_acquired', 'identity_verified',
-  'merged', 'external_report_imported'];
+  'merged', 'external_report_imported', 'relisted', 'parcel_matched', 'parcel_match_conflict',
+  'opening_bid_published', 'judgment_amount_changed'];
+// Parcel matching outcomes (Directive 002 §4B). 'verified' means the parcel identity was confirmed — it
+// says nothing about ownership, title or investment readiness.
+const MATCH_OUTCOMES = ['verified', 'candidate', 'unresolved', 'conflict'];
+const MATCH_METHODS = ['pin', 'address'];
 const SALE_AUTHORITIES = ['sheriff', 'judicial_sales_corporation', 'intercounty_judicial_sales',
   'county_treasurer_tax_sale', 'land_bank', 'federal', 'other'];
 const AUCTION_STATUSES = ['scheduled', 'postponed', 'cancelled', 'sold', 'sold_to_plaintiff', 'unknown'];
@@ -132,6 +137,7 @@ const CREATED_TABLES = Object.freeze([
   'estatenex_deal_stage_history',
   'estatenex_research_tasks',
   'estatenex_property_holdings',
+  'estatenex_parcel_matches',
   'estatenex_audit_log',
 ]);
 // Children before parents.
@@ -348,9 +354,12 @@ const DDL = [
      run_id           BIGINT REFERENCES estatenex_collection_runs(id) ON DELETE RESTRICT,
      captured_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
      content_sha256   TEXT NOT NULL CHECK (content_sha256 ~ '^[0-9a-f]{64}$'),
-     payload          JSONB NOT NULL,
-     UNIQUE (source_record_id, content_sha256)
+     payload          JSONB NOT NULL
    )`,
+  // A snapshot per CHANGE, not per distinct payload: A → B → A must show three states, so there is no
+  // uniqueness on the hash. The ingest code writes one only when the hash differs from the current one.
+  `CREATE INDEX IF NOT EXISTS estatenex_snapshots_by_record ON estatenex_source_record_snapshots (source_record_id, captured_at)`,
+  ...appendOnly('estatenex_source_record_snapshots'),
 
   // ── facts, with provenance; values are append-only ───────────────────────────
   `CREATE TABLE IF NOT EXISTS estatenex_property_facts (
@@ -789,6 +798,26 @@ const DDL = [
      CHECK (disposed_on IS NULL OR disposed_on >= acquired_on)
    )`,
 
+  // ── parcel matching: every attempt, with its outcome and evidence (append-only) ──
+  `CREATE TABLE IF NOT EXISTS estatenex_parcel_matches (
+     id               BIGSERIAL PRIMARY KEY,
+     property_id      BIGINT NOT NULL REFERENCES estatenex_properties(id) ON DELETE RESTRICT,
+     source_id        BIGINT NOT NULL REFERENCES estatenex_sources(id) ON DELETE RESTRICT,
+     method           TEXT NOT NULL CHECK (method IN (${q(MATCH_METHODS)})),
+     outcome          TEXT NOT NULL CHECK (outcome IN (${q(MATCH_OUTCOMES)})),
+     queried_value    TEXT NOT NULL,
+     candidate_pins   TEXT[] NOT NULL DEFAULT '{}',
+     dataset_published_at TIMESTAMPTZ,
+     detail           JSONB NOT NULL DEFAULT '{}'::jsonb,
+     matched_by       TEXT,
+     matched_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     CHECK (outcome <> 'verified' OR (method = 'pin' AND cardinality(candidate_pins) = 1)),
+     CHECK (outcome <> 'candidate' OR cardinality(candidate_pins) = 1),
+     CHECK (outcome <> 'unresolved' OR cardinality(candidate_pins) = 0)
+   )`,
+  `CREATE INDEX IF NOT EXISTS estatenex_parcel_matches_by_property ON estatenex_parcel_matches (property_id, matched_at DESC)`,
+  ...appendOnly('estatenex_parcel_matches'),
+
   // ── audit ────────────────────────────────────────────────────────────────────
   `CREATE TABLE IF NOT EXISTS estatenex_audit_log (
      id          BIGSERIAL PRIMARY KEY,
@@ -943,7 +972,8 @@ const ROLLBACK_EXTRA_DDL = Object.freeze([
   'DROP FUNCTION IF EXISTS estatenex_deals_history() CASCADE',
   'DROP FUNCTION IF EXISTS estatenex_property_facts_values_frozen() CASCADE',
   'DROP FUNCTION IF EXISTS estatenex_approval_refs_guard() CASCADE',
-  ...['estatenex_property_events', 'estatenex_deal_stage_history', 'estatenex_audit_log']
+  ...['estatenex_property_events', 'estatenex_deal_stage_history', 'estatenex_audit_log',
+    'estatenex_source_record_snapshots', 'estatenex_parcel_matches']
     .map((t) => `DROP FUNCTION IF EXISTS ${t}_append_only() CASCADE`),
 ]);
 
@@ -956,6 +986,6 @@ module.exports = {
   SALE_AUTHORITIES, AUCTION_STATUSES, LISTING_TYPES, LISTING_STATUSES, VALUATION_TYPES, CONFIDENCE,
   STRATEGIES, OPPORTUNITY_STATUSES, RECOMMENDATIONS, DEAL_STAGES, APPROVAL_GATED_STAGES,
   TRANSITION_KINDS, DEAL_TRANSITIONS, ACTIVE_STAGES, TERMINAL_STAGES, AMEND_REQUIRES_APPROVAL,
-  JURISDICTION_LEVELS, OPERATIONAL_STATUSES,
+  JURISDICTION_LEVELS, OPERATIONAL_STATUSES, MATCH_OUTCOMES, MATCH_METHODS,
   APPROVAL_STATUSES, GATE_ACTIVITIES, GATE_STATUSES, ENTITY_TYPES, TASK_STATUSES,
 };

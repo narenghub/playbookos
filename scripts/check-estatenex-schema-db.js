@@ -146,6 +146,21 @@ async function main() {
     await c.query(`UPDATE estatenex_property_facts SET verification_status='superseded', superseded_by_id=$2 WHERE id=$1`, [f1, f2]);
   });
 
+  // parcel matching (Directive 002 §4B)
+  await expect('a parcel match marked VERIFIED on an address-only lookup', '23514',
+    () => c.query(`INSERT INTO estatenex_parcel_matches (property_id,source_id,method,outcome,queried_value,candidate_pins) VALUES ($1,$2,'address','verified','1 FX ST','{FX0001}')`, [p1, src2]));
+  await expect('an UNRESOLVED match that lists candidates', '23514',
+    () => c.query(`INSERT INTO estatenex_parcel_matches (property_id,source_id,method,outcome,queried_value,candidate_pins) VALUES ($1,$2,'address','unresolved','1 FX ST','{FX0001}')`, [p1, src2]));
+  await allowed('a CONFLICT match keeps every candidate PIN', () =>
+    c.query(`INSERT INTO estatenex_parcel_matches (property_id,source_id,method,outcome,queried_value,candidate_pins) VALUES ($1,$2,'address','conflict','1 FX ST','{FX0001,FX0002}')`, [p1, src2]));
+  await expect('altering a recorded parcel match', '23514',
+    () => c.query(`UPDATE estatenex_parcel_matches SET outcome='verified' WHERE property_id=$1`, [p1]));
+  await expect('altering a stored snapshot', '23514', async () => {
+    const r = (await one(`INSERT INTO estatenex_source_records (source_id,external_id,record_kind,content_sha256,current_payload) VALUES ($1,'FX-SNAP','auction',repeat('d',64),'{}') RETURNING id`, [src])).id;
+    await c.query(`INSERT INTO estatenex_source_record_snapshots (source_record_id,content_sha256,payload) VALUES ($1,repeat('d',64),'{}')`, [r]);
+    await c.query(`UPDATE estatenex_source_record_snapshots SET payload='{"x":1}' WHERE source_record_id=$1`, [r]);
+  });
+
   // liens
   await expect('a lien payoff amount with no date or document', '23514',
     () => c.query(`INSERT INTO estatenex_liens (property_id,lien_type,recorded_amount,verified_payoff_amount,source_id) VALUES ($1,'mortgage',200000,150000,$2)`, [p1, src2]));
