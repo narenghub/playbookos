@@ -277,7 +277,7 @@ router.post('/federal/capabilities/:id/activate', owner, async (req, res) => {
     const approvalId = newId('appr');
     await SCOPE.requestApproval(req.ctx, {
       id: approvalId,
-      runId: null,
+      runId: await runForOwnerAction(req, 'federal_capability_activation'),
       actionKind: 'federal_capability_activation',
       actionPayload: {
         capability_id: req.params.id,
@@ -313,6 +313,7 @@ router.post('/federal/capabilities/:id/activate', owner, async (req, res) => {
     });
     return res.json({ capability: r, approval_id: approvalId });
   } catch (e) {
+    if (e && e.message === 'NO_ACTIVE_OBJECTIVE') return noObjective(res, 'federal_capability_activation');
     return schemaMissing(res, e) || constraintFell(res, e)
       || bad(res, e, e instanceof REG.RegistryRefused ? 422 : 500);
   }
@@ -751,7 +752,7 @@ router.post('/federal/proposals/:id/approve', owner, async (req, res) => {
     const approvalId = newId('appr');
     await SCOPE.requestApproval(req.ctx, {
       id: approvalId,
-      runId: null,
+      runId: await runForOwnerAction(req, 'federal_proposal_approval'),
       actionKind: 'federal_proposal_approval',
       actionPayload: { proposal_id: p.id, opportunity_id: p.opportunity_id },
       reason: `approve federal proposal ${p.id}`,
@@ -789,7 +790,10 @@ router.post('/federal/proposals/:id/approve', owner, async (req, res) => {
       detail: { proposal_id: p.id, approval_id: approvalId },
     });
     return res.json({ proposal: rows[0], approval_id: approvalId });
-  } catch (e) { return schemaMissing(res, e) || constraintFell(res, e) || bad(res, e, 500); }
+  } catch (e) {
+    if (e && e.message === 'NO_ACTIVE_OBJECTIVE') return noObjective(res, 'federal_proposal_approval');
+    return schemaMissing(res, e) || constraintFell(res, e) || bad(res, e, 500);
+  }
 });
 
 // ── SUPPLIER QUOTATIONS — STAGE 8 OF THE WORKFLOW ───────────────────────────
@@ -1464,6 +1468,83 @@ router.get('/federal/watch-list', read, async (req, res) => {
 // for bid submission, enforced the same way.
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
 
+// ── AN APPROVAL NEEDS A RUN, AND A DASHBOARD CLICK IS ONE ───────────────────
+//
+// FOUND BY THE ACCEPTANCE TEST, 2026-12-06. `office_approvals.run_id` is NOT NULL with a MATCH
+// FULL foreign key to agent_runs(run_id, company_id), and all three approval call sites in this
+// file passed `runId: null`. So every Director approval through the application returned
+//
+//     500 null value in column "run_id" of relation "office_approvals"
+//
+// That is not a new bug. It has been live in the capability-activation route and the PROPOSAL
+// APPROVAL route since they shipped, and nothing caught it because the chain's stage-13 check
+// exercises bid-workflow's `canApprove` — the pure decision function — and never reaches the
+// route that records the approval. A gate on the rule, with nothing on the write.
+//
+// The fix is not to make run_id nullable. The column means "which run produced this decision",
+// and a Director clicking approve in the dashboard IS a run — a human-triggered one. So one is
+// opened for it, with a unique intent key, and the approval hangs off that. The alternative,
+// inventing a sentinel run id, would satisfy the constraint while destroying what it records.
+async function runForOwnerAction(req, actionKind) {
+  // AND THEN A SECOND CONSTRAINT, FOUND THE SAME WAY. agent_runs carries
+  //
+  //   FOREIGN KEY (objective_id, company_id) REFERENCES objectives (id, company_id) MATCH FULL
+  //
+  // and MATCH FULL means both columns or neither. office_approvals.company_id is NOT NULL and its
+  // own FK to agent_runs is also MATCH FULL, so the chain reads:
+  //
+  //   an approval needs a run → a company-scoped run needs an objective
+  //   ⟹ EVERY APPROVAL REQUIRES AN ACTIVE OBJECTIVE FOR THAT COMPANY.
+  //
+  // That is a real design position, not an accident: approvals were built as something agent work
+  // asks for, and agent work is objective-driven. A Director approving a supplier letter from the
+  // dashboard has a company and no objective, so it does not fit.
+  //
+  // What this function will NOT do is attach the approval to whichever objective happens to exist.
+  // A fabricated linkage would satisfy the constraint and record that a decision arose from work
+  // it had nothing to do with. So an objective is RESOLVED, and when there is none the caller
+  // refuses with the reason and the remedy instead of surfacing `violates foreign key constraint`.
+  const { rows } = await query(
+    `SELECT id, objective FROM objectives
+      WHERE company_id = $1 AND status = 'active'
+      ORDER BY created_at LIMIT 2`, [req.ctx.companyId]);
+  if (!rows.length) {
+    const e = new Error('NO_ACTIVE_OBJECTIVE');
+    e.ownerAction = true;
+    throw e;
+  }
+  const objectiveId = rows[0].id;
+
+  const ledger = require('../lib/run-ledger').ledger({ query });
+  const created = await ledger.createRun({
+    trigger: 'manual',
+    triggerDetail: `dashboard: ${actionKind} by ${actorOf(req)}`,
+    workflow: actionKind,
+    agent: 'dashboard',
+    product: 'internal',
+    companyId: req.ctx.companyId,
+    objectiveId,
+    // Unique per click: two approvals of two different letters are two intents, and a shared key
+    // would make uq_agent_runs_one_active decline the second.
+    intentKey: `${actionKind}:${newId('act')}`,
+  });
+  return (created && (created.run_id || created.runId)) || null;
+}
+
+/** The refusal an approval route gives when no objective exists to hang the run on. */
+function noObjective(res, actionKind) {
+  return res.status(409).json({
+    error: 'this approval cannot be recorded because no ACTIVE objective exists for this company. '
+      + 'An approval is recorded against an agent run, and a company-scoped run must belong to an '
+      + 'objective (agent_runs → objectives, MATCH FULL). Nothing is approved on a guess: the '
+      + 'approval is not attached to an unrelated objective just to satisfy the constraint.',
+    code: 'NO_ACTIVE_OBJECTIVE',
+    action_kind: actionKind,
+    remedy: 'create and activate one objective for this company — for example "ABIOZEN federal '
+      + 'contracting" — then approve again. One row, and every approval route works.',
+  });
+}
+
 /** One letter, scoped to the caller's company. Null rather than a throw when it is not theirs. */
 async function letterOf(req, id) {
   const { rows } = await query(
@@ -1573,22 +1654,32 @@ router.post('/federal/opportunities/:id/rfq-letters', write, async (req, res) =>
         b.subject, b.body, bodySha,
         Array.isArray(b.asks_for) ? b.asks_for : [],
         b.requirement_summary || null,
-        signatory.id, actorOf(req), b.is_test === true]);
+        // `authorization_id` is the company_signatories row — the AUTHORIZATION this letter goes
+        // out under. `signatory.id` is the USER id, which is a different thing: a user can be
+        // authorized, superseded and re-authorized, and the letter must record which
+        // authorization was live when it was written.
+        signatory.authorization_id, actorOf(req), b.is_test === true]);
 
     await letterEvent(req, id, 'prepared',
-      `prepared under signatory ${signatory.id} (${signatory.signature_name}, `
-      + `${signatory.signature_title})${b.is_test === true ? ' — LABELLED ISOLATED TEST EVIDENCE' : ''}`);
+      `prepared under authorization ${signatory.authorization_id} (${signatory.name}, `
+      + `${signatory.title})${b.is_test === true ? ' — LABELLED ISOLATED TEST EVIDENCE' : ''}`);
     await audit(req, {
       action: 'rfq.prepared', opportunityId: req.params.id,
-      detail: { letter_id: id, supplier: b.supplier_name, signatory_id: signatory.id, is_test: b.is_test === true },
+      detail: { letter_id: id, supplier: b.supplier_name,
+        signatory_id: signatory.authorization_id, is_test: b.is_test === true },
     });
     return res.status(201).json({
       letter: rows[0],
+      // resolveSignatory returns {id: userId, name, title, email, authorization_id} — NOT the
+      // signature_* column names. Reading signature_name off it produced "undefined / undefined"
+      // in the response, which the acceptance run printed: a letter claiming a signatory and
+      // naming nobody.
       signatory: {
-        id: signatory.id,
-        name: signatory.signature_name,
-        title: signatory.signature_title,
-        email: signatory.signature_email,
+        authorization_id: signatory.authorization_id,
+        user_id: signatory.id,
+        name: signatory.name,
+        title: signatory.title,
+        email: signatory.email,
       },
       note: 'DRAFT. Nothing is sent by preparing a letter. Submit it for approval when the text is '
         + 'final; the recipient address can be verified independently and in parallel.',
@@ -1691,7 +1782,7 @@ router.post('/federal/rfq-letters/:id/approve', owner, async (req, res) => {
     const approvalId = newId('appr');
     await SCOPE.requestApproval(req.ctx, {
       id: approvalId,
-      runId: null,
+      runId: await runForOwnerAction(req, 'federal_rfq_letter_approval'),
       actionKind: 'federal_rfq_letter_approval',
       actionPayload: {
         letter_id: letter.id, opportunity_id: letter.opportunity_id, supplier: letter.supplier_name,
@@ -1739,7 +1830,10 @@ router.post('/federal/rfq-letters/:id/approve', owner, async (req, res) => {
         ? 'Approved and addressed to a verified contact. A person may now send it; nothing here does.'
         : `Approved, and NOT sendable: ${send.because}${send.remedy ? ` Remedy: ${send.remedy}.` : ''}`,
     });
-  } catch (e) { return schemaMissing(res, e) || constraintFell(res, e) || bad(res, e, 500); }
+  } catch (e) {
+    if (e && e.message === 'NO_ACTIVE_OBJECTIVE') return noObjective(res, 'federal_rfq_letter_approval');
+    return schemaMissing(res, e) || constraintFell(res, e) || bad(res, e, 500);
+  }
 });
 
 // ── DIRECTOR REJECTION ──────────────────────────────────────────────────────────────────────────

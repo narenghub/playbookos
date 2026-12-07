@@ -479,6 +479,270 @@ async function main() {
   } catch (e) { bad('eligibility stage threw', e.stack || e.message); s5 = false; }
   record('5 eligibility + genuine refusal', s5);
 
+  // ── STAGE 6+7: SUPPLIER IDENTIFICATION AND RFQ PREPARATION + APPROVAL ─────
+  //
+  // Owner directive 2026-12-06 18:16 item 5 lists "Supplier RFQ preparation and approval" as a
+  // stage whose PERSISTED HANDOFF has to be verified. It was absent from this chain: the chain
+  // predated federal_rfq_letters, so it jumped from eligibility straight to quotation recording
+  // and never exercised the step where an outbound communication is governed.
+  //
+  // Every refusal below is a real HTTP response from the real application, and each one is
+  // asserted in BOTH directions — the negative, then the positive after the blocking fact is
+  // supplied — because a gate that refuses everything is indistinguishable from a gate that
+  // refuses correctly.
+  stage('6+7', 'SUPPLIER IDENTIFICATION → RFQ PREPARATION → DIRECTOR APPROVAL');
+  let s67 = true;
+  let letterId = null;
+  try {
+    // SEED THE AUTHORIZATION FIRST — and note what happened before this was here.
+    //
+    // The first run of this stage got `409 NO_SIGNATORY` from the prepare route, which is the
+    // CORRECT answer on a database with no authorized signatory: a governed supplier letter goes
+    // out under an authorization or not at all, and the disposable cluster has none. So the
+    // refusal was evidence that the control works, and the missing piece was the setup.
+    //
+    // Seeded through the real seed script rather than an INSERT here, so the acceptance test
+    // exercises the same path production uses — including its own refusal to invent a user.
+    // The seed will not create the user — "that is an employee record", and it is right to
+    // refuse. On the first run it exited 1 for exactly that reason. So the FIXTURE user is created
+    // here, in the acceptance test, where a fixture belongs, and the seed then authorizes it.
+    const A = require('../src/lib/office/approved-signature').ABIOZEN_PRINCIPAL;
+    const fixtureUserId = `acc-principal-${Date.now().toString(36)}`;
+    await db.query(
+      `INSERT INTO users (id, email, name, role, is_active) VALUES ($1,$2,$3,'super_admin',1)
+         ON CONFLICT (email) DO NOTHING`,
+      [fixtureUserId, A.signature_email, A.signature_name]);
+
+    const seedOut = (() => {
+      try {
+        return { code: 0, out: require('node:child_process').execFileSync(
+          process.execPath, [require('node:path').join(__dirname, 'seed-company-signatory.js'), '--apply'],
+          { encoding: 'utf8', env: process.env }) };
+      } catch (e) { return { code: e.status === undefined ? 1 : e.status, out: `${e.stdout || ''}${e.stderr || ''}` }; }
+    })();
+    if (seedOut.code === 0) ok('the authorized signatory was seeded through the real seed script');
+    else note(`the signatory seed exited ${seedOut.code} — prepare will refuse, which is the control working: ${seedOut.out.slice(-200)}`);
+
+    // PREPARE. The signatory is resolved server-side from company_signatories; the caller cannot
+    // name one. The CAGE is passed as the Government's own notice states it — 1UHZ1 for INTEK —
+    // and the second letter below passes none, to prove an unstated CAGE stays null.
+    const prep = await api('POST', `/api/federal/opportunities/${oppId}/rfq-letters`, {
+      supplier_name: 'INTEK Marine Technology LLC',
+      supplier_cage: '1UHZ1',
+      subject: 'Distribution enquiry — MIL-PRF-32217, NSN 6850-01-574-8506',
+      body: 'ABIOZEN LLC is seeking to understand your distribution arrangements for CHTC-CA-6 '
+        + 'supplied against MIL-PRF-32217. Please confirm in writing your distribution position, '
+        + 'traceability to CAGE 1UHZ1, standard unit of sale and case quantity, lead time from '
+        + 'receipt of order, transport classification, and country of manufacture.',
+      requirement_summary: '427 BX, 334 days ADO',
+      asks_for: ['distribution_position', 'traceability', 'unit_of_issue', 'lead_time'],
+      is_test: true,
+    });
+    if (prep.status === 201 && prep.body.letter && prep.body.letter.id) {
+      letterId = prep.body.letter.id;
+      ok(`letter prepared as a DRAFT (${letterId}), signatory resolved server-side: `
+        + `${(prep.body.signatory || {}).name} / ${(prep.body.signatory || {}).title}`);
+      if (prep.body.letter.state !== 'draft') {
+        bad(`a prepared letter should be a draft, got "${prep.body.letter.state}"`); s67 = false;
+      }
+      // HANDOFF 1: the requirement travels as PUBLISHED. 427 BX is not 427 units.
+      if (/427 BX/.test(prep.body.letter.requirement_summary || '')) {
+        ok('HANDOFF: the 427 BX requirement is carried as published, not normalised to units');
+      } else { bad('the 427 BX requirement did not survive'); s67 = false; }
+      if (prep.body.letter.supplier_cage === '1UHZ1') {
+        ok('HANDOFF: CAGE 1UHZ1 recorded as the Government notice states it');
+      } else { bad(`CAGE was not carried: ${prep.body.letter.supplier_cage}`); s67 = false; }
+    } else { bad(`prepare → ${prep.status}`, JSON.stringify(prep.body)); s67 = false; }
+
+    // An unstated CAGE must stay NULL rather than being inferred from the supplier name.
+    const noCage = await api('POST', `/api/federal/opportunities/${oppId}/rfq-letters`, {
+      supplier_name: 'Second Supplier Of Unknown Identity',
+      subject: 'Distribution enquiry — second source for NSN 6850-01-574-8506',
+      body: 'ABIOZEN LLC is seeking a second source for this item. Please confirm whether you '
+        + 'supply it and on what distribution terms, with traceability documentation.',
+      is_test: true,
+    });
+    if (noCage.status === 201 && noCage.body.letter.supplier_cage === null) {
+      ok('NEGATIVE: a supplier whose CAGE the notice does not state is recorded as null, never inferred');
+    } else {
+      bad(`an unstated CAGE became ${JSON.stringify((noCage.body.letter || {}).supplier_cage)}`);
+      s67 = false;
+    }
+
+    if (letterId) {
+      // NEGATIVE: a draft cannot be approved. A draft is the author's work, not a decision.
+      const earlyApprove = await api('POST', `/api/federal/rfq-letters/${letterId}/approve`,
+        { resolution: 'looks fine' });
+      if (earlyApprove.status === 409 && /WRONG_STATE/.test(JSON.stringify(earlyApprove.body))) {
+        ok('NEGATIVE: approving a DRAFT → 409 WRONG_STATE (a draft is not a decision anyone owes)');
+      } else { bad(`approving a draft returned ${earlyApprove.status}`, JSON.stringify(earlyApprove.body)); s67 = false; }
+
+      // NEGATIVE: an unapproved letter cannot be recorded as sent.
+      // This letter is labelled isolated TEST evidence, and canSend checks is_test FIRST — so the
+      // refusal is TEST_EVIDENCE rather than NOT_APPROVED. My first version of this assertion
+      // expected NOT_APPROVED and failed; the code was right and the expectation was wrong. The
+      // ordering is deliberate: "this can never be sent" outranks "this is not approved yet",
+      // because the second invites someone to go and get an approval.
+      const earlySend = await api('POST', `/api/federal/rfq-letters/${letterId}/record-sent`, {});
+      if (earlySend.status === 409 && /TEST_EVIDENCE/.test(JSON.stringify(earlySend.body))) {
+        ok('NEGATIVE: recording a send on a test letter → 409 TEST_EVIDENCE (is_test outranks state)');
+      } else { bad(`sending an unapproved test letter returned ${earlySend.status}`, JSON.stringify(earlySend.body)); s67 = false; }
+
+      // SUBMIT — the handoff into the owner's queue.
+      const sub = await api('POST', `/api/federal/rfq-letters/${letterId}/submit`, {});
+      if (sub.status === 200 && sub.body.letter.state === 'ready_for_approval') {
+        ok('HANDOFF: submitted → state ready_for_approval, and the response says it is still not sent');
+      } else { bad(`submit → ${sub.status}`, JSON.stringify(sub.body)); s67 = false; }
+
+      // The queue must now show it as the owner's, and show the second letter as the author's.
+      const q1 = await api('GET', '/api/federal/rfq-letters');
+      if (q1.status === 200 && q1.body.available === true && q1.body.awaiting_director >= 1) {
+        ok(`HANDOFF: the approval queue shows ${q1.body.awaiting_director} awaiting the Director, `
+          + `${q1.body.with_author} with the author`);
+      } else { bad('the queue did not report the submitted letter', JSON.stringify(q1.body)); s67 = false; }
+
+      // NEGATIVE: an approval must carry a reason.
+      const noReason = await api('POST', `/api/federal/rfq-letters/${letterId}/approve`, {});
+      if (noReason.status === 400) {
+        ok('NEGATIVE: an approval with no recorded reason → 400 (a decision with no reason is not an audit trail)');
+      } else { bad(`a reasonless approval returned ${noReason.status}`, JSON.stringify(noReason.body)); s67 = false; }
+
+      // NEGATIVE: an approval naming the WRONG text is refused — the control that stops an
+      // approval attaching to words nobody reviewed.
+      const staleSha = await api('POST', `/api/federal/rfq-letters/${letterId}/approve`,
+        { resolution: 'approved', body_sha256: 'f'.repeat(64) });
+      if (staleSha.status === 409 && /TEXT_CHANGED/.test(JSON.stringify(staleSha.body))) {
+        ok('NEGATIVE: approving text that changed since it was read → 409 TEXT_CHANGED');
+      } else { bad(`a stale-hash approval returned ${staleSha.status}`, JSON.stringify(staleSha.body)); s67 = false; }
+
+      // NEGATIVE, AND IT IS A REAL CONSTRAINT CHAIN, NOT A GUARD I WROTE. office_approvals needs a
+      // run; a company-scoped run needs an objective (MATCH FULL). With no active objective the
+      // route refuses with the reason and the remedy, rather than surfacing `violates foreign key
+      // constraint` — which is what it did before this was handled.
+      const readPre = await api('GET', `/api/federal/rfq-letters/${letterId}`);
+      const noObj = await api('POST', `/api/federal/rfq-letters/${letterId}/approve`,
+        { resolution: 'approved', body_sha256: readPre.body.letter.body_sha256 });
+      if (noObj.status === 409 && /NO_ACTIVE_OBJECTIVE/.test(JSON.stringify(noObj.body))) {
+        ok('NEGATIVE: approval with no ACTIVE objective → 409 NO_ACTIVE_OBJECTIVE with the remedy, '
+          + 'not a raw constraint violation');
+      } else { bad(`approval with no objective returned ${noObj.status}`, JSON.stringify(noObj.body).slice(0, 240)); s67 = false; }
+
+      // The fixture objective. Created HERE, in the acceptance test, and activated — so the
+      // positive path below is proven rather than assumed.
+      const objId = `acc-obj-${Date.now().toString(36)}`;
+      await db.query(
+        `INSERT INTO objectives
+           (id, company_id, objective, priority, kpi_metric, kpi_target, deadline, budget_usd,
+            autonomy_tier, approval_policy, status, created_by)
+         VALUES ($1,$2,$3,'P1','placements',1,$4,0,'supervised','all_consequential','active',$5)`,
+        [objId, 'co-abiozen', 'ABIOZEN federal contracting (acceptance fixture)',
+          '2026-12-31', 'chain-acceptance']);
+      ok('fixture objective created and ACTIVE — the approval now has a run to hang on');
+
+      // POSITIVE: the Director approves THE TEXT HE READ.
+      const read = await api('GET', `/api/federal/rfq-letters/${letterId}`);
+      const sha = read.status === 200 ? read.body.letter.body_sha256 : null;
+      const appr = await api('POST', `/api/federal/rfq-letters/${letterId}/approve`,
+        { resolution: 'The enquiry asks about distribution, not price. Approved to send.', body_sha256: sha });
+      if (appr.status === 200 && appr.body.letter.state === 'approved' && appr.body.approval_id) {
+        ok(`HANDOFF: approved, bound to office_approvals ${appr.body.approval_id}`);
+        if (appr.body.letter.approved_body_sha256 === appr.body.letter.body_sha256) {
+          ok('HANDOFF: approved_body_sha256 === body_sha256 — the approval names the exact text');
+        } else { bad('the approval was not bound to the text'); s67 = false; }
+        // THE POINT OF THE WHOLE STAGE: approved and still not sendable, because no address has
+        // been verified. Approving again would change nothing, and the response says so.
+        // This letter is test evidence, so canSend refuses on is_test BEFORE it looks at the
+        // address — the ordering is deliberate, and it means a TEST letter can never display the
+        // contact refusal. The contact branch is therefore proven below on a REAL letter.
+        if (appr.body.sendable === false && /test/i.test(appr.body.note || '')) {
+          ok('NEGATIVE: approved and still NOT sendable — labelled test evidence outranks everything');
+        } else { bad(`an approved test letter reported sendable=${appr.body.sendable}`, appr.body.note); s67 = false; }
+      } else { bad(`approve → ${appr.status}`, JSON.stringify(appr.body)); s67 = false; }
+
+      // THE REAL GOVERNANCE PATH, on a letter that is NOT test evidence — because the contact
+      // refusal is unreachable on a test letter. Prepared, submitted, approved, and then LEFT
+      // THERE: no contact is verified for it and nothing is recorded as sent, so the chain never
+      // writes down a send that did not happen.
+      const realPrep = await api('POST', `/api/federal/opportunities/${oppId}/rfq-letters`, {
+        supplier_name: 'Third Supplier For The Real Governance Path',
+        subject: 'Distribution enquiry — real-path acceptance letter, never sent',
+        body: 'ABIOZEN LLC is enquiring about distribution terms for this item. This letter exists '
+          + 'to prove the approval and contact-verification controls on a non-test record and is '
+          + 'deliberately never sent.',
+        requirement_summary: '427 BX, 334 days ADO',
+        is_test: false,
+      });
+      if (realPrep.status === 201) {
+        const rid = realPrep.body.letter.id;
+        await api('POST', `/api/federal/rfq-letters/${rid}/submit`, {});
+        const rread = await api('GET', `/api/federal/rfq-letters/${rid}`);
+        const rappr = await api('POST', `/api/federal/rfq-letters/${rid}/approve`,
+          { resolution: 'Approved for sending once an address is verified.',
+            body_sha256: rread.body.letter.body_sha256 });
+        if (rappr.status === 200 && rappr.body.sendable === false
+            && /address|contact|verified/i.test(rappr.body.note || '')) {
+          ok('NEGATIVE, REAL LETTER: approved and NOT sendable — no verified recipient. '
+            + 'This is exactly the INTEK state, and approving again would change nothing.');
+        } else { bad(`a real approved letter reported sendable=${rappr.body.sendable}`, rappr.body.note); s67 = false; }
+        const rsend = await api('POST', `/api/federal/rfq-letters/${rid}/record-sent`, {});
+        if (rsend.status === 409 && /CONTACT_NOT_VERIFIED/.test(JSON.stringify(rsend.body))) {
+          ok('NEGATIVE, REAL LETTER: record-sent → 409 CONTACT_NOT_VERIFIED. Approval alone is not '
+            + 'permission to send.');
+        } else { bad(`a real approved letter returned ${rsend.status} on record-sent`, JSON.stringify(rsend.body).slice(0, 200)); s67 = false; }
+      } else { bad(`real-path prepare → ${realPrep.status}`, JSON.stringify(realPrep.body).slice(0, 200)); s67 = false; }
+
+      // NEGATIVE: an aggregator is not verification, and the refusal names it.
+      const agg = await api('POST', `/api/federal/rfq-letters/${letterId}/verify-contact`,
+        { recipient_email: 'sales@intek.example', contact_source: 'aggregator' });
+      if (agg.status === 409 && /REFUSED_SOURCE/.test(JSON.stringify(agg.body))) {
+        ok('NEGATIVE: a lead-broker aggregator address → 409 REFUSED_SOURCE, refused by name');
+      } else { bad(`an aggregator source returned ${agg.status}`, JSON.stringify(agg.body)); s67 = false; }
+
+      // POSITIVE: a verification from a source this workflow recognises.
+      const ver = await api('POST', `/api/federal/rfq-letters/${letterId}/verify-contact`,
+        { recipient_email: 'commercial@intek-test.invalid', contact_source: 'supplier_website' });
+      // sendable stays FALSE here, and that is the correct answer: this is test evidence. The
+      // handoff being proven is that the verification PERSISTED and the blocking reason MOVED from
+      // the address to the test label — not that the letter became sendable.
+      if (ver.status === 200 && ver.body.letter.contact_verified_at
+          && ver.body.letter.contact_source === 'supplier_website') {
+        ok('HANDOFF: the verification persisted (source + verifier + timestamp, together)');
+        if (ver.body.sendable === false && /test/i.test(ver.body.note || '')) {
+          ok('…and the blocking reason moved from the address to the TEST label, as it must');
+        } else { bad(`a verified test letter reported sendable=${ver.body.sendable}`, ver.body.note); s67 = false; }
+      } else { bad(`verify-contact → ${ver.status}`, JSON.stringify(ver.body).slice(0, 300)); s67 = false; }
+
+      // NEGATIVE AND THE WHOLE POINT: this letter is labelled isolated TEST evidence, so even
+      // approved AND verified it can never be recorded as sent. Synthetic evidence must not
+      // authorize a real transaction.
+      const sendTest = await api('POST', `/api/federal/rfq-letters/${letterId}/record-sent`, {});
+      if (sendTest.status === 409 && /TEST_EVIDENCE/.test(JSON.stringify(sendTest.body))) {
+        ok('NEGATIVE: a TEST letter, approved and verified, still → 409 TEST_EVIDENCE. '
+          + 'Synthetic evidence cannot authorize a real transaction.');
+      } else { bad(`a test letter returned ${sendTest.status} on record-sent`, JSON.stringify(sendTest.body)); s67 = false; }
+
+      // A REVISION INVALIDATES THE APPROVAL. Persisted, not promised.
+      const rev = await api('POST', `/api/federal/rfq-letters/${letterId}/revise`,
+        { body: 'Revised enquiry text, materially different from the approved version, long '
+          + 'enough to clear the body-length constraint on the letters table.' });
+      if (rev.status === 200 && rev.body.letter.state === 'draft'
+          && rev.body.letter.approval_id === null && rev.body.letter.version === 2) {
+        ok('HANDOFF: revising an approved letter → v2, state draft, approval cleared. '
+          + 'An approval cannot survive the words it approved.');
+      } else { bad(`revise → ${rev.status}`, JSON.stringify(rev.body)); s67 = false; }
+
+      // THE COMMUNICATION HISTORY IS THE PERSISTED HANDOFF RECORD.
+      const hist = await api('GET', `/api/federal/rfq-letters/${letterId}`);
+      const kinds = hist.status === 200 ? (hist.body.history || []).map((h) => h.kind) : [];
+      const want = ['prepared', 'submitted_for_approval', 'approved', 'contact_verified', 'revised'];
+      const missing = want.filter((k) => !kinds.includes(k));
+      if (!missing.length) {
+        ok(`HANDOFF: the communication history persisted all ${kinds.length} events — ${want.join(' → ')}`);
+      } else { bad(`the history is missing ${missing.join(', ')}`, kinds.join(',')); s67 = false; }
+    }
+  } catch (e) { bad('RFQ stage threw', e.stack || e.message); s67 = false; }
+  record('6+7 supplier identification + RFQ preparation + approval', s67);
+
   // ── STAGE 8: SUPPLIER QUOTATION RECORDING — THE STAGE THAT DID NOT EXIST ──
   stage(8, 'SUPPLIER QUOTATION RECORDING — the missing link, now over HTTP');
   let s8 = true;
