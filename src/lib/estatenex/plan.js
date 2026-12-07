@@ -25,20 +25,24 @@ const WORKFLOW = [
 // here so there is one definition of where the gates sit.
 const LIFECYCLE = [
   { key: 'discovered',          label: 'Discovered' },
-  { key: 'research_required',   label: 'Research Required' },
-  { key: 'ownership_verified',  label: 'Ownership Verified' },
-  { key: 'underwritten',        label: 'Underwritten' },
-  { key: 'contact_approved',    label: 'Contact Approved',            approval: true },
+  { key: 'ownership_research',  label: 'Ownership Research' },
+  { key: 'owner_verified',      label: 'Owner Verified' },
+  { key: 'contact_verification', label: 'Contact Verification' },
+  { key: 'underwriting',        label: 'Underwriting' },
+  { key: 'compliance_review',   label: 'Compliance Review' },
+  { key: 'outreach_approved',   label: 'Outreach Approved',           approval: true },
   { key: 'contacted',           label: 'Contacted' },
-  { key: 'negotiating',         label: 'Negotiating' },
+  { key: 'interested_seller',   label: 'Interested Seller' },
+  { key: 'offer_prepared',      label: 'Offer Prepared' },
   { key: 'offer_approved',      label: 'Offer Approved',              approval: true },
+  { key: 'negotiation',         label: 'Negotiation' },
   { key: 'under_contract',      label: 'Under Contract' },
-  { key: 'due_diligence',       label: 'Due Diligence' },
+  { key: 'title_payoff_verification', label: 'Title and Payoff Verification' },
   { key: 'financing_or_buyer',  label: 'Financing or Buyer Confirmed' },
   { key: 'closing_approved',    label: 'Closing Approved',            approval: true },
   { key: 'closed',              label: 'Closed' },
 ];
-const TERMINAL = ['rejected', 'expired', 'cancelled', 'withdrawn', 'archived'];
+const TERMINAL = ['rejected', 'declined', 'expired', 'cancelled', 'withdrawn', 'postponed', 'archived'];
 
 // Investment strategies (§4).
 const STRATEGIES = [

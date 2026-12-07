@@ -198,41 +198,41 @@ async function main() {
   const deal = await allowed('a wholesale deal is created at discovered', async () =>
     (await one(`INSERT INTO estatenex_deals (property_id,strategy,jurisdiction,created_by) VALUES ($1,'wholesale','IL','fx') RETURNING id`, [p1])).id);
   await expect('creating a deal in any stage other than discovered', '23514',
-    () => c.query(`INSERT INTO estatenex_deals (property_id,strategy,jurisdiction,stage,created_by) VALUES ($1,'fix_and_flip','IL','research_required','fx')`, [p1]));
-  await expect('skipping ahead: discovered → underwritten is not an edge', '23514', () => stage(deal, 'underwritten'));
-  await allowed('normal steps: discovered → research_required → ownership_verified → underwritten', async () => {
-    await stage(deal, 'research_required'); await stage(deal, 'ownership_verified'); await stage(deal, 'underwritten');
+    () => c.query(`INSERT INTO estatenex_deals (property_id,strategy,jurisdiction,stage,created_by) VALUES ($1,'fix_and_flip','IL','ownership_research','fx')`, [p1]));
+  await expect('skipping ahead: discovered → underwriting is not an edge', '23514', () => stage(deal, 'underwriting'));
+  await allowed('normal steps: discovered → … → compliance_review', async () => {
+    for (const st of ['ownership_research', 'owner_verified', 'contact_verification', 'underwriting', 'compliance_review']) await stage(deal, st);
   });
-  await expect('entering contact_approved with no approval', '23514', () => stage(deal, 'contact_approved'));
-  await expect('entering contact_approved with only a REQUESTED approval', '23514', async () => {
-    await c.query(`INSERT INTO estatenex_approval_refs (deal_id,action,deal_version,requested_by) VALUES ($1,'enter:contact_approved',1,'fx-a')`, [deal]);
-    await stage(deal, 'contact_approved');
+  await expect('entering outreach_approved with no approval', '23514', () => stage(deal, 'outreach_approved'));
+  await expect('entering outreach_approved with only a REQUESTED approval', '23514', async () => {
+    await c.query(`INSERT INTO estatenex_approval_refs (deal_id,action,deal_version,requested_by) VALUES ($1,'enter:outreach_approved',1,'fx-a')`, [deal]);
+    await stage(deal, 'outreach_approved');
   });
   await expect('approving your own request', '23514',
-    () => c.query(`INSERT INTO estatenex_approval_refs (deal_id,action,deal_version,requested_by,status,decided_by,decided_at) VALUES ($1,'enter:contact_approved',1,'fx-a','approved','fx-a',NOW())`, [deal]));
-  await expect('an approval for a DIFFERENT action (offer) used to enter contact_approved', '23514', async () => {
-    await approve(deal, 'enter:offer_approved', 1); await stage(deal, 'contact_approved');
+    () => c.query(`INSERT INTO estatenex_approval_refs (deal_id,action,deal_version,requested_by,status,decided_by,decided_at) VALUES ($1,'enter:outreach_approved',1,'fx-a','approved','fx-a',NOW())`, [deal]));
+  await expect('an approval for a DIFFERENT action (offer) used to enter outreach_approved', '23514', async () => {
+    await approve(deal, 'enter:offer_approved', 1); await stage(deal, 'outreach_approved');
   });
   const other = await allowed('a second deal exists', async () =>
     (await one(`INSERT INTO estatenex_deals (property_id,strategy,jurisdiction,created_by) VALUES ($1,'fix_and_flip','IL','fx') RETURNING id`, [p1])).id);
   await expect("another deal's approval used for this deal", '23514', async () => {
-    await approve(other, 'enter:contact_approved', 1); await stage(deal, 'contact_approved');
+    await approve(other, 'enter:outreach_approved', 1); await stage(deal, 'outreach_approved');
   });
   await expect('an EXPIRED approval', '23514', async () => {
-    await approve(deal, 'enter:contact_approved', 1, "NOW() - INTERVAL '1 minute'"); await stage(deal, 'contact_approved');
+    await approve(deal, 'enter:outreach_approved', 1, "NOW() - INTERVAL '1 minute'"); await stage(deal, 'outreach_approved');
   });
   await expect('a STALE approval: approved at version 1, then the terms changed (version 2)', '23514', async () => {
-    await approve(deal, 'enter:contact_approved', 1);
+    await approve(deal, 'enter:outreach_approved', 1);
     await c.query(`UPDATE estatenex_deals SET terms='{"offer_price": 95000}' WHERE id=$1`, [deal]);
-    await stage(deal, 'contact_approved');
+    await stage(deal, 'outreach_approved');
   });
   await expect('changing terms and stage in one statement', '23514', async () => {
-    await approve(deal, 'enter:contact_approved', 2);
-    await c.query(`UPDATE estatenex_deals SET terms='{"offer_price": 1}', stage='contact_approved' WHERE id=$1`, [deal]);
+    await approve(deal, 'enter:outreach_approved', 2);
+    await c.query(`UPDATE estatenex_deals SET terms='{"offer_price": 1}', stage='outreach_approved' WHERE id=$1`, [deal]);
   });
-  const usedApproval = await allowed('entering contact_approved with an approval for THIS deal, action and version', async () => {
-    const id = (await approve(deal, 'enter:contact_approved', 1)).rows[0].id;
-    await stage(deal, 'contact_approved');
+  const usedApproval = await allowed('entering outreach_approved with an approval for THIS deal, action and version', async () => {
+    const id = (await approve(deal, 'enter:outreach_approved', 1)).rows[0].id;
+    await stage(deal, 'outreach_approved');
     return id;
   });
   const used = (await one(`SELECT consumed_at IS NOT NULL AS used FROM estatenex_approval_refs WHERE id=$1`, [usedApproval])).used;
@@ -242,37 +242,54 @@ async function main() {
   await expect('repointing an approval at another deal', '23514',
     () => c.query(`UPDATE estatenex_approval_refs SET deal_id=$2 WHERE id=$1`, [usedApproval, other]));
   await expect('a backward EXCEPTION move with a reason but no approval', '23514',
-    () => stage(deal, 'research_required', 'title search reopened'));
+    () => stage(deal, 'ownership_research', 'title search reopened'));
   await expect('a backward EXCEPTION move with an approval but no reason', '23514', async () => {
-    await approve(deal, 'exception:contact_approved>research_required', 1); await stage(deal, 'research_required');
+    await approve(deal, 'exception:outreach_approved>ownership_research', 1); await stage(deal, 'ownership_research');
   });
   await allowed('a backward EXCEPTION move with its own approval and a reason', async () => {
-    await approve(deal, 'exception:contact_approved>research_required', 1);
-    await stage(deal, 'research_required', 'title search reopened');
+    await approve(deal, 'exception:outreach_approved>ownership_research', 1);
+    await stage(deal, 'ownership_research', 'title search reopened');
   });
-  await expect('re-entering contact_approved by REUSING the consumed approval', '23514', async () => {
-    await stage(deal, 'ownership_verified'); await stage(deal, 'underwritten'); await stage(deal, 'contact_approved');
+  await expect('re-entering outreach_approved by REUSING the consumed approval', '23514', async () => {
+    for (const st of ['owner_verified', 'contact_verification', 'underwriting', 'compliance_review', 'outreach_approved']) await stage(deal, st);
   });
   await expect('a TERMINAL move without a reason', '23514', () => stage(other, 'withdrawn'));
   await allowed('a TERMINAL move with a reason, then archive', async () => {
     await stage(other, 'withdrawn', 'seller sold elsewhere'); await stage(other, 'archived');
   });
-  await expect('leaving archived (final)', '23514', () => stage(other, 'research_required', 'reopen'));
+  await expect('leaving archived (final)', '23514', () => stage(other, 'ownership_research', 'reopen'));
   await expect('a deal in an unknown stage', '23514', () => stage(deal, 'won'));
+  // 'postponed' is the one resumable exit; resuming is an approved exception with a reason
+  const d4 = await allowed('a deal is postponed with a reason', async () => {
+    const id = (await one(`INSERT INTO estatenex_deals (property_id,strategy,jurisdiction,created_by) VALUES ($1,'fix_and_flip','IL','fx') RETURNING id`, [p1])).id;
+    await stage(id, 'ownership_research'); await stage(id, 'owner_verified');
+    await stage(id, 'postponed', 'auction rescheduled; owner asked to revisit in March');
+    return id;
+  });
+  await expect('resuming a postponed deal without an approval', '23514', () => stage(d4, 'owner_verified', 'revisiting'));
+  await expect('resuming a postponed deal straight into a gated stage', '23514', async () => {
+    await approve(d4, 'exception:postponed>offer_approved', 1); await stage(d4, 'offer_approved', 'skip');
+  });
+  await allowed('resuming a postponed deal where it stopped, with its approval and a reason', async () => {
+    await approve(d4, 'exception:postponed>owner_verified', 1); await stage(d4, 'owner_verified', 'owner asked us to revisit');
+  });
+  await allowed("a seller's refusal is recorded as declined, distinct from our own rejection", async () => {
+    await stage(d4, 'declined', 'owner not interested in selling');
+  });
 
   // jurisdiction gates, reached through legitimate approvals
-  const d3 = await allowed('a third (wholesale) deal walks to contact_approved with a proper approval', async () => {
+  const d3 = await allowed('a third (wholesale) deal walks to outreach_approved with a proper approval', async () => {
     const id = (await one(`INSERT INTO estatenex_deals (property_id,strategy,jurisdiction,created_by) VALUES ($1,'wholesale','IL','fx') RETURNING id`, [p1])).id;
-    for (const st of ['research_required', 'ownership_verified', 'underwritten']) await stage(id, st);
-    await approve(id, 'enter:contact_approved', 1); await stage(id, 'contact_approved');
+    for (const st of ['ownership_research', 'owner_verified', 'contact_verification', 'underwriting', 'compliance_review']) await stage(id, st);
+    await approve(id, 'enter:outreach_approved', 1); await stage(id, 'outreach_approved');
     return id;
   });
   await expect('moving to contacted while Illinois seller outreach is DISABLED', '23514', () => stage(d3, 'contacted'));
   await expect('enabling Illinois assignment without a counsel reference', '23514',
     () => c.query(`UPDATE estatenex_jurisdiction_gates SET status='allowed' WHERE jurisdiction='IL' AND activity='assignment'`));
-  await allowed('with outreach allowed (counsel reference recorded, inside this rolled-back transaction), contacted → negotiating', async () => {
+  await allowed('with outreach allowed (counsel reference recorded, inside this rolled-back transaction), contacted → interested_seller → offer_prepared', async () => {
     await c.query(`UPDATE estatenex_jurisdiction_gates SET status='allowed', counsel_ref='FX-COUNSEL-1' WHERE jurisdiction='IL' AND activity='seller_outreach'`);
-    await stage(d3, 'contacted'); await stage(d3, 'negotiating');
+    await stage(d3, 'contacted'); await stage(d3, 'interested_seller'); await stage(d3, 'offer_prepared');
     await approve(d3, 'enter:offer_approved', 1); await stage(d3, 'offer_approved');
   });
   await expect('amending terms after offer_approved WITHOUT an amendment approval', '23514',
@@ -283,14 +300,14 @@ async function main() {
   });
   const v = (await one(`SELECT version FROM estatenex_deals WHERE id=$1`, [d3])).version;
   if (v === 2) ok('the amendment bumped the deal to version 2'); else bad(`deal version after amendment: ${v}`);
-  await expect('a wholesale deal under contract while Illinois assignment is DISABLED', '23514', () => stage(d3, 'under_contract'));
+  await expect('a wholesale deal under contract while Illinois assignment is DISABLED', '23514', async () => { await stage(d3, 'negotiation'); await stage(d3, 'under_contract'); });
   await expect('closing with no acquiring legal entity', '23514', async () => {
     await c.query(`ALTER TABLE estatenex_deals DISABLE TRIGGER trg_estatenex_deals_gate`);
     try { await c.query(`UPDATE estatenex_deals SET stage='closed' WHERE id=$1`, [d3]); }
     finally { /* the savepoint rollback restores the trigger */ }
   });
   const hist = (await c.query(`SELECT from_stage, to_stage, kind, reason, changed_by, approval_ref_id FROM estatenex_deal_stage_history WHERE deal_id=$1 ORDER BY id`, [deal])).rows;
-  const gated = hist.find((h) => h.to_stage === 'contact_approved');
+  const gated = hist.find((h) => h.to_stage === 'outreach_approved');
   const exc = hist.find((h) => h.kind === 'exception');
   if (gated && gated.approval_ref_id && gated.changed_by === 'fx-actor' && exc && exc.reason === 'title search reopened' && exc.approval_ref_id)
     ok(`stage history: ${hist.length} rows, with kind, reason, actor and the approval each gated or exception move relied on`);

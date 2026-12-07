@@ -72,7 +72,7 @@ test('the estatenex_team template grants no other product and no EstateNex write
 
 test('binding lifecycle steps are human-approval gates', () => {
   const gated = plan.LIFECYCLE.filter(s => s.approval).map(s => s.key);
-  assert.deepEqual(gated, ['contact_approved', 'offer_approved', 'closing_approved']);
+  assert.deepEqual(gated, ['outreach_approved', 'offer_approved', 'closing_approved']);
   assert.equal(plan.LIFECYCLE[0].key, 'discovered');
   assert.equal(plan.LIFECYCLE[plan.LIFECYCLE.length - 1].key, 'closed');
 });

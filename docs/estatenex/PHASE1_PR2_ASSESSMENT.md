@@ -150,7 +150,7 @@ node scripts/migrate-estatenex.js --rollback --i-understand-this-deletes-estaten
 
 **Docs:** adding a migration step required updating the step count in nine release documents and `scripts/expected-schema-steps.txt` from 59 to 60. `scripts/doc-step-counts.test.js` enforces this, following the repository's existing practice.
 
-**Known limit:** the schema gates the *gated* stages and the jurisdiction stages, but does not yet enforce the full stage order (for example, `discovered` → `underwritten` directly). That belongs in the acquisition CRM PR.
+**Lifecycle:** the deal stages follow the seller acquisition workflow of Founder Directive 004 §10 (Discovered → Ownership Research → … → Compliance Review → Outreach Approved → … → Title and Payoff Verification → … → Closed), and the full order is enforced by the transition graph. `declined` (the seller said no) is distinct from `rejected` (our decision). `postponed` is the one resumable exit: it resumes, as an approved exception with a reason, at the stage it left or earlier — never further on.
 
 ---
 

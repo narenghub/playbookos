@@ -15,7 +15,7 @@
 //      estimated market value and actual transaction price are separate vocabulary values; a monetary
 //      fact must use one of them. A recorded mortgage amount is not a balance (liens keep both apart).
 //   4. AN AUTOMATED VALUATION CAN NEVER BE 'VERIFIED' (Directive §10). Enforced by CHECK.
-//   5. APPROVAL GATES. A deal cannot ENTER contact_approved, offer_approved or closing_approved
+//   5. APPROVAL GATES. A deal cannot ENTER outreach_approved, offer_approved or closing_approved
 //      without an approved approval reference for that gate.
 //   6. JURISDICTION GATES (Directive §11). A deal cannot enter 'contacted' unless seller outreach is
 //      allowed in its jurisdiction, and a wholesale deal cannot enter 'under_contract' unless
@@ -79,27 +79,31 @@ const OPPORTUNITY_STATUSES = ['open', 'researching', 'promoted', 'rejected', 'ar
 const RECOMMENDATIONS = ['research_further', 'contact_seller', 'negotiate_assignment',
   'acquire_direct_resale', 'acquire_renovation', 'acquire_rental', 'refer_joint_venture', 'reject'];
 // Mirrors src/lib/estatenex/plan.js LIFECYCLE + TERMINAL; estatenex.test.js pins that they agree.
-const DEAL_STAGES = ['discovered', 'research_required', 'ownership_verified', 'underwritten',
-  'contact_approved', 'contacted', 'negotiating', 'offer_approved', 'under_contract', 'due_diligence',
-  'financing_or_buyer', 'closing_approved', 'closed',
-  'rejected', 'expired', 'cancelled', 'withdrawn', 'archived'];
-const APPROVAL_GATED_STAGES = ['contact_approved', 'offer_approved', 'closing_approved'];
+// The seller acquisition workflow of Founder Directive 004 §10.
+const LIFE_STAGES = ['discovered', 'ownership_research', 'owner_verified', 'contact_verification',
+  'underwriting', 'compliance_review', 'outreach_approved', 'contacted', 'interested_seller',
+  'offer_prepared', 'offer_approved', 'negotiation', 'under_contract', 'title_payoff_verification',
+  'financing_or_buyer', 'closing_approved', 'closed'];
+// 'declined' = the seller said no; 'rejected' = we decided against it; 'postponed' is the one
+// resumable exit (back to an earlier active stage, as an approved exception).
+const TERMINAL_STAGES = ['rejected', 'declined', 'expired', 'cancelled', 'withdrawn', 'postponed'];
+const DEAL_STAGES = [...LIFE_STAGES, ...TERMINAL_STAGES, 'archived'];
+const APPROVAL_GATED_STAGES = ['outreach_approved', 'offer_approved', 'closing_approved'];
 const TRANSITION_KINDS = ['normal', 'terminal', 'archive', 'exception'];
-const ACTIVE_STAGES = DEAL_STAGES.slice(0, 12);            // discovered … closing_approved
-const TERMINAL_STAGES = ['rejected', 'expired', 'cancelled', 'withdrawn'];
+const ACTIVE_STAGES = LIFE_STAGES.slice(0, -1);            // discovered … closing_approved
 // Once an offer is approved, the transaction's material terms are what was approved; changing them
 // needs its own approval, and bumps the version so nothing approved earlier carries over.
-const AMEND_REQUIRES_APPROVAL = ['offer_approved', 'under_contract', 'due_diligence', 'financing_or_buyer', 'closing_approved'];
+const AMEND_REQUIRES_APPROVAL = LIFE_STAGES.slice(LIFE_STAGES.indexOf('offer_approved'), -1);
 function buildTransitions() {
   const out = [];
-  const LIFE = DEAL_STAGES.slice(0, 13);
-  for (let i = 0; i < 12; i++) out.push([LIFE[i], LIFE[i + 1], 'normal']);
+  for (let i = 0; i < LIFE_STAGES.length - 1; i++) out.push([LIFE_STAGES[i], LIFE_STAGES[i + 1], 'normal']);
   for (const a of ACTIVE_STAGES) for (const t of TERMINAL_STAGES) out.push([a, t, 'terminal']);
   for (const t of ['closed', ...TERMINAL_STAGES]) out.push([t, 'archived', 'archive']);
   for (let i = 1; i < ACTIVE_STAGES.length; i++) {
     for (let j = 0; j < i; j++) out.push([ACTIVE_STAGES[i], ACTIVE_STAGES[j], 'exception']);
   }
-  for (const t of TERMINAL_STAGES) out.push([t, 'research_required', 'exception']);
+  for (const t of TERMINAL_STAGES) if (t !== 'postponed') out.push([t, 'ownership_research', 'exception']);
+  for (const a of ACTIVE_STAGES) out.push(['postponed', a, 'exception']);   // resume where it stopped
   return out;
 }
 const DEAL_TRANSITIONS = Object.freeze(buildTransitions());
@@ -662,6 +666,7 @@ const DDL = [
        appr BIGINT;
        gate_status TEXT;
        material BOOLEAN;
+       paused_from TEXT;
      BEGIN
        IF TG_OP = 'INSERT' THEN
          IF NEW.stage <> 'discovered' THEN
@@ -707,6 +712,19 @@ const DDL = [
           AND (NEW.transition_reason IS NULL OR length(btrim(NEW.transition_reason)) = 0
                OR NEW.transition_reason IS NOT DISTINCT FROM OLD.transition_reason) THEN
          RAISE EXCEPTION 'estatenex deal %: a % move needs a new reason', NEW.id, kind_found USING ERRCODE = 'check_violation';
+       END IF;
+
+       -- A postponed deal resumes where it stopped or earlier, never further on: the graph allows
+       -- postponed → any active stage, so the stage it was postponed FROM is the ceiling.
+       IF OLD.stage = 'postponed' THEN
+         SELECT h.from_stage INTO paused_from FROM estatenex_deal_stage_history h
+          WHERE h.deal_id = NEW.id AND h.to_stage = 'postponed' ORDER BY h.id DESC LIMIT 1;
+         IF paused_from IS NULL
+            OR array_position(ARRAY[${q(ACTIVE_STAGES)}]::text[], NEW.stage)
+             > array_position(ARRAY[${q(ACTIVE_STAGES)}]::text[], paused_from) THEN
+           RAISE EXCEPTION 'estatenex deal %: a postponed deal resumes at % or earlier, not %', NEW.id, coalesce(paused_from, '(unknown)'), NEW.stage
+             USING ERRCODE = 'check_violation';
+         END IF;
        END IF;
 
        want_action := CASE WHEN kind_found = 'exception' THEN 'exception:' || OLD.stage || '>' || NEW.stage

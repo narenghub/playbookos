@@ -98,9 +98,11 @@ test('the lifecycle graph: closed and archived are final, every active stage can
     for (const t of TERMINAL_STAGES) assert.ok(exits.includes(t), `${a} cannot reach ${t}`);
   }
   for (const [f, t, k] of DEAL_TRANSITIONS.filter(([, , k]) => k === 'exception')) {
-    if (TERMINAL_STAGES.includes(f)) { assert.equal(t, 'research_required'); continue; }
+    if (f === 'postponed') { assert.ok(ACTIVE_STAGES.includes(t), `postponed resumes only into an active stage, not ${t}`); continue; }
+    if (TERMINAL_STAGES.includes(f)) { assert.equal(t, 'ownership_research'); continue; }
     assert.ok(ACTIVE_STAGES.indexOf(t) < ACTIVE_STAGES.indexOf(f), `${f}→${t} is a forward ${k}`);
   }
   const normal = DEAL_TRANSITIONS.filter(([, , k]) => k === 'normal');
-  assert.equal(normal.length, 12, 'one forward step per lifecycle stage');
+  assert.equal(normal.length, ACTIVE_STAGES.length, 'one forward step per lifecycle stage');
+  assert.equal(ACTIVE_STAGES.length, 16, 'Directive 004 §10: sixteen stages before Closed');
 });
