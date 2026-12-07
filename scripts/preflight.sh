@@ -719,6 +719,11 @@ pf_step "database TLS verification refuses the wrong certificate" node scripts/c
 pf_step "the migration connects as the migrator, not as DATABASE_URL" node scripts/check-migrate-connection-ordering.js
 
 pf_step "the release posture is still inert where it must be" node scripts/check-release-safety-posture.js
+# Founder Directive 001 §2. Drives the real server against a migrated database in shadow AND enforce mode
+# with fixture accounts: nobody reaches a product they do not hold, EstateNex is closed to everyone not
+# granted it in BOTH modes, and enforce only ever refuses callers who lack the product. Exits 3 without
+# a Postgres server rather than passing quietly.
+pf_step "products stay isolated in shadow and enforce mode" node scripts/check-product-isolation-db.js
 
 pf_verdict
 exit $?

@@ -30,6 +30,15 @@ test('every path the EstateNex router mounts is under /estatenex', () => {
   assert.deepEqual(stray, [], 'paths outside /estatenex escape the product boundary wildcard');
 });
 
+test('every EstateNex route checks the grant itself, independent of PRODUCT_BOUNDARY_MODE', () => {
+  const router = require('../../api/estatenex.routes');
+  for (const l of router.stack.filter(x => x.route)) {
+    const names = l.route.stack.map(h => h.name);
+    assert.ok(names.includes('requireEstateNexGrant'), `${l.route.path} does not check the EstateNex grant`);
+    assert.ok(names.indexOf('requireEstateNexGrant') < names.length - 1, 'the grant check must run before the handler');
+  }
+});
+
 test('the EstateNex router is read-only until a write path is reviewed in', () => {
   const router = require('../../api/estatenex.routes');
   const writes = router.stack.filter(l => l.route)
@@ -51,7 +60,8 @@ test('only admin and super_admin hold the estatenex tier besides the EstateNex t
 
 test('the estatenex_team template grants no other product and no EstateNex write', () => {
   const grants = templates.estatenex_team.grants;
-  const foreign = grants.filter(k => /^(revenue|procurement|intelligence|growth|sitenex|golfnex)\./.test(k));
+  const foreign = grants.filter(k => /^(revenue|procurement|intelligence|growth|sitenex|golfnex|team)\./.test(k)
+    || ['admin.users.list', 'admin.roles.list', 'admin.targets.list'].includes(k));
   assert.deepEqual(foreign, []);
   const byKey = Object.fromEntries(FEATURES.map(f => [f.key, f]));
   for (const k of grants) assert.ok(byKey[k], `template grants unregistered feature ${k}`);

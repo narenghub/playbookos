@@ -412,7 +412,7 @@ router.get('/users', authMiddleware, async (req, res) => {
 // is not a product — it is the staff flag, and the form must not present it as one more checkbox in
 // the row.
 router.get('/products/grantable', authMiddleware, superAdminOnly, async (req, res) => {
-  const LABELS = { abiozen: 'Abiozen', golfnex: 'GolfNex', favly: 'Favly', linkabl: 'Linkabl', aros: 'AROS', sitenex: 'SiteNex' };
+  const LABELS = { abiozen: 'Abiozen', golfnex: 'GolfNex', favly: 'Favly', linkabl: 'Linkabl', aros: 'AROS', sitenex: 'SiteNex', estatenex: 'EstateNex' };
   res.json({
     products: PRODUCT_KEYS.map(key => ({ key, label: LABELS[key] || key })),
     internal: {

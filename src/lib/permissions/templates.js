@@ -1566,13 +1566,15 @@ module.exports = {
   },
   // EstateNex staff. The internal-employee personal minimum (the same block support_team holds) plus the
   // EstateNex shell. No revenue, sales, procurement or intelligence features: this team works one product.
+  // EstateNex staff: the personal minimum plus the EstateNex shell, and NOTHING from another product.
+  // Deliberately NOT admin.users.list / admin.roles.list / admin.targets.list, which every Abiozen
+  // template holds: the staff directory (with emails), our role catalogue and the company revenue
+  // targets are not EstateNex's business (Founder Directive 001 §2). Same reasoning as the partner
+  // template. These accounts also do not hold 'internal' in user_products.
   "estatenex_team": {
     label: "EstateNex Team",
     grants: [
       'admin.agent_tasks.update',
-      'admin.roles.list',
-      'admin.targets.list',
-      'admin.users.list',
       'estatenex.overview.read',
       'estatenex.page_estatenex_command.view',
       'personal.activity_my.list',
