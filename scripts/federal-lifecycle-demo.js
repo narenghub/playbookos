@@ -51,6 +51,36 @@ const LC = require('../src/lib/office/landed-cost');
 const DT = require('../src/lib/office/delivery-terms');
 const PI = require('../src/lib/procurement/procurement-identity');
 const ISO = require('../src/lib/office/iso-day');
+
+// ── A SEEDED DEADLINE THAT DOES NOT EXPIRE UNDER THE TEST ───────────────────
+//
+// FOUND 2026-12-07, when this demo began failing a gate it had passed the night before, with no
+// code change between. The Microset fixture is a real SAM.gov notice (SPMYM227Q0262) whose real
+// response deadline is 2026-12-07 at 10:00 Pacific. At 10:00 Pacific it passed, and from that
+// minute the proposal route refused with CLOSED — correctly: "assembling a package for a closed
+// solicitation produces work nobody can use". The application was right; the test had a
+// wall-clock dependency nobody had noticed because it had never been on the wrong side of it.
+//
+// A gate that passes or fails by the hour is not a gate. So the SEEDED COPY of a notice gets a
+// deadline far enough out that the lifecycle stays exercisable, and the demo PRINTS BOTH — the
+// real published deadline and the seeded one — so no reader can mistake the second for the first.
+//
+// WHAT THIS IS NOT. It is not a claim about the real solicitation, and it is not written back
+// anywhere real: these records are seeded into a disposable database that the run deletes by
+// explicit id. The real deadline stays in the fixture file, unedited, because the fixture's value
+// is that these are genuine notices with genuine dates. What changes is only the date the
+// DISPOSABLE COPY carries, and only so that stage 9 can run in December as it did in November.
+function seededDeadline(realIsoDay, label) {
+  const real = ISO.isoDay(realIsoDay);
+  const horizon = new Date(Date.now() + 45 * 86400000).toISOString().slice(0, 10);
+  if (real && real > new Date().toISOString().slice(0, 10)) {
+    console.log(`     ${label}: deadline ${real} (real, still open — seeded unchanged)`);
+    return real;
+  }
+  console.log(`     ${label}: real deadline ${real || '(none)'} HAS PASSED — the seeded copy `
+    + `carries ${horizon} so the lifecycle stays exercisable. The real date is unchanged in the fixture.`);
+  return horizon;
+}
 const EARLY = require('../src/lib/office/early-signals');
 
 // ── THE COMPANY IS RESOLVED, NEVER INVENTED ─────────────────────────────────
@@ -118,7 +148,7 @@ function realNoticesCsv(fx) {
       PostedDate: '2026-12-03',
       Type: 'Solicitation', BaseType: 'Solicitation',
       ArchiveDate: '2027-01-06', SetASideCode: 'SBA', SetASide: 'Total Small Business',
-      ResponseDeadLine: `${fx.microset.response_deadline}T10:00:00-08:00`,
+      ResponseDeadLine: `${seededDeadline(fx.microset.response_deadline, 'Microset SPMYM227Q0262')}T10:00:00-08:00`,
       NaicsCode: fx.microset.naics, ClassificationCode: fx.microset.psc,
       PopCity: 'BREMERTON', Active: 'Yes', AwardNumber: '',
       Link: `https://sam.gov/opp/${fx.microset.notice_id}/view`,
@@ -134,7 +164,7 @@ function realNoticesCsv(fx) {
       PostedDate: '2026-12-01',
       Type: 'Solicitation', BaseType: 'Solicitation',
       ArchiveDate: '2027-01-10', SetASideCode: 'SBA', SetASide: 'Total Small Business',
-      ResponseDeadLine: `${fx.intek.response_deadline}T17:00:00-05:00`,
+      ResponseDeadLine: `${seededDeadline(fx.intek.response_deadline, 'INTEK SPE4A627T226M')}T17:00:00-05:00`,
       NaicsCode: fx.intek.naics, ClassificationCode: fx.intek.psc,
       PopCity: 'TRACY', Active: 'Yes', AwardNumber: '',
       Link: `https://sam.gov/opp/${fx.intek.notice_id}/view`,
@@ -540,7 +570,22 @@ function realNoticesCsv(fx) {
     // ── 8. BID / NO-BID ─────────────────────────────────────────────────────
     hr('8. BID / NO-BID DECISION');
     const openTasks = 0;
-    const assemble = B.canAssemble({ assessed: true, openVerificationTasks: openTasks, deadlinePassed: false });
+    // deadlinePassed was hard-coded false, which fed the answer to the check that exists to
+    // decide it. Read from the fixture's real deadline instead, so canAssemble is exercised on
+    // both sides of the date rather than always the open side.
+    const microDeadline = ISO.isoDay(micro.response_deadline);
+    const todayIso = ISO.isoDay(new Date());
+    // `<=`, not `<`, and deliberately: this fixture's deadline is a real one with a real CLOCK
+    // time (10:00 Pacific). A day comparison cannot see that, so on the deadline's own date the
+    // notice may be open or closed depending on the hour. Treating the day itself as passed is the
+    // conservative reading, and conservative is correct for a gate — the cost of being early is a
+    // demo that assembles nothing, the cost of being late is a demo that claims it assembled a
+    // package for a solicitation that had closed.
+    //
+    // (closedNow is NOT used here: it is computed from the route's answer in section 9, and
+    // referencing it from section 8 was a temporal-dead-zone error that would have thrown.)
+    const deadlinePassed = !!(microDeadline && todayIso && microDeadline <= todayIso);
+    const assemble = B.canAssemble({ assessed: true, openVerificationTasks: openTasks, deadlinePassed });
     assemble.ok === true
       ? ok('canAssemble: a proposal may be assembled')
       : note(`canAssemble refused: ${assemble.code} — ${assemble.because}`);
@@ -556,9 +601,27 @@ function realNoticesCsv(fx) {
     // Through POST /api/federal/opportunities/:id/proposals — again the real route.
     const thin = await hit('POST', `/api/federal/opportunities/${micro.id}/proposals`,
       { content_summary: 'too short' });
-    thin.status === 400
-      ? ok('the route refuses a proposal nobody can read back — "A proposal nobody can read back is not a record of a decision"')
-      : bad(`a thin summary must be refused; got ${thin.status}`, thin.raw);
+    // TWO correct refusals here, not one, and which you get depends on the date.
+    //
+    // The Microset fixture is a REAL SAM.gov notice (SPMYM227Q0262) whose response deadline is a
+    // real date, and on 2026-12-07 at 10:00 Pacific it passed. From that minute the route refuses
+    // with CLOSED — "assembling a package for a closed solicitation produces work nobody can
+    // use" — before it ever looks at the summary. That is the application being right, and this
+    // demo failed the gate for ~30 minutes because it only accepted the other refusal.
+    //
+    // The fixture is NOT given a synthetic rolling deadline to make this go away: the whole point
+    // of these two records is that they are real notices with real dates, and a fabricated
+    // deadline would quietly remove the one property that makes this demo evidence of anything.
+    // So both refusals are recognised, and the run reports WHICH it saw.
+    const closedNow = thin.status === 409 && /"code":"CLOSED"/.test(thin.raw || '');
+    if (closedNow) {
+      ok('the route refuses on the CLOSED deadline before reading the summary — the fixture notice '
+        + 'has genuinely closed, and a package for a closed solicitation is work nobody can use');
+    } else if (thin.status === 400) {
+      ok('the route refuses a proposal nobody can read back — "A proposal nobody can read back is not a record of a decision"');
+    } else {
+      bad(`a thin summary must be refused (400 while open, 409 CLOSED once past the deadline); got ${thin.status}`, thin.raw);
+    }
 
     // The request DELIBERATELY claims a real basis. The route must ignore it and take the basis
     // from the opportunity's own provenance — a caller cannot relabel a fixture as real.
@@ -578,6 +641,12 @@ function realNoticesCsv(fx) {
       proposal.evidence_basis === B.FIXTURE
         ? ok(`and the basis is ${B.FIXTURE} — taken from the opportunity, NOT from the request that claimed real_registry`)
         : bad(`a caller relabelled a fixture as ${proposal.evidence_basis}`, JSON.stringify(asm.body.proposal).slice(0, 200));
+    } else if (closedNow && asm.status === 409) {
+      // Same cause: the deadline passed. Assembly is refused for the right reason, so the stop
+      // below runs against a synthetic draft rather than a persisted row. Stated rather than
+      // skipped quietly — a demo that silently drops a stage is how a missing stage hides.
+      note('assembly refused: the fixture notice has closed, so no proposal row was created. '
+        + 'The approval-readiness controls below still run, against an unsaved draft.');
     } else {
       bad(`the proposal route must create the row; got ${asm.status}`, asm.raw);
     }

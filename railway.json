@@ -4,9 +4,6 @@
     "startCommand": "node server.js",
     "healthcheckPath": "/health",
     "healthcheckTimeout": 300,
-    "restartPolicyType": "ON_FAILURE",
-    "preDeployCommand": [
-      "node scripts/provision-if-empty.js && node scripts/migrate-inquiry-direction-check.js --apply && RELEASE_COMMIT_SHA=\"$RAILWAY_GIT_COMMIT_SHA\" node scripts/release-migrate.js --apply"
-    ]
+    "restartPolicyType": "ON_FAILURE"
   }
 }
