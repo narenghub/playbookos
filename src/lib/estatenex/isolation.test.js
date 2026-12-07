@@ -87,3 +87,20 @@ test('the migration chain applies the EstateNex schema', () => {
   const src = fs.readFileSync(path.join(ROOT, 'src/lib/migrate-all.js'), 'utf8');
   assert.match(src, /applyVersioned\(q, require\('\.\/estatenex\/schema'\)\)/);
 });
+
+test('the lifecycle graph: closed and archived are final, every active stage can exit, exceptions only go backward', () => {
+  const { DEAL_TRANSITIONS, ACTIVE_STAGES, TERMINAL_STAGES } = require('./schema');
+  const from = (st) => DEAL_TRANSITIONS.filter(([f]) => f === st);
+  assert.deepEqual(from('archived'), []);
+  assert.deepEqual(from('closed').map(([, t]) => t), ['archived']);
+  for (const a of ACTIVE_STAGES) {
+    const exits = from(a).map(([, t]) => t);
+    for (const t of TERMINAL_STAGES) assert.ok(exits.includes(t), `${a} cannot reach ${t}`);
+  }
+  for (const [f, t, k] of DEAL_TRANSITIONS.filter(([, , k]) => k === 'exception')) {
+    if (TERMINAL_STAGES.includes(f)) { assert.equal(t, 'research_required'); continue; }
+    assert.ok(ACTIVE_STAGES.indexOf(t) < ACTIVE_STAGES.indexOf(f), `${f}→${t} is a forward ${k}`);
+  }
+  const normal = DEAL_TRANSITIONS.filter(([, , k]) => k === 'normal');
+  assert.equal(normal.length, 12, 'one forward step per lifecycle stage');
+});

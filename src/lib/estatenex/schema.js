@@ -46,6 +46,8 @@ const ACCESS_METHODS = ['api', 'bulk_download', 'html', 'manual', 'none'];
 // suspended       was authorised; stopped
 const ACCESS_STATUSES = ['authorized', 'pending_review', 'manual_only', 'prohibited', 'suspended'];
 const COST_CLASSES = ['free', 'paid'];
+const JURISDICTION_LEVELS = ['federal', 'state', 'county', 'municipal', 'private'];
+const OPERATIONAL_STATUSES = ['not_started', 'active', 'paused', 'degraded', 'retired'];
 const RUN_STATUSES = ['running', 'succeeded', 'partial', 'failed', 'skipped'];
 const RECORD_KINDS = ['auction', 'listing', 'parcel', 'sale', 'assessment', 'land_bank',
   'tax_delinquency', 'manual', 'external_report'];
@@ -77,6 +79,25 @@ const DEAL_STAGES = ['discovered', 'research_required', 'ownership_verified', 'u
   'financing_or_buyer', 'closing_approved', 'closed',
   'rejected', 'expired', 'cancelled', 'withdrawn', 'archived'];
 const APPROVAL_GATED_STAGES = ['contact_approved', 'offer_approved', 'closing_approved'];
+const TRANSITION_KINDS = ['normal', 'terminal', 'archive', 'exception'];
+const ACTIVE_STAGES = DEAL_STAGES.slice(0, 12);            // discovered … closing_approved
+const TERMINAL_STAGES = ['rejected', 'expired', 'cancelled', 'withdrawn'];
+// Once an offer is approved, the transaction's material terms are what was approved; changing them
+// needs its own approval, and bumps the version so nothing approved earlier carries over.
+const AMEND_REQUIRES_APPROVAL = ['offer_approved', 'under_contract', 'due_diligence', 'financing_or_buyer', 'closing_approved'];
+function buildTransitions() {
+  const out = [];
+  const LIFE = DEAL_STAGES.slice(0, 13);
+  for (let i = 0; i < 12; i++) out.push([LIFE[i], LIFE[i + 1], 'normal']);
+  for (const a of ACTIVE_STAGES) for (const t of TERMINAL_STAGES) out.push([a, t, 'terminal']);
+  for (const t of ['closed', ...TERMINAL_STAGES]) out.push([t, 'archived', 'archive']);
+  for (let i = 1; i < ACTIVE_STAGES.length; i++) {
+    for (let j = 0; j < i; j++) out.push([ACTIVE_STAGES[i], ACTIVE_STAGES[j], 'exception']);
+  }
+  for (const t of TERMINAL_STAGES) out.push([t, 'research_required', 'exception']);
+  return out;
+}
+const DEAL_TRANSITIONS = Object.freeze(buildTransitions());
 const APPROVAL_STATUSES = ['requested', 'approved', 'rejected', 'expired', 'withdrawn'];
 // Activities a jurisdiction gate governs (Directive §11).
 const GATE_ACTIVITIES = ['discovery', 'research', 'modeling', 'drafting', 'seller_outreach',
@@ -106,6 +127,7 @@ const CREATED_TABLES = Object.freeze([
   'estatenex_valuations',
   'estatenex_opportunities',
   'estatenex_deals',
+  'estatenex_deal_transitions',
   'estatenex_approval_refs',
   'estatenex_deal_stage_history',
   'estatenex_research_tasks',
@@ -142,7 +164,7 @@ const appendOnly = (table) => [
 
 const AUDITED = ['estatenex_legal_entities', 'estatenex_jurisdiction_gates', 'estatenex_sources',
   'estatenex_properties', 'estatenex_opportunities', 'estatenex_deals', 'estatenex_approval_refs',
-  'estatenex_property_holdings', 'estatenex_valuations'];
+  'estatenex_property_holdings', 'estatenex_valuations', 'estatenex_deal_transitions'];
 
 const DDL = [
   // ── legal entities and jurisdiction gates ────────────────────────────────────
@@ -173,31 +195,51 @@ const DDL = [
    )`,
 
   // ── sources, access reviews, runs ────────────────────────────────────────────
+  // THE SOURCE REGISTRY — every US jurisdiction without a schema change (Directive 002 §9): a source
+  // is placed by level + state + county/municipality + FIPS, all optional below the level it serves.
   `CREATE TABLE IF NOT EXISTS estatenex_sources (
      id              BIGSERIAL PRIMARY KEY,
      key             TEXT NOT NULL UNIQUE CHECK (key ~ '^[a-z0-9_]+$'),
      name            TEXT NOT NULL,
      kind            TEXT NOT NULL CHECK (kind IN (${q(SOURCE_KINDS)})),
-     state           CHAR(2),
+     jurisdiction_level TEXT NOT NULL DEFAULT 'county' CHECK (jurisdiction_level IN (${q(JURISDICTION_LEVELS)})),
+     state           CHAR(2) CHECK (state IS NULL OR state ~ '^[A-Z]{2}$'),
      county          TEXT,
+     municipality    TEXT,
+     fips            TEXT CHECK (fips IS NULL OR fips ~ '^[0-9]{2}([0-9]{3})?$'),
+     agency          TEXT,
      base_url        TEXT,
+     coverage        TEXT,
      access_method   TEXT NOT NULL CHECK (access_method IN (${q(ACCESS_METHODS)})),
      access_status   TEXT NOT NULL DEFAULT 'pending_review' CHECK (access_status IN (${q(ACCESS_STATUSES)})),
+     permitted_usage TEXT,
      cost_class      TEXT NOT NULL DEFAULT 'free' CHECK (cost_class IN (${q(COST_CLASSES)})),
+     cost_note       TEXT,
      terms_url       TEXT,
      terms_summary   TEXT,
+     terms_reviewed_at TIMESTAMPTZ,
      robots_note     TEXT,
      refresh_expected TEXT,
+     collection_schedule TEXT,
      rate_limit_ms   INTEGER NOT NULL DEFAULT 3000 CHECK (rate_limit_ms >= 1000),
+     max_requests_per_run INTEGER NOT NULL DEFAULT 200 CHECK (max_requests_per_run BETWEEN 1 AND 5000),
      official_contact TEXT,
+     reliability     TEXT NOT NULL DEFAULT 'unknown' CHECK (reliability IN ('unknown','low','medium','high')),
      reliability_note TEXT,
+     operational_status TEXT NOT NULL DEFAULT 'not_started' CHECK (operational_status IN (${q(OPERATIONAL_STATUSES)})),
+     last_attempt_at TIMESTAMPTZ,
+     last_success_at TIMESTAMPTZ,
      collection_enabled BOOLEAN NOT NULL DEFAULT FALSE,
      created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
      updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-     -- Automated collection only from an authorised, free source (Directive §4: no paid data).
+     CHECK (jurisdiction_level = 'federal' OR state IS NOT NULL),
+     CHECK (jurisdiction_level NOT IN ('county','municipal') OR county IS NOT NULL OR municipality IS NOT NULL),
+     -- Automated collection only from an authorised, free source (Directive §4: no paid data), with a
+     -- recorded statement of what use is permitted.
      CONSTRAINT estatenex_sources_enabled_requires_authorization
        CHECK (NOT collection_enabled OR (access_status = 'authorized' AND cost_class = 'free'
-                                         AND access_method IN ('api','bulk_download','html')))
+                                         AND access_method IN ('api','bulk_download','html')
+                                         AND permitted_usage IS NOT NULL AND terms_reviewed_at IS NOT NULL))
    )`,
   `CREATE TABLE IF NOT EXISTS estatenex_source_access_reviews (
      id            BIGSERIAL PRIMARY KEY,
@@ -512,8 +554,16 @@ const DDL = [
      strategy         TEXT NOT NULL CHECK (strategy IN (${q(STRATEGIES)})),
      jurisdiction     TEXT NOT NULL CHECK (jurisdiction ~ '^[A-Z]{2}(-[A-Za-z_]+)?$'),
      acquiring_entity_id BIGINT REFERENCES estatenex_legal_entities(id) ON DELETE RESTRICT,
+     -- The material terms of the transaction (price, assignment fee, contingencies …). Any change to
+     -- these or to the columns above bumps VERSION, which is what an approval is bound to.
+     terms            JSONB NOT NULL DEFAULT '{}'::jsonb,
+     version          INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
      stage            TEXT NOT NULL DEFAULT 'discovered' CHECK (stage IN (${q(DEAL_STAGES)})),
      stage_changed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     -- Set together with a stage change; required for terminal and exception moves.
+     transition_reason TEXT,
+     -- The approval the last gated move or amendment consumed (set by the trigger, not by callers).
+     last_approval_id BIGINT,
      responsible_user_id TEXT REFERENCES users(id) ON DELETE RESTRICT,
      created_by       TEXT NOT NULL,
      created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -521,10 +571,27 @@ const DDL = [
      -- Nothing is closed without a named acquiring entity (Directive §12).
      CHECK (stage NOT IN ('closing_approved','closed') OR acquiring_entity_id IS NOT NULL)
    )`,
+  // THE PERMITTED LIFECYCLE GRAPH (Directive 002 §3). A move not in this table is refused.
+  //   normal     the next step forward
+  //   terminal   any active stage → rejected / expired / cancelled / withdrawn   (reason required)
+  //   archive    closed or a terminal stage → archived                           (final)
+  //   exception  backward to an earlier active stage, or reopening a terminal deal (reason AND approval)
+  `CREATE TABLE IF NOT EXISTS estatenex_deal_transitions (
+     id          BIGSERIAL PRIMARY KEY,
+     from_stage  TEXT NOT NULL CHECK (from_stage IN (${q(DEAL_STAGES)})),
+     to_stage    TEXT NOT NULL CHECK (to_stage IN (${q(DEAL_STAGES)})),
+     kind        TEXT NOT NULL CHECK (kind IN (${q(TRANSITION_KINDS)})),
+     UNIQUE (from_stage, to_stage),
+     CHECK (from_stage <> to_stage)
+   )`,
   `CREATE TABLE IF NOT EXISTS estatenex_approval_refs (
      id               BIGSERIAL PRIMARY KEY,
      deal_id          BIGINT NOT NULL REFERENCES estatenex_deals(id) ON DELETE RESTRICT,
-     gate             TEXT NOT NULL CHECK (gate IN (${q(APPROVAL_GATED_STAGES)})),
+     -- WHAT is approved: entering a gated stage, a specific exception move, or amending material terms.
+     action           TEXT NOT NULL CHECK (action ~ '^(enter:(${APPROVAL_GATED_STAGES.join('|')})|exception:[a-z_]+>[a-z_]+|amend)$'),
+     -- WHICH version of the transaction it was approved against. A material change bumps the deal's
+     -- version, so an approval for an earlier version can never authorise anything afterwards.
+     deal_version     INTEGER NOT NULL CHECK (deal_version >= 1),
      office_approval_id TEXT,
      status           TEXT NOT NULL DEFAULT 'requested' CHECK (status IN (${q(APPROVAL_STATUSES)})),
      requested_by     TEXT NOT NULL,
@@ -532,40 +599,121 @@ const DDL = [
      decided_by       TEXT,
      decided_at       TIMESTAMPTZ,
      decision_note    TEXT,
+     expires_at       TIMESTAMPTZ,
+     -- Single use: set by the deal trigger when the approval is relied on.
+     consumed_at      TIMESTAMPTZ,
      CHECK (status IN ('requested','withdrawn') OR (decided_by IS NOT NULL AND decided_at IS NOT NULL)),
      -- Nobody approves their own request.
-     CHECK (decided_by IS NULL OR decided_by <> requested_by)
+     CHECK (decided_by IS NULL OR decided_by <> requested_by),
+     CHECK (consumed_at IS NULL OR status = 'approved')
    )`,
+  `CREATE INDEX IF NOT EXISTS estatenex_approval_refs_lookup ON estatenex_approval_refs (deal_id, action, deal_version) WHERE status = 'approved' AND consumed_at IS NULL`,
+  // An approval's subject never changes, and once decided only its consumption may be recorded.
+  `CREATE OR REPLACE FUNCTION estatenex_approval_refs_guard() RETURNS trigger AS $fn$
+     BEGIN
+       IF TG_OP = 'DELETE' THEN
+         RAISE EXCEPTION 'estatenex_approval_refs: approvals are never deleted' USING ERRCODE = 'check_violation';
+       END IF;
+       IF NEW.deal_id IS DISTINCT FROM OLD.deal_id OR NEW.action IS DISTINCT FROM OLD.action
+          OR NEW.deal_version IS DISTINCT FROM OLD.deal_version OR NEW.requested_by IS DISTINCT FROM OLD.requested_by THEN
+         RAISE EXCEPTION 'estatenex_approval_refs: the subject of an approval cannot change' USING ERRCODE = 'check_violation';
+       END IF;
+       IF OLD.status <> 'requested' AND (NEW.status IS DISTINCT FROM OLD.status OR NEW.decided_by IS DISTINCT FROM OLD.decided_by
+          OR NEW.decided_at IS DISTINCT FROM OLD.decided_at OR NEW.expires_at IS DISTINCT FROM OLD.expires_at
+          OR (OLD.consumed_at IS NOT NULL AND NEW.consumed_at IS DISTINCT FROM OLD.consumed_at)) THEN
+         RAISE EXCEPTION 'estatenex_approval_refs: a decided approval cannot be altered' USING ERRCODE = 'check_violation';
+       END IF;
+       RETURN NEW;
+     END; $fn$ LANGUAGE plpgsql`,
+  `DROP TRIGGER IF EXISTS trg_estatenex_approval_refs_guard ON estatenex_approval_refs`,
+  `CREATE TRIGGER trg_estatenex_approval_refs_guard BEFORE UPDATE OR DELETE ON estatenex_approval_refs
+     FOR EACH ROW EXECUTE FUNCTION estatenex_approval_refs_guard()`,
   `CREATE TABLE IF NOT EXISTS estatenex_deal_stage_history (
      id               BIGSERIAL PRIMARY KEY,
      deal_id          BIGINT NOT NULL REFERENCES estatenex_deals(id) ON DELETE RESTRICT,
      from_stage       TEXT,
      to_stage         TEXT NOT NULL,
+     kind             TEXT NOT NULL,
+     reason           TEXT,
+     deal_version     INTEGER NOT NULL,
      changed_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
      changed_by       TEXT,
      approval_ref_id  BIGINT REFERENCES estatenex_approval_refs(id) ON DELETE RESTRICT
    )`,
   ...appendOnly('estatenex_deal_stage_history'),
 
-  // The deal gates. BEFORE INSERT OR UPDATE OF stage, so a deal cannot be CREATED in a gated stage
-  // either — inserting straight into 'contacted' is the obvious way around an update-only check.
+  // THE DEAL GATE. BEFORE INSERT OR UPDATE, every column: a deal is created only at 'discovered';
+  // a material change bumps the version (and, once an offer is approved, needs an 'amend' approval);
+  // a stage change must be an edge in the graph, carry a reason where required, use an unexpired,
+  // unconsumed approval for THIS deal, THIS action and THIS version, and pass the jurisdiction gates.
   `CREATE OR REPLACE FUNCTION estatenex_deals_gate() RETURNS trigger AS $fn$
      DECLARE
+       kind_found TEXT;
+       want_action TEXT;
        appr BIGINT;
        gate_status TEXT;
+       material BOOLEAN;
      BEGIN
-       IF TG_OP = 'UPDATE' AND NEW.stage IS NOT DISTINCT FROM OLD.stage THEN
+       IF TG_OP = 'INSERT' THEN
+         IF NEW.stage <> 'discovered' THEN
+           RAISE EXCEPTION 'estatenex deal: a deal is created at discovered, not %', NEW.stage USING ERRCODE = 'check_violation';
+         END IF;
+         NEW.version := 1;
+         NEW.last_approval_id := NULL;
          RETURN NEW;
        END IF;
-       IF NEW.stage IN (${q(APPROVAL_GATED_STAGES)}) THEN
+
+       NEW.last_approval_id := OLD.last_approval_id;
+       material := NEW.property_id IS DISTINCT FROM OLD.property_id OR NEW.strategy IS DISTINCT FROM OLD.strategy
+                OR NEW.jurisdiction IS DISTINCT FROM OLD.jurisdiction OR NEW.acquiring_entity_id IS DISTINCT FROM OLD.acquiring_entity_id
+                OR NEW.terms IS DISTINCT FROM OLD.terms;
+       NEW.version := OLD.version + CASE WHEN material THEN 1 ELSE 0 END;
+
+       IF material AND NEW.stage IS DISTINCT FROM OLD.stage THEN
+         RAISE EXCEPTION 'estatenex deal %: change the terms and the stage in separate operations', NEW.id USING ERRCODE = 'check_violation';
+       END IF;
+
+       IF material AND OLD.stage IN (${q(AMEND_REQUIRES_APPROVAL)}) THEN
          SELECT id INTO appr FROM estatenex_approval_refs
-          WHERE deal_id = NEW.id AND gate = NEW.stage AND status = 'approved'
-          ORDER BY decided_at DESC LIMIT 1;
+          WHERE deal_id = NEW.id AND action = 'amend' AND deal_version = OLD.version AND status = 'approved'
+            AND consumed_at IS NULL AND (expires_at IS NULL OR expires_at > NOW())
+          ORDER BY decided_at DESC, id DESC LIMIT 1;
          IF appr IS NULL THEN
-           RAISE EXCEPTION 'estatenex deal %: stage % requires an approved approval reference', NEW.id, NEW.stage
+           RAISE EXCEPTION 'estatenex deal %: amending a deal at % requires an approved amendment of version %', NEW.id, OLD.stage, OLD.version
              USING ERRCODE = 'check_violation';
          END IF;
+         NEW.last_approval_id := appr;
        END IF;
+
+       IF NEW.stage IS NOT DISTINCT FROM OLD.stage THEN
+         NEW.updated_at := NOW();
+         RETURN NEW;
+       END IF;
+
+       SELECT kind INTO kind_found FROM estatenex_deal_transitions WHERE from_stage = OLD.stage AND to_stage = NEW.stage;
+       IF kind_found IS NULL THEN
+         RAISE EXCEPTION 'estatenex deal %: % → % is not a permitted transition', NEW.id, OLD.stage, NEW.stage USING ERRCODE = 'check_violation';
+       END IF;
+       IF kind_found IN ('terminal','exception')
+          AND (NEW.transition_reason IS NULL OR length(btrim(NEW.transition_reason)) = 0
+               OR NEW.transition_reason IS NOT DISTINCT FROM OLD.transition_reason) THEN
+         RAISE EXCEPTION 'estatenex deal %: a % move needs a new reason', NEW.id, kind_found USING ERRCODE = 'check_violation';
+       END IF;
+
+       want_action := CASE WHEN kind_found = 'exception' THEN 'exception:' || OLD.stage || '>' || NEW.stage
+                           WHEN NEW.stage IN (${q(APPROVAL_GATED_STAGES)}) THEN 'enter:' || NEW.stage END;
+       IF want_action IS NOT NULL THEN
+         SELECT id INTO appr FROM estatenex_approval_refs
+          WHERE deal_id = NEW.id AND action = want_action AND deal_version = NEW.version AND status = 'approved'
+            AND consumed_at IS NULL AND (expires_at IS NULL OR expires_at > NOW())
+          ORDER BY decided_at DESC, id DESC LIMIT 1;
+         IF appr IS NULL THEN
+           RAISE EXCEPTION 'estatenex deal %: % needs an unused approval of "%" for version %', NEW.id, NEW.stage, want_action, NEW.version
+             USING ERRCODE = 'check_violation';
+         END IF;
+         NEW.last_approval_id := appr;
+       END IF;
+
        IF NEW.stage = 'contacted' THEN
          SELECT status INTO gate_status FROM estatenex_jurisdiction_gates
           WHERE jurisdiction = NEW.jurisdiction AND activity = 'seller_outreach';
@@ -589,21 +737,27 @@ const DDL = [
        RETURN NEW;
      END; $fn$ LANGUAGE plpgsql`,
   `DROP TRIGGER IF EXISTS trg_estatenex_deals_gate ON estatenex_deals`,
-  `CREATE TRIGGER trg_estatenex_deals_gate BEFORE INSERT OR UPDATE OF stage ON estatenex_deals
+  `CREATE TRIGGER trg_estatenex_deals_gate BEFORE INSERT OR UPDATE ON estatenex_deals
      FOR EACH ROW EXECUTE FUNCTION estatenex_deals_gate()`,
+  // History, and consumption of the approval that was relied on — in the same statement as the change.
   `CREATE OR REPLACE FUNCTION estatenex_deals_history() RETURNS trigger AS $fn$
      BEGIN
        IF TG_OP = 'INSERT' OR NEW.stage IS DISTINCT FROM OLD.stage THEN
-         INSERT INTO estatenex_deal_stage_history (deal_id, from_stage, to_stage, changed_by, approval_ref_id)
+         INSERT INTO estatenex_deal_stage_history (deal_id, from_stage, to_stage, kind, reason, deal_version, changed_by, approval_ref_id)
          VALUES (NEW.id, CASE WHEN TG_OP = 'UPDATE' THEN OLD.stage END, NEW.stage,
+                 CASE WHEN TG_OP = 'INSERT' THEN 'created'
+                      ELSE (SELECT kind FROM estatenex_deal_transitions WHERE from_stage = OLD.stage AND to_stage = NEW.stage) END,
+                 CASE WHEN TG_OP = 'UPDATE' THEN NEW.transition_reason END, NEW.version,
                  NULLIF(current_setting('estatenex.actor', true), ''),
-                 (SELECT id FROM estatenex_approval_refs WHERE deal_id = NEW.id AND gate = NEW.stage
-                    AND status = 'approved' ORDER BY decided_at DESC LIMIT 1));
+                 CASE WHEN TG_OP = 'UPDATE' AND NEW.last_approval_id IS DISTINCT FROM OLD.last_approval_id THEN NEW.last_approval_id END);
+       END IF;
+       IF TG_OP = 'UPDATE' AND NEW.last_approval_id IS DISTINCT FROM OLD.last_approval_id AND NEW.last_approval_id IS NOT NULL THEN
+         UPDATE estatenex_approval_refs SET consumed_at = NOW() WHERE id = NEW.last_approval_id AND consumed_at IS NULL;
        END IF;
        RETURN NULL;
      END; $fn$ LANGUAGE plpgsql`,
   `DROP TRIGGER IF EXISTS trg_estatenex_deals_history ON estatenex_deals`,
-  `CREATE TRIGGER trg_estatenex_deals_history AFTER INSERT OR UPDATE OF stage ON estatenex_deals
+  `CREATE TRIGGER trg_estatenex_deals_history AFTER INSERT OR UPDATE ON estatenex_deals
      FOR EACH ROW EXECUTE FUNCTION estatenex_deals_history()`,
 
   // ── research tasks, holdings ─────────────────────────────────────────────────
@@ -691,64 +845,91 @@ const IL_GATES = [
   ['auction_bid', 'disabled', 'Founder Directive 001 §13: no agent or person may submit a binding auction bid through EstateNex yet.'],
 ];
 
-// Feasibility findings, 7 Dec 2026. Every source starts DISABLED; enabling one is a recorded review.
+// Feasibility findings, 7 Dec 2026. Every source starts NOT enabled; authorising one is a recorded access
+// review by a named person (estatenex_source_access_reviews), never a seed value.
+const IL = { state: 'IL' };
 const SOURCE_REGISTRY_SEED = [
-  { key: 'il_lake_sheriff_sales', name: 'Lake County Sheriff — Foreclosure Sales Listing (Tyler CivilView)',
-    kind: 'court_officer', county: 'Lake', base_url: 'https://salesweb.civilview.com/Sales/SalesSearch?countyId=58',
-    access_method: 'html', access_status: 'pending_review',
-    terms_summary: 'Public service page; Sheriff does not warrant accuracy, completeness or timeliness. No terms-of-use page found. No login or CAPTCHA.',
-    robots_note: 'Fetchable by a robots-respecting agent on 2026-12-07.',
-    refresh_expected: 'Page shows a last-updated stamp; observed updates 2026-11-28 and 2026-12-06. Opening bids posted about the day before sale.',
-    official_contact: 'Lake County Sheriff Judicial Sales Division 847-377-4401' },
-  { key: 'il_lake_parcels', name: 'Lake County GIS — Tax Parcels + Data Extract (open data)',
-    kind: 'government', county: 'Lake', base_url: 'https://data-lakecountyil.opendata.arcgis.com/',
-    access_method: 'bulk_download', access_status: 'pending_review',
-    terms_summary: 'Published on the county open-data portal; provided as-is, accuracy not guaranteed. License link published with the dataset.',
-    refresh_expected: 'Parcel boundaries updated often; Data Extract periodic.', official_contact: 'gis@lakecountyil.gov' },
-  { key: 'il_dupage_sheriff_sales', name: 'DuPage County Sheriff — Foreclosure Listings',
-    kind: 'court_officer', county: 'DuPage', base_url: 'https://www.dupagesheriff.org/foreclosureListings',
-    access_method: 'manual', access_status: 'manual_only',
-    terms_summary: 'Automated retrieval refused: the site disallows its foreclosure listing pages to robots (checked 2026-12-07).',
-    robots_note: 'Disallowed. Do not automate. Staff may enter or import records by hand with the source link.' },
-  { key: 'il_cook_assessor_open_data', name: 'Cook County Assessor — Open Data (Socrata SODA)',
-    kind: 'government', county: 'Cook', base_url: 'https://datacatalog.cookcountyil.gov/',
+  { ...IL, key: 'il_lake_sheriff_sales', name: 'Lake County Sheriff — Foreclosure Sales Listing',
+    kind: 'court_officer', jurisdiction_level: 'county', county: 'Lake', fips: '17097',
+    agency: 'Lake County Sheriff’s Office, Judicial Sales Division (hosted on Tyler Technologies CivilView)',
+    base_url: 'https://salesweb.civilview.com/Sales/SalesSearch?countyId=58', access_method: 'html',
+    access_status: 'pending_review', coverage: 'Mortgage foreclosure sheriff sales, Lake County IL',
+    terms_summary: 'Public-service page; the Sheriff does not warrant accuracy, completeness or timeliness. No terms of use and no robots.txt published (checked 2026-12-07). No login or CAPTCHA. Public accessibility is NOT treated as permission for automated collection (Directive 002 §4).',
+    robots_note: 'salesweb.civilview.com/robots.txt returns 404 (none published).',
+    refresh_expected: 'Last-updated stamp on the page; observed 2026-11-28 and 2026-12-06. Opening bids posted about the day before sale.',
+    collection_schedule: 'Disabled — manual import until the access basis is documented',
+    official_contact: 'Lake County Sheriff Judicial Sales Division, 847-377-4401' },
+  { ...IL, key: 'il_lake_parcels', name: 'Lake County GIS — Open Data Tax Parcels (ArcGIS feature service)',
+    kind: 'government', jurisdiction_level: 'county', county: 'Lake', fips: '17097',
+    agency: 'Lake County GIS Division, Department of Information Technology',
+    base_url: 'https://services3.arcgis.com/HESxeTbDliKKvec2/arcgis/rest/services/OpenData_ParcelPolygons/FeatureServer/0',
     access_method: 'api', access_status: 'pending_review',
-    terms_summary: 'Public open-data portal with a documented API; data provided as-is. Parcel Universe, Parcel Sales (recorded transactions), assessed values.' },
-  { key: 'il_cook_land_bank', name: 'Cook County Land Bank Authority — inventory', kind: 'government', county: 'Cook',
+    coverage: 'All tax parcels in Lake County IL: PIN, situs address, taxpayer of record and mailing address, centroid. No assessed values or building characteristics in this layer.',
+    terms_url: 'https://www.arcgis.com/sharing/rest/content/items/89679671cfa64832ac2399a0ef52e414/data',
+    terms_summary: 'Lake County, Illinois Data Terms of Use: the County grants any person the right to the data for personal or business use, free of charge; provided as-is; intended for general reference, not as a basis for financial decisions.',
+    collection_schedule: 'On demand: targeted PIN/address lookups for properties under research',
+    official_contact: 'gis@lakecountyil.gov, (847) 377-2388' },
+  { ...IL, key: 'il_dupage_sheriff_sales', name: 'DuPage County Sheriff — Foreclosure Listings',
+    kind: 'court_officer', jurisdiction_level: 'county', county: 'DuPage', fips: '17043',
+    agency: 'DuPage County Sheriff’s Office', base_url: 'https://www.dupagesheriff.org/foreclosureListings',
+    access_method: 'manual', access_status: 'manual_only', coverage: 'Mortgage foreclosure sheriff sales, DuPage County IL',
+    terms_summary: 'Automated retrieval refused: robots policy disallows the foreclosure listing pages (checked 2026-12-07).',
+    robots_note: 'Disallowed. Do not automate. Staff import by hand with the source link.',
+    collection_schedule: 'Manual import only' },
+  { ...IL, key: 'il_cook_assessor_open_data', name: 'Cook County Assessor — Open Data (Socrata SODA)',
+    kind: 'government', jurisdiction_level: 'county', county: 'Cook', fips: '17031', agency: 'Cook County Assessor’s Office',
+    base_url: 'https://datacatalog.cookcountyil.gov/', access_method: 'api', access_status: 'pending_review',
+    coverage: 'Parcel universe, characteristics, recorded parcel sales, assessed values (Cook County IL)',
+    terms_summary: 'Public open-data portal with a documented API; provided as-is. Terms to be recorded before enabling.' },
+  { ...IL, key: 'il_cook_land_bank', name: 'Cook County Land Bank Authority — inventory', kind: 'government',
+    jurisdiction_level: 'county', county: 'Cook', fips: '17031', agency: 'Cook County Land Bank Authority',
     access_method: 'none', access_status: 'pending_review', terms_summary: 'Not yet reviewed.' },
-  { key: 'il_cook_treasurer', name: 'Cook County Treasurer', kind: 'government', county: 'Cook',
+  { ...IL, key: 'il_cook_treasurer', name: 'Cook County Treasurer', kind: 'government', jurisdiction_level: 'county',
+    county: 'Cook', fips: '17031', agency: 'Cook County Treasurer’s Office',
     access_method: 'none', access_status: 'pending_review', terms_summary: 'Not yet reviewed.' },
-  { key: 'il_lake_greenbook', name: 'Lake County Greenbook', kind: 'government', county: 'Lake',
-    access_method: 'none', access_status: 'pending_review', terms_summary: 'Not yet reviewed — exact publication to be identified.' },
-  { key: 'il_will_sheriff_sales', name: 'Will County Sheriff — foreclosure sales', kind: 'court_officer', county: 'Will',
+  { ...IL, key: 'il_lake_greenbook', name: 'Lake County Greenbook', kind: 'government', jurisdiction_level: 'county',
+    county: 'Lake', fips: '17097', access_method: 'none', access_status: 'pending_review',
+    terms_summary: 'Not yet reviewed — exact publication to be identified.' },
+  { ...IL, key: 'il_will_sheriff_sales', name: 'Will County Sheriff — foreclosure sales', kind: 'court_officer',
+    jurisdiction_level: 'county', county: 'Will', fips: '17197', agency: 'Will County Sheriff’s Office',
     access_method: 'none', access_status: 'pending_review', terms_summary: 'Not yet reviewed.' },
-  { key: 'il_intercounty_judicial_sales', name: 'Intercounty Judicial Sales Corporation', kind: 'court_officer',
+  { ...IL, key: 'il_intercounty_judicial_sales', name: 'Intercounty Judicial Sales Corporation', kind: 'court_officer',
+    jurisdiction_level: 'private', agency: 'Intercounty Judicial Sales Corporation',
     access_method: 'none', access_status: 'pending_review', terms_summary: 'Private judicial sale officer — terms to be reviewed.' },
-  { key: 'il_judicial_sales_corporation', name: 'The Judicial Sales Corporation', kind: 'court_officer',
-    access_method: 'none', access_status: 'pending_review', terms_summary: 'Private judicial sale officer — terms to be reviewed. Makes no title guarantee.' },
-  { key: 'us_hud_home_store', name: 'HUD Home Store', kind: 'financial_institution', state: null,
+  { ...IL, key: 'il_judicial_sales_corporation', name: 'The Judicial Sales Corporation', kind: 'court_officer',
+    jurisdiction_level: 'private', agency: 'The Judicial Sales Corporation', access_method: 'none', access_status: 'pending_review',
+    terms_summary: 'Private judicial sale officer — terms to be reviewed. Makes no title guarantee.' },
+  { key: 'us_hud_home_store', name: 'HUD Home Store', kind: 'financial_institution', jurisdiction_level: 'federal',
+    agency: 'U.S. Department of Housing and Urban Development', coverage: 'HUD-owned single-family homes, nationwide',
     access_method: 'none', access_status: 'pending_review', terms_summary: 'Federal site — terms to be reviewed before any automated access.' },
-  { key: 'us_fannie_homepath', name: 'Fannie Mae HomePath', kind: 'financial_institution', state: null,
-    access_method: 'none', access_status: 'pending_review', terms_summary: 'Agent-listed REO; terms to be reviewed.' },
-  { key: 'us_freddie_homesteps', name: 'Freddie Mac HomeSteps', kind: 'financial_institution', state: null,
-    access_method: 'none', access_status: 'pending_review', terms_summary: 'Current status of the HomeSteps site to be confirmed.' },
-  { key: 'ext_county_property_watch', name: 'County Property Watch (external ChatGPT automation)', kind: 'external_report',
-    access_method: 'manual', access_status: 'manual_only',
-    terms_summary: 'External report produced outside PlayNexa One. Imported by hand only; every imported fact starts unverified.' },
+  { key: 'us_fannie_homepath', name: 'Fannie Mae HomePath', kind: 'financial_institution', jurisdiction_level: 'federal',
+    agency: 'Fannie Mae', coverage: 'Fannie Mae-owned REO, nationwide (agent-listed)',
+    access_method: 'none', access_status: 'pending_review', terms_summary: 'Terms to be reviewed.' },
+  { key: 'us_freddie_homesteps', name: 'Freddie Mac HomeSteps', kind: 'financial_institution', jurisdiction_level: 'federal',
+    agency: 'Freddie Mac', access_method: 'none', access_status: 'pending_review',
+    terms_summary: 'Current status of the HomeSteps site to be confirmed.' },
+  { ...IL, key: 'ext_county_property_watch', name: 'County Property Watch (external ChatGPT automation)', kind: 'external_report',
+    jurisdiction_level: 'private', access_method: 'manual', access_status: 'manual_only',
+    coverage: 'AI-generated daily summaries; NOT an authoritative property record',
+    terms_summary: 'External report produced outside PlayNexa One. Imported by hand only; every claim starts unverified.',
+    collection_schedule: 'Optional manual paste or upload' },
 ];
+const SOURCE_SEED_COLUMNS = ['key', 'name', 'kind', 'jurisdiction_level', 'state', 'county', 'fips', 'agency', 'base_url',
+  'access_method', 'access_status', 'coverage', 'terms_url', 'terms_summary', 'robots_note', 'refresh_expected',
+  'collection_schedule', 'official_contact'];
 
 function sourceSeedSql() {
   const lit = (v) => (v === null || v === undefined ? 'NULL' : `'${String(v).replace(/'/g, "''")}'`);
-  const rows = SOURCE_REGISTRY_SEED.map((s) => `(${[s.key, s.name, s.kind, s.state === null ? null : (s.state || 'IL'), s.county,
-    s.base_url, s.access_method, s.access_status, s.terms_summary, s.robots_note, s.refresh_expected,
-    s.official_contact].map(lit).join(', ')})`);
-  return `INSERT INTO estatenex_sources (key, name, kind, state, county, base_url, access_method, access_status,
-            terms_summary, robots_note, refresh_expected, official_contact)
+  const rows = SOURCE_REGISTRY_SEED.map((s) => `(${SOURCE_SEED_COLUMNS.map((c) => lit(s[c])).join(', ')})`);
+  return `INSERT INTO estatenex_sources (${SOURCE_SEED_COLUMNS.join(', ')})
           VALUES ${rows.join(',\n                 ')}
           ON CONFLICT (key) DO NOTHING`;
 }
 
 const SEED = [
+  `INSERT INTO estatenex_deal_transitions (from_stage, to_stage, kind)
+   VALUES ${DEAL_TRANSITIONS.map(([f, t, k]) => `('${f}', '${t}', '${k}')`).join(', ')}
+   ON CONFLICT (from_stage, to_stage) DO NOTHING`,
   `INSERT INTO estatenex_jurisdiction_gates (jurisdiction, activity, status, basis, decided_by)
    VALUES ${IL_GATES.map(([a, s, b]) => `('IL', '${a}', '${s}', '${b.replace(/'/g, "''")}', '${SEED_ACTOR}')`).join(', ')}
    ON CONFLICT (jurisdiction, activity) DO NOTHING`,
@@ -761,6 +942,7 @@ const ROLLBACK_EXTRA_DDL = Object.freeze([
   'DROP FUNCTION IF EXISTS estatenex_deals_gate() CASCADE',
   'DROP FUNCTION IF EXISTS estatenex_deals_history() CASCADE',
   'DROP FUNCTION IF EXISTS estatenex_property_facts_values_frozen() CASCADE',
+  'DROP FUNCTION IF EXISTS estatenex_approval_refs_guard() CASCADE',
   ...['estatenex_property_events', 'estatenex_deal_stage_history', 'estatenex_audit_log']
     .map((t) => `DROP FUNCTION IF EXISTS ${t}_append_only() CASCADE`),
 ]);
@@ -773,5 +955,7 @@ module.exports = {
   IDENTITY_STATUSES, VERIFICATION_STATUSES, FACT_CLASSES, MONETARY_FIELDS, LIEN_TYPES, EVENT_TYPES,
   SALE_AUTHORITIES, AUCTION_STATUSES, LISTING_TYPES, LISTING_STATUSES, VALUATION_TYPES, CONFIDENCE,
   STRATEGIES, OPPORTUNITY_STATUSES, RECOMMENDATIONS, DEAL_STAGES, APPROVAL_GATED_STAGES,
+  TRANSITION_KINDS, DEAL_TRANSITIONS, ACTIVE_STAGES, TERMINAL_STAGES, AMEND_REQUIRES_APPROVAL,
+  JURISDICTION_LEVELS, OPERATIONAL_STATUSES,
   APPROVAL_STATUSES, GATE_ACTIVITIES, GATE_STATUSES, ENTITY_TYPES, TASK_STATUSES,
 };
