@@ -28,6 +28,10 @@ const { politeClient } = require('../lib/estatenex/http');
 const lakeSheriff = require('../lib/estatenex/connectors/lake-sheriff');
 const lakeParcels = require('../lib/estatenex/connectors/lake-parcels');
 const schema = require('../lib/estatenex/schema');
+const early = require('../lib/estatenex/early-acquisition');
+const { analyzeOffer, OfferInputError } = require('../lib/estatenex/offer');
+const compliance = require('../lib/estatenex/compliance');
+const acq = require('../lib/estatenex/acquisition-schema');
 
 const router = express.Router();
 
@@ -406,6 +410,154 @@ router.put('/estatenex/research-tasks/:id', ...gate, async (req, res) => {
     if (!t) return res.status(404).json({ error: 'not found' });
     res.json(t);
   } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+// ══ EARLY ACQUISITION (Founder Directive 004) ═══════════════════════════════
+// The clock is read HERE, once per request, in Chicago time; the engines below never read it.
+const chicagoToday = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+
+router.get('/estatenex/early-acquisition/briefing', ...gate, async (req, res) => {
+  try { res.json(await early.briefing((sql, p) => query(sql, p), { today: chicagoToday() })); }
+  catch (e) { fail(res, e, 'build the briefing'); }
+});
+
+// Timeline, distress evidence, ownership roles (no contact details) and a dry compliance evaluation.
+router.get('/estatenex/properties/:id/acquisition', ...gate, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: 'bad property id' });
+    const q = (sql, p) => query(sql, p);
+    const row = (await q(`${early.TIMELINE_INPUTS_SQL.replace('ORDER BY p.id', '')} AND p.id = $1`, [id])).rows[0];
+    const prop = (await q(`SELECT id, state, county, normalized_address FROM estatenex_properties WHERE id=$1`, [id])).rows[0];
+    if (!prop) return res.status(404).json({ error: 'not found' });
+    const timeline = row ? early.timelineFor(row, chicagoToday()) : null;
+    const signals = (await q(`SELECT s.signal, s.signal_date, s.observed_at, s.verification_status, src.name AS source
+        FROM estatenex_distress_signals s JOIN estatenex_sources src ON src.id = s.source_id WHERE s.property_id=$1 ORDER BY s.signal_date NULLS LAST, s.id`, [id])).rows;
+    const cases = (await q(`SELECT case_number, county, filed_on, served_on, judgment_on, judgment_amount, abandoned_finding, sale_date, status, verification_status
+        FROM estatenex_foreclosure_cases WHERE property_id=$1 ORDER BY id`, [id])).rows;
+    const ownership = (await q(`SELECT role, owner_name, instrument_ref, verification_status, verified_at, observed_at, conflict_note
+        FROM estatenex_ownership_records WHERE property_id=$1 ORDER BY role, id`, [id])).rows;
+    const conflict = (await q(`SELECT distinct_owner_names FROM estatenex_ownership_conflicts WHERE property_id=$1`, [id])).rows[0] || null;
+    const analyses = (await q(`SELECT id, status, engine_version, created_at, result->'result'->'maximum_allowable_offer_cents' AS mao_cents
+        FROM estatenex_offer_analyses WHERE property_id=$1 ORDER BY id DESC LIMIT 10`, [id])).rows;
+    const auction = row && (row.sale_date || row.case_sale_date);
+    const evaluation = compliance.evaluate({ jurisdiction: prop.state, units: null,
+      distress: { in_foreclosure: !!(auction || cases.length || signals.some((s) => acq.FORECLOSURE_SIGNALS.includes(s.signal))) || null,
+        tax_sale_risk: signals.some((s) => s.signal === 'tax_sale') || null, loan_30_days_delinquent: null },
+      strategy: String(req.query.strategy || 'fix_and_flip'), structure: 'purchase', channels: ['mail'] });
+    res.json({ property: prop, timeline, foreclosure_cases: cases, distress_signals: signals, ownership,
+      ownership_conflict: conflict, offer_analyses: analyses, compliance: evaluation,
+      notes: ['A taxpayer of record, occupant or borrower is not the legal owner.', 'A distress indicator does not establish willingness to sell.'] });
+  } catch (e) { fail(res, e, 'load the acquisition view'); }
+});
+
+// ── writes (admin / super admin, via the 'rw' tier) ──
+router.post('/estatenex/offer-analyses', ...gate, async (req, res) => {
+  try {
+    const { property_id: propertyId, deal_id: dealId, inputs } = req.body || {};
+    if (!Number.isSafeInteger(propertyId)) return res.status(400).json({ error: 'property_id is required' });
+    let result;
+    try { result = analyzeOffer(inputs); } catch (e) {
+      if (e instanceof OfferInputError || e instanceof TypeError) return res.status(400).json({ error: e.message });
+      throw e;
+    }
+    const saved = await asActor(req, async (q) => (await q(`INSERT INTO estatenex_offer_analyses (property_id, deal_id, engine_version, inputs, result, status, created_by)
+        VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id, created_at`,
+      [propertyId, dealId || null, result.engine_version, JSON.stringify(inputs), JSON.stringify(result), result.status, String(req.user.id)])).rows[0]);
+    res.json({ id: saved.id, created_at: saved.created_at, ...result });
+  } catch (e) { fail(res, e, 'record the offer analysis'); }
+});
+
+router.post('/estatenex/early-acquisition/run', ...gate, async (req, res) => {
+  try { res.json(await asActor(req, (q) => early.run(q, { today: chicagoToday(), by: `agent:early_acquisition/${req.user.id}` }))); }
+  catch (e) { fail(res, e, 'run early acquisition research'); }
+});
+
+// A drafting aid: checks wording against the compliance rules. Stores nothing.
+router.post('/estatenex/drafts/lint', ...gate, (req, res) => {
+  const { text, kind } = req.body || {};
+  if (typeof text !== 'string' || !text.trim()) return res.status(400).json({ error: 'text is required' });
+  res.json({ ...compliance.lintDraft(text, { kind: kind === 'other' ? 'other' : 'seller_proposal' }), alternatives_notice: compliance.ALTERNATIVES_NOTICE });
+});
+
+// Ownership research results: recorded by a person, with the document that supports them.
+router.post('/estatenex/properties/:id/ownership', ...gate, async (req, res) => {
+  try {
+    const b = req.body || {};
+    const id = Number(req.params.id);
+    if (!acq.OWNERSHIP_ROLES.includes(b.role)) return res.status(400).json({ error: `role must be one of ${acq.OWNERSHIP_ROLES.join(', ')}` });
+    if (!b.owner_name || !b.source_key) return res.status(400).json({ error: 'owner_name and source_key are required' });
+    const verified = b.verification_status === 'verified';
+    const r = await asActor(req, async (q) => {
+      const src = (await q(`SELECT id FROM estatenex_sources WHERE key=$1`, [b.source_key])).rows[0];
+      if (!src) throw Object.assign(new Error('unknown source'), { status: 400 });
+      return (await q(`INSERT INTO estatenex_ownership_records (property_id, owner_name, owner_type, role, mailing_address, instrument_ref, source_id,
+            verification_status, verified_by, verified_at, conflict_note)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id, role, verification_status`,
+        [id, b.owner_name, b.owner_type || null, b.role, b.mailing_address || null, b.instrument_ref || null, src.id,
+          verified ? 'verified' : 'unverified', verified ? String(req.user.id) : null, verified ? new Date() : null, b.conflict_note || null])).rows[0];
+    });
+    res.json(r);
+  } catch (e) { res.status(e.status || (e.code === '23514' ? 409 : 500)).json({ error: e.code === '23514' ? `refused: ${e.message}` : e.message }); }
+});
+
+// ── CONTACTS: personal information. Super admin only, in addition to every other gate. ──
+// Directive 004 §4: restricted module. Fails closed. Contact details appear nowhere else in the API.
+function contactsGate(req, res, next) {
+  if (req.user && req.user.role === 'super_admin') return next();
+  return res.status(403).json({ error: 'EstateNex contact records are restricted' });
+}
+// A rule the database enforced is a 409; input it could not accept (missing, malformed, unknown
+// reference) is a 400; anything else is ours, and says only that it failed.
+const PG_RULE = new Set(['23514', '23505']);
+const PG_INPUT = new Set(['23502', '23503', '22P02', '22007', '22008', '22001']);
+function pgRefusal(res, e) {
+  if (PG_RULE.has(e.code)) return res.status(409).json({ error: `refused: ${e.message}` });
+  if (PG_INPUT.has(e.code)) return res.status(400).json({ error: `invalid input: ${e.message}` });
+  console.error('[estatenex] contacts:', e.message);
+  return res.status(500).json({ error: 'could not save' });
+}
+
+router.post('/estatenex/parties', ...gate, contactsGate, async (req, res) => {
+  try {
+    const { kind, name } = req.body || {};
+    res.json(await asActor(req, async (q) => (await q(`INSERT INTO estatenex_parties (kind, name, created_by) VALUES ($1,$2,$3) RETURNING id, kind, name`,
+      [kind, name, String(req.user.id)])).rows[0]));
+  } catch (e) { pgRefusal(res, e); }
+});
+router.get('/estatenex/parties/:id/contacts', ...gate, contactsGate, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const contacts = (await query(`SELECT c.id, c.channel, c.value, c.source_kind, c.source_ref, c.obtained_at, c.verified_at, c.confidence, c.consent_status,
+        EXISTS (SELECT 1 FROM estatenex_contact_suppressions s WHERE s.contact_id = c.id OR (s.party_id = c.party_id AND (s.channel IS NULL OR s.channel = c.channel))) AS suppressed
+        FROM estatenex_contacts c WHERE c.party_id = $1 ORDER BY c.id`, [id])).rows;
+    const suppressions = (await query(`SELECT id, contact_id, channel, reason, recorded_at FROM estatenex_contact_suppressions WHERE party_id=$1 OR contact_id IN (SELECT id FROM estatenex_contacts WHERE party_id=$1) ORDER BY id`, [id])).rows;
+    res.json({ party_id: id, contacts, suppressions });
+  } catch (e) { fail(res, e, 'load contacts'); }
+});
+router.post('/estatenex/contacts', ...gate, contactsGate, async (req, res) => {
+  try {
+    const b = req.body || {};
+    const cols = ['party_id', 'channel', 'value', 'source_kind', 'source_ref', 'provider_approval_ref', 'obtained_at', 'confidence', 'consent_status', 'consent_ref', 'preference_note'];
+    const vals = cols.map((c) => (b[c] === undefined ? null : b[c]));
+    res.json(await asActor(req, async (q) => (await q(`INSERT INTO estatenex_contacts (${cols.join(',')}, created_by)
+        VALUES (${cols.map((_, i) => `$${i + 1}`).join(',')}, $${cols.length + 1}) RETURNING id, channel, source_kind, consent_status`, [...vals, String(req.user.id)])).rows[0]));
+  } catch (e) { pgRefusal(res, e); }
+});
+router.post('/estatenex/suppressions', ...gate, contactsGate, async (req, res) => {
+  try {
+    const { party_id: partyId, contact_id: contactId, channel, reason, note } = req.body || {};
+    res.json(await asActor(req, async (q) => (await q(`INSERT INTO estatenex_contact_suppressions (party_id, contact_id, channel, reason, note, recorded_by)
+        VALUES ($1,$2,$3,$4,$5,$6) RETURNING id, reason`, [partyId || null, contactId || null, channel || null, reason, note || null, String(req.user.id)])).rows[0]));
+  } catch (e) { pgRefusal(res, e); }
+});
+router.post('/estatenex/outreach-log', ...gate, contactsGate, async (req, res) => {
+  try {
+    const b = req.body || {};
+    res.json(await asActor(req, async (q) => (await q(`INSERT INTO estatenex_outreach_log (deal_id, party_id, contact_id, channel, direction, occurred_at, outcome, logged_by)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id, direction, outcome`,
+      [b.deal_id || null, b.party_id, b.contact_id || null, b.channel, b.direction, b.occurred_at, b.outcome, String(req.user.id)])).rows[0]));
+  } catch (e) { pgRefusal(res, e); }
 });
 
 module.exports = router;

@@ -230,7 +230,96 @@ window.enShowProperty = async function enShowProperty(id) {
       + '<div class="sn-toolbar"><input id="en-task-title" class="sn-input sn-grow" placeholder="New research task, e.g. Pull title commitment"><select id="en-task-type" class="sn-select">'
       + ['title_search', 'lien_search', 'site_visit', 'confirm_with_source', 'comparable_sales', 'occupancy_check'].map(t => '<option value="' + t + '">' + t.replace(/_/g, ' ') + '</option>').join('')
       + '</select><button class="btn-primary sn-btn-sm" onclick="enAddTask(' + Number(p.id) + ')">Add task</button></div>')
-    + enPanel('History', events ? '<table class="sn-table"><tbody>' + events + '</tbody></table>' : '<p class="sn-fine">No events.</p>', 'append-only');
+    + enPanel('History', events ? '<table class="sn-table"><tbody>' + events + '</tbody></table>' : '<p class="sn-fine">No events.</p>', 'append-only')
+    + '<div id="en-acq-' + Number(p.id) + '"></div>';
+  enLoadAcquisition(Number(p.id));
+};
+
+// ── Early acquisition: timeline, distress evidence and compliance for one property ──
+const EN_BAND = { under_45: ['s-lost', 'under 45 days — expedited review'], '45_to_90': ['s-proposal_sent', '45–90 days'],
+  more_than_90: ['s-intake', 'more than 90 days'], no_auction_scheduled: ['s-new', 'no auction scheduled'], sale_passed: ['s-new', 'sale date passed'] };
+const EN_SEVERITY = { block: 's-lost', requires_counsel: 's-proposal_sent', info: 's-new' };
+async function enLoadAcquisition(id) {
+  const host = document.getElementById('en-acq-' + id);
+  if (!host) return;
+  const got = await apGet('/estatenex/properties/' + id + '/acquisition');
+  if (!got.ok) { host.innerHTML = apErrorCard('Timeline and compliance', got, 'enLoadAcquisition(' + id + ')'); return; }
+  const d = got.data; const t = d.timeline;
+  const band = t ? (EN_BAND[t.band] || ['s-new', t.band]) : null;
+  const dates = t && t.dates.length ? '<table class="sn-table"><thead><tr><th>Date</th><th>Event</th><th>Kind</th></tr></thead><tbody>'
+    + t.dates.map(x => '<tr><td class="nowrap">' + enEsc(x.date) + (x.date_end ? ' – ' + enEsc(x.date_end) : '') + '</td><td>' + enEsc(x.label)
+      + (x.basis ? '<span class="sn-sub2">' + enEsc(x.basis) + '</span>' : '') + '</td><td>'
+      + pill(x.kind === 'source_reported' ? 's-signed' : 's-new', x.kind === 'source_reported' ? 'from source' : 'statutory estimate') + '</td></tr>').join('')
+    + '</tbody></table>' : '<p class="sn-fine">No foreclosure dates recorded for this property.</p>';
+  const gaps = t && t.gaps.length ? '<ul class="sn-list">' + t.gaps.map(g => '<li class="sn-fine">' + enEsc(g) + '</li>').join('') + '</ul>' : '';
+  const notes = t ? (t.notes.concat(t.reminders)).map(n => '<p class="sn-fine">' + enEsc(n) + '</p>').join('') : '';
+  const findings = (d.compliance.findings || []).map(f => '<tr><td>' + pill(EN_SEVERITY[f.severity] || 's-new', f.severity.replace(/_/g, ' ')) + '</td><td>' + enEsc(f.message)
+    + '<span class="sn-sub2">' + enEsc(f.basis) + '</span></td></tr>').join('');
+  host.innerHTML = '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:14px">'
+    + enPanel('Foreclosure timeline', (band ? '<p>' + pill(band[0], band[1]) + (t.days_to_sale != null ? ' <span class="sn-fine">' + t.days_to_sale + ' days to the scheduled sale</span>' : '') + '</p>' : '')
+      + dates + (gaps ? '<p class="sn-strong" style="margin-top:8px">Missing for a full timeline</p>' + gaps : '') + notes, t ? t.engine_version : '')
+    + enPanel('Compliance gates', '<p>' + pill(d.compliance.result === 'clear' ? 's-signed' : d.compliance.result === 'blocked' ? 's-lost' : 's-proposal_sent', d.compliance.result.replace(/_/g, ' ')) + '</p>'
+      + (findings ? '<table class="sn-table"><tbody>' + findings + '</tbody></table>' : '') + '<p class="sn-fine">' + enEsc(d.compliance.note) + '</p>', d.compliance.rules_version)
+    + '</div>';
+}
+window.enLoadAcquisition = enLoadAcquisition;
+
+// ── EARLY ACQUISITION page: the daily briefing (Directive 004 §12) ──
+async function enEarlyPage() {
+  const c = enContent();
+  c.innerHTML = '<div class="sn"><p style="color:#888;padding:20px">Building the briefing…</p></div>';
+  const got = await apGet('/estatenex/early-acquisition/briefing');
+  if (!got.ok) { c.innerHTML = '<div class="sn">' + apErrorCard('Early acquisition briefing', got, "pages['estatenex-early']()") + '</div>'; return; }
+  const b = got.data;
+  const rows = b.properties.map(p => {
+    const band = EN_BAND[p.band] || ['s-new', p.band];
+    return '<tr style="cursor:pointer" onclick="enOpenProperty(' + Number(p.property_id) + ')">'
+      + '<td><span class="sn-strong">' + enEsc(p.address || ('Property #' + p.property_id)) + '</span><span class="sn-sub2">' + enEsc(p.county) + ' County</span></td>'
+      + '<td>' + pill(band[0], band[1]) + '</td><td class="num">' + (p.days_to_sale != null ? p.days_to_sale : enDash) + '</td>'
+      + '<td class="nowrap">' + (p.sale_date ? enEsc(p.sale_date) : enDash) + '</td>'
+      + '<td>' + (p.owner_verified ? pill('s-signed', 'verified') : pill('s-new', 'not verified')) + '</td>'
+      + '<td>' + (p.case_known ? pill('s-signed', 'recorded') : pill('s-new', 'unknown')) + '</td></tr>';
+  }).join('');
+  const bandStats = [['under_45', 'Under 45 days'], ['45_to_90', '45–90 days'], ['more_than_90', 'More than 90 days'], ['no_auction_scheduled', 'No auction scheduled']]
+    .map(([k, l]) => enStat(l, b.bands[k] || 0)).join('');
+  const sources = (b.unavailable_sources || []).map(s => '<li><strong>' + enEsc(s.name) + '</strong> — <span class="sn-fine">' + enEsc(s.access_status.replace(/_/g, ' ')) + '</span></li>').join('');
+  const tasks = (b.outstanding_research_tasks || []).map(t => '<li>' + enEsc(t.task_type.replace(/_/g, ' ')) + ': <strong>' + t.n + '</strong></li>').join('');
+  const deals = (b.deals_by_stage || []).map(t => '<li>' + enEsc(t.stage.replace(/_/g, ' ')) + ': <strong>' + t.n + '</strong></li>').join('');
+  c.innerHTML = '<div class="sn"><div class="sn-head"><div><h2>Early Acquisition</h2><p class="sn-sub">Briefing for ' + enEsc(b.today)
+    + ' · ' + enEsc(b.basis) + '</p></div><div class="sn-head-right"><button class="btn-primary sn-btn-sm" onclick="enRunEarly()">Run research</button></div></div>'
+    + '<div class="sn-stats">' + enStat('New foreclosure filings', b.new_foreclosure_filings) + enStat('New distress signals', b.new_distress_signals)
+    + enStat('Verified owners', b.verified_ownership_properties) + enStat('Approved contact records', b.approved_contact_records) + '</div>'
+    + '<div class="sn-stats">' + bandStats + '</div>'
+    + enPanel('Properties by time remaining', rows ? '<table class="sn-table"><thead><tr><th>Property</th><th>Band</th><th>Days to sale</th><th>Sale date</th><th>Legal owner</th><th>Court case</th></tr></thead><tbody>' + rows + '</tbody></table>'
+      : '<p class="sn-fine">No property has foreclosure timeline evidence yet.</p>', b.in_target_window + ' in the 45–180 day target window (internal target)')
+    + '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px">'
+    + enPanel('Outstanding research', tasks ? '<ul class="sn-list">' + tasks + '</ul>' : '<p class="sn-fine">None.</p>')
+    + enPanel('Deals by stage', deals ? '<ul class="sn-list">' + deals + '</ul>' : '<p class="sn-fine">No deals yet.</p>')
+    + enPanel('Early-distress sources not available', sources ? '<ul class="sn-list">' + sources + '</ul>' : '<p class="sn-fine">All available.</p>', 'none enabled until reviewed')
+    + '</div>'
+    + enPanel('Check a draft before anyone sends it', '<textarea id="en-draft" class="sn-input" rows="5" style="width:100%" placeholder="Paste a drafted letter or proposal"></textarea>'
+      + '<div class="sn-toolbar"><button class="btn-secondary sn-btn-sm" onclick="enLintDraft()">Check wording</button></div><div id="en-draft-out"></div>', 'stores nothing')
+    + (b.reminders || []).map(r => '<p class="sn-fine">' + enEsc(r) + '</p>').join('')
+    + '</div>';
+}
+// Open a property's detail from the briefing: go to Find Deals, then show it once the page has drawn.
+window.enOpenProperty = async function enOpenProperty(id) {
+  await pages['estatenex-find']();
+  enShowProperty(id);
+};
+window.enRunEarly = async function enRunEarly() {
+  const r = await enSend('POST', '/estatenex/early-acquisition/run', {});
+  if (!r.ok) { alertBox(r.error); return; }
+  alertBox('Research run: ' + r.data.properties_with_timeline + ' properties; tasks opened — ownership ' + r.data.tasks_opened.ownership_research + ', court case ' + r.data.tasks_opened.foreclosure_case_lookup + '. ' + r.data.note);
+  pages['estatenex-early']();
+};
+window.enLintDraft = async function enLintDraft() {
+  const r = await enSend('POST', '/estatenex/drafts/lint', { text: document.getElementById('en-draft').value });
+  const out = document.getElementById('en-draft-out');
+  if (!r.ok) { out.innerHTML = '<p class="sn-fine is-bad">' + enEsc(r.error) + '</p>'; return; }
+  out.innerHTML = r.data.ok ? '<p>' + pill('s-signed', 'no issues found') + '</p>'
+    : '<ul class="sn-list">' + r.data.issues.map(i => '<li>' + pill('s-lost', i.code.replace(/_/g, ' ').toLowerCase()) + ' ' + enEsc(i.match ? '“' + i.match + '” — ' : '') + '<span class="sn-fine">' + enEsc(i.why) + '</span></li>').join('') + '</ul>'
+      + '<p class="sn-fine">Required notice: ' + enEsc(r.data.alternatives_notice) + '</p>';
 };
 window.enAddTask = async function enAddTask(pid) {
   const title = (document.getElementById('en-task-title') || {}).value; const type = (document.getElementById('en-task-type') || {}).value;
@@ -344,6 +433,7 @@ window.enImportReport = async function enImportReport() {
 const enGuard = (id, title, fn) => (typeof apGuard === 'function' ? apGuard(id, title, fn) : fn);
 pages['estatenex-command'] = enGuard('estatenex-command', 'EstateNex', enCommandPage);
 pages['estatenex-find'] = enGuard('estatenex-find', 'Find Deals', enFindPage);
+pages['estatenex-early'] = enGuard('estatenex-early', 'Early Acquisition', enEarlyPage);
 pages['estatenex-sources'] = enGuard('estatenex-sources', 'Source Registry', enSourcesPage);
 pages['estatenex-runs'] = enGuard('estatenex-runs', 'Collection History', enRunsPage);
 pages['estatenex-import'] = enGuard('estatenex-import', 'Imports', enImportPage);

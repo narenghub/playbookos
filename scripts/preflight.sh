@@ -733,6 +733,11 @@ pf_step "the EstateNex schema enforces what it claims" node scripts/check-estate
 # or disappears, connectors refused until authorised, the four parcel-match outcomes, AI claims never
 # becoming properties.
 pf_step "EstateNex ingestion is idempotent and keeps history" node scripts/check-estatenex-ingest-db.js
+# Founder Directive 004. Contacts need provenance, a verified owner needs a deed, outbound contact is refused
+# unless the deal is at Outreach Approved or later with every gate open, opt-outs suppress permanently,
+# Outreach Approved needs a passing compliance review (with counsel's reference on any foreclosure signal),
+# and Illinois lease-back / repurchase structures are refused.
+pf_step "EstateNex early acquisition rules hold in the database" node scripts/check-estatenex-acquisition-db.js
 
 pf_verdict
 exit $?

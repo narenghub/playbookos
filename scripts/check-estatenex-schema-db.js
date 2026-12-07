@@ -17,6 +17,7 @@ const { execFileSync } = require('child_process');
 const { notExecuted } = require('./lib/pg-cluster');
 const { startTlsCluster, stopTlsCluster } = require('./lib/pg-tls-cluster');
 const schema = require('../src/lib/estatenex/schema');
+const acquisition = require('../src/lib/estatenex/acquisition-schema');
 
 const ROOT = path.join(__dirname, '..');
 const PORT = 55993;
@@ -56,7 +57,7 @@ async function main() {
   else bad(`IL gates wrong: ${JSON.stringify(gates)}`);
   const enabled = (await Q(`SELECT COUNT(*)::int n FROM estatenex_sources WHERE collection_enabled`)).rows[0].n;
   const nsrc = (await Q(`SELECT COUNT(*)::int n FROM estatenex_sources`)).rows[0].n;
-  if (nsrc === schema.SOURCE_REGISTRY_SEED.length && enabled === 0) ok(`${nsrc} sources registered, none enabled for collection`);
+  if (nsrc === schema.SOURCE_REGISTRY_SEED.length + acquisition.ACQUISITION_SOURCE_SEED.length && enabled === 0) ok(`${nsrc} sources registered, none enabled for collection`);
   else bad(`sources: ${nsrc} registered, ${enabled} enabled`);
 
   // ── 2. the attacks ─────────────────────────────────────────────────────────
@@ -193,10 +194,18 @@ async function main() {
   const approve = (dealId, action, version, extra = '') => c.query(
     `INSERT INTO estatenex_approval_refs (deal_id,action,deal_version,requested_by,status,decided_by,decided_at${extra ? ',expires_at' : ''})
      VALUES ($1,$2,$3,'fx-requester','approved','fx-founder',NOW()${extra ? `,${extra}` : ''}) RETURNING id`, [dealId, action, version]);
+  // The early-acquisition module (applied by the same migration chain) also requires a passing
+  // compliance review to enter outreach_approved. Every fixture deal gets one per version up front, so
+  // each check below is refused for the reason it names — the approval rules — and not for that one.
+  const passReviews = async (dealId) => {
+    for (const v of [1, 2, 3]) await c.query(`INSERT INTO estatenex_compliance_reviews (deal_id,deal_version,rules_version,findings,result,counsel_ref,reviewed_by)
+      VALUES ($1,$2,'fixture','[]','pass','FX-COUNSEL','fx-reviewer')`, [dealId, v]);
+  };
   const stage = (dealId, st, reason) => c.query(`UPDATE estatenex_deals SET stage=$2${reason ? ', transition_reason=$3' : ''} WHERE id=$1`,
     reason ? [dealId, st, reason] : [dealId, st]);
   const deal = await allowed('a wholesale deal is created at discovered', async () =>
     (await one(`INSERT INTO estatenex_deals (property_id,strategy,jurisdiction,created_by) VALUES ($1,'wholesale','IL','fx') RETURNING id`, [p1])).id);
+  await passReviews(deal);
   await expect('creating a deal in any stage other than discovered', '23514',
     () => c.query(`INSERT INTO estatenex_deals (property_id,strategy,jurisdiction,stage,created_by) VALUES ($1,'fix_and_flip','IL','ownership_research','fx')`, [p1]));
   await expect('skipping ahead: discovered → underwriting is not an edge', '23514', () => stage(deal, 'underwriting'));
@@ -215,6 +224,7 @@ async function main() {
   });
   const other = await allowed('a second deal exists', async () =>
     (await one(`INSERT INTO estatenex_deals (property_id,strategy,jurisdiction,created_by) VALUES ($1,'fix_and_flip','IL','fx') RETURNING id`, [p1])).id);
+  await passReviews(other);
   await expect("another deal's approval used for this deal", '23514', async () => {
     await approve(other, 'enter:outreach_approved', 1); await stage(deal, 'outreach_approved');
   });
@@ -280,6 +290,7 @@ async function main() {
   // jurisdiction gates, reached through legitimate approvals
   const d3 = await allowed('a third (wholesale) deal walks to outreach_approved with a proper approval', async () => {
     const id = (await one(`INSERT INTO estatenex_deals (property_id,strategy,jurisdiction,created_by) VALUES ($1,'wholesale','IL','fx') RETURNING id`, [p1])).id;
+    await passReviews(id);
     for (const st of ['ownership_research', 'owner_verified', 'contact_verification', 'underwriting', 'compliance_review']) await stage(id, st);
     await approve(id, 'enter:outreach_approved', 1); await stage(id, 'outreach_approved');
     return id;
@@ -365,7 +376,7 @@ async function main() {
   else bad(`rollback: exit ${r2.code}, ${left} estatenex tables left, ${fns} functions left, others ${others}→${othersAfter}, users ${usersBefore}→${usersAfter}`);
   const re = node('scripts/migrate-estatenex.js', ['--apply'], env);
   const back = (await Q(`SELECT COUNT(*)::int n FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE' AND table_name LIKE 'estatenex\\_%'`)).rows[0].n;
-  if (re.code === 0 && back === schema.CREATED_TABLES.length) ok('re-apply after rollback restores the full schema'); else bad(`re-apply after rollback: exit ${re.code}, ${back} tables`);
+  if (re.code === 0 && back === schema.CREATED_TABLES.length + acquisition.CREATED_TABLES.length) ok('re-apply after rollback restores the full schema, both modules'); else bad(`re-apply after rollback: exit ${re.code}, ${back} tables`);
 
   await pool.end();
 }

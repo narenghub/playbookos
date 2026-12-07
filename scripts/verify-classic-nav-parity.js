@@ -187,9 +187,9 @@ console.log(`${roles.length} roles\n`);
 // 2026-12-07, EstateNex Property Intelligence (PR #3): the same TWO roles gain the four EstateNex
 // workspace pages, all on [["estatenex"]]. `estatenex-command` landed in the previous PR and is baseline.
 const EXPECTED = {
-  super_admin:          { gained: ['estatenex-find', 'estatenex-sources', 'estatenex-runs', 'estatenex-import'], lost: [] },
-  admin:                { gained: ['estatenex-find', 'estatenex-sources', 'estatenex-runs', 'estatenex-import'], lost: [] },
-  estatenex_team:       { gained: ['estatenex-find', 'estatenex-sources', 'estatenex-runs', 'estatenex-import'], lost: [] },
+  super_admin:          { gained: ['estatenex-early'], lost: [] },
+  admin:                { gained: ['estatenex-early'], lost: [] },
+  estatenex_team:       { gained: ['estatenex-early'], lost: [] },
 };
 // Retired to empty, because 'outreach' is now in the BASELINE. Left as-is it expected every unchanged
 // role to gain a page it already has — which is harmless only while no role's nav differs at all, and

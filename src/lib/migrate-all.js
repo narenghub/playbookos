@@ -437,6 +437,17 @@ const SCHEMA_STEPS = [
     run: (q) => applyVersioned(q, require('./estatenex/schema')),
   },
   {
+    // EstateNex early acquisition (Founder Directive 004): parties, restricted contacts with
+    // provenance, append-only suppressions, an outreach log whose trigger refuses outbound contact
+    // unless every gate is open, foreclosure cases, distress signals, append-only offer analyses and
+    // compliance reviews, and the deal rule that Outreach Approved needs a passing review (with
+    // counsel's reference where there is any foreclosure signal). Seeds early-distress sources,
+    // none enabled, ON CONFLICT DO NOTHING.
+    name: 'EstateNex early acquisition (v1)',
+    required: true,
+    run: (q) => applyVersioned(q, require('./estatenex/acquisition-schema')),
+  },
+  {
     name: 'PRPA intake schema (v3)',
     required: true,
     run: (q) => applyVersioned(q, require('./office/intake-schema')),

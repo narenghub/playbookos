@@ -11,13 +11,18 @@
 // and it refuses if any non-seed row exists unless --even-with-data is also given, so a rollback
 // cannot quietly delete collected evidence.
 //
-// Rollback touches ONLY tables named in schema.js ROLLBACK_ORDER — every one prefixed estatenex_.
+// Rollback touches ONLY tables named in the modules' ROLLBACK_ORDER — every one prefixed estatenex_ —
+// and removes the early-acquisition module (acquisition-schema.js) before the foundation it builds on.
 'use strict';
 
 const schema = require('../src/lib/estatenex/schema');
+const acquisition = require('../src/lib/estatenex/acquisition-schema');
+const MODULES = [schema, acquisition];                     // apply order; rollback runs it reversed
+const ALL_TABLES = MODULES.flatMap((m) => m.CREATED_TABLES);
+const SEED_SOURCE_KEYS = [...schema.SOURCE_REGISTRY_SEED, ...acquisition.ACQUISITION_SOURCE_SEED].map((s) => s.key);
 
 const args = new Set(process.argv.slice(2));
-const USAGE = `EstateNex schema ${schema.VERSION}
+const USAGE = `EstateNex schema ${MODULES.map((m) => m.VERSION).join(' + ')}
 Usage: node scripts/migrate-estatenex.js --check | --apply | --rollback --i-understand-this-deletes-estatenex-data [--even-with-data]`;
 
 (async () => {
@@ -27,16 +32,18 @@ Usage: node scripts/migrate-estatenex.js --check | --apply | --rollback --i-unde
 
   if (args.has('--check')) {
     const missing = [];
-    for (const t of schema.CREATED_TABLES) if (!(await exists(t))) missing.push(t);
-    console.log(`EstateNex schema ${schema.VERSION}: ${schema.CREATED_TABLES.length - missing.length}/${schema.CREATED_TABLES.length} tables present`);
+    for (const t of ALL_TABLES) if (!(await exists(t))) missing.push(t);
+    console.log(`EstateNex schema ${MODULES.map((m) => m.VERSION).join(' + ')}: ${ALL_TABLES.length - missing.length}/${ALL_TABLES.length} tables present`);
     if (missing.length) console.log(`  missing: ${missing.join(', ')}`);
     process.exit(missing.length ? 2 : 0);
   }
 
   if (args.has('--apply')) {
     const { applyVersioned } = require('../src/lib/migrate-all');
-    const r = await applyVersioned(query, schema);
-    console.log(`applied ${r.version}: ${r.statements} statements`);
+    for (const m of MODULES) {
+      const r = await applyVersioned(query, m);
+      console.log(`applied ${r.version}: ${r.statements} statements`);
+    }
     process.exit(0);
   }
 
@@ -47,13 +54,13 @@ Usage: node scripts/migrate-estatenex.js --check | --apply | --rollback --i-unde
   }
   // Seed rows are policy the migration wrote; anything else is evidence somebody collected or entered.
   const counts = {};
-  for (const t of schema.CREATED_TABLES) {
+  for (const t of ALL_TABLES) {
     if (!(await exists(t))) continue;
     let sql = `SELECT COUNT(*)::int n FROM ${t}`;
     if (t === 'estatenex_jurisdiction_gates') sql += ` WHERE decided_by <> '${schema.SEED_ACTOR}'`;
     if (t === 'estatenex_sources') sql += ` WHERE key <> ALL($1)`;
     if (t === 'estatenex_audit_log') sql += ` WHERE COALESCE(actor,'') <> ''`;
-    const n = (await query(sql, t === 'estatenex_sources' ? [schema.SOURCE_REGISTRY_SEED.map((s) => s.key)] : [])).rows[0].n;
+    const n = (await query(sql, t === 'estatenex_sources' ? [SEED_SOURCE_KEYS] : [])).rows[0].n;
     if (n) counts[t] = n;
   }
   if (Object.keys(counts).length && !args.has('--even-with-data')) {
@@ -62,6 +69,9 @@ Usage: node scripts/migrate-estatenex.js --check | --apply | --rollback --i-unde
     console.log('Export it first. To drop it anyway add --even-with-data.');
     process.exit(2);
   }
+  // The acquisition module first: its trigger, view and columns sit on foundation tables.
+  for (const stmt of acquisition.ROLLBACK_EXTRA_DDL) await query(stmt);
+  for (const t of acquisition.ROLLBACK_ORDER) { await query(`DROP TABLE IF EXISTS ${t}`); console.log(`  dropped ${t}`); }
   for (const stmt of ['DROP VIEW IF EXISTS estatenex_property_current_facts']) await query(stmt);
   for (const t of schema.ROLLBACK_ORDER) { await query(`DROP TABLE IF EXISTS ${t}`); console.log(`  dropped ${t}`); }
   for (const stmt of schema.ROLLBACK_EXTRA_DDL) await query(stmt);

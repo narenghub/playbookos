@@ -46,7 +46,42 @@ const REVIEWED_WRITES = [
   'post /estatenex/sources/:key/access-review', 'post /estatenex/sources/:key/collection',
   'post /estatenex/sources/il_lake_sheriff_sales/run', 'post /estatenex/parcel-matches',
   'post /estatenex/research-tasks', 'put /estatenex/research-tasks/:id',
+  // Founder Directive 004
+  'post /estatenex/offer-analyses', 'post /estatenex/early-acquisition/run', 'post /estatenex/drafts/lint',
+  'post /estatenex/properties/:id/ownership', 'post /estatenex/parties', 'post /estatenex/contacts',
+  'post /estatenex/suppressions', 'post /estatenex/outreach-log',
 ];
+
+test('contact records (personal information) are super admin only — not admin, not the team', () => {
+  const { TEMPLATES } = require('../permissions/templates');
+  const contactKeys = ['estatenex.parties.create', 'estatenex.contacts.list', 'estatenex.contacts.create',
+    'estatenex.suppressions.create', 'estatenex.outreach_log.create'];
+  for (const k of contactKeys) {
+    assert.ok(TEMPLATES.super_admin.grants.includes(k), `super_admin lacks ${k}`);
+    assert.ok(!TEMPLATES.admin.grants.includes(k), `admin must not hold ${k}`);
+    assert.ok(!TEMPLATES.estatenex_team.grants.includes(k), `team must not hold ${k}`);
+  }
+  // and the route itself refuses anyone but super_admin, whatever the templates say
+  const router = require('../../api/estatenex.routes');
+  const layer = router.stack.find((l) => l.route && l.route.path === '/estatenex/parties/:id/contacts');
+  const gateFn = layer.route.stack.map((s) => s.handle).find((h) => h.name === 'contactsGate');
+  assert.ok(gateFn, 'contactsGate missing from the contacts route');
+  let status = 0; const res = { status(c) { status = c; return this; }, json() { return this; } };
+  gateFn({ user: { role: 'admin' } }, res, () => { status = 200; });
+  assert.equal(status, 403);
+  gateFn({ user: { role: 'super_admin' } }, res, () => { status = 200; });
+  assert.equal(status, 200);
+});
+
+test('no EstateNex read route outside the contacts routes selects from the contacts table', () => {
+  const src = require('fs').readFileSync(require('path').join(__dirname, '../../api/estatenex.routes.js'), 'utf8');
+  const blocks = src.split(/\nrouter\./).slice(1);
+  for (const b of blocks) {
+    if (/contactsGate/.test(b.split('\n')[0])) continue;
+    assert.ok(!/FROM estatenex_contacts c WHERE c\.party_id/.test(b), `a non-restricted route reads contact values: ${b.split('\n')[0]}`);
+    assert.ok(!/c\.value/.test(b), `a non-restricted route selects contact values: ${b.split('\n')[0]}`);
+  }
+});
 test('the EstateNex router writes only through the reviewed list', () => {
   const router = require('../../api/estatenex.routes');
   const writes = router.stack.filter(l => l.route)
