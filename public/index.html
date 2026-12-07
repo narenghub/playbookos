@@ -1084,7 +1084,7 @@ const NAV_SECTIONS = [
   // EstateNex — the real estate investment OS (internal only). admin + super_admin via the bypass, plus
   // the estatenex_team role through its own family of one, so the section widens by that role and
   // nothing else. The page is on [["estatenex"]], a tier no Abiozen role holds.
-  {title:'ESTATENEX', access:['admin','estatenex'], items:[
+  {title:'ESTATENEX', display:'EstateNex', access:['admin','estatenex'], items:[
     {id:'estatenex-command', label:'EstateNex Command Center', icon:'🏘️'},
     {id:'estatenex-find', label:'Find Deals', icon:'🔎'},
     {id:'estatenex-early', label:'Early Acquisition', icon:'⏱️'},
@@ -1372,7 +1372,8 @@ function buildProductSidebar(role, tiers) {
     const items = section.items.filter(it => pageset.has(it.id) && passesPageReads(it.id, role, tiers));
     if (!items.length) return '';
     // Title Case the UPPERCASE section title for pnav only (classic buildNav keeps it verbatim).
-    const secTitle = section.title.toLowerCase().replace(/\b\w/g, c => c.toUpperCase());
+    // A section may carry its own display name where Title Case would misspell a brand (EstateNex).
+    const secTitle = section.display || section.title.toLowerCase().replace(/\b\w/g, c => c.toUpperCase());
     // Collapse state is keyed on the RAW section.title, not the Title-Cased display string, so
     // it survives a product switch (which re-renders this whole sidebar) unchanged.
     const isCollapsed = window._pnavCollapsed.has(section.title);
@@ -1951,8 +1952,28 @@ function closeMobileSidebar() {
   if (ov) ov.classList.remove('show');
 }
 
+// Product context follows the page. Opening a page the active product does not contain (a search
+// result, a link from another page, a deep link) used to leave the previous product's name in the
+// breadcrumb and its sidebar on screen — EstateNex pages appeared under "Abiozen". The page's OWN
+// product becomes active, but only one in which this role can actually see the page; a page shared
+// by several products keeps the current one.
+function syncProductForPage(page) {
+  if (!productNavEnabled()) return;
+  const active = PRODUCTS.find(p => p.key === window._activeProduct);
+  if (active && (active.pages || []).includes(page)) return;
+  const role = (currentUser && currentUser.role) || '';
+  const tiers = roleTiersFor(role);
+  const owner = PRODUCTS.find(p => (p.pages || []).includes(page) && productVisiblePages(p, role, tiers).includes(page));
+  if (!owner || owner.key === window._activeProduct) return;
+  window._activeProduct = owner.key;
+  buildProductBar(role, tiers);
+  buildAwsTopbar(role, tiers);
+  buildProductSidebar(role, tiers);
+}
+
 function navigate(page) {
   closeMobileSidebar();
+  syncProductForPage(page);
   currentPage = page;
   document.querySelectorAll('#nav-links a').forEach(a => a.classList.remove('active'));
   const el = document.getElementById('nav-'+page);

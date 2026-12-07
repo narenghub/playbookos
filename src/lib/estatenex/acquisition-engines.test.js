@@ -104,6 +104,11 @@ test('offer: missing inputs block; estimates and recorded amounts keep it prelim
   const q = analyzeOffer({ ...FLIP, seller: { obligations: [{ kind: 'mortgage_payoff', amount_cents: 1, verified: true }], closing_cost_cents: 0 } });
   assert.equal(q.status, 'preliminary');
   assert.equal(analyzeOffer({ ...FLIP, seller: undefined }).status, 'blocked');
+  const unknown = analyzeOffer({ ...FLIP, seller: null });
+  assert.equal(unknown.status, 'preliminary', 'unknown obligations: computed, never approvable');
+  assert.equal(unknown.result.maximum_allowable_offer_cents, 14350000);
+  assert.equal(unknown.result.seller.status, 'unavailable');
+  assert.ok(unknown.not_approvable.some((x) => /obligations are unknown/.test(x)));
 });
 
 test('offer: a short sale is flagged, not priced in; an over-MAO offer is not approvable', () => {

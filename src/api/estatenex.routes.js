@@ -19,7 +19,7 @@
 
 const express = require('express');
 const { query, withTransaction } = require('../lib/db');
-const { authMiddleware, requireTier } = require('../lib/core');
+const { authMiddleware, requireTier, requireTierRead } = require('../lib/core');
 const { overview } = require('../lib/estatenex/plan');
 const { effectiveProducts } = require('../lib/products/held');
 const ingest = require('../lib/estatenex/ingest');
@@ -32,6 +32,7 @@ const early = require('../lib/estatenex/early-acquisition');
 const { analyzeOffer, OfferInputError } = require('../lib/estatenex/offer');
 const compliance = require('../lib/estatenex/compliance');
 const acq = require('../lib/estatenex/acquisition-schema');
+const pilot = require('../lib/estatenex/pilot');
 
 const router = express.Router();
 
@@ -451,6 +452,48 @@ router.get('/estatenex/properties/:id/acquisition', ...gate, async (req, res) =>
   } catch (e) { fail(res, e, 'load the acquisition view'); }
 });
 
+// ── PILOT & PROPERTY INTELLIGENCE 360 (Founder Directive 005) ──
+router.get('/estatenex/pilot/queue', ...gate, async (req, res) => {
+  try { res.json(await pilot.researchQueue((sql, p) => query(sql, p), { today: chicagoToday() })); }
+  catch (e) { fail(res, e, 'build the research queue'); }
+});
+router.get('/estatenex/properties/:id/intelligence-360', ...gate, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: 'bad property id' });
+    const r = await pilot.intelligence360((sql, p) => query(sql, p), id, { today: chicagoToday() });
+    if (!r) return res.status(404).json({ error: 'not found' });
+    res.json(r);
+  } catch (e) { fail(res, e, 'build Property Intelligence 360'); }
+});
+// Research the pilot (or named properties) against the Lake County tax-parcel record. Read-only
+// requests to a county API through the polite client; contacts no one; records unverified evidence.
+router.post('/estatenex/pilot/research', ...gate, async (req, res) => {
+  try {
+    const today = chicagoToday();
+    const q0 = (sql, p) => query(sql, p);
+    const queue = await pilot.researchQueue(q0, { today });
+    const want = Array.isArray((req.body || {}).property_ids) && req.body.property_ids.length ? req.body.property_ids.map(Number) : queue.pilot_ids;
+    const pins = Object.fromEntries(queue.queue.filter((r) => r.candidate_pin).map((r) => [String(r.property_id), r.candidate_pin]));
+    const source = await ingest.getSource(q0, 'il_lake_tax_parcel_info');
+    if (!source.collection_enabled) return res.status(409).json({ error: 'il_lake_tax_parcel_info is not enabled; record its access review first' });
+    const client = politeClient({ accessMethod: source.access_method, minIntervalMs: source.rate_limit_ms, maxRequests: source.max_requests_per_run });
+    const results = await asActor(req, async (q) => {
+      const { run } = await ingest.startRun(q, source.id, { trigger: 'manual', idempotencyKey: `pilot:${today}:${Date.now()}`, startedBy: String(req.user.id) });
+      const out = []; let errors = 0;
+      for (const id of want) {
+        if (!pins[String(id)]) { out.push({ property_id: id, error: 'no single candidate PIN — needs a person to resolve the parcel first' }); continue; }
+        try { out.push(await pilot.researchProperty(q, { client, propertyId: id, pin: pins[String(id)], today, by: `agent:pilot/${req.user.id}`, runId: run.id })); }
+        catch (e) { errors++; out.push({ property_id: id, error: e.message }); }
+      }
+      await ingest.finishRun(q, run.id, { records_seen: out.length, http_requests: client.requests(), error_count: errors,
+        error_summary: [...out.filter((o) => o.error).map((o) => `${o.property_id}: ${o.error}`).slice(0, 10), ...client.notes()].join(' | ') || null });
+      return { run_id: run.id, http_requests: client.requests(), researched: out };
+    });
+    res.json(results);
+  } catch (e) { fail(res, e, 'run pilot research'); }
+});
+
 // ── writes (admin / super admin, via the 'rw' tier) ──
 router.post('/estatenex/offer-analyses', ...gate, async (req, res) => {
   try {
@@ -501,12 +544,80 @@ router.post('/estatenex/properties/:id/ownership', ...gate, async (req, res) => 
   } catch (e) { res.status(e.status || (e.code === '23514' ? 409 : 500)).json({ error: e.code === '23514' ? `refused: ${e.message}` : e.message }); }
 });
 
-// ── CONTACTS: personal information. Super admin only, in addition to every other gate. ──
-// Directive 004 §4: restricted module. Fails closed. Contact details appear nowhere else in the API.
-function contactsGate(req, res, next) {
-  if (req.user && req.user.role === 'super_admin') return next();
-  return res.status(403).json({ error: 'EstateNex contact records are restricted' });
+// ── CONTACTS: personal information (Directive 004 §4, Directive 005 §8) ──
+// Who may touch contact records is decided by an ACTIVE GRANT in estatenex_contact_access_grants —
+// named person, scope, reason, compliance approval reference, expiry, revocable — not by role. The
+// super admin holds access implicitly. A read-only role can therefore be delegated contact work
+// without being given write access to the rest of EstateNex (these routes use requireTierRead; the
+// handler and the grant constrain the outcome). Every access and every refusal is logged, with ids
+// only. Fails closed: an error reading the grant is a refusal. Contact values appear nowhere else.
+const CONTACT_ACTION = { 'GET /estatenex/parties/:id/contacts': 'list_contacts', 'POST /estatenex/parties': 'create_party',
+  'POST /estatenex/contacts': 'create_contact', 'POST /estatenex/suppressions': 'create_suppression', 'POST /estatenex/outreach-log': 'log_outreach' };
+function makeContactsGate(q) {
+  return async function contactsGate(req, res, next) {
+    const routeKey = `${req.method} ${req.route ? req.route.path : req.path}`;
+    const action = CONTACT_ACTION[routeKey] || 'denied';
+    const partyId = Number(req.params && req.params.id) || Number(req.body && req.body.party_id) || null;
+    const log = (act, grantId) => q(`INSERT INTO estatenex_contact_access_log (user_id, role, grant_id, action, party_id, route) VALUES ($1,$2,$3,$4,$5,$6)`,
+      [String(req.user.id), req.user.role, grantId, act, partyId, routeKey]).catch((e) => console.error('[estatenex] access log:', e.message));
+    try {
+      let grant = null;
+      if (req.user.role !== 'super_admin') {
+        grant = (await q(`SELECT id, scope FROM estatenex_contact_access_grants
+            WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > NOW() ORDER BY expires_at DESC LIMIT 1`, [String(req.user.id)])).rows[0] || null;
+        const needsWrite = req.method !== 'GET';
+        if (!grant || (needsWrite && grant.scope !== 'read_write')) {
+          await log('denied', grant ? grant.id : null);
+          return res.status(403).json({ error: grant ? 'Your contact access grant is read-only' : 'EstateNex contact records are restricted: no active contact access grant' });
+        }
+      }
+      await log(action, grant ? grant.id : null);
+      req.contactGrant = grant;
+      return next();
+    } catch (e) {
+      console.error('[estatenex] contact grant check failed:', e.message);
+      return res.status(403).json({ error: 'EstateNex contact access could not be verified' });
+    }
+  };
 }
+const contactsGate = makeContactsGate((sql, p) => query(sql, p));
+// Contact routes: authenticated, EstateNex granted, read tier, then the contact grant.
+const contactGateChain = [authMiddleware, requireTierRead('estatenex'), requireEstateNexGrant, contactsGate];
+
+// Grant management: super admin only.
+function superAdminOnly(req, res, next) {
+  return req.user && req.user.role === 'super_admin' ? next() : res.status(403).json({ error: 'Only the super admin manages contact access' });
+}
+router.get('/estatenex/contact-access', ...gate, superAdminOnly, async (req, res) => {
+  try {
+    const grants = (await query(`SELECT g.id, g.user_id, u.name AS user_name, u.role, g.scope, g.reason, g.compliance_ref, g.compliance_approved_by,
+        g.granted_by, g.granted_at, g.expires_at, g.revoked_at, g.revoked_by, g.revoke_reason,
+        (g.revoked_at IS NULL AND g.expires_at > NOW()) AS active
+        FROM estatenex_contact_access_grants g LEFT JOIN users u ON u.id = g.user_id ORDER BY g.id DESC`)).rows;
+    const recent = (await query(`SELECT user_id, role, grant_id, action, party_id, route, at FROM estatenex_contact_access_log ORDER BY id DESC LIMIT 50`)).rows;
+    res.json({ grants, recent_access: recent });
+  } catch (e) { fail(res, e, 'load contact access'); }
+});
+router.post('/estatenex/contact-access', ...gate, superAdminOnly, async (req, res) => {
+  try {
+    const { user_id: userId, scope, reason, compliance_ref: complianceRef, compliance_approved_by: approvedBy, days } = req.body || {};
+    const d = Number(days || 30);
+    if (!Number.isInteger(d) || d < 1 || d > 180) return res.status(400).json({ error: 'days must be 1–180' });
+    const held = (await query(`SELECT 1 FROM users u WHERE u.id = $1 AND (u.role = 'super_admin' OR EXISTS (SELECT 1 FROM user_products p WHERE p.user_id = u.id AND p.product = 'estatenex'))`, [userId])).rows.length;
+    if (!held) return res.status(400).json({ error: 'the user does not hold EstateNex' });
+    res.json(await asActor(req, async (q) => (await q(`INSERT INTO estatenex_contact_access_grants (user_id, scope, reason, compliance_ref, compliance_approved_by, granted_by, expires_at)
+        VALUES ($1,$2,$3,$4,$5,$6, NOW() + make_interval(days => $7)) RETURNING id, user_id, scope, expires_at`,
+      [userId, scope, reason, complianceRef, approvedBy, String(req.user.id), d])).rows[0]));
+  } catch (e) { pgRefusal(res, e); }
+});
+router.post('/estatenex/contact-access/:id/revoke', ...gate, superAdminOnly, async (req, res) => {
+  try {
+    const r = await asActor(req, async (q) => (await q(`UPDATE estatenex_contact_access_grants SET revoked_at = NOW(), revoked_by = $2, revoke_reason = $3
+        WHERE id = $1 RETURNING id, revoked_at`, [Number(req.params.id), String(req.user.id), (req.body || {}).reason || null])).rows[0]);
+    if (!r) return res.status(404).json({ error: 'not found' });
+    res.json(r);
+  } catch (e) { pgRefusal(res, e); }
+});
 // A rule the database enforced is a 409; input it could not accept (missing, malformed, unknown
 // reference) is a 400; anything else is ours, and says only that it failed.
 const PG_RULE = new Set(['23514', '23505']);
@@ -518,14 +629,14 @@ function pgRefusal(res, e) {
   return res.status(500).json({ error: 'could not save' });
 }
 
-router.post('/estatenex/parties', ...gate, contactsGate, async (req, res) => {
+router.post('/estatenex/parties', ...contactGateChain, async (req, res) => {
   try {
     const { kind, name } = req.body || {};
     res.json(await asActor(req, async (q) => (await q(`INSERT INTO estatenex_parties (kind, name, created_by) VALUES ($1,$2,$3) RETURNING id, kind, name`,
       [kind, name, String(req.user.id)])).rows[0]));
   } catch (e) { pgRefusal(res, e); }
 });
-router.get('/estatenex/parties/:id/contacts', ...gate, contactsGate, async (req, res) => {
+router.get('/estatenex/parties/:id/contacts', ...contactGateChain, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const contacts = (await query(`SELECT c.id, c.channel, c.value, c.source_kind, c.source_ref, c.obtained_at, c.verified_at, c.confidence, c.consent_status,
@@ -535,7 +646,7 @@ router.get('/estatenex/parties/:id/contacts', ...gate, contactsGate, async (req,
     res.json({ party_id: id, contacts, suppressions });
   } catch (e) { fail(res, e, 'load contacts'); }
 });
-router.post('/estatenex/contacts', ...gate, contactsGate, async (req, res) => {
+router.post('/estatenex/contacts', ...contactGateChain, async (req, res) => {
   try {
     const b = req.body || {};
     const cols = ['party_id', 'channel', 'value', 'source_kind', 'source_ref', 'provider_approval_ref', 'obtained_at', 'confidence', 'consent_status', 'consent_ref', 'preference_note'];
@@ -544,14 +655,14 @@ router.post('/estatenex/contacts', ...gate, contactsGate, async (req, res) => {
         VALUES (${cols.map((_, i) => `$${i + 1}`).join(',')}, $${cols.length + 1}) RETURNING id, channel, source_kind, consent_status`, [...vals, String(req.user.id)])).rows[0]));
   } catch (e) { pgRefusal(res, e); }
 });
-router.post('/estatenex/suppressions', ...gate, contactsGate, async (req, res) => {
+router.post('/estatenex/suppressions', ...contactGateChain, async (req, res) => {
   try {
     const { party_id: partyId, contact_id: contactId, channel, reason, note } = req.body || {};
     res.json(await asActor(req, async (q) => (await q(`INSERT INTO estatenex_contact_suppressions (party_id, contact_id, channel, reason, note, recorded_by)
         VALUES ($1,$2,$3,$4,$5,$6) RETURNING id, reason`, [partyId || null, contactId || null, channel || null, reason, note || null, String(req.user.id)])).rows[0]));
   } catch (e) { pgRefusal(res, e); }
 });
-router.post('/estatenex/outreach-log', ...gate, contactsGate, async (req, res) => {
+router.post('/estatenex/outreach-log', ...contactGateChain, async (req, res) => {
   try {
     const b = req.body || {};
     res.json(await asActor(req, async (q) => (await q(`INSERT INTO estatenex_outreach_log (deal_id, party_id, contact_id, channel, direction, occurred_at, outcome, logged_by)
@@ -561,3 +672,4 @@ router.post('/estatenex/outreach-log', ...gate, contactsGate, async (req, res) =
 });
 
 module.exports = router;
+module.exports.makeContactsGate = makeContactsGate;

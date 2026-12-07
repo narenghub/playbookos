@@ -448,6 +448,13 @@ const SCHEMA_STEPS = [
     run: (q) => applyVersioned(q, require('./estatenex/acquisition-schema')),
   },
   {
+    // EstateNex pilot (Founder Directive 005): delegated, revocable, logged contact access with a
+    // compliance approval reference and an expiry; registers the Directive 005 sources, none enabled.
+    name: 'EstateNex pilot (v1)',
+    required: true,
+    run: (q) => applyVersioned(q, require('./estatenex/pilot-schema')),
+  },
+  {
     name: 'PRPA intake schema (v3)',
     required: true,
     run: (q) => applyVersioned(q, require('./office/intake-schema')),

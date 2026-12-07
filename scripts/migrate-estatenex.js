@@ -17,9 +17,10 @@
 
 const schema = require('../src/lib/estatenex/schema');
 const acquisition = require('../src/lib/estatenex/acquisition-schema');
-const MODULES = [schema, acquisition];                     // apply order; rollback runs it reversed
+const pilot = require('../src/lib/estatenex/pilot-schema');
+const MODULES = [schema, acquisition, pilot];                     // apply order; rollback runs it reversed
 const ALL_TABLES = MODULES.flatMap((m) => m.CREATED_TABLES);
-const SEED_SOURCE_KEYS = [...schema.SOURCE_REGISTRY_SEED, ...acquisition.ACQUISITION_SOURCE_SEED].map((s) => s.key);
+const SEED_SOURCE_KEYS = [...schema.SOURCE_REGISTRY_SEED, ...acquisition.ACQUISITION_SOURCE_SEED, ...pilot.PILOT_SOURCE_SEED].map((s) => s.key);
 
 const args = new Set(process.argv.slice(2));
 const USAGE = `EstateNex schema ${MODULES.map((m) => m.VERSION).join(' + ')}
@@ -69,7 +70,10 @@ Usage: node scripts/migrate-estatenex.js --check | --apply | --rollback --i-unde
     console.log('Export it first. To drop it anyway add --even-with-data.');
     process.exit(2);
   }
-  // The acquisition module first: its trigger, view and columns sit on foundation tables.
+  // Newest module first: the pilot's tables reference users and the acquisition module's world.
+  for (const t of pilot.ROLLBACK_ORDER) { await query(`DROP TABLE IF EXISTS ${t}`); console.log(`  dropped ${t}`); }
+  for (const stmt of pilot.ROLLBACK_EXTRA_DDL) await query(stmt);
+  // Then the acquisition module: its trigger, view and columns sit on foundation tables.
   for (const stmt of acquisition.ROLLBACK_EXTRA_DDL) await query(stmt);
   for (const t of acquisition.ROLLBACK_ORDER) { await query(`DROP TABLE IF EXISTS ${t}`); console.log(`  dropped ${t}`); }
   for (const stmt of ['DROP VIEW IF EXISTS estatenex_property_current_facts']) await query(stmt);

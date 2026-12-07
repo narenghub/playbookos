@@ -38,7 +38,7 @@ function walk(dir, out = []) {
 // The real table and view names, from the schema itself — so a table added later is swept automatically,
 // and the ROLE name estatenex_team (which legitimately appears in the nav and the roles) is not a match.
 const { CREATED_TABLES } = require('./schema');
-const ACQ_TABLES = require('./acquisition-schema').CREATED_TABLES;
+const ACQ_TABLES = [...require('./acquisition-schema').CREATED_TABLES, ...require('./pilot-schema').CREATED_TABLES];
 const NAMES = [...CREATED_TABLES, ...ACQ_TABLES, 'estatenex_property_current_facts', 'estatenex_ownership_conflicts']
   .sort((a, b) => b.length - a.length);
 const TABLE_REF = new RegExp(`\\b(${NAMES.join('|')})\\b`);
@@ -69,7 +69,7 @@ test('the schema and the plan agree on deal stages and strategies', () => {
 
 test('every created table is prefixed estatenex_, and rollback names exactly those tables', () => {
   const schema = require('./schema');
-  for (const m of [schema, require('./acquisition-schema')]) {
+  for (const m of [schema, require('./acquisition-schema'), require('./pilot-schema')]) {
     for (const t of m.CREATED_TABLES) assert.match(t, /^estatenex_[a-z_]+$/);
     assert.deepEqual([...m.ROLLBACK_ORDER].sort(), [...m.CREATED_TABLES].sort());
   }

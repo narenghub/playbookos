@@ -41,6 +41,11 @@ test('every EstateNex route checks the grant itself, independent of PRODUCT_BOUN
 
 // Writes are an explicit, reviewed list. A new write route must be added here on purpose — and none of
 // them may contact an owner, bid, sign, buy or move money (Directive 002 §12).
+// Directive 005 §8: contact work can be delegated by a revocable, logged GRANT, so the team template
+// carries the contact write features — and the route refuses anyone without an active read_write
+// grant (makeContactsGate). These, and only these, are the team's write features.
+const GRANT_GATED_CONTACT_WRITES = ['estatenex.parties.create', 'estatenex.contacts.create',
+  'estatenex.suppressions.create', 'estatenex.outreach_log.create'];
 const REVIEWED_WRITES = [
   'post /estatenex/imports/auctions', 'post /estatenex/imports/report',
   'post /estatenex/sources/:key/access-review', 'post /estatenex/sources/:key/collection',
@@ -50,34 +55,52 @@ const REVIEWED_WRITES = [
   'post /estatenex/offer-analyses', 'post /estatenex/early-acquisition/run', 'post /estatenex/drafts/lint',
   'post /estatenex/properties/:id/ownership', 'post /estatenex/parties', 'post /estatenex/contacts',
   'post /estatenex/suppressions', 'post /estatenex/outreach-log',
+  // Founder Directive 005
+  'post /estatenex/contact-access', 'post /estatenex/contact-access/:id/revoke', 'post /estatenex/pilot/research',
 ];
 
-test('contact records (personal information) are super admin only — not admin, not the team', () => {
-  const { TEMPLATES } = require('../permissions/templates');
-  const contactKeys = ['estatenex.parties.create', 'estatenex.contacts.list', 'estatenex.contacts.create',
-    'estatenex.suppressions.create', 'estatenex.outreach_log.create'];
-  for (const k of contactKeys) {
-    assert.ok(TEMPLATES.super_admin.grants.includes(k), `super_admin lacks ${k}`);
-    assert.ok(!TEMPLATES.admin.grants.includes(k), `admin must not hold ${k}`);
-    assert.ok(!TEMPLATES.estatenex_team.grants.includes(k), `team must not hold ${k}`);
-  }
-  // and the route itself refuses anyone but super_admin, whatever the templates say
+test('contact access is decided by an active grant, not by role; every access and refusal is logged', async () => {
+  const { makeContactsGate } = require('../../api/estatenex.routes');
+  const run = async ({ role, method = 'GET', path = '/estatenex/parties/:id/contacts', grant = null, failRead = false }) => {
+    const logged = [];
+    const q = async (sql, p) => {
+      if (/FROM estatenex_contact_access_grants/.test(sql)) { if (failRead) throw new Error('db down'); return { rows: grant ? [grant] : [] }; }
+      if (/INSERT INTO estatenex_contact_access_log/.test(sql)) { logged.push(p[3]); return { rows: [] }; }
+      throw new Error(`unexpected ${sql}`);
+    };
+    let status = 200; let passed = false;
+    const res = { status(c) { status = c; return this; }, json() { return this; } };
+    await makeContactsGate(q)({ method, route: { path }, params: { id: '7' }, body: {}, user: { id: 'u1', role } }, res, () => { passed = true; });
+    return { status: passed ? 200 : status, logged };
+  };
+  assert.deepEqual(await run({ role: 'super_admin' }), { status: 200, logged: ['list_contacts'] });
+  assert.deepEqual(await run({ role: 'admin' }), { status: 403, logged: ['denied'] }, 'admin without a grant is refused');
+  assert.deepEqual(await run({ role: 'estatenex_team' }), { status: 403, logged: ['denied'] });
+  assert.deepEqual(await run({ role: 'estatenex_team', grant: { id: 3, scope: 'read' } }), { status: 200, logged: ['list_contacts'] });
+  assert.deepEqual(await run({ role: 'estatenex_team', grant: { id: 3, scope: 'read' }, method: 'POST', path: '/estatenex/contacts' }), { status: 403, logged: ['denied'] }, 'read grant cannot write');
+  assert.deepEqual(await run({ role: 'estatenex_team', grant: { id: 4, scope: 'read_write' }, method: 'POST', path: '/estatenex/contacts' }), { status: 200, logged: ['create_contact'] });
+  assert.equal((await run({ role: 'estatenex_team', failRead: true })).status, 403, 'fails closed');
+});
+
+test('the grant query only accepts unrevoked, unexpired grants', () => {
+  const src = require('fs').readFileSync(require('path').join(__dirname, '../../api/estatenex.routes.js'), 'utf8');
+  assert.match(src, /WHERE user_id = \$1 AND revoked_at IS NULL AND expires_at > NOW\(\)/);
+});
+
+test('contact routes use the grant chain; grant management is super admin only', () => {
   const router = require('../../api/estatenex.routes');
-  const layer = router.stack.find((l) => l.route && l.route.path === '/estatenex/parties/:id/contacts');
-  const gateFn = layer.route.stack.map((s) => s.handle).find((h) => h.name === 'contactsGate');
-  assert.ok(gateFn, 'contactsGate missing from the contacts route');
-  let status = 0; const res = { status(c) { status = c; return this; }, json() { return this; } };
-  gateFn({ user: { role: 'admin' } }, res, () => { status = 200; });
-  assert.equal(status, 403);
-  gateFn({ user: { role: 'super_admin' } }, res, () => { status = 200; });
-  assert.equal(status, 200);
+  const names = (p, m) => { const l = router.stack.find((x) => x.route && x.route.path === p && x.route.methods[m]); return l.route.stack.map((s) => s.handle.name); };
+  for (const [p, m] of [['/estatenex/parties/:id/contacts', 'get'], ['/estatenex/parties', 'post'], ['/estatenex/contacts', 'post'], ['/estatenex/suppressions', 'post'], ['/estatenex/outreach-log', 'post']])
+    assert.ok(names(p, m).includes('contactsGate'), `${m} ${p} lacks the contact grant gate`);
+  for (const [p, m] of [['/estatenex/contact-access', 'get'], ['/estatenex/contact-access', 'post'], ['/estatenex/contact-access/:id/revoke', 'post']])
+    assert.ok(names(p, m).includes('superAdminOnly'), `${m} ${p} is not super-admin only`);
 });
 
 test('no EstateNex read route outside the contacts routes selects from the contacts table', () => {
   const src = require('fs').readFileSync(require('path').join(__dirname, '../../api/estatenex.routes.js'), 'utf8');
   const blocks = src.split(/\nrouter\./).slice(1);
   for (const b of blocks) {
-    if (/contactsGate/.test(b.split('\n')[0])) continue;
+    if (/contactsGate|contactGateChain/.test(b.split('\n')[0])) continue;
     assert.ok(!/FROM estatenex_contacts c WHERE c\.party_id/.test(b), `a non-restricted route reads contact values: ${b.split('\n')[0]}`);
     assert.ok(!/c\.value/.test(b), `a non-restricted route selects contact values: ${b.split('\n')[0]}`);
   }
@@ -94,7 +117,7 @@ test('the EstateNex team role cannot reach any EstateNex write feature', () => {
   const { FEATURES } = require('../permissions/registry');
   const byKey = Object.fromEntries(FEATURES.map(f => [f.key, f]));
   const writes = TEMPLATES.estatenex_team.grants.filter(k => k.startsWith('estatenex.') && byKey[k].surface === 'api_route' && !/^GET /.test(byKey[k].ref));
-  assert.deepEqual(writes, []);
+  assert.deepEqual(writes.sort(), [...GRANT_GATED_CONTACT_WRITES].sort(), 'the team may write only grant-gated contact records');
   assert.equal(require('../roles').getRoleTier('estatenex_team', 'estatenex'), 'r');
 });
 
@@ -118,7 +141,7 @@ test('the estatenex_team template grants no other product and no EstateNex write
   const byKey = Object.fromEntries(FEATURES.map(f => [f.key, f]));
   for (const k of grants) assert.ok(byKey[k], `template grants unregistered feature ${k}`);
   const enWrites = grants.filter(k => k.startsWith('estatenex.') && byKey[k].surface === 'api_route'
-    && !/^GET /.test(byKey[k].ref));
+    && !/^GET /.test(byKey[k].ref) && !GRANT_GATED_CONTACT_WRITES.includes(k));
   assert.deepEqual(enWrites, []);
 });
 

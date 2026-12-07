@@ -231,8 +231,9 @@ window.enShowProperty = async function enShowProperty(id) {
       + ['title_search', 'lien_search', 'site_visit', 'confirm_with_source', 'comparable_sales', 'occupancy_check'].map(t => '<option value="' + t + '">' + t.replace(/_/g, ' ') + '</option>').join('')
       + '</select><button class="btn-primary sn-btn-sm" onclick="enAddTask(' + Number(p.id) + ')">Add task</button></div>')
     + enPanel('History', events ? '<table class="sn-table"><tbody>' + events + '</tbody></table>' : '<p class="sn-fine">No events.</p>', 'append-only')
-    + '<div id="en-acq-' + Number(p.id) + '"></div>';
+    + '<div id="en-acq-' + Number(p.id) + '"></div>' + '<div id="en-360-' + Number(p.id) + '"></div>';
   enLoadAcquisition(Number(p.id));
+  enLoad360(Number(p.id));
 };
 
 // ── Early acquisition: timeline, distress evidence and compliance for one property ──
@@ -263,6 +264,47 @@ async function enLoadAcquisition(id) {
     + '</div>';
 }
 window.enLoadAcquisition = enLoadAcquisition;
+
+// ── PROPERTY INTELLIGENCE 360 (Directive 005 §6): every domain, present-with-source or explicitly unavailable ──
+const EN_360_LABEL = { identity: 'Canonical identity', characteristics: 'Characteristics', legal_ownership: 'Legal ownership', ownership_roles: 'Ownership roles',
+  recorded_deed_references: 'Recorded deed references', authorized_contacts: 'Authorised contact records', mortgage_lender_servicer: 'Mortgage lender / servicer',
+  foreclosure_attorney: 'Foreclosure attorney', recorded_liens: 'Recorded liens', tax_obligations: 'Tax obligations', foreclosure_timeline: 'Foreclosure timeline',
+  comparable_sales: 'Comparable sales', as_is_valuation: 'As-is valuation', after_repair_valuation: 'After-repair valuation', preliminary_indication: 'Preliminary indication (comps)',
+  renovation_estimate: 'Renovation estimate', maximum_allowable_offer: 'Maximum allowable offer', estimated_seller_proceeds: 'Estimated seller proceeds',
+  projected_profitability: 'Projected profitability', evidence_and_freshness: 'Original evidence and freshness' };
+const EN_STATE = { done: ['s-signed', 'done'], partial: ['s-proposal_sent', 'partial'], missing: ['s-lost', 'missing'] };
+function en360Value(k, v) {
+  if (v && v.status === 'unavailable') return pill('s-new', 'unavailable') + ' <span class="sn-fine">' + enEsc(v.why) + '</span>';
+  if (k === 'characteristics') return '<table class="sn-table"><tbody>' + Object.entries(v).map(([f, x]) => '<tr><td>' + enEsc(f.replace(/_/g, ' ')) + '</td><td>'
+    + (x && x.status === 'unavailable' ? pill('s-new', 'unavailable') : enEsc(x.value) + '<span class="sn-sub2">' + enEsc(x.source) + ' · ' + enEsc(x.verification) + '</span>') + '</td></tr>').join('') + '</tbody></table>';
+  if (k === 'comparable_sales') return '<p class="sn-fine">' + enEsc(v.note) + '</p><table class="sn-table"><thead><tr><th>Address</th><th>Closed</th><th>Price</th><th>Sq ft</th><th>Bd/Ba</th><th>Miles</th><th>Document</th></tr></thead><tbody>'
+    + v.comps.map(c => '<tr><td>' + enEsc(c.comp_address) + '</td><td class="nowrap">' + enEsc(String(c.sale_date).slice(0, 10)) + '</td><td class="num">' + enMoney(c.transaction_price) + '</td><td class="num">' + enEsc(c.living_sqft || '—') + '</td><td>' + enEsc((c.bedrooms ?? '—') + '/' + (c.bathrooms ?? '—')) + '</td><td class="num">' + enEsc(c.distance_miles) + '</td><td>' + enEsc(c.document || '') + '</td></tr>').join('') + '</tbody></table>';
+  if (k === 'maximum_allowable_offer') return enMoney(v.cents / 100) + ' ' + pill('s-proposal_sent', v.status) + '<span class="sn-sub2">' + enEsc(v.basis) + '</span>';
+  if (k === 'projected_profitability') return enMoney(v.projected_profit_cents / 100) + ' projected profit · ROI ' + (v.roi_bps == null ? '—' : (v.roi_bps / 100).toFixed(1) + '%') + ' ' + pill('s-proposal_sent', v.status);
+  if (k === 'preliminary_indication') return enMoney(v.amount) + ' <span class="sn-fine">' + enEsc(v.method) + '</span>';
+  if (k === 'foreclosure_timeline') return pill((EN_BAND[v.band] || ['s-new'])[0], (EN_BAND[v.band] || [0, v.band])[1]) + ' <span class="sn-fine">' + (v.days_to_sale != null ? v.days_to_sale + ' days to sale; ' : '') + v.gaps.length + ' gap(s)</span>';
+  if (k === 'evidence_and_freshness') return (v || []).map(r => '<div class="sn-fine">' + enEsc(r.source) + ' · ' + enEsc(r.record_kind) + ' ' + enEsc(r.external_id) + ' · last seen ' + enWhen(r.last_seen_at) + ' ' + enLink(r.source_url, 'original ↗') + '</div>').join('');
+  if (k === 'tax_obligations') return 'Assessed value: ' + (v.assessed_value.status === 'unavailable' ? pill('s-new', 'unavailable') : enMoney(v.assessed_value.value) + ' <span class="sn-fine">' + enEsc(v.assessed_value.note || '') + '</span>') + '<br>Delinquent taxes: ' + en360Value('x', v.delinquent_taxes);
+  if (k === 'authorized_contacts') return enEsc(v.count) + ' <span class="sn-fine">' + enEsc(v.note) + '</span>';
+  if (k === 'foreclosure_attorney') return enEsc(v.name) + ' <span class="sn-fine">' + enEsc(v.phone || '') + ' · ' + enEsc(v.source) + '</span>';
+  if (k === 'recorded_deed_references') return v.map(x => '<div>Document ' + enEsc(x.value) + ' <span class="sn-fine">recorded ' + enEsc(String(x.as_of || '').slice(0, 10)) + ' · ' + enEsc(x.note || '') + '</span></div>').join('');
+  if (k === 'ownership_roles') return v.length ? v.map(o => '<div>' + enEsc(o.role.replace(/_/g, ' ')) + ': ' + enEsc(o.name) + ' <span class="sn-fine">' + enEsc(o.verification) + '</span></div>').join('') : '<span class="sn-fine">none recorded</span>';
+  return '<span class="sn-fine">' + enEsc(JSON.stringify(v)) + '</span>';
+}
+async function enLoad360(id) {
+  const host = document.getElementById('en-360-' + id);
+  if (!host) return;
+  const got = await apGet('/estatenex/properties/' + id + '/intelligence-360');
+  if (!got.ok) { host.innerHTML = apErrorCard('Property Intelligence 360', got, 'enLoad360(' + id + ')'); return; }
+  const d = got.data; const rd = d.readiness;
+  const checks = rd.checks.map(c => '<tr><td>' + enEsc(c.item) + '</td><td>' + pill((EN_STATE[c.state] || ['s-new'])[0], (EN_STATE[c.state] || [0, c.state])[1]) + '</td><td class="sn-fine">' + enEsc(c.needs) + '</td></tr>').join('');
+  const rows = Object.entries(d.sections).filter(([k]) => k !== 'identity').map(([k, v]) => '<tr><td class="nowrap"><strong>' + enEsc(EN_360_LABEL[k] || k) + '</strong></td><td>' + en360Value(k, v) + '</td></tr>').join('');
+  host.innerHTML = enPanel('Acquisition readiness', '<p>' + pill(rd.status === 'ready_for_offer_review' ? 's-signed' : 's-lost', rd.status.replace(/_/g, ' ')) + ' <span class="sn-fine">' + enEsc(rd.note) + '</span></p>'
+      + '<table class="sn-table"><tbody>' + checks + '</tbody></table>')
+    + enPanel('Property Intelligence 360', '<table class="sn-table"><tbody>' + rows + '</tbody></table>', 'as of ' + d.as_of + ' · missing items stay unavailable');
+}
+window.enLoad360 = enLoad360;
+
 
 // ── EARLY ACQUISITION page: the daily briefing (Directive 004 §12) ──
 async function enEarlyPage() {
@@ -297,11 +339,33 @@ async function enEarlyPage() {
     + enPanel('Deals by stage', deals ? '<ul class="sn-list">' + deals + '</ul>' : '<p class="sn-fine">No deals yet.</p>')
     + enPanel('Early-distress sources not available', sources ? '<ul class="sn-list">' + sources + '</ul>' : '<p class="sn-fine">All available.</p>', 'none enabled until reviewed')
     + '</div>'
+    + '<div id="en-pilot"></div>'
     + enPanel('Check a draft before anyone sends it', '<textarea id="en-draft" class="sn-input" rows="5" style="width:100%" placeholder="Paste a drafted letter or proposal"></textarea>'
       + '<div class="sn-toolbar"><button class="btn-secondary sn-btn-sm" onclick="enLintDraft()">Check wording</button></div><div id="en-draft-out"></div>', 'stores nothing')
     + (b.reminders || []).map(r => '<p class="sn-fine">' + enEsc(r) + '</p>').join('')
     + '</div>';
+  enLoadPilot();
 }
+async function enLoadPilot() {
+  const host = document.getElementById('en-pilot');
+  if (!host) return;
+  const got = await apGet('/estatenex/pilot/queue');
+  if (!got.ok) { host.innerHTML = apErrorCard('Pilot queue', got, 'enLoadPilot()'); return; }
+  const d = got.data;
+  const rows = d.queue.map((r, i) => '<tr style="cursor:pointer" onclick="enOpenProperty(' + Number(r.property_id) + ')"><td class="num">' + (i + 1) + '</td><td><span class="sn-strong">' + enEsc(r.address) + '</span></td>'
+    + '<td>' + (r.pilot ? pill('s-signed', 'pilot') : '') + '</td><td>' + enEsc(r.match_outcome) + (r.candidate_pin ? '<span class="sn-sub2">PIN ' + enEsc(r.candidate_pin) + '</span>' : '') + '</td>'
+    + '<td class="num">' + (r.miles_from_base ?? '—') + '</td><td class="num">' + r.days_to_sale + '</td></tr>').join('');
+  host.innerHTML = enPanel('Research queue — ' + d.in_window + ' properties in the target window', '<ul class="sn-list">' + d.rules.map(x => '<li class="sn-fine">' + enEsc(x) + '</li>').join('') + '</ul>'
+    + '<div class="sn-toolbar"><button class="btn-primary sn-btn-sm" onclick="enRunPilot()">Research the pilot properties</button><span class="sn-fine">Read-only queries to the Lake County tax-parcel record; contacts no one.</span></div>'
+    + '<table class="sn-table"><thead><tr><th>#</th><th>Property</th><th></th><th>Parcel match</th><th>Miles from base</th><th>Days to sale</th></tr></thead><tbody>' + rows + '</tbody></table>', d.pilot_ids.length + ' selected for the pilot');
+}
+window.enLoadPilot = enLoadPilot;
+window.enRunPilot = async function enRunPilot() {
+  const r = await enSend('POST', '/estatenex/pilot/research', {});
+  if (!r.ok) { alertBox(r.error); return; }
+  alertBox('Researched ' + r.data.researched.length + ' properties with ' + r.data.http_requests + ' county requests. Open each property for its Intelligence 360.');
+  enLoadPilot();
+};
 // Open a property's detail from the briefing: go to Find Deals, then show it once the page has drawn.
 window.enOpenProperty = async function enOpenProperty(id) {
   await pages['estatenex-find']();

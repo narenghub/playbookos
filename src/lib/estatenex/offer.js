@@ -80,6 +80,10 @@ function analyzeOffer(input) {
   const minProfit = cents(input.min_profit_cents, 'min_profit_cents', missing);
   const offer = cents(input.offer_cents, 'offer_cents', missing, { required: false });
 
+  // seller: null states the seller's obligations are UNKNOWN (not researched yet). The maximum offer
+  // does not depend on them, so it is computed; the seller section is marked unavailable and the
+  // analysis cannot be approvable. Leaving seller out entirely is still a missing input.
+  const sellerUnknown = input.seller === null;
   const seller = input.seller || {};
   rejectUnknown(seller, SELLER_KEYS, 'offer.seller');
   const obligations = [];
@@ -91,8 +95,9 @@ function analyzeOffer(input) {
     if (!verified) notApprovable.push(`${o.label || o.kind}: not a verified payoff — a recorded or reported amount is not a current balance`);
     obligations.push({ kind: o.kind, label: o.label || o.kind, amount_cents: amt, verified, evidence: o.evidence || null });
   }
-  if (!seller.obligations) missing.push('seller.obligations (an empty list states there are none)');
-  const sellerClosing = cents(seller.closing_cost_cents, 'seller.closing_cost_cents', missing);
+  if (sellerUnknown) notApprovable.push('the seller\'s obligations are unknown — payoff, liens and taxes not yet verified');
+  else if (!seller.obligations) missing.push('seller.obligations (an empty list states there are none; null states unknown)');
+  const sellerClosing = sellerUnknown ? 0 : cents(seller.closing_cost_cents, 'seller.closing_cost_cents', missing);
 
   let wholesale = null;
   if (input.strategy === 'wholesale') {
@@ -145,7 +150,7 @@ function analyzeOffer(input) {
 
   const obligationTotal = obligations.reduce((s, o) => s + o.amount_cents, 0);
   const allVerified = obligations.every((o) => o.verified);
-  r.seller = {
+  r.seller = sellerUnknown ? { status: 'unavailable', note: 'Seller obligations not yet researched; net proceeds cannot be estimated.' } : {
     obligations,
     obligations_total_cents: obligationTotal,
     closing_cost_cents: sellerClosing,
@@ -154,7 +159,7 @@ function analyzeOffer(input) {
     estimated_equity_cents: asIs.cents - obligationTotal,
     estimated_equity_basis: `${asIs.basis} as-is value less ${allVerified ? 'verified' : 'partly unverified'} obligations`,
   };
-  if (r.seller.net_proceeds_cents < 0) {
+  if (!sellerUnknown && r.seller.net_proceeds_cents < 0) {
     r.seller.shortfall_note = 'Obligations exceed the price: a sale would need the lender\'s approval of a short sale, or the owner may have better alternatives. The engine does not raise or lower the offer for this.';
   }
 
