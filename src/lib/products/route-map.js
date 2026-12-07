@@ -20,7 +20,7 @@
 //                     is the point — a tier mistake must not be sufficient to become an exposure.
 //                     Deliberately NOT called 'platform': that is already a nav product key, and
 //                     conflating a nav grouping with a security class is how this gets confusing.
-//   '<product>'       abiozen | golfnex | favly | linkabl | aros | sitenex. The caller must hold
+//   '<product>'       abiozen | golfnex | favly | linkabl | aros | sitenex | estatenex. The caller must hold
 //                     that product in user_products.
 //   'param:product'   the product is in the request — query `?product=`, or `body.product`. The
 //                     resolver reads it and checks THAT product. A request naming no product
@@ -300,6 +300,14 @@ const SITENEX = [
   'GET /api/sitenex/*', 'POST /api/sitenex/*', 'PUT /api/sitenex/*', 'DELETE /api/sitenex/*',
 ];
 
+// ESTATENEX — the real estate investment operating system (internal use only; never sold as SaaS).
+// Wildcarded for the same reason as SiteNex: everything under /api/estatenex is EstateNex by
+// construction, and the router mounts nothing outside that prefix. A caller must hold 'estatenex' in
+// user_products AND pass requireTier('estatenex'): two gates that fail independently.
+const ESTATENEX = [
+  'GET /api/estatenex/*', 'POST /api/estatenex/*', 'PUT /api/estatenex/*', 'DELETE /api/estatenex/*',
+];
+
 // ── the product is in the request ─────────────────────────────────────────────
 // /api/prospects serves golfnex, favly, linkabl AND sitenex off one table, selected by `product`.
 const PARAM_PRODUCT = [
@@ -334,6 +342,7 @@ for (const r of PRPA) ROUTE_PRODUCT[r] = 'abiozen';
 for (const r of GOLFNEX) ROUTE_PRODUCT[r] = 'golfnex';
 for (const r of AROS) ROUTE_PRODUCT[r] = 'aros';
 for (const r of SITENEX) ROUTE_PRODUCT[r] = 'sitenex';
+for (const r of ESTATENEX) ROUTE_PRODUCT[r] = 'estatenex';
 for (const r of PARAM_PRODUCT) ROUTE_PRODUCT[r] = 'param:product';
 for (const [r, v] of Object.entries(ROW_PRODUCT)) ROUTE_PRODUCT[r] = v;
 // Running an agent by key: the agent decides the product.
@@ -355,7 +364,7 @@ const AGENT_PRODUCT = {
   'inquiry-agent':       'abiozen',
 };
 
-const PRODUCTS = ['abiozen', 'golfnex', 'favly', 'linkabl', 'aros', 'sitenex'];
+const PRODUCTS = ['abiozen', 'golfnex', 'favly', 'linkabl', 'aros', 'sitenex', 'estatenex'];
 // 'internal' is a pseudo-product: it lives in user_products alongside the real ones, so the
 // backfill and any future grant/revoke work identically for it.
 const PSEUDO_PRODUCTS = ['internal'];

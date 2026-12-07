@@ -180,9 +180,13 @@ console.log(`${roles.length} roles\n`);
 // `spend` IS NO LONGER LISTED — it landed, so it is the baseline. Leaving it in expected a diff
 // that no longer exists, which is the fourth time this file has recorded exactly that drift. The
 // history block above is where a landed entry goes.
+// 2026-12-07, EstateNex: the same TWO roles gain `estatenex-command`, through the ESTATENEX section
+// (access: admin + the estatenex family) on [["estatenex"]] — a tier no Abiozen role holds, so no
+// director or team role can appear in this diff. The new estatenex_team role reports as NEW.
+// `approvals` IS NO LONGER LISTED — it landed, so it is the baseline.
 const EXPECTED = {
-  super_admin:          { gained: ['approvals'], lost: [] },
-  admin:                { gained: ['approvals'], lost: [] },
+  super_admin:          { gained: ['estatenex-command'], lost: [] },
+  admin:                { gained: ['estatenex-command'], lost: [] },
 };
 // Retired to empty, because 'outreach' is now in the BASELINE. Left as-is it expected every unchanged
 // role to gain a page it already has — which is harmless only while no role's nav differs at all, and

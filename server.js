@@ -231,6 +231,11 @@ app.use('/api', require('./src/api/sitenex-phase3.routes'));
 // first mount wins and the second silently becomes dead code.
 app.use('/api', require('./src/api/labconnect.routes'));
 
+// EstateNex — the real estate investment operating system (internal only). Its own router, after both
+// gates, for the same reasons as the two above. Everything it mounts is under /api/estatenex, which
+// route-map.js classifies as the 'estatenex' product.
+app.use('/api', require('./src/api/estatenex.routes'));
+
 // PRPA — the federal contract tracker: manual intake, the review queue, deadline confirmation,
 // duplicate resolution, audit history and the Excel export. Its own router for the same reason as
 // the two above, and mounted after them so the ordering constraint is the same: no path may be

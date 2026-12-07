@@ -2911,6 +2911,34 @@ module.exports = {
     defaultDeny: true,
   },
 
+  // ===================== ESTATENEX — real estate investment OS (internal only) (2) ==============
+  // The product shell: one page and the one read behind it. Free and read-only, so defaultDeny:false.
+  // Every later EstateNex write (offers, contracts, bids, payments) is defaultDeny:true AND approval-gated.
+  {
+    key: 'estatenex.page_estatenex_command.view',
+    label: "EstateNex Command Center (page)",
+    domain: 'estatenex',
+    surface: 'nav_page',
+    ref: "estatenex-command",
+    cost: 'free',
+    spend: [],
+    dangerous: false,
+    implies: ['estatenex.overview.read'],
+    defaultDeny: false,
+  },
+  {
+    key: 'estatenex.overview.read',
+    label: "EstateNex overview — GET /api/estatenex/overview",
+    domain: 'estatenex',
+    surface: 'api_route',
+    ref: "GET /api/estatenex/overview",
+    cost: 'free',
+    spend: [],
+    dangerous: false,
+    implies: [],
+    defaultDeny: false,
+  },
+
   // ===================== SITENEX — the referral pipeline's three read-only screens (6) =============
   // Registered so the three routes are GRANTABLE. Until they exist, mapFeatureKey returns null for
   // them, enforce.js falls through to the route's own gate, and — the part that matters —

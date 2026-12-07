@@ -1,0 +1,78 @@
+'use strict';
+// ── ESTATENEX: the access model and the plan's gates, pinned ─────────────────
+//
+// Each assertion here was checked by breaking the thing it tests and watching it go red:
+// removing the wildcard, giving estatenex_team a sales tier, adding the tier to a director,
+// dropping an approval flag, mounting a path outside /estatenex.
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const { classifyRoute, PRODUCTS, GRANTABLE } = require('../products/route-map');
+const { BUILT_IN_ROLES, isExternalRole } = require('../roles');
+const { TEMPLATES: templates } = require('../permissions/templates');
+const { FEATURES } = require('../permissions/registry');
+const plan = require('./plan');
+
+test('estatenex is a grantable product and its routes are classified to it', () => {
+  assert.ok(PRODUCTS.includes('estatenex'));
+  assert.ok(GRANTABLE.includes('estatenex'));
+  for (const m of ['GET', 'POST', 'PUT', 'DELETE']) {
+    assert.equal(classifyRoute(m, '/api/estatenex/overview'), 'estatenex', `${m} not classified`);
+  }
+});
+
+test('every path the EstateNex router mounts is under /estatenex', () => {
+  const router = require('../../api/estatenex.routes');
+  const paths = router.stack.filter(l => l.route).map(l => l.route.path);
+  assert.ok(paths.length > 0, 'the router mounts nothing');
+  const stray = paths.filter(p => !String(p).startsWith('/estatenex/'));
+  assert.deepEqual(stray, [], 'paths outside /estatenex escape the product boundary wildcard');
+});
+
+test('the EstateNex router is read-only until a write path is reviewed in', () => {
+  const router = require('../../api/estatenex.routes');
+  const writes = router.stack.filter(l => l.route)
+    .flatMap(l => Object.keys(l.route.methods).filter(m => m !== 'get').map(m => `${m} ${l.route.path}`));
+  assert.deepEqual(writes, []);
+});
+
+test('estatenex_team is staff, holds EstateNex read-only, and nothing from Abiozen', () => {
+  const def = BUILT_IN_ROLES.estatenex_team;
+  assert.ok(def, 'role missing');
+  assert.equal(isExternalRole('estatenex_team'), false, 'EstateNex staff are employees, not partners');
+  assert.deepEqual(def.tiers, { self: 'rw', estatenex: 'r' });
+});
+
+test('only admin and super_admin hold the estatenex tier besides the EstateNex team', () => {
+  const holders = Object.keys(BUILT_IN_ROLES).filter(r => BUILT_IN_ROLES[r].tiers && BUILT_IN_ROLES[r].tiers.estatenex);
+  assert.deepEqual(holders.sort(), ['admin', 'estatenex_team', 'super_admin']);
+});
+
+test('the estatenex_team template grants no other product and no EstateNex write', () => {
+  const grants = templates.estatenex_team.grants;
+  const foreign = grants.filter(k => /^(revenue|procurement|intelligence|growth|sitenex|golfnex)\./.test(k));
+  assert.deepEqual(foreign, []);
+  const byKey = Object.fromEntries(FEATURES.map(f => [f.key, f]));
+  for (const k of grants) assert.ok(byKey[k], `template grants unregistered feature ${k}`);
+  const enWrites = grants.filter(k => k.startsWith('estatenex.') && byKey[k].surface === 'api_route'
+    && !/^GET /.test(byKey[k].ref));
+  assert.deepEqual(enWrites, []);
+});
+
+test('binding lifecycle steps are human-approval gates', () => {
+  const gated = plan.LIFECYCLE.filter(s => s.approval).map(s => s.key);
+  assert.deepEqual(gated, ['contact_approved', 'offer_approved', 'closing_approved']);
+  assert.equal(plan.LIFECYCLE[0].key, 'discovered');
+  assert.equal(plan.LIFECYCLE[plan.LIFECYCLE.length - 1].key, 'closed');
+});
+
+test('the overview labels itself as targets and keeps the human-only list', () => {
+  const o = plan.overview();
+  assert.equal(o.internal_only, true);
+  assert.match(o.basis, /not measured results/);
+  assert.ok(o.human_only.some(h => /money/i.test(h)));
+  assert.ok(o.human_only.some(h => /contract/i.test(h)));
+  for (const r of o.roadmap) assert.ok(plan.ROADMAP_STATUSES.includes(r.status), `bad status ${r.status}`);
+  assert.equal(o.workflow.length, 6);
+});

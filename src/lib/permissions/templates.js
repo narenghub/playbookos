@@ -68,6 +68,8 @@ module.exports = {
   "super_admin": {
     label: "Super Admin",
     grants: [
+      'estatenex.overview.read',
+      'estatenex.page_estatenex_command.view',
       'sitenex.deals.list',
       'sitenex.deals.read',
       'sitenex.deals.create',
@@ -343,6 +345,8 @@ module.exports = {
   "admin": {
     label: "Admin",
     grants: [
+      'estatenex.overview.read',
+      'estatenex.page_estatenex_command.view',
       'sitenex.deals.list',
       'sitenex.deals.read',
       'sitenex.deals.create',
@@ -1554,6 +1558,38 @@ module.exports = {
       'personal.page_my_kpis.view',
       'personal.page_my_performance.view',
       'personal.page_my_tasks.view',
+      'personal.performance_my.list',
+      'personal.users_profile.update',
+      'platform.activity.create',
+    ],
+    needsExplicitGrant: [],
+  },
+  // EstateNex staff. The internal-employee personal minimum (the same block support_team holds) plus the
+  // EstateNex shell. No revenue, sales, procurement or intelligence features: this team works one product.
+  "estatenex_team": {
+    label: "EstateNex Team",
+    grants: [
+      'admin.agent_tasks.update',
+      'admin.roles.list',
+      'admin.targets.list',
+      'admin.users.list',
+      'estatenex.overview.read',
+      'estatenex.page_estatenex_command.view',
+      'personal.activity_my.list',
+      'personal.agent_tasks_my.list',
+      'personal.auth_me.list',
+      'personal.auth_password.update',
+      'personal.dashboard_my.list',
+      'personal.dashboard_summary.list',
+      'personal.goals_my_week.list',
+      'personal.kpis_progress.update',
+      'personal.milestones.list',
+      'personal.page_milestones.view',
+      'personal.page_my_activity.view',
+      'personal.page_my_kpis.view',
+      'personal.page_my_performance.view',
+      'personal.page_my_tasks.view',
+      'personal.page_playbook.view',
       'personal.performance_my.list',
       'personal.users_profile.update',
       'platform.activity.create',
