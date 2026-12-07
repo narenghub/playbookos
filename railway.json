@@ -4,6 +4,9 @@
     "startCommand": "node server.js",
     "healthcheckPath": "/health",
     "healthcheckTimeout": 300,
-    "restartPolicyType": "ON_FAILURE"
+    "restartPolicyType": "ON_FAILURE",
+    "preDeployCommand": [
+      "node scripts/provision-if-empty.js && node scripts/migrate-inquiry-direction-check.js --apply && node scripts/release-migrate.js --apply"
+    ]
   }
 }
