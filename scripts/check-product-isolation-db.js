@@ -30,7 +30,8 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const { execFileSync, spawn } = require('child_process');
-const { pgBin, INITDB_FLAGS, notExecuted } = require('./lib/pg-cluster');
+const { notExecuted } = require('./lib/pg-cluster');
+const { startTlsCluster, stopTlsCluster } = require('./lib/pg-tls-cluster');
 
 const ROOT = path.join(__dirname, '..');
 const PG_PORT = 55991;
@@ -40,37 +41,6 @@ const JWT_SECRET = 'isolation-check-only';
 let fail = 0;
 const ok = (m) => console.log(`  ok    ${m}`);
 const bad = (m) => { fail++; console.log(`  FAIL  ${m}`); };
-
-// ── cluster, with TLS, because the application refuses to talk to a database without it ───────────
-let temp = null;
-function startCluster() {
-  const dir = pgBin();
-  if (!dir) return null;
-  const base = fs.mkdtempSync('/var/tmp/isolation-');
-  const asPostgres = process.getuid && process.getuid() === 0;
-  const run = (cmd) => execFileSync('sh', ['-c', asPostgres ? `su postgres -c ${JSON.stringify(cmd)}` : cmd],
-    { stdio: 'pipe' });
-  try {
-    execFileSync('openssl', ['req', '-new', '-x509', '-days', '1', '-nodes', '-subj', '/CN=localhost',
-      '-addext', 'subjectAltName=DNS:localhost', '-keyout', `${base}/server.key`, '-out', `${base}/server.crt`],
-    { stdio: 'pipe' });
-    fs.chmodSync(`${base}/server.key`, 0o600);
-    if (asPostgres) execFileSync('chown', ['-R', 'postgres', base]);
-    run(`PATH=${dir}:$PATH initdb -D ${base}/data ${INITDB_FLAGS}`);
-    run(`PATH=${dir}:$PATH pg_ctl -D ${base}/data -l ${base}/pg.log -o "-k ${base} -p ${PG_PORT} -c listen_addresses=localhost -c ssl=on -c ssl_cert_file=${base}/server.crt -c ssl_key_file=${base}/server.key" start -w`);
-  } catch (e) { return null; }
-  temp = { base, dir, asPostgres };
-  return { url: `postgresql://postgres@localhost:${PG_PORT}/postgres`, ca: `${base}/server.crt` };
-}
-function stopCluster() {
-  if (!temp) return;
-  try {
-    execFileSync('sh', ['-c', temp.asPostgres
-      ? `su postgres -c "PATH=${temp.dir}:\\$PATH pg_ctl -D ${temp.base}/data -m immediate stop"`
-      : `PATH=${temp.dir}:$PATH pg_ctl -D ${temp.base}/data -m immediate stop`], { stdio: 'pipe' });
-  } catch (_) { /* best effort */ }
-  try { fs.rmSync(temp.base, { recursive: true, force: true }); } catch (_) { /* best effort */ }
-}
 
 // ── fixtures: who, what they hold ─────────────────────────────────────────────
 const ALL_BUT_ESTATENEX = ['abiozen', 'golfnex', 'favly', 'linkabl', 'aros', 'sitenex', 'internal'];
@@ -151,7 +121,7 @@ function printMatrix(title, m) {
 }
 
 async function main() {
-  const db = startCluster();
+  const db = startTlsCluster(PG_PORT, 'isolation-');
   if (!db) notExecuted('no Postgres server available — the isolation check needs a real cluster');
 
   const env = { ...process.env, DATABASE_URL: db.url, DATABASE_CA_CERT_FILE: db.ca, JWT_SECRET,
@@ -280,7 +250,7 @@ async function main() {
 main()
   .catch((e) => { bad(`harness error: ${e && e.stack ? e.stack.split('\n').slice(0, 4).join(' | ') : e}`); })
   .finally(() => {
-    stopCluster();
+    stopTlsCluster();
     console.log(fail ? `\nFAIL — ${fail} isolation check(s) failed` : '\nPASS — product isolation holds');
     process.exit(fail ? 1 : 0);
   });

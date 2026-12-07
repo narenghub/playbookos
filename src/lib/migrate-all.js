@@ -427,6 +427,16 @@ const SCHEMA_STEPS = [
     run: () => runScript('scripts/migrate-registrations.js', { args: ['--apply'] }),
   },
   {
+    // EstateNex Phase 1 data foundation (Founder Directive 001 §6): sources, provisional property
+    // identity, facts with provenance, auctions, listings, comps, valuations, deals with approval and
+    // jurisdiction gates enforced by trigger, append-only history and audit. Seeds Illinois gates
+    // (outreach and assignment DISABLED) and the source registry (every source collection-disabled)
+    // with ON CONFLICT DO NOTHING, so a re-run never overwrites a decision made since.
+    name: 'EstateNex data foundation (v1)',
+    required: true,
+    run: (q) => applyVersioned(q, require('./estatenex/schema')),
+  },
+  {
     name: 'PRPA intake schema (v3)',
     required: true,
     run: (q) => applyVersioned(q, require('./office/intake-schema')),

@@ -724,6 +724,10 @@ pf_step "the release posture is still inert where it must be" node scripts/check
 # granted it in BOTH modes, and enforce only ever refuses callers who lack the product. Exits 3 without
 # a Postgres server rather than passing quietly.
 pf_step "products stay isolated in shadow and enforce mode" node scripts/check-product-isolation-db.js
+# Founder Directive 001 §6. Attacks every rule the EstateNex schema claims to enforce, on a real migrated
+# server, each in its own savepoint with its SQLSTATE checked; then idempotency, seed preservation and an
+# acknowledged rollback that must leave every non-EstateNex table untouched.
+pf_step "the EstateNex schema enforces what it claims" node scripts/check-estatenex-schema-db.js
 
 pf_verdict
 exit $?
