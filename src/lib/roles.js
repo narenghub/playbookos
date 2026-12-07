@@ -148,7 +148,7 @@ const BUILT_IN_ROLES = {
   estatenex_team: {
     display_name: 'EstateNex Team',
     level: 5, domain: 'real_estate', data_scope: 'own',
-    pages: ['estatenex-command', 'my-tasks', 'my-kpis', 'my-performance', 'my-activity', 'playbook', 'milestones'],
+    pages: ['estatenex-command', 'estatenex-find', 'estatenex-sources', 'estatenex-runs', 'estatenex-import', 'my-tasks', 'my-kpis', 'my-performance', 'my-activity', 'playbook', 'milestones'],
     tiers: { self: 'rw', estatenex: 'r' },
     metrics: ['properties_researched', 'owners_verified', 'deals_underwritten', 'sellers_contacted'],
     baseline: 10,

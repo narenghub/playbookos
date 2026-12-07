@@ -1,39 +1,40 @@
-// ── ESTATENEX — the product shell's API ──────────────────────────────────────
+// ── ESTATENEX — API ───────────────────────────────────────────────────────────
 //
 // EstateNex is the real estate investment operating system: INTERNAL ONLY, never a SaaS product.
 // Mounted in server.js after the permissions enforce layer and the product boundary, so every route
-// here passes three independent checks:
+// here passes independent checks:
 //   1. authMiddleware          a valid session
 //   2. productBoundary          'estatenex' held in user_products (route-map.js wildcard)
-//   3. requireTier('estatenex') the role carries the tier — estatenex_team 'r', admin/super_admin 'rw'
+//   3. requireTier('estatenex') reads: estatenex_team 'r', admin/super 'rw'; WRITES infer write from the
+//                               method, so only 'rw' holders (admin, super admin) can import or run
 //   4. requireEstateNexGrant   the grant itself, enforced HERE in every boundary mode (see below)
 //
-// THIS FILE IS READ-ONLY TODAY. The first write route (the property source registry, the acquisition
-// CRM) arrives with its own migration and its own review. Any route that commits money, signs, bids or
-// contacts an owner is adminOnly AND goes through the approvals queue; no agent may take those actions.
+// Nothing here contacts a property owner, submits a bid, signs, buys or moves money. The only outbound
+// requests are the two Lake County connectors, each refused unless its source has a recorded,
+// authorised access review (and the database refuses collection_enabled otherwise).
 //
 // Every path below MUST begin with /estatenex — route-map.js classifies by that prefix, and a path
 // outside it would be unclassified, which the route-sweep test fails on.
-
 'use strict';
 
 const express = require('express');
-const { query } = require('../lib/db');
+const { query, withTransaction } = require('../lib/db');
 const { authMiddleware, requireTier } = require('../lib/core');
 const { overview } = require('../lib/estatenex/plan');
 const { effectiveProducts } = require('../lib/products/held');
+const ingest = require('../lib/estatenex/ingest');
+const imports = require('../lib/estatenex/imports');
+const { politeClient } = require('../lib/estatenex/http');
+const lakeSheriff = require('../lib/estatenex/connectors/lake-sheriff');
+const lakeParcels = require('../lib/estatenex/connectors/lake-parcels');
+const schema = require('../lib/estatenex/schema');
 
 const router = express.Router();
 
 // ── THE GRANT IS CHECKED HERE TOO, WHATEVER PRODUCT_BOUNDARY_MODE SAYS ─────────
-//
 // Founder Directive 001 §3: EstateNex is restricted to the founder and explicitly authorised people.
-// The global product boundary defaults to SHADOW (log, never block), and in shadow every admin — and an
-// estatenex_team account that was never granted the product — would pass requireTier and get in.
-// Changing the global mode is a platform decision with effects on every product (§2), so EstateNex
-// does not depend on it: this router refuses any caller who does not HOLD 'estatenex', in every mode.
+// The global boundary defaults to SHADOW (log, never block); EstateNex does not depend on it.
 // super_admin holds every product by role (effectiveProducts), the same rule the boundary applies.
-//
 // Fails CLOSED: an error reading the grant is a 403, not a pass.
 async function requireEstateNexGrant(req, res, next) {
   try {
@@ -46,10 +47,14 @@ async function requireEstateNexGrant(req, res, next) {
   }
 }
 const gate = [authMiddleware, requireTier('estatenex'), requireEstateNexGrant];
+const fail = (res, e, what) => { console.error(`[estatenex] ${what}:`, e.message); res.status(500).json({ error: `could not ${what}` }); };
+// Every write runs in one transaction carrying the actor, which the audit triggers record.
+const asActor = (req, fn) => withTransaction(async (c) => {
+  await c.query(`SELECT set_config('estatenex.actor', $1, true)`, [String(req.user.id)]);
+  return fn((sql, p) => c.query(sql, p));
+});
 
-// The operating plan plus WHO WORKS ON ESTATENEX: the accounts holding the product. Names and roles
-// only — no emails, no other products — because the team panel answers "who is on this project", not
-// "how do I reach everybody in the company".
+// The operating plan plus WHO WORKS ON ESTATENEX: names and roles only, no emails.
 router.get('/estatenex/overview', ...gate, async (req, res) => {
   try {
     const team = (await query(
@@ -58,10 +63,349 @@ router.get('/estatenex/overview', ...gate, async (req, res) => {
         WHERE p.product = 'estatenex' AND COALESCE(u.is_active, 1) = 1
         ORDER BY u.name`)).rows;
     res.json({ ...overview(), team });
-  } catch (e) {
-    console.error('[estatenex] overview failed:', e.message);
-    res.status(500).json({ error: 'could not build the EstateNex overview' });
+  } catch (e) { fail(res, e, 'build the EstateNex overview'); }
+});
+
+// Measured operating counts. Every number is a count of stored records — nothing projected.
+router.get('/estatenex/stats', ...gate, async (req, res) => {
+  try {
+    const n = async (sql) => (await query(sql)).rows[0].n;
+    res.json({
+      basis: 'counts of collected and imported records — no projections',
+      source_records: await n(`SELECT COUNT(*)::int n FROM estatenex_source_records WHERE record_kind NOT IN ('external_report','parcel')`),
+      properties: await n(`SELECT COUNT(*)::int n FROM estatenex_properties WHERE identity_status IN ('provisional','verified')`),
+      verified_parcels: await n(`SELECT COUNT(*)::int n FROM estatenex_properties WHERE identity_status='verified'`),
+      match_outcomes: Object.fromEntries((await query(`SELECT outcome, COUNT(*)::int n FROM (
+          SELECT DISTINCT ON (property_id) outcome FROM estatenex_parcel_matches ORDER BY property_id, matched_at DESC, id DESC) m GROUP BY 1`)).rows.map((r) => [r.outcome, r.n])),
+      never_matched: await n(`SELECT COUNT(*)::int n FROM estatenex_properties p WHERE identity_status='provisional'
+          AND NOT EXISTS (SELECT 1 FROM estatenex_parcel_matches m WHERE m.property_id=p.id)`),
+      with_opening_bid: await n(`SELECT COUNT(DISTINCT property_id)::int n FROM estatenex_auctions WHERE opening_bid IS NOT NULL`),
+      upcoming_auctions: await n(`SELECT COUNT(*)::int n FROM estatenex_auctions a JOIN estatenex_source_records r ON r.id=a.source_record_id
+          WHERE a.auction_status IN ('scheduled','postponed') AND a.scheduled_for >= NOW() AND r.removed_at_source_at IS NULL`),
+      changed_or_cancelled: await n(`SELECT COUNT(DISTINCT property_id)::int n FROM estatenex_property_events
+          WHERE event_type IN ('auction_postponed','auction_cancelled','auction_sold','price_changed','removed_at_source','status_changed','judgment_amount_changed')`),
+      missing_ownership: await n(`SELECT COUNT(*)::int n FROM estatenex_properties p WHERE identity_status IN ('provisional','verified')
+          AND NOT EXISTS (SELECT 1 FROM estatenex_ownership_records o WHERE o.property_id=p.id)`),
+      collection_errors: await n(`SELECT COALESCE(SUM(error_count),0)::int n FROM estatenex_collection_runs`),
+      duplicate_properties_prevented: await n(`SELECT COALESCE(SUM(c - 1),0)::int n FROM (SELECT property_id, COUNT(*) c FROM estatenex_source_records
+          WHERE property_id IS NOT NULL AND record_kind NOT IN ('parcel','external_report') GROUP BY 1) x`),
+      external_claims_unverified: await n(`SELECT COUNT(*)::int n FROM estatenex_source_records WHERE record_kind='external_report'`),
+    });
+  } catch (e) { fail(res, e, 'compute EstateNex stats'); }
+});
+
+// ── inventory search: only filters the data can support ─────────────────────
+const INVENTORY_SQL = `
+  SELECT p.id, p.state, p.county, p.municipality, p.zip, p.normalized_address, p.parcel_id_display, p.identity_status,
+         p.latitude, p.longitude,
+         a.id AS auction_id, a.sale_authority, a.auction_status, a.scheduled_for, a.opening_bid, a.opening_bid_observed_at, a.judgment_amount,
+         l.id AS listing_id, l.listing_type, l.listing_status, l.asking_price,
+         m.outcome AS match_outcome,
+         src.keys AS source_keys, src.last_seen, COALESCE(src.removed, FALSE) AS removed, src.urls,
+         (SELECT COUNT(*)::int FROM estatenex_research_tasks t WHERE t.property_id=p.id AND t.status IN ('open','in_progress','blocked')) AS open_tasks
+    FROM estatenex_properties p
+    LEFT JOIN LATERAL (SELECT * FROM estatenex_auctions x WHERE x.property_id=p.id ORDER BY x.scheduled_for DESC NULLS LAST, x.id DESC LIMIT 1) a ON TRUE
+    LEFT JOIN LATERAL (SELECT * FROM estatenex_listings x WHERE x.property_id=p.id ORDER BY x.updated_at DESC LIMIT 1) l ON TRUE
+    LEFT JOIN LATERAL (SELECT outcome FROM estatenex_parcel_matches x WHERE x.property_id=p.id ORDER BY matched_at DESC, id DESC LIMIT 1) m ON TRUE
+    LEFT JOIN LATERAL (SELECT array_agg(DISTINCT s.key) keys, MAX(r.last_seen_at) last_seen,
+                              bool_and(r.removed_at_source_at IS NOT NULL) removed,
+                              array_agg(DISTINCT r.source_url) FILTER (WHERE r.source_url IS NOT NULL) urls
+                         FROM estatenex_source_records r JOIN estatenex_sources s ON s.id=r.source_id
+                        WHERE r.property_id=p.id AND r.record_kind NOT IN ('parcel','external_report')) src ON TRUE
+   WHERE p.identity_status IN ('provisional','verified')`;
+
+function inventoryFilters(qs) {
+  const where = []; const params = [];
+  const p = (v) => { params.push(v); return `$${params.length}`; };
+  if (qs.state) where.push(`state = ${p(String(qs.state).toUpperCase())}`);
+  if (qs.county) where.push(`county = ${p(String(qs.county))}`);
+  if (qs.municipality) where.push(`municipality = ${p(String(qs.municipality).toUpperCase())}`);
+  if (qs.zip) where.push(`zip = ${p(String(qs.zip))}`);
+  if (qs.identity) where.push(`identity_status = ${p(String(qs.identity))}`);
+  if (qs.match) where.push(`match_outcome = ${p(String(qs.match))}`);
+  if (qs.acquisition === 'auction') where.push('auction_id IS NOT NULL');
+  if (qs.acquisition === 'listing') where.push('listing_id IS NOT NULL');
+  if (qs.auction_status) where.push(`auction_status = ${p(String(qs.auction_status))}`);
+  if (qs.price_type === 'opening_bid') where.push('opening_bid IS NOT NULL');
+  if (qs.price_type === 'asking_price') where.push('asking_price IS NOT NULL');
+  if (qs.price_type === 'none') where.push('opening_bid IS NULL AND asking_price IS NULL');
+  const numf = (k, sql) => { if (qs[k] !== undefined && qs[k] !== '' && Number.isFinite(Number(qs[k]))) where.push(sql.replace('?', p(Number(qs[k])))); };
+  numf('min_opening_bid', 'opening_bid >= ?'); numf('max_opening_bid', 'opening_bid <= ?');
+  numf('min_asking', 'asking_price >= ?'); numf('max_asking', 'asking_price <= ?');
+  const date = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v || ''));
+  if (date(qs.auction_from)) where.push(`scheduled_for >= ${p(qs.auction_from)}::date`);
+  if (date(qs.auction_to)) where.push(`scheduled_for < (${p(qs.auction_to)}::date + INTERVAL '1 day')`);
+  if (qs.source) where.push(`${p(String(qs.source))} = ANY(source_keys)`);
+  if (qs.listed === 'current') where.push('NOT removed');
+  if (qs.listed === 'removed') where.push('removed');
+  if (qs.q) {
+    const t = p(String(qs.q).slice(0, 100));
+    where.push(`(normalized_address ILIKE '%' || ${t} || '%' OR parcel_id_display ILIKE '%' || ${t} || '%')`);
   }
+  return { where, params };
+}
+
+router.get('/estatenex/properties', ...gate, async (req, res) => {
+  try {
+    const { where, params } = inventoryFilters(req.query);
+    const sort = { auction: 'scheduled_for ASC NULLS LAST', opening_bid: 'opening_bid ASC NULLS LAST', recent: 'last_seen DESC NULLS LAST',
+      address: 'normalized_address ASC' }[req.query.sort] || 'scheduled_for ASC NULLS LAST';
+    const pageSize = Math.min(200, Math.max(10, Number(req.query.page_size) || 50));
+    const page = Math.max(1, Number(req.query.page) || 1);
+    const filtered = `SELECT * FROM (${INVENTORY_SQL}) i${where.length ? ` WHERE ${where.join(' AND ')}` : ''}`;
+    const total = (await query(`SELECT COUNT(*)::int n FROM (${filtered}) c`, params)).rows[0].n;
+    const rows = (await query(`${filtered} ORDER BY ${sort}, id LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`, params)).rows;
+    res.json({ total, page, page_size: pageSize, items: rows });
+  } catch (e) { fail(res, e, 'search the property inventory'); }
+});
+
+// Facets that exist in the data, and the requested filters the data cannot yet support.
+router.get('/estatenex/filters', ...gate, async (req, res) => {
+  try {
+    const col = async (sql) => (await query(sql)).rows;
+    const live = `identity_status IN ('provisional','verified')`;
+    res.json({
+      states: await col(`SELECT state v, COUNT(*)::int n FROM estatenex_properties WHERE ${live} GROUP BY 1 ORDER BY 1`),
+      counties: await col(`SELECT county v, COUNT(*)::int n FROM estatenex_properties WHERE ${live} GROUP BY 1 ORDER BY 1`),
+      municipalities: await col(`SELECT municipality v, COUNT(*)::int n FROM estatenex_properties WHERE municipality IS NOT NULL AND ${live} GROUP BY 1 ORDER BY 1`),
+      zips: await col(`SELECT zip v, COUNT(*)::int n FROM estatenex_properties WHERE zip IS NOT NULL AND ${live} GROUP BY 1 ORDER BY 1`),
+      identity: await col(`SELECT identity_status v, COUNT(*)::int n FROM estatenex_properties WHERE ${live} GROUP BY 1 ORDER BY 1`),
+      auction_statuses: await col(`SELECT auction_status v, COUNT(*)::int n FROM estatenex_auctions GROUP BY 1 ORDER BY 1`),
+      sources: await col(`SELECT s.key v, s.name, COUNT(DISTINCT r.property_id)::int n FROM estatenex_source_records r JOIN estatenex_sources s ON s.id=r.source_id
+                           WHERE r.property_id IS NOT NULL AND r.record_kind NOT IN ('parcel','external_report') GROUP BY 1,2 ORDER BY 1`),
+      with_opening_bid: (await query(`SELECT COUNT(*)::int n FROM estatenex_auctions WHERE opening_bid IS NOT NULL`)).rows[0].n,
+      listings: (await query(`SELECT COUNT(*)::int n FROM estatenex_listings`)).rows[0].n,
+      unavailable: [
+        { filter: 'property classification', reason: 'no integrated source provides building class or use yet (the Lake parcel layer has none; Cook Assessor is next)' },
+        { filter: 'bank-owned / REO', reason: 'no REO source is integrated' },
+        { filter: 'government-owned / land bank', reason: 'Cook County Land Bank not yet reviewed' },
+        { filter: 'probate', reason: 'no probate source is integrated' },
+        { filter: 'tax delinquency', reason: 'no treasurer source is integrated' },
+        { filter: 'investment strategy', reason: 'needs underwriting, which is not built yet' },
+      ],
+    });
+  } catch (e) { fail(res, e, 'list filters'); }
+});
+
+// ── one property: everything known, where it came from, and everything missing ──
+router.get('/estatenex/properties/:id', ...gate, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) return res.status(400).json({ error: 'bad id' });
+    const p = (await query(`SELECT p.*, s.key identity_source_key, s.name identity_source_name FROM estatenex_properties p
+                            LEFT JOIN estatenex_sources s ON s.id=p.identity_source_id WHERE p.id=$1`, [id])).rows[0];
+    if (!p) return res.status(404).json({ error: 'not found' });
+    const rows = async (sql) => (await query(sql, [id])).rows;
+    const records = await rows(`SELECT r.id, r.external_id, r.record_kind, r.source_url, r.first_seen_at, r.last_seen_at, r.last_changed_at,
+                                       r.removed_at_source_at, r.status_at_source, r.current_payload, s.key source_key, s.name source_name, s.agency,
+                                       s.official_contact, s.access_status, s.base_url,
+                                       (SELECT COUNT(*)::int FROM estatenex_source_record_snapshots x WHERE x.source_record_id=r.id) snapshots
+                                  FROM estatenex_source_records r JOIN estatenex_sources s ON s.id=r.source_id WHERE r.property_id=$1 ORDER BY r.first_seen_at`);
+    const auctions = await rows(`SELECT a.*, s.key source_key, s.agency, s.official_contact FROM estatenex_auctions a JOIN estatenex_sources s ON s.id=a.source_id WHERE a.property_id=$1 ORDER BY a.scheduled_for DESC NULLS LAST`);
+    const listings = await rows(`SELECT l.*, s.key source_key FROM estatenex_listings l JOIN estatenex_sources s ON s.id=l.source_id WHERE l.property_id=$1`);
+    const facts = await rows(`SELECT f.id, f.fact_class, f.field, f.value_text, f.value_numeric, f.value_date, f.currency, f.as_of, f.observed_at,
+                                     f.verification_status, f.note, s.key source_key, s.name source_name
+                                FROM estatenex_property_current_facts f JOIN estatenex_sources s ON s.id=f.source_id WHERE f.property_id=$1 ORDER BY f.field, f.observed_at DESC`);
+    const byField = {};
+    for (const f of facts) (byField[f.field] = byField[f.field] || new Set()).add(String(f.value_text ?? f.value_numeric ?? f.value_date));
+    const ownership = await rows(`SELECT o.owner_name, o.owner_type, o.role, o.mailing_address, o.verification_status, o.observed_at, s.key source_key, s.name source_name
+                                    FROM estatenex_ownership_records o JOIN estatenex_sources s ON s.id=o.source_id WHERE o.property_id=$1`);
+    const liens = await rows(`SELECT l.*, s.key source_key FROM estatenex_liens l JOIN estatenex_sources s ON s.id=l.source_id WHERE l.property_id=$1`);
+    const events = await rows(`SELECT e.event_type, e.occurred_at, e.observed_at, e.detail, s.key source_key FROM estatenex_property_events e
+                                 LEFT JOIN estatenex_sources s ON s.id=e.source_id WHERE e.property_id=$1 ORDER BY e.observed_at DESC, e.id DESC LIMIT 200`);
+    const matches = await rows(`SELECT m.method, m.outcome, m.queried_value, m.candidate_pins, m.dataset_published_at, m.matched_at, m.detail, s.key source_key
+                                  FROM estatenex_parcel_matches m JOIN estatenex_sources s ON s.id=m.source_id WHERE m.property_id=$1 ORDER BY m.matched_at DESC, m.id DESC`);
+    const tasks = await rows(`SELECT t.id, t.task_type, t.title, t.status, t.due_on, t.created_at, t.completed_at, t.outcome_note, u.name assigned_name
+                                FROM estatenex_research_tasks t LEFT JOIN users u ON u.id=t.assigned_to WHERE t.property_id=$1 ORDER BY t.created_at DESC`);
+    const comps = await rows(`SELECT * FROM estatenex_comparable_sales WHERE subject_property_id=$1`);
+    const valuations = await rows(`SELECT valuation_type, amount, as_of, method, confidence, verified, prepared_by FROM estatenex_valuations WHERE property_id=$1 ORDER BY as_of DESC`);
+    const has = (field) => facts.some((f) => f.field === field);
+    const missing = [];
+    if (p.identity_status !== 'verified') missing.push({ item: 'verified parcel identity', why: matches.length ? `latest parcel match: ${matches[0].outcome}` : 'not yet matched against the county parcel registry' });
+    if (!auctions.some((a) => a.opening_bid != null) && !listings.some((l) => l.asking_price != null)) missing.push({ item: 'opening bid or asking price', why: 'not published by any collected source yet' });
+    if (!ownership.length) missing.push({ item: 'ownership', why: 'no ownership record collected' });
+    else if (!ownership.some((o) => o.role === 'recorded_owner')) missing.push({ item: 'recorded owner (deed)', why: 'only the taxpayer of record is known — that is not proof of ownership' });
+    if (!liens.length) missing.push({ item: 'recorded liens', why: 'no recorder source is integrated' });
+    for (const [field, label] of [['building_sqft', 'building size'], ['bedrooms', 'bedrooms'], ['year_built', 'year built'], ['assessed_value', 'assessed value']]) {
+      if (!has(field)) missing.push({ item: label, why: 'not available from the collected sources' });
+    }
+    if (!comps.length) missing.push({ item: 'comparable sales', why: 'none selected' });
+    if (!valuations.length) missing.push({ item: 'valuation', why: 'none prepared — an assessed value, an opening bid or an automated estimate is not a valuation' });
+    res.json({
+      property: p, records, auctions, listings, facts,
+      conflicts: Object.entries(byField).filter(([, v]) => v.size > 1).map(([field, v]) => ({ field, values: [...v] })),
+      ownership, liens, events, parcel_matches: matches, research_tasks: tasks, comparable_sales: comps, valuations,
+      acquisition_authority: auctions.map((a) => ({ type: a.sale_authority, agency: a.agency, contact: a.official_contact,
+        note: 'Sold at public auction by the sheriff under a court judgment; confirm sale terms and title independently before any action.' })),
+      missing,
+    });
+  } catch (e) { fail(res, e, 'load the property'); }
+});
+
+// ── source registry, collection history, imports ─────────────────────────
+router.get('/estatenex/sources', ...gate, async (req, res) => {
+  try {
+    const sources = (await query(`SELECT s.*, (SELECT row_to_json(r) FROM (SELECT id, status, started_at, finished_at, records_seen, records_new,
+                                     records_changed, records_removed, error_count, error_summary, trigger FROM estatenex_collection_runs
+                                     WHERE source_id=s.id ORDER BY started_at DESC LIMIT 1) r) last_run,
+                                    (SELECT COUNT(*)::int FROM estatenex_source_records r WHERE r.source_id=s.id) records
+                                    FROM estatenex_sources s ORDER BY s.state NULLS LAST, s.county NULLS LAST, s.key`)).rows;
+    const reviews = (await query(`SELECT a.source_id, a.decision, a.basis, a.evidence_url, a.reviewed_at, u.name reviewer
+                                    FROM estatenex_source_access_reviews a LEFT JOIN users u ON u.id=a.reviewed_by ORDER BY a.reviewed_at DESC`)).rows;
+    res.json({ sources: sources.map((s) => ({ ...s, access_reviews: reviews.filter((r) => String(r.source_id) === String(s.id)) })) });
+  } catch (e) { fail(res, e, 'list sources'); }
+});
+
+router.get('/estatenex/runs', ...gate, async (req, res) => {
+  try {
+    const params = []; let where = '';
+    if (req.query.source) { params.push(String(req.query.source)); where = 'WHERE s.key = $1'; }
+    res.json({ runs: (await query(`SELECT r.*, s.key source_key, s.name source_name, u.name started_by_name FROM estatenex_collection_runs r
+                                     JOIN estatenex_sources s ON s.id=r.source_id LEFT JOIN users u ON u.id=r.started_by
+                                     ${where} ORDER BY r.started_at DESC LIMIT 200`, params)).rows });
+  } catch (e) { fail(res, e, 'list collection runs'); }
+});
+
+router.get('/estatenex/imports', ...gate, async (req, res) => {
+  try {
+    res.json({ imports: (await query(`SELECT e.id, e.original_filename, e.report_date, e.imported_at, e.status, e.row_count, e.rejection_reason,
+                                        s.key source_key, s.name source_name, u.name imported_by_name, length(e.raw_content) bytes
+                                        FROM estatenex_external_reports e JOIN estatenex_sources s ON s.id=e.source_id
+                                        LEFT JOIN users u ON u.id=e.imported_by ORDER BY e.imported_at DESC LIMIT 100`)).rows });
+  } catch (e) { fail(res, e, 'list imports'); }
+});
+
+router.get('/estatenex/imports/:id', ...gate, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) return res.status(400).json({ error: 'bad id' });
+    const rep = (await query(`SELECT e.*, s.key source_key FROM estatenex_external_reports e JOIN estatenex_sources s ON s.id=e.source_id WHERE e.id=$1`, [id])).rows[0];
+    if (!rep) return res.status(404).json({ error: 'not found' });
+    const records = (await query(`SELECT id, external_id, record_kind, source_url, property_id, current_payload FROM estatenex_source_records WHERE external_report_id=$1 ORDER BY id`, [id])).rows;
+    res.json({ report: rep, records });
+  } catch (e) { fail(res, e, 'load the import'); }
+});
+
+// ── writes (admin / super admin only, via the 'rw' tier) ────────────────
+router.post('/estatenex/imports/auctions', ...gate, async (req, res) => {
+  try {
+    const { source_key: sourceKey, csv, filename } = req.body || {};
+    if (!sourceKey || !csv) return res.status(400).json({ error: 'source_key and csv are required' });
+    if (String(csv).length > 2000000) return res.status(413).json({ error: 'file too large (2 MB limit)' });
+    res.json(await asActor(req, (q) => imports.importAuctionCsv(q, { sourceKey, csvText: String(csv), filename, importedBy: String(req.user.id) })));
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+router.post('/estatenex/imports/report', ...gate, async (req, res) => {
+  try {
+    const { text, filename, report_date: reportDate } = req.body || {};
+    if (String(text || '').length > 2000000) return res.status(413).json({ error: 'report too large (2 MB limit)' });
+    res.json(await asActor(req, (q) => imports.importExternalReport(q, { text, filename, reportDate, importedBy: String(req.user.id) })));
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+// A recorded access review is the ONLY way a source's access status changes.
+router.post('/estatenex/sources/:key/access-review', ...gate, async (req, res) => {
+  try {
+    const { decision, basis, evidence_url: evidenceUrl, permitted_usage: permittedUsage } = req.body || {};
+    if (!schema.ACCESS_STATUSES.includes(decision)) return res.status(400).json({ error: `decision must be one of ${schema.ACCESS_STATUSES.join(', ')}` });
+    if (!basis || String(basis).trim().length < 20) return res.status(400).json({ error: 'basis must state the access basis (at least 20 characters)' });
+    if (decision === 'authorized' && (!permittedUsage || !evidenceUrl)) return res.status(400).json({ error: 'authorising needs the permitted usage and the evidence URL (the terms)' });
+    const out = await asActor(req, async (q) => {
+      const s = await ingest.getSource(q, req.params.key);
+      await q(`INSERT INTO estatenex_source_access_reviews (source_id, decision, basis, evidence_url, reviewed_by) VALUES ($1,$2,$3,$4,$5)`,
+        [s.id, decision, String(basis).trim(), evidenceUrl || null, String(req.user.id)]);
+      return (await q(`UPDATE estatenex_sources SET access_status=$2, permitted_usage=COALESCE($3, permitted_usage), terms_url=COALESCE($4, terms_url),
+                         terms_reviewed_at=NOW(), collection_enabled = CASE WHEN $2 = 'authorized' THEN collection_enabled ELSE FALSE END, updated_at=NOW()
+                       WHERE id=$1 RETURNING key, access_status, permitted_usage, collection_enabled`, [s.id, decision, permittedUsage || null, evidenceUrl || null])).rows[0];
+    });
+    res.json(out);
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+router.post('/estatenex/sources/:key/collection', ...gate, async (req, res) => {
+  try {
+    const enabled = req.body && req.body.enabled === true;
+    const out = await asActor(req, async (q) => (await q(`UPDATE estatenex_sources SET collection_enabled=$2, updated_at=NOW() WHERE key=$1
+                                                           RETURNING key, collection_enabled, access_status`, [req.params.key, enabled])).rows[0]);
+    if (!out) return res.status(404).json({ error: 'unknown source' });
+    res.json(out);
+  } catch (e) {
+    // The database refuses enabling an unauthorised, paid, manual-only or unreviewed source.
+    res.status(409).json({ error: 'this source cannot be enabled: it needs an authorised access review with permitted usage and a terms review', detail: e.message });
+  }
+});
+
+// Connector A (Lake County Sheriff). Refused unless authorised and enabled.
+router.post('/estatenex/sources/il_lake_sheriff_sales/run', ...gate, async (req, res) => {
+  let run = null;
+  try {
+    const source = await ingest.getSource(query, 'il_lake_sheriff_sales');
+    if (!source.collection_enabled) return res.status(409).json({ error: 'collection is not enabled for this source (no authorised access review)' });
+    const client = politeClient({ accessMethod: source.access_method, minIntervalMs: source.rate_limit_ms, maxRequests: source.max_requests_per_run });
+    ({ run } = await ingest.startRun(query, source.id, { trigger: 'manual', idempotencyKey: `il_lake_sheriff_sales:${new Date().toISOString().slice(0, 16)}`, startedBy: String(req.user.id) }));
+    const stats = await lakeSheriff.collect(query, { source, client, runId: run.id, by: String(req.user.id) });
+    res.json(await ingest.finishRun(query, run.id, { ...stats, http_requests: client.requests(), error_summary: stats.errors.join(' | ') || null }));
+  } catch (e) {
+    if (run) await ingest.finishRun(query, run.id, { status: 'failed', error_count: 1, error_summary: e.message }).catch(() => {});
+    res.status(e.name === 'AccessRefused' ? 409 : 500).json({ error: e.message });
+  }
+});
+
+// Connector B: match provisional Lake County properties against the county parcel registry.
+router.post('/estatenex/parcel-matches', ...gate, async (req, res) => {
+  let run = null;
+  try {
+    const source = await ingest.getSource(query, 'il_lake_parcels');
+    if (!source.collection_enabled) return res.status(409).json({ error: 'the Lake County parcel source is not enabled (no authorised access review)' });
+    const body = req.body || {};
+    const limit = Math.min(source.max_requests_per_run - 2, Math.max(1, Number(body.limit) || 50));
+    const ids = Array.isArray(body.property_ids) ? body.property_ids.map(Number).filter(Number.isInteger) : null;
+    const props = (await query(`SELECT * FROM estatenex_properties p WHERE p.state='IL' AND p.county='Lake' AND p.identity_status='provisional'
+                                  ${ids ? 'AND p.id = ANY($2)' : `AND NOT EXISTS (SELECT 1 FROM estatenex_parcel_matches m WHERE m.property_id=p.id AND m.matched_at > NOW() - INTERVAL '1 day')`}
+                                ORDER BY p.id LIMIT $1`, ids ? [limit, ids] : [limit])).rows;
+    const client = politeClient({ accessMethod: source.access_method, minIntervalMs: source.rate_limit_ms, maxRequests: source.max_requests_per_run });
+    ({ run } = await ingest.startRun(query, source.id, { trigger: 'manual', idempotencyKey: `il_lake_parcels:${Date.now()}`, startedBy: String(req.user.id) }));
+    const outcomes = {}; let errors = 0; const errs = [];
+    const publishedAt = await lakeParcels.layerPublishedAt(client);
+    for (const p of props) {
+      try {
+        const r = await asActor(req, (q) => lakeParcels.matchProperty(q, { client, source, property: p, runId: run.id, by: String(req.user.id), publishedAt }));
+        outcomes[r.outcome] = (outcomes[r.outcome] || 0) + 1;
+      } catch (e) {
+        errors++; errs.push(`property ${p.id}: ${e.message}`);
+        if (e.name === 'AccessRefused' || e.name === 'LimitReached') break;
+      }
+    }
+    const fin = await ingest.finishRun(query, run.id, { records_seen: props.length, http_requests: client.requests(), error_count: errors,
+      error_summary: [...errs.slice(0, 10), ...client.notes()].join(' | ') || null, missing_fields: { not_in_source: lakeParcels.NOT_IN_THIS_SOURCE } });
+    res.json({ run: fin, outcomes });
+  } catch (e) {
+    if (run) await ingest.finishRun(query, run.id, { status: 'failed', error_count: 1, error_summary: e.message }).catch(() => {});
+    res.status(e.name === 'AccessRefused' ? 409 : 500).json({ error: e.message });
+  }
+});
+
+router.post('/estatenex/research-tasks', ...gate, async (req, res) => {
+  try {
+    const { property_id: propertyId, task_type: taskType, title, due_on: dueOn } = req.body || {};
+    if (!Number.isInteger(Number(propertyId)) || !taskType || !title) return res.status(400).json({ error: 'property_id, task_type and title are required' });
+    const t = await asActor(req, async (q) => (await q(`INSERT INTO estatenex_research_tasks (property_id, task_type, title, due_on, created_by, assigned_to)
+                                                       VALUES ($1,$2,$3,$4,$5,$5) RETURNING *`, [Number(propertyId), String(taskType), String(title).slice(0, 300), dueOn || null, String(req.user.id)])).rows[0]);
+    res.json(t);
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+router.put('/estatenex/research-tasks/:id', ...gate, async (req, res) => {
+  try {
+    const { status, outcome_note: note } = req.body || {};
+    if (!schema.TASK_STATUSES.includes(status)) return res.status(400).json({ error: `status must be one of ${schema.TASK_STATUSES.join(', ')}` });
+    const t = await asActor(req, async (q) => (await q(`UPDATE estatenex_research_tasks SET status=$2, outcome_note=COALESCE($3, outcome_note),
+                                                       completed_at = CASE WHEN $2='done' THEN NOW() ELSE NULL END WHERE id=$1 RETURNING *`,
+    [Number(req.params.id), status, note || null])).rows[0]);
+    if (!t) return res.status(404).json({ error: 'not found' });
+    res.json(t);
+  } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
 module.exports = router;

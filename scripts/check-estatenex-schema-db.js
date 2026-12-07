@@ -102,9 +102,9 @@ async function main() {
 
   // identity
   const p1 = await allowed('a provisional property with an unverified parcel id is accepted', async () =>
-    (await one(`INSERT INTO estatenex_properties (state,county,normalized_address,parcel_id) VALUES ('IL','Lake','3721 WILLOW CREST DR, ZION, IL 60099','FX0001') RETURNING id`)).id);
+    (await one(`INSERT INTO estatenex_properties (state,county,normalized_address,parcel_id) VALUES ('IL','Lake','100 EXAMPLE RIDGE DR, ZION, IL 60099','FX0001') RETURNING id`)).id);
   const p1dup = await allowed('a SECOND provisional row for the same parcel is accepted (dedup resolves it)', async () =>
-    (await one(`INSERT INTO estatenex_properties (state,county,normalized_address,parcel_id) VALUES ('IL','Lake','3721 WILLOW CREST DRIVE ZION IL 60099','FX0001') RETURNING id`)).id);
+    (await one(`INSERT INTO estatenex_properties (state,county,normalized_address,parcel_id) VALUES ('IL','Lake','100 EXAMPLE RIDGE DRIVE ZION IL 60099','FX0001') RETURNING id`)).id);
   await expect('marking a property verified without a parcel id', '23514',
     () => c.query(`INSERT INTO estatenex_properties (state,county,normalized_address,identity_status,identity_source_id,identity_verified_by,identity_verified_at)
                    VALUES ('IL','Lake','FX NO PIN','verified',$1,'fx',NOW())`, [src2]));

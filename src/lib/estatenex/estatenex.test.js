@@ -39,11 +39,28 @@ test('every EstateNex route checks the grant itself, independent of PRODUCT_BOUN
   }
 });
 
-test('the EstateNex router is read-only until a write path is reviewed in', () => {
+// Writes are an explicit, reviewed list. A new write route must be added here on purpose — and none of
+// them may contact an owner, bid, sign, buy or move money (Directive 002 §12).
+const REVIEWED_WRITES = [
+  'post /estatenex/imports/auctions', 'post /estatenex/imports/report',
+  'post /estatenex/sources/:key/access-review', 'post /estatenex/sources/:key/collection',
+  'post /estatenex/sources/il_lake_sheriff_sales/run', 'post /estatenex/parcel-matches',
+  'post /estatenex/research-tasks', 'put /estatenex/research-tasks/:id',
+];
+test('the EstateNex router writes only through the reviewed list', () => {
   const router = require('../../api/estatenex.routes');
   const writes = router.stack.filter(l => l.route)
     .flatMap(l => Object.keys(l.route.methods).filter(m => m !== 'get').map(m => `${m} ${l.route.path}`));
+  assert.deepEqual(writes.sort(), [...REVIEWED_WRITES].sort());
+});
+
+test('the EstateNex team role cannot reach any EstateNex write feature', () => {
+  const { TEMPLATES } = require('../permissions/templates');
+  const { FEATURES } = require('../permissions/registry');
+  const byKey = Object.fromEntries(FEATURES.map(f => [f.key, f]));
+  const writes = TEMPLATES.estatenex_team.grants.filter(k => k.startsWith('estatenex.') && byKey[k].surface === 'api_route' && !/^GET /.test(byKey[k].ref));
   assert.deepEqual(writes, []);
+  assert.equal(require('../roles').getRoleTier('estatenex_team', 'estatenex'), 'r');
 });
 
 test('estatenex_team is staff, holds EstateNex read-only, and nothing from Abiozen', () => {

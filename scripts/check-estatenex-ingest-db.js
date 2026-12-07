@@ -1,0 +1,195 @@
+#!/usr/bin/env node
+// ── ESTATENEX INGESTION, END TO END, ON A REAL DATABASE ───────────────────────
+//
+//   node scripts/check-estatenex-ingest-db.js     exit 0 = every claim holds · 1 = one does not · 3 = not executed
+//
+// Founder Directive 002 §11 asks for evidence that repeated ingestion creates no duplicate properties and
+// that history is kept when an auction changes or disappears. This drives the real ingestion code —
+// imports.js, ingest.js, both Lake County connectors — against a fully migrated database.
+//
+// ALL DATA HERE IS SYNTHETIC, and the network is never touched: the connectors receive a fake client
+// that serves fixed responses. Real-record evidence comes from the operational demonstration, not here.
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { execFileSync } = require('child_process');
+const { notExecuted } = require('./lib/pg-cluster');
+const { startTlsCluster, stopTlsCluster } = require('./lib/pg-tls-cluster');
+
+const ROOT = path.join(__dirname, '..');
+let fail = 0;
+const ok = (m) => console.log(`  ok    ${m}`);
+const bad = (m) => { fail++; console.log(`  FAIL  ${m}`); };
+
+// A fake polite client: same interface as http.js politeClient, fixed responses, request log.
+function fakeClient(routes) {
+  const log = [];
+  return { log, requests: () => log.length, notes: () => [],
+    async get(url) { log.push(url); const r = routes(url); if (r instanceof Error) throw r; return { status: r[0], text: r[1] }; } };
+}
+const LAKE = 'https://salesweb.civilview.com/Sales/SaleDetails?PropertyId=';
+const listHtml = (rows) => `last updated: 12/7/2026 2:22:04 PM <table class="table"><thead><tr><th></th><th>Sheriff #</th><th>Sales Date</th><th>Plaintiff</th><th>Defendant</th><th>Address</th></tr></thead>`
+  + rows.map((r) => `<tr><td><a href="/Sales/SaleDetails?PropertyId=${r.pid}">View Details</a></td><td>${r.sn}</td><td>${r.date}</td><td>EXAMPLE BANK</td><td>DOE</td><td>${r.addr}</td></tr>`).join('') + '</table>';
+
+async function main() {
+  const db = startTlsCluster(55995, 'eningest-');
+  if (!db) notExecuted('no Postgres server available — the ingestion check needs a real cluster');
+  const env = { ...process.env, DATABASE_URL: db.url, DATABASE_CA_CERT_FILE: db.ca, JWT_SECRET: 'eningest-only',
+    ADMIN_EMAIL: 'eningest@example.invalid', ADMIN_PASSWORD: 'EnIngest-Only-91' };
+  delete env.MIGRATION_DATABASE_URL;
+  try { execFileSync(process.execPath, ['scripts/migrate.js'], { cwd: ROOT, env, stdio: 'pipe' }); ok('fresh database migrated'); }
+  catch (e) { bad(`migrate failed: ${String(e.stdout || '').slice(-400)}`); return; }
+
+  const { Pool } = require('pg');
+  const pool = new Pool({ connectionString: db.url, ssl: { ca: fs.readFileSync(db.ca, 'utf8'), rejectUnauthorized: true } });
+  const q = (sql, p) => pool.query(sql, p);
+  const n = async (sql, p) => (await q(sql, p)).rows[0].n;
+  const imports = require('../src/lib/estatenex/imports');
+  const ingest = require('../src/lib/estatenex/ingest');
+  const sheriff = require('../src/lib/estatenex/connectors/lake-sheriff');
+  const parcels = require('../src/lib/estatenex/connectors/lake-parcels');
+  const user = (await q(`SELECT id FROM users ORDER BY id LIMIT 1`)).rows[0].id;
+
+  try {
+    // ── 1. manual import (Lake, pending review) ─────────────────────────────
+    const csv1 = 'source_url,observed_on,address,city,zip,sheriff_number,sale_date,judgment_amount\n'
+      + `${LAKE}1,2026-12-01,100 Example Lane,Zion,60099,99000001,2026-12-15,"150,000.00"\n`
+      + `${LAKE}2,2026-12-01,200 Sample Court,Round Lake Beach,60073,99000002,2026-12-15,\n`
+      + `${LAKE}3,2026-12-01,300 Test Drive,Waukegan,60085,99000003,2026-12-22,\n`;
+    const multiCsv = 'source_url,observed_on,address,city,zip,sheriff_number,sale_date\n'
+      + `${LAKE}7,2026-12-01,10 Unit Court Unit 1,Wauconda,60084,99000007,2026-12-15\n`
+      + `${LAKE}7,2026-12-01,10 Unit Court Unit 2,Wauconda,60084,99000007,2026-12-15\n`;
+    const m = await imports.importAuctionCsv(q, { sourceKey: 'il_lake_sheriff_sales', csvText: multiCsv, filename: 'fx-multi.csv', importedBy: user });
+    const mRecs = await n(`SELECT COUNT(*)::int n FROM estatenex_source_records WHERE external_id LIKE '99000007|%'`);
+    if (m.properties_created === 2 && mRecs === 2 && m.records_changed === 0) ok('one sale covering two parcels (one Sheriff #) → two records, two properties; neither overwrites the other');
+    else bad(`multi-parcel sale: ${JSON.stringify(m)} records=${mRecs}`);
+    const a = await imports.importAuctionCsv(q, { sourceKey: 'il_lake_sheriff_sales', csvText: csv1, filename: 'fx1.csv', importedBy: user });
+    if (a.imported === 3 && a.properties_created === 3) ok('first import: 3 rows → 3 provisional properties'); else bad(`first import: ${JSON.stringify(a)}`);
+    const props0 = await n(`SELECT COUNT(*)::int n FROM estatenex_properties`);
+    const facts0 = await n(`SELECT COUNT(*)::int n FROM estatenex_property_facts`);
+    const unver = await n(`SELECT COUNT(*)::int n FROM estatenex_property_facts WHERE verification_status <> 'unverified'`);
+    if (unver === 0) ok('every imported fact is unverified'); else bad(`${unver} imported facts are not unverified`);
+
+    const again = await imports.importAuctionCsv(q, { sourceKey: 'il_lake_sheriff_sales', csvText: csv1, filename: 'fx1.csv', importedBy: user });
+    if (again.duplicate && await n(`SELECT COUNT(*)::int n FROM estatenex_properties`) === props0) ok('re-importing the identical file is refused as a duplicate; nothing changes');
+    else bad(`identical re-import: ${JSON.stringify(again)}`);
+
+    // ── 2. a later observation: postponed, cancelled, bid published, same property re-listed under a new number ──
+    const csv2 = 'source_url,observed_on,address,city,zip,sheriff_number,sale_date,opening_bid,judgment_amount,status\n'
+      + `${LAKE}1,2026-12-05,100 Example Lane,Zion,60099,99000001,2027-01-12,,"150,000.00",postponed\n`
+      + `${LAKE}2,2026-12-05,200 Sample Court,Round Lake Beach,60073,99000002,2026-12-15,,,cancelled\n`
+      + `${LAKE}3,2026-12-05,300 Test Drive,Waukegan,60085,99000003,2026-12-22,"98,500",,scheduled\n`
+      + `${LAKE}4,2026-12-05,100 EXAMPLE LN,ZION,60099,99000009,2027-02-02,,,scheduled\n`;
+    const b = await imports.importAuctionCsv(q, { sourceKey: 'il_lake_sheriff_sales', csvText: csv2, filename: 'fx2.csv', importedBy: user });
+    const props1 = await n(`SELECT COUNT(*)::int n FROM estatenex_properties`);
+    if (props1 === props0 && b.duplicates_prevented === 4) ok('second import: 4 rows, 0 new properties — "100 EXAMPLE LN" joined the existing "100 Example Lane"');
+    else bad(`second import created properties: ${props0} → ${props1}; ${JSON.stringify(b)}`);
+    const ev = async (type) => n(`SELECT COUNT(*)::int n FROM estatenex_property_events WHERE event_type=$1`, [type]);
+    if (await ev('auction_postponed') >= 1) ok('a moved sale date is recorded as auction_postponed, with from/to'); else bad('no postponement event');
+    if (await ev('auction_cancelled') === 1) ok('a cancellation is recorded as auction_cancelled'); else bad('no cancellation event');
+    if (await ev('opening_bid_published') === 1) ok('a newly published opening bid is recorded with its observation time'); else bad('no opening-bid event');
+    const snaps = await n(`SELECT COUNT(*)::int n FROM estatenex_source_record_snapshots s JOIN estatenex_source_records r ON r.id=s.source_record_id WHERE r.external_id LIKE '99000002|%'`);
+    if (snaps === 2) ok('the changed record kept BOTH snapshots (before and after)'); else bad(`snapshots for the changed record: ${snaps}`);
+    const ob = (await q(`SELECT opening_bid, opening_bid_observed_at FROM estatenex_auctions a JOIN estatenex_source_records r ON r.id=a.source_record_id WHERE r.external_id LIKE '99000003|%'`)).rows[0];
+    if (Number(ob.opening_bid) === 98500 && ob.opening_bid_observed_at && new Date(ob.opening_bid_observed_at).toISOString().startsWith('2026-12-05'))
+      ok('the opening bid carries the date it was observed at the source, not the import time');
+    else bad(`opening bid row: ${JSON.stringify(ob)}`);
+    const money = (await q(`SELECT field FROM estatenex_property_facts WHERE fact_class='monetary' GROUP BY 1 ORDER BY 1`)).rows.map((r) => r.field);
+    if (JSON.stringify(money) === JSON.stringify(['judgment_amount', 'opening_bid'])) ok('opening bid and judgment are stored as distinct money kinds'); else bad(`money kinds: ${money}`);
+    const factsAfter = await n(`SELECT COUNT(*)::int n FROM estatenex_property_facts`);
+    if (factsAfter === facts0 + 1) ok('an unchanged judgment amount is not re-recorded; only the new bid is a new fact'); else bad(`facts ${facts0} → ${factsAfter}`);
+
+    // ── 3. connector A refuses until authorised; then a complete run reconciles removals ──
+    let source = await ingest.getSource(q, 'il_lake_sheriff_sales');
+    const fc = fakeClient(() => [200, '']);
+    try { await sheriff.collect(q, { source, client: fc, runId: null, by: user }); bad('collect ran without authorisation'); }
+    catch (e) { if (/not authorised/.test(e.message) && fc.log.length === 0) ok('connector A refuses before making ANY request while unauthorised'); else bad(`collect: ${e.message}, ${fc.log.length} requests`); }
+    try { await q(`UPDATE estatenex_sources SET collection_enabled=TRUE WHERE key='il_lake_sheriff_sales'`); bad('enabled without a review'); }
+    catch (e) { if (e.code === '23514') ok('the database refuses enabling it without an authorised review, usage and terms date'); else bad(e.message); }
+    // A synthetic authorisation, inside this throwaway database only.
+    await q(`UPDATE estatenex_sources SET access_status='authorized', permitted_usage='FIXTURE ONLY', terms_reviewed_at=NOW(), collection_enabled=TRUE WHERE key='il_lake_sheriff_sales'`);
+    source = await ingest.getSource(q, 'il_lake_sheriff_sales');
+    const live1 = fakeClient((url) => (url.includes('SalesSearch') ? [200, listHtml([
+      { pid: 501, sn: '99000001', date: '1/12/2027', addr: '100 EXAMPLE LANE ZION IL 60099' },
+      { pid: 503, sn: '99000003', date: '12/22/2026', addr: '300 TEST DRIVE WAUKEGAN IL 60085' },
+      { pid: 509, sn: '99000009', date: '2/2/2027', addr: '100 EXAMPLE LANE ZION IL 60099' }])]
+      : [200, `<table><tr><td>Sheriff #:</td><td>x</td></tr><tr><td>Opening Bid:</td><td>$98,500.00</td></tr></table>`]));
+    const { run: r1 } = await ingest.startRun(q, source.id, { trigger: 'manual', idempotencyKey: 'fx-run-1', startedBy: user });
+    const s1 = await sheriff.collect(q, { source, client: live1, runId: r1.id, by: user });
+    await ingest.finishRun(q, r1.id, { ...s1, http_requests: live1.requests() });
+    const gone = (await q(`SELECT removed_at_source_at FROM estatenex_source_records WHERE external_id LIKE '99000002|%'`)).rows[0];
+    // Not in the live list: 99000002 and the two 99000007 units.
+    if (s1.records_removed === 3 && gone.removed_at_source_at) ok('every listing missing from a complete run (3) is marked removed at source — not deleted');
+    else bad(`removal: ${JSON.stringify(s1)}`);
+    if (await ev('removed_at_source') === 3) ok('each removal is an event in its property history'); else bad(`removal events: ${await ev('removed_at_source')}`);
+    if (s1.error_count === 3 && /detail not merged/.test(s1.errors[0]) && await n(`SELECT COUNT(*)::int n FROM estatenex_source_records WHERE external_id LIKE 'x|%'`) === 0)
+      ok('a detail page naming a different Sheriff # is NOT merged into the listing; it is counted as an error');
+    else bad(`identity mismatch handling: ${JSON.stringify(s1)}`);
+    if (await n(`SELECT COUNT(*)::int n FROM estatenex_properties`) === props0) ok('a live run over the same listings created no new properties'); else bad('live run duplicated properties');
+    const { run: r1b } = await ingest.startRun(q, source.id, { trigger: 'manual', idempotencyKey: 'fx-run-1', startedBy: user });
+    if (r1b.id === r1.id) ok('a run with the same idempotency key is the same run'); else bad('duplicate run created');
+    const live2 = fakeClient((url) => (url.includes('SalesSearch') ? [200, listHtml([{ pid: 602, sn: '99000002', date: '12/15/2026', addr: '200 SAMPLE COURT ROUND LAKE BEACH IL 60073' }])] : [200, '<table></table>']));
+    const { run: r2 } = await ingest.startRun(q, source.id, { trigger: 'manual', idempotencyKey: 'fx-run-2', startedBy: user });
+    await sheriff.collect(q, { source, client: live2, runId: r2.id, by: user });
+    if (await ev('relisted') === 1) ok('a listing that reappears is recorded as relisted'); else bad('no relisted event');
+    const refused = fakeClient((url) => (url.includes('SalesSearch') ? Object.assign(new Error('refused'), { name: 'AccessRefused' }) : [200, '']));
+    try { await sheriff.collect(q, { source, client: refused, runId: r2.id, by: user }); bad('an access refusal did not stop the run'); }
+    catch (e) { if (e.name === 'AccessRefused') ok('an access refusal stops the run immediately'); else bad(e.message); }
+
+    // ── 4. connector B: the four parcel outcomes ─────────────────────────────
+    await q(`UPDATE estatenex_sources SET access_status='authorized', permitted_usage='FIXTURE ONLY', terms_reviewed_at=NOW(), collection_enabled=TRUE WHERE key='il_lake_parcels'`);
+    const psrc = await ingest.getSource(q, 'il_lake_parcels');
+    const arc = (features) => [200, JSON.stringify({ features: features.map((f) => ({ attributes: f, centroid: { x: -87.8, y: 42.4 } })) })];
+    const meta = [200, JSON.stringify({ editingInfo: { dataLastEditDate: Date.UTC(2026, 11, 1) } })];
+    const pick = async (addrLike) => (await q(`SELECT * FROM estatenex_properties WHERE normalized_address LIKE $1`, [addrLike])).rows[0];
+    const fx = { PIN: '9901234567', situs_addr_line_1_First: '100 EXAMPLE LN', situs_addr_city_First: 'ZION', situs_addr_zip_legdat_First: '60099', taxpayer_name: 'FIXTURE TAXPAYER', taxpayer_addr_line_1: '1 MAIL ST' };
+    const pB = await pick('100 EXAMPLE LN%');
+    const cand = await parcels.matchProperty(q, { client: fakeClient((u) => (u.includes('query') ? arc([fx]) : meta)), source: psrc, property: pB, runId: null, by: user });
+    const afterCand = await pick('100 EXAMPLE LN%');
+    if (cand.outcome === 'candidate' && afterCand.identity_status === 'provisional' && !afterCand.parcel_id)
+      ok('address-only match → CANDIDATE: a candidate PIN is recorded, the property stays provisional');
+    else bad(`candidate: ${JSON.stringify(cand)} ${afterCand.identity_status}`);
+    await q(`UPDATE estatenex_properties SET parcel_id='9901234567', parcel_id_display='99-01-234-567' WHERE id=$1`, [pB.id]);
+    const ver = await parcels.matchProperty(q, { client: fakeClient((u) => (u.includes('query') ? arc([fx]) : meta)), source: psrc, property: await pick('100 EXAMPLE LN%'), runId: null, by: user });
+    const afterVer = await pick('100 EXAMPLE LN%');
+    const own = (await q(`SELECT role FROM estatenex_ownership_records WHERE property_id=$1`, [pB.id])).rows.map((r) => r.role);
+    if (ver.outcome === 'verified' && afterVer.identity_status === 'verified' && JSON.stringify(own) === '["taxpayer_of_record"]')
+      ok('PIN confirmed with an agreeing address → VERIFIED identity; the taxpayer is stored as taxpayer of record, NOT as owner');
+    else bad(`verified: ${JSON.stringify(ver)} ${afterVer.identity_status} ${own}`);
+    const pC = await pick('300 TEST DR%');
+    await q(`UPDATE estatenex_properties SET parcel_id='9907654321' WHERE id=$1`, [pC.id]);
+    const conf = await parcels.matchProperty(q, { client: fakeClient((u) => (u.includes('query') ? arc([{ ...fx, PIN: '9907654321', situs_addr_line_1_First: '999 OTHER RD' }]) : meta)), source: psrc, property: await pick('300 TEST DR%'), runId: null, by: user });
+    if (conf.outcome === 'conflict' && (await pick('300 TEST DR%')).identity_status === 'provisional') ok('PIN found but the county address disagrees → CONFLICT, stays provisional'); else bad(`conflict: ${JSON.stringify(conf)}`);
+    const pD = await pick('200 SAMPLE CT%');
+    const multi = await parcels.matchProperty(q, { client: fakeClient((u) => (u.includes('query') ? arc([{ ...fx, PIN: '1' + '0'.repeat(9) }, { ...fx, PIN: '2' + '0'.repeat(9) }]) : meta)), source: psrc, property: pD, runId: null, by: user });
+    const none = await parcels.matchProperty(q, { client: fakeClient((u) => (u.includes('query') ? arc([]) : meta)), source: psrc, property: pD, runId: null, by: user });
+    if (multi.outcome === 'conflict' && none.outcome === 'unresolved') ok('several parcels → CONFLICT (all candidates kept); none → UNRESOLVED'); else bad(`${multi.outcome} / ${none.outcome}`);
+    const published = (await q(`SELECT dataset_published_at FROM estatenex_parcel_matches ORDER BY id LIMIT 1`)).rows[0].dataset_published_at;
+    if (published && new Date(published).toISOString().startsWith('2026-12-01')) ok('each match records the dataset publication time'); else bad(`published: ${published}`);
+
+    // ── 5. DuPage manual import stays in DuPage; County Property Watch creates no properties ──
+    const du = await imports.importAuctionCsv(q, { sourceKey: 'il_dupage_sheriff_sales', filename: 'fx-du.csv', importedBy: user,
+      csvText: 'source_url,observed_on,address,city,zip\nhttps://www.dupagesheriff.org/foreclosureListings/fx,2026-12-07,100 Example Lane,Wheaton,60187\n' });
+    const duCounty = (await q(`SELECT county FROM estatenex_properties ORDER BY id DESC LIMIT 1`)).rows[0].county;
+    if (du.properties_created === 1 && duCounty === 'DuPage') ok('the same street name in another county is a different property'); else bad(`dupage: ${JSON.stringify(du)} ${duCounty}`);
+    const wrongHost = await imports.importAuctionCsv(q, { sourceKey: 'il_dupage_sheriff_sales', filename: 'fx-bad.csv', importedBy: user,
+      csvText: 'source_url,observed_on,address,city\nhttps://some-aggregator.example/x,2026-12-07,1 A St,Wheaton\n' });
+    if (wrongHost.imported === 0 && /must be on/.test(JSON.stringify(wrongHost.errors))) ok('a row copied from anywhere but the official source is rejected'); else bad(`wrong host: ${JSON.stringify(wrongHost)}`);
+    const before = await n(`SELECT COUNT(*)::int n FROM estatenex_properties`);
+    const rep = await imports.importExternalReport(q, { importedBy: user, reportDate: '2026-12-07', filename: 'cpw.txt',
+      text: 'County Property Watch — synthetic\n- 400 Fixture Road, Zion, IL 60099 — tax sale candidate https://example.test/a\nNo address on this line.\n' });
+    const after = await n(`SELECT COUNT(*)::int n FROM estatenex_properties`);
+    const kept = (await q(`SELECT raw_content FROM estatenex_external_reports WHERE id=$1`, [rep.report_id])).rows[0].raw_content;
+    if (rep.claims === 1 && before === after && /synthetic/.test(kept)) ok('an AI report is kept verbatim; its address becomes 1 unverified claim and NO property');
+    else bad(`report: ${JSON.stringify(rep)} properties ${before}→${after}`);
+  } finally { await pool.end(); }
+}
+
+main()
+  .catch((e) => { bad(`harness error: ${e && e.stack ? e.stack.split('\n').slice(0, 5).join(' | ') : e}`); })
+  .finally(() => {
+    stopTlsCluster();
+    console.log(fail ? `\nFAIL — ${fail} ingestion check(s) failed` : '\nPASS — ingestion is idempotent, deduplicating and history-keeping');
+    process.exit(fail ? 1 : 0);
+  });

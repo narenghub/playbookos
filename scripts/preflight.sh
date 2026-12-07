@@ -728,6 +728,11 @@ pf_step "products stay isolated in shadow and enforce mode" node scripts/check-p
 # server, each in its own savepoint with its SQLSTATE checked; then idempotency, seed preservation and an
 # acknowledged rollback that must leave every non-EstateNex table untouched.
 pf_step "the EstateNex schema enforces what it claims" node scripts/check-estatenex-schema-db.js
+# Founder Directive 002 §11. The real import and connector code on a migrated database, synthetic data and
+# fake HTTP only: no duplicate properties on repeated ingestion, history when an auction moves, is cancelled
+# or disappears, connectors refused until authorised, the four parcel-match outcomes, AI claims never
+# becoming properties.
+pf_step "EstateNex ingestion is idempotent and keeps history" node scripts/check-estatenex-ingest-db.js
 
 pf_verdict
 exit $?
