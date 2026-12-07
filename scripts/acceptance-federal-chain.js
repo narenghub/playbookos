@@ -629,15 +629,28 @@ async function main() {
 
       // The fixture objective. Created HERE, in the acceptance test, and activated — so the
       // positive path below is proven rather than assumed.
+      // Through the kernel accessor, not an INSERT here — the same gate that refused the route's
+      // direct query refuses one in a script, and for the same reason. createObjective makes it
+      // 'draft'; ceoSetObjectiveStatus activates it, which is the CEO's act and is recorded as one.
+      const SCOPE = require('../src/lib/office/scope');
       const objId = `acc-obj-${Date.now().toString(36)}`;
-      await db.query(
-        `INSERT INTO objectives
-           (id, company_id, objective, priority, kpi_metric, kpi_target, deadline, budget_usd,
-            autonomy_tier, approval_policy, status, created_by)
-         VALUES ($1,$2,$3,'P1','placements',1,$4,0,'supervised','all_consequential','active',$5)`,
-        [objId, 'co-abiozen', 'ABIOZEN federal contracting (acceptance fixture)',
-          '2026-12-31', 'chain-acceptance']);
-      ok('fixture objective created and ACTIVE — the approval now has a run to hang on');
+      await SCOPE.createObjective({
+        id: objId,
+        companyId: 'co-abiozen',
+        objective: 'ABIOZEN federal contracting (acceptance fixture)',
+        priority: 'P1',
+        kpiMetric: 'placements',
+        kpiTarget: 1,
+        deadline: '2026-12-31',
+        budgetUsd: 0,
+        autonomyTier: 'supervised',
+        approvalPolicy: 'all_consequential',
+        createdBy: 'chain-acceptance',
+      }, { query: db.query });
+      await SCOPE.ceoSetObjectiveStatus({
+        companyId: 'co-abiozen', id: objId, status: 'active', actor: 'chain-acceptance',
+      }, { query: db.query });
+      ok('fixture objective created via the kernel accessor and ACTIVATED — the approval now has a run to hang on');
 
       // POSITIVE: the Director approves THE TEXT HE READ.
       const read = await api('GET', `/api/federal/rfq-letters/${letterId}`);

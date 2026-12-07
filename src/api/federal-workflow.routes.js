@@ -1504,10 +1504,10 @@ async function runForOwnerAction(req, actionKind) {
   // A fabricated linkage would satisfy the constraint and record that a decision arose from work
   // it had nothing to do with. So an objective is RESOLVED, and when there is none the caller
   // refuses with the reason and the remedy instead of surfacing `violates foreign key constraint`.
-  const { rows } = await query(
-    `SELECT id, objective FROM objectives
-      WHERE company_id = $1 AND status = 'active'
-      ORDER BY created_at LIMIT 2`, [req.ctx.companyId]);
+  // Through the scoped accessor, not a query here. The kernel-accessor gate refused the direct
+  // version and its reason is the right one: company scoping lives in one file because a
+  // predicate written at the call site is a predicate somebody can forget.
+  const rows = await SCOPE.activeObjectivesForApproval(req.ctx, { query });
   if (!rows.length) {
     const e = new Error('NO_ACTIVE_OBJECTIVE');
     e.ownerAction = true;

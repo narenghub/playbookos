@@ -255,6 +255,32 @@ async function listObjectives(ctx, deps = {}) {
   return res.rows;
 }
 
+// ── THE OBJECTIVE AN APPROVAL HANGS ON ──────────────────────────────────────
+//
+// Added 2026-12-06 because the federal approval routes needed it and the kernel-accessor gate
+// refused the alternative — a `FROM objectives` written at the call site, which is "a predicate
+// somebody can forget". It was right to: the predicate here is company scoping, and the whole
+// point of this file is that it lives in one place.
+//
+// Why an approval needs this at all: office_approvals.run_id is NOT NULL, agent_runs is welded to
+// objectives by (objective_id, company_id) MATCH FULL, and MATCH FULL means both columns or
+// neither. So a company-scoped run — which every approval requires — must belong to an objective.
+//
+// Returns at most TWO rows on purpose. One is the answer; two tells the caller the choice is
+// ambiguous, and a caller that silently picked the first of several would be attaching a
+// Director's decision to whichever objective sorted earliest.
+async function activeObjectivesForApproval(ctx, deps = {}) {
+  assertContext(ctx);
+  const res = await q(deps)(
+    `SELECT id, objective FROM objectives
+      WHERE company_id = $1 AND status = 'active'
+      ORDER BY created_at
+      LIMIT 2`,
+    [ctx.companyId]
+  );
+  return res.rows;
+}
+
 // Deliberately takes the objective id as an argument AND still scopes by company. A caller who
 // substitutes another company's objective id — the "changing a query parameter" attack — gets
 // zero rows rather than that company's objective.
@@ -788,7 +814,7 @@ module.exports = {
   verifyReleasedApprovalForDigest, approvalsForReview, approvalForReview,
   bootstrapObjectiveForContext, bootstrapApprovalForExecution, bootstrapApprovalOwner,
   rfqApprovalsForEligibility,
-  createObjective, setObjectiveStatus, ceoSetObjectiveStatus,
+  createObjective, setObjectiveStatus, ceoSetObjectiveStatus, activeObjectivesForApproval,
   listObjectives, getObjective, listOpenExceptions, listPendingApprovals, spendToday, listOutcomes,
   recordCost, openException, resolveException, requestApproval, decideApproval, supersedeApproval,
   recordOutcome,
