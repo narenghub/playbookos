@@ -153,6 +153,32 @@ async function main() {
     process.exit(2);
   }
 
+  // ── THE OBJECTIVE THIS LETTER SERVES ──────────────────────────────────────
+  //
+  // agent_runs carries `FOREIGN KEY (objective_id, company_id) REFERENCES objectives (id,
+  // company_id) MATCH FULL`. MATCH FULL means BOTH columns null or BOTH set and matching — so a
+  // run cannot name a company without naming the objective that company is pursuing. Supplying
+  // only companyId fails with fk_agent_runs_objective_company, which is the constraint doing its
+  // job: it refuses a run that belongs to a company but to no stated purpose.
+  //
+  // This is not a hoop to jump through. `obj-abiozen-first-governed-rfq` is literally "Obtain a
+  // qualified supplier quotation through governed RFQ outreach" — which is what this letter is
+  // for. Resolved by id and re-checked here rather than assumed, so a renamed or deactivated
+  // objective stops this script instead of producing an approval attached to nothing meaningful.
+  const OBJECTIVE_ID = 'obj-abiozen-first-governed-rfq';
+  const obj = (await query(
+    `SELECT id, objective, status, company_id FROM objectives WHERE id = $1 AND company_id = $2`,
+    [OBJECTIVE_ID, co.id])).rows[0];
+  if (!obj) {
+    console.error(`REFUSED  objective ${OBJECTIVE_ID} does not exist for ${co.slug}.`);
+    process.exit(2);
+  }
+  if (obj.status !== 'active') {
+    console.error(`REFUSED  objective ${OBJECTIVE_ID} is '${obj.status}', not active. An objective `
+      + 'that is not active is not a licence to execute against it.');
+    process.exit(2);
+  }
+
   // ── THE RUN THAT OWNS THE DECISION ────────────────────────────────────────
   const intentKey = `supplier-development:spectrum:${crypto.createHash('sha256')
     .update(HTML).digest('hex').slice(0, 16)}`;
@@ -163,6 +189,7 @@ async function main() {
     agent: 'supplier-outreach',
     product: 'office',
     companyId: co.id,
+    objectiveId: obj.id,
     intentKey,
     attempt: 1,
   });
@@ -198,6 +225,7 @@ async function main() {
   say('PENDING APPROVAL CREATED — nothing has been transmitted');
   say(line);
   say(`  company          ${co.display_name || co.slug} (${co.id})`);
+  say(`  objective        ${obj.id} — ${obj.objective}`);
   say(`  run              ${runId}`);
   say(`  approval id      ${prep.approvalId}`);
   say(`  status           ${prep.status}${prep.alreadyPending ? ' (already waiting — idempotent)' : ''}`);
