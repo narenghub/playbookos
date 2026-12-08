@@ -41,7 +41,10 @@
 const crypto = require('crypto');
 const { query } = require('../src/lib/db');
 const SUP = require('../src/lib/agents/supplier-email-approval');
-const LEDGER_RUNS = require('../src/lib/run-ledger');
+// run-ledger exports a FACTORY, not the methods. `require(...).createRun` is undefined, which
+// would fail at the first call with a message that looks like a missing dependency rather than a
+// construction mistake. Every real caller does it this way.
+const LEDGER_RUNS = require('../src/lib/run-ledger').ledger({ query });
 const { resolveCompanyContext } = require('../src/lib/office/context');
 
 const RECIPIENT = 'sales@spectrumchemical.com';
