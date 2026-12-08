@@ -45,7 +45,7 @@ const SUP = require('../src/lib/agents/supplier-email-approval');
 // would fail at the first call with a message that looks like a missing dependency rather than a
 // construction mistake. Every real caller does it this way.
 const LEDGER_RUNS = require('../src/lib/run-ledger').ledger({ query });
-const { resolveCompanyContext } = require('../src/lib/office/context');
+const { resolveCompanyContext, resolveObjectiveContext } = require('../src/lib/office/context');
 
 const RECIPIENT = 'sales@spectrumchemical.com';
 const SUPPLIER = {
@@ -165,17 +165,26 @@ async function main() {
   // qualified supplier quotation through governed RFQ outreach" — which is what this letter is
   // for. Resolved by id and re-checked here rather than assumed, so a renamed or deactivated
   // objective stops this script instead of producing an approval attached to nothing meaningful.
+  // Reached through resolveObjectiveContext, NOT a direct SELECT. check-office-scope-discipline.js
+  // caught the direct query and refused the push, which is the scanner working: kernel tables are
+  // reached only through src/lib/office/scope.js, so the table name lives in the accessor and any
+  // query added later is caught rather than silently permitted.
+  //
+  // It is also the better call. The company is READ FROM the objective rather than supplied
+  // alongside it, so the two cannot disagree, and the accessor already refuses an objective that
+  // is not `active` — "an objective that is not active is not a licence to execute". My own
+  // version re-implemented that check less well.
   const OBJECTIVE_ID = 'obj-abiozen-first-governed-rfq';
-  const obj = (await query(
-    `SELECT id, objective, status, company_id FROM objectives WHERE id = $1 AND company_id = $2`,
-    [OBJECTIVE_ID, co.id])).rows[0];
-  if (!obj) {
-    console.error(`REFUSED  objective ${OBJECTIVE_ID} does not exist for ${co.slug}.`);
+  let objCtx;
+  try {
+    objCtx = await resolveObjectiveContext({ objectiveId: OBJECTIVE_ID });
+  } catch (e) {
+    console.error(`REFUSED  ${e && e.message}`);
     process.exit(2);
   }
-  if (obj.status !== 'active') {
-    console.error(`REFUSED  objective ${OBJECTIVE_ID} is '${obj.status}', not active. An objective `
-      + 'that is not active is not a licence to execute against it.');
+  if (objCtx.companyId !== co.id) {
+    console.error(`REFUSED  objective ${OBJECTIVE_ID} belongs to ${objCtx.companyId}, not `
+      + `${co.id}. A supplier letter must not be filed against another company's objective.`);
     process.exit(2);
   }
 
@@ -189,7 +198,7 @@ async function main() {
     agent: 'supplier-outreach',
     product: 'office',
     companyId: co.id,
-    objectiveId: obj.id,
+    objectiveId: objCtx.objectiveId,
     intentKey,
     attempt: 1,
   });
@@ -225,7 +234,7 @@ async function main() {
   say('PENDING APPROVAL CREATED — nothing has been transmitted');
   say(line);
   say(`  company          ${co.display_name || co.slug} (${co.id})`);
-  say(`  objective        ${obj.id} — ${obj.objective}`);
+  say(`  objective        ${objCtx.objectiveId} (autonomy: ${objCtx.autonomyTier})`);
   say(`  run              ${runId}`);
   say(`  approval id      ${prep.approvalId}`);
   say(`  status           ${prep.status}${prep.alreadyPending ? ' (already waiting — idempotent)' : ''}`);
