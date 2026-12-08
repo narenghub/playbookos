@@ -36,10 +36,14 @@ const RELATIONSHIP_STATUSES = ['not_contacted', 'draft_ready', 'approved_to_send
 const CORRESPONDENCE_STATUSES = ['draft', 'approved', 'sent', 'received', 'withdrawn'];
 const PARTNER_CATEGORIES = ['attorney', 'title_escrow', 'broker', 'appraiser', 'general_contractor', 'inspector', 'lender', 'property_manager'];
 const PARTNER_STATUSES = ['identified', 'under_evaluation', 'approved', 'engaged', 'rejected', 'inactive'];
+// Founder Directive 010 §8 — the founder action center. The kinds of decision, in the directive's words.
+const DECISION_CATEGORIES = ['information_request', 'account_registration', 'paid_subscription', 'professional_engagement',
+  'production_deployment', 'financial_commitment', 'property_acquisition'];
+const DECISION_STATUSES = ['requested', 'approved', 'declined', 'withdrawn'];
 
 const CREATED_TABLES = Object.freeze(['estatenex_evidence_documents', 'estatenex_ownership_verifications', 'estatenex_comp_reviews',
   'estatenex_valuation_reviews', 'estatenex_renovation_scopes', 'estatenex_scoring_configs', 'estatenex_jurisdictions', 'estatenex_daily_runs',
-  'estatenex_agency_relationships', 'estatenex_correspondence', 'estatenex_partners']);
+  'estatenex_agency_relationships', 'estatenex_correspondence', 'estatenex_partners', 'estatenex_founder_decisions']);
 const ROLLBACK_ORDER = Object.freeze([...CREATED_TABLES].reverse());
 const PRECONDITIONS = Object.freeze([
   { name: 'EstateNex pilot applied', table: 'estatenex_contact_access_grants', what: `the pilot module (${P.VERSION}) must be applied first` },
@@ -363,6 +367,47 @@ const DDL = [
   `DROP TRIGGER IF EXISTS trg_estatenex_partners_audit ON estatenex_partners`,
   `CREATE TRIGGER trg_estatenex_partners_audit AFTER INSERT OR UPDATE ON estatenex_partners FOR EACH ROW EXECUTE FUNCTION estatenex_audit()`,
 
+  // Founder decisions (Directive 010 §8). One row per decision the founder is asked to make that no other
+  // EstateNex store already holds (letters, partners and deal approvals keep their own). What it refuses:
+  //   • ASKING TWICE. One live row per category + action + scope: once requested, approved or declined, the
+  //     same request returns the recorded row instead of a new one. A different scope is a different decision.
+  //   • SELF-APPROVAL. The decider is never the requester.
+  //   • REWRITING. What was asked never changes; a decided row never changes; nothing is deleted.
+  `CREATE TABLE IF NOT EXISTS estatenex_founder_decisions (
+     id             BIGSERIAL PRIMARY KEY,
+     category       TEXT NOT NULL CHECK (category IN (${q(DECISION_CATEGORIES)})),
+     action_key     TEXT NOT NULL CHECK (action_key ~ '^[a-z0-9_.:-]+$'),
+     scope          TEXT NOT NULL CHECK (length(btrim(scope)) > 0),
+     title          TEXT NOT NULL CHECK (length(btrim(title)) > 0),
+     detail         TEXT,
+     priority       SMALLINT NOT NULL DEFAULT 5 CHECK (priority BETWEEN 1 AND 9),
+     status         TEXT NOT NULL DEFAULT 'requested' CHECK (status IN (${q(DECISION_STATUSES)})),
+     requested_by   TEXT NOT NULL,
+     requested_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     decided_by     TEXT,
+     decided_at     TIMESTAMPTZ,
+     decision_note  TEXT,
+     CHECK (status IN ('requested','withdrawn') OR (decided_by IS NOT NULL AND decided_at IS NOT NULL)),
+     CHECK (decided_by IS NULL OR decided_by <> requested_by)
+   )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS estatenex_founder_decisions_once ON estatenex_founder_decisions (category, action_key, scope) WHERE status <> 'withdrawn'`,
+  `CREATE OR REPLACE FUNCTION estatenex_founder_decisions_guard() RETURNS trigger AS $fn$
+     BEGIN
+       IF TG_OP = 'DELETE' THEN RAISE EXCEPTION 'estatenex founder decisions are kept; withdraw a request instead' USING ERRCODE = 'check_violation'; END IF;
+       IF OLD.status <> 'requested' THEN
+         RAISE EXCEPTION 'estatenex founder decisions: a % decision is final', OLD.status USING ERRCODE = 'check_violation';
+       END IF;
+       IF (NEW.category, NEW.action_key, NEW.scope, NEW.title, NEW.detail, NEW.requested_by, NEW.requested_at)
+          IS DISTINCT FROM (OLD.category, OLD.action_key, OLD.scope, OLD.title, OLD.detail, OLD.requested_by, OLD.requested_at) THEN
+         RAISE EXCEPTION 'estatenex founder decisions: what was asked cannot change; withdraw and ask again' USING ERRCODE = 'check_violation';
+       END IF;
+       RETURN NEW;
+     END; $fn$ LANGUAGE plpgsql`,
+  `DROP TRIGGER IF EXISTS trg_estatenex_founder_decisions_guard ON estatenex_founder_decisions`,
+  `CREATE TRIGGER trg_estatenex_founder_decisions_guard BEFORE UPDATE OR DELETE ON estatenex_founder_decisions FOR EACH ROW EXECUTE FUNCTION estatenex_founder_decisions_guard()`,
+  `DROP TRIGGER IF EXISTS trg_estatenex_founder_decisions_audit ON estatenex_founder_decisions`,
+  `CREATE TRIGGER trg_estatenex_founder_decisions_audit AFTER INSERT OR UPDATE ON estatenex_founder_decisions FOR EACH ROW EXECUTE FUNCTION estatenex_audit()`,
+
   ...['estatenex_ownership_verifications', 'estatenex_comp_reviews', 'estatenex_valuation_reviews',
     'estatenex_renovation_scopes', 'estatenex_scoring_configs'].flatMap(audited),
 ];
@@ -397,11 +442,12 @@ const ROLLBACK_EXTRA_DDL = Object.freeze([
   'DROP FUNCTION IF EXISTS estatenex_ownership_verification_gate() CASCADE',
   'DROP FUNCTION IF EXISTS estatenex_ownership_verification_apply() CASCADE',
   'DROP FUNCTION IF EXISTS estatenex_correspondence_guard() CASCADE',
-  ...CREATED_TABLES.filter((t) => !['estatenex_jurisdictions', 'estatenex_agency_relationships', 'estatenex_correspondence', 'estatenex_partners'].includes(t)).map((t) => `DROP FUNCTION IF EXISTS ${t}_append_only() CASCADE`),
+  'DROP FUNCTION IF EXISTS estatenex_founder_decisions_guard() CASCADE',
+  ...CREATED_TABLES.filter((t) => !['estatenex_jurisdictions', 'estatenex_agency_relationships', 'estatenex_correspondence', 'estatenex_partners', 'estatenex_founder_decisions'].includes(t)).map((t) => `DROP FUNCTION IF EXISTS ${t}_append_only() CASCADE`),
 ]);
 
 module.exports = {
   VERSION, CREATED_TABLES, ROLLBACK_ORDER, PRECONDITIONS, ROLLBACK_EXTRA_DDL, SEED, SEED_ACTOR, DDL: [...DDL, ...SEED],
-  RELATIONSHIP_STATUSES, CORRESPONDENCE_STATUSES, PARTNER_CATEGORIES, PARTNER_STATUSES, AGENCY_SEED,
+  RELATIONSHIP_STATUSES, CORRESPONDENCE_STATUSES, DECISION_CATEGORIES, DECISION_STATUSES, PARTNER_CATEGORIES, PARTNER_STATUSES, AGENCY_SEED,
   DOC_KINDS, OWNERSHIP_DOC_KINDS, OWNERSHIP_TYPES, VERIFY_RESULTS, JURISDICTION_STATUSES, MAX_DOC_BYTES, JURISDICTION_SEED,
 };

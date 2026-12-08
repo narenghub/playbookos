@@ -821,6 +821,42 @@ router.post('/estatenex/partners/:id/status', ...gate, async (req, res) => {
   } catch (e) { pgRefusal(res, e); }
 });
 
+// ── FOUNDER ACTION CENTER (Directive 010 §8) ──
+// One prioritised queue across the EstateNex approval stores. Requesting is idempotent per category +
+// action + scope: an approval already recorded is returned, not asked for again. Deciding is the super
+// admin's alone and records a decision only; nothing is sent, opened, signed or paid from here.
+const founderDecisions = require('../lib/estatenex/founder-decisions');
+router.get('/estatenex/founder-decisions', ...gate, async (req, res) => {
+  try { res.json(await founderDecisions.actionCenter((sql, p) => query(sql, p))); }
+  catch (e) { fail(res, e, 'founder action center'); }
+});
+router.post('/estatenex/founder-decisions', ...gate, async (req, res) => {
+  try {
+    const b = req.body || {};
+    const r = await asActor(req, (q) => founderDecisions.request(q, { category: b.category, action_key: b.action_key, scope: b.scope,
+      title: b.title, detail: b.detail || null, priority: b.priority || 5, by: userLabel(req) }));
+    res.status(r.already_recorded ? 200 : 201).json(r);
+  } catch (e) { if (e.status) return res.status(e.status).json({ error: e.message }); pgRefusal(res, e); }
+});
+router.post('/estatenex/founder-decisions/:id/decide', ...gate, async (req, res) => {
+  try {
+    if (!req.user || req.user.role !== 'super_admin') return res.status(403).json({ error: 'only the founder (super admin) decides' });
+    const id = propId(req); if (!id) return res.status(400).json({ error: 'bad id' });
+    const b = req.body || {};
+    const r = await asActor(req, (q) => founderDecisions.decide(q, id, { decision: b.decision, by: userLabel(req), note: b.note || null }));
+    if (!r) return res.status(404).json({ error: 'not found' });
+    res.json(r);
+  } catch (e) { if (e.status) return res.status(e.status).json({ error: e.message }); pgRefusal(res, e); }
+});
+router.post('/estatenex/founder-decisions/:id/withdraw', ...gate, async (req, res) => {
+  try {
+    const id = propId(req); if (!id) return res.status(400).json({ error: 'bad id' });
+    const r = await asActor(req, (q) => founderDecisions.withdraw(q, id));
+    if (!r) return res.status(404).json({ error: 'not found' });
+    res.json(r);
+  } catch (e) { pgRefusal(res, e); }
+});
+
 // ── CONTACTS: personal information (Directive 004 §4, Directive 005 §8) ──
 // Who may touch contact records is decided by an ACTIVE GRANT in estatenex_contact_access_grants —
 // named person, scope, reason, compliance approval reference, expiry, revocable — not by role. The

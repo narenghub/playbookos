@@ -136,3 +136,25 @@ test('financed maximum offer is solved independently and is consistent with the 
   assert.equal(capped.binding, 'value cap');
   assert.equal(financedMaxOffer({ ...base, arv_cents: 5000000, min_profit_cents: 3000000, financing: terms }), null);
 });
+
+test('financed capital plan counts draw float, draw fees and a liquidity reserve (Directive 010 §5)', () => {
+  const { capitalPlan, financedMaxOffer } = require('./readiness');
+  const terms = { ltc_bps: 8500, ltv_arv_bps: 8000, rate_bps: 1200, points_bps: 200, fees_cents: 100000, draws: 4, draw_fee_cents: 25000, reserve_months: 6, source: 'fixture' };
+  const p = capitalPlan({ price_cents: 10000000, price_basis: 'x', arv_cents: 20000000, renovation_cents: 4000000, contingency_bps: 1000,
+    holding_months: 4, holding_monthly_cents: 150000, closing_cents: 300000, resale_bps: 700, financing: terms }).base.financed;
+  // loan min(85% × 140,000, 80% × 200,000) = 119,000; points 2,380; interest 119,000 × 12% × 4/12 = 4,760
+  assert.equal(p.loan_cents, 11900000); assert.equal(p.points_cents, 238000); assert.equal(p.interest_cents, 476000);
+  // 85,000 advanced at closing, 34,000 held back for renovation draws; 4 draws × $250
+  assert.equal(p.purchase_advance_cents, 8500000); assert.equal(p.renovation_holdback_cents, 3400000); assert.equal(p.draw_fees_cents, 100000);
+  // at closing: 100,000 + 3,000 + 2,380 + 1,000 − 85,000 = 21,380
+  assert.equal(p.cash_at_closing_cents, 2138000);
+  // all-in cost 153,000 + 2,380 + 1,000 + 1,000 + 4,760 = 162,140; own cash 43,140; one tranche in arrears 8,500 → peak 51,640
+  assert.equal(p.cash_required_cents, 4314000); assert.equal(p.draw_float_cents, 850000); assert.equal(p.peak_cash_cents, 5164000);
+  // reserve: six months of interest, 1,190 × 6 = 7,140 → capital needed 58,780; profit 200,000 − 14,000 − 162,140 = 23,860
+  assert.equal(p.liquidity_reserve_cents, 714000); assert.equal(p.capital_needed_cents, 5878000); assert.equal(p.profit_cents, 2386000);
+  // the financed ceiling includes the draw fees: profit at it is still the minimum
+  const base = { arv_cents: 20000000, renovation_cents: 4000000, contingency_bps: 1000, holding_months: 4, holding_monthly_cents: 150000, closing_cents: 300000, resale_bps: 700 };
+  const r = financedMaxOffer({ ...base, min_profit_cents: 3000000, financing: terms });
+  const at = capitalPlan({ ...base, price_cents: r.max_offer_cents, price_basis: 'x', financing: terms }).base.financed.profit_cents;
+  assert.ok(at >= 3000000 - 100 && at <= 3000000 + 100, `profit at the financed ceiling ${at}`);
+});

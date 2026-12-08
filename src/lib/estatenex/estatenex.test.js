@@ -65,6 +65,8 @@ const REVIEWED_WRITES = [
   'post /estatenex/agencies/:id/status', 'post /estatenex/agencies/:id/correspondence', 'post /estatenex/correspondence/:id/approve',
   'post /estatenex/correspondence/:id/record-sent', 'post /estatenex/correspondence/:id/withdraw', 'post /estatenex/partners',
   'post /estatenex/partners/:id/status',
+  // Founder Directive 010 §8 — records decisions only; sends, opens, signs and pays nothing
+  'post /estatenex/founder-decisions', 'post /estatenex/founder-decisions/:id/decide', 'post /estatenex/founder-decisions/:id/withdraw',
 ];
 
 test('contact access is decided by an active grant, not by role; every access and refusal is logged', async () => {

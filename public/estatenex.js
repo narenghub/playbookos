@@ -461,7 +461,8 @@ async function enSourcesPage() {
     + '<td>' + (s.base_url ? enLink(s.base_url, 'official ↗') : enDash) + '</td></tr>').join('');
   c.innerHTML = '<div class="sn"><div class="sn-head"><div><h2>Source Registry</h2><p class="sn-sub">Every data source, its access basis and its health. <strong>A source is collected automatically only after a person records an authorised access review</strong> with the permitted usage and the terms; the database refuses anything else. Public accessibility is not permission.</p></div></div>'
     + '<div class="sn-table-wrap"><table class="sn-table"><thead><tr><th>Source</th><th>Jurisdiction</th><th>Access</th><th>Permitted usage / terms</th><th>Schedule / status</th><th>Last success</th><th>Records</th><th>Cost · reliability · contact</th><th></th></tr></thead><tbody>' + rows + '</tbody></table></div></div>';
-  c.querySelector('.sn').insertAdjacentHTML('beforeend', '<div id="en-agencies"></div><div id="en-partners"></div>');
+  c.querySelector('.sn').insertAdjacentHTML('beforeend', '<div id="en-founder"></div><div id="en-agencies"></div><div id="en-partners"></div>');
+  enLoadFounderQueue();
   enLoadRegistries();
 }
 
@@ -491,6 +492,37 @@ async function enLoadRegistries() {
   ph.innerHTML = enPanel('Professional partners', prow ? '<table class="sn-table"><tbody>' + prow + '</tbody></table>' : '<p class="sn-fine">No partners recorded yet. Nobody is engaged without founder approval.</p>');
 }
 window.enLoadRegistries = enLoadRegistries;
+
+// ── Founder action center (Directive 010 §8). Deciding records a decision; it sends, opens, signs and pays nothing. ──
+async function enLoadFounderQueue() {
+  const host = document.getElementById('en-founder');
+  if (!host) return;
+  const got = await apGet('/estatenex/founder-decisions');
+  if (!got.ok) { host.innerHTML = apErrorCard('Founder action center', got, 'enLoadFounderQueue()'); return; }
+  const d = got.data;
+  const rows = d.pending.map(p => {
+    const own = p.id.indexOf('decision:') === 0;
+    const id = own ? p.id.slice('decision:'.length) : null;
+    return '<tr><td class="num">' + p.rank + '</td><td>' + pill('s-new', p.category_label) + '</td>'
+      + '<td><span class="sn-strong">' + enEsc(p.title) + '</span><span class="sn-sub2">' + enEsc(p.detail || '') + '</span></td>'
+      + '<td class="sn-fine">' + enEsc(p.scope) + '</td>'
+      + '<td>' + (own ? '<button class="sn-btn" onclick="enDecide(' + id + ',\'approved\')">Approve</button> <button class="sn-btn" onclick="enDecide(' + id + ',\'declined\')">Decline</button>'
+        : '<span class="sn-fine">' + enEsc(p.where.label) + '</span>') + '</td></tr>';
+  }).join('');
+  const rec = d.recorded.slice(0, 10).map(r => '<tr><td>' + pill(r.status === 'approved' ? 's-signed' : 's-lost', r.status) + '</td><td>' + enEsc(r.title) + '</td><td class="sn-fine">' + enEsc(r.scope) + '</td></tr>').join('');
+  host.innerHTML = enPanel('Founder action center — ' + d.count + ' waiting',
+    (rows ? '<div class="sn-table-wrap"><table class="sn-table"><thead><tr><th>#</th><th>Kind</th><th>Decision</th><th>Scope</th><th></th></tr></thead><tbody>' + rows + '</tbody></table></div>' : '<p class="sn-fine">Nothing is waiting on the founder.</p>')
+      + (rec ? '<p class="sn-fine" style="margin-top:12px">Already decided (not asked again)</p><table class="sn-table"><tbody>' + rec + '</tbody></table>' : ''),
+    'Approving records the decision only. Letters are still sent by a person; accounts, engagements, financing and purchases still happen outside EstateNex.');
+}
+window.enLoadFounderQueue = enLoadFounderQueue;
+window.enDecide = async function enDecide(id, decision) {
+  const note = prompt(decision === 'approved' ? 'Approval note (optional)' : 'Reason for declining');
+  if (note === null) return;
+  const r = await enSend('POST', '/estatenex/founder-decisions/' + id + '/decide', { decision, note: note || null });
+  if (!r.ok) { alertBox(r.error); return; }
+  enLoadFounderQueue();
+};
 
 /* ── COLLECTION HISTORY ───────────────────────────────────────────────── */
 async function enRunsPage() {

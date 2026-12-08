@@ -180,6 +180,32 @@ async function main() {
   await expect('a partner engaged without an approval reference', '23514', () => partner({ ...lic, status: 'engaged', engagement_scope: 'one inspection', engagement_approved_by: 'fx-founder' }));
   await expect('an unknown partner category', '23514', () => partner({ category: 'wholesaler' }));
 
+  // ── Directive 010 §8: founder decisions — never asked twice, never self-approved, never rewritten ──
+  const FD = require('../src/lib/estatenex/founder-decisions');
+  const qf = (sql, p) => c.query(sql, p);
+  const ask = (o = {}) => FD.request(qf, { category: 'account_registration', action_key: 'lake.esearch', scope: 'FX scope', title: 'FX register', by: 'fx-agent', ...o });
+  const first = await allowed('a founder decision is requested', () => ask());
+  const again = await allowed('the same request again', () => ask({ title: 'FX register (asked again)' }));
+  if (first && again && again.already_recorded && again.decision.id === first.decision.id) ok('the repeat returns the recorded request, not a second one');
+  else bad(`the repeat created a second request: ${JSON.stringify(again && again.decision && again.decision.id)} vs ${first && first.decision.id}`);
+  await expect('a second live row for the same action and scope, inserted directly', '23505', () => c.query(
+    `INSERT INTO estatenex_founder_decisions (category, action_key, scope, title, requested_by) VALUES ('account_registration','lake.esearch','FX scope','dup','fx-other')`));
+  const D = first.decision.id;
+  await expect('the requester approving their own request', '23514', () => FD.decide(qf, D, { decision: 'approved', by: 'fx-agent' }));
+  await expect('changing what was asked', '23514', () => c.query(`UPDATE estatenex_founder_decisions SET scope='wider FX scope' WHERE id=$1`, [D]));
+  await expect('an unknown decision category', '23514', () => c.query(`INSERT INTO estatenex_founder_decisions (category, action_key, scope, title, requested_by) VALUES ('wire_transfer','fx','fx','fx','fx')`));
+  await allowed('the founder approves', () => FD.decide(qf, D, { decision: 'approved', by: 'fx-founder', note: 'FX' }));
+  const after = await ask();
+  if (after.already_recorded && after.decision.status === 'approved') ok('asking after approval returns the recorded approval');
+  else bad(`asking after approval gave ${JSON.stringify(after.decision && after.decision.status)}`);
+  await expect('changing a decided row', '23514', () => c.query(`UPDATE estatenex_founder_decisions SET status='declined' WHERE id=$1`, [D]));
+  await expect('deleting a founder decision', '23514', () => c.query(`DELETE FROM estatenex_founder_decisions WHERE id=$1`, [D]));
+  await allowed('a different scope is a different decision', () => ask({ scope: 'FX other scope' }).then((r) => { if (r.already_recorded) throw new Error('treated as a repeat'); return r; }));
+  const center = await FD.actionCenter(qf);
+  const mine = center.pending.filter((x) => x.scope === 'FX other scope');
+  if (mine.length === 1 && center.recorded.some((r) => r.id === D)) ok('the action center lists the pending request once and the approval as recorded');
+  else bad(`action center: pending ${mine.length}, recorded ${center.recorded.some((r) => r.id === D)}`);
+
   await c.query('ROLLBACK');
   c.release();
   await pool.end();
@@ -190,6 +216,6 @@ main()
   .catch((e) => { bad(`harness error: ${e && e.stack ? e.stack.split('\n').slice(0, 4).join(' | ') : e}`); })
   .finally(() => {
     stopTlsCluster();
-    console.log(fail ? `\nFAIL — ${fail} rule${fail === 1 ? '' : 's'} did not hold` : '\nPASS — ownership from reviewed documents; reviews, weights, jurisdictions, correspondence approval and partners hold');
+    console.log(fail ? `\nFAIL — ${fail} rule${fail === 1 ? '' : 's'} did not hold` : '\nPASS — ownership from reviewed documents; reviews, weights, jurisdictions, correspondence approval, partners and founder decisions hold');
     process.exit(fail ? 1 : 0);
   });

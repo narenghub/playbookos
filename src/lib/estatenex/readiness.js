@@ -41,9 +41,25 @@ function capitalPlan({ price_cents: price, price_basis: basis, arv_cents: arv, r
     const loan = Math.min(Math.round(((price + renoC) * financing.ltc_bps) / 10000), Math.round((arv * financing.ltv_arv_bps) / 10000));
     const points = Math.round((loan * financing.points_bps) / 10000);
     const interest = Math.round((loan * financing.rate_bps * m) / 120000);
-    const cost = base + points + (financing.fees_cents || 0) + interest;
+    // Directive 010 §5 — draw timing and reserves. Renovation money is lent in arrears: the lender advances
+    // the purchase share at closing and holds the rest back, reimbursing each completed tranche after its
+    // inspection. So the investor fronts every tranche, and the cash high-water mark is everything the
+    // investor ever puts in PLUS one tranche awaiting reimbursement. The reserve is held, not spent: months
+    // of interest the investor must be able to carry (lenders commonly ask for this as liquidity).
+    const draws = financing.draws || 4;
+    const drawFees = (financing.draw_fee_cents || 0) * draws;
+    const purchaseAdvance = Math.min(Math.round((price * financing.ltc_bps) / 10000), loan);
+    const holdback = loan - purchaseAdvance;
+    const cost = base + points + (financing.fees_cents || 0) + drawFees + interest;
+    const cashRequired = cost - loan;
+    const drawFloat = Math.ceil(holdback / draws);
+    const reserve = Math.round((loan * financing.rate_bps) / 120000) * (financing.reserve_months ?? 6);
     return { cash, financed: { loan_cents: loan, points_cents: points, interest_cents: interest, fees_cents: financing.fees_cents || 0,
-      cash_required_cents: cost - loan, total_cost_cents: cost + resale, profit_cents: arv - resale - cost } };
+      draw_fees_cents: drawFees, purchase_advance_cents: purchaseAdvance, renovation_holdback_cents: holdback,
+      cash_at_closing_cents: price + close + points + (financing.fees_cents || 0) - purchaseAdvance,
+      cash_required_cents: cashRequired, draw_float_cents: drawFloat, peak_cash_cents: cashRequired + drawFloat,
+      liquidity_reserve_cents: reserve, capital_needed_cents: cashRequired + drawFloat + reserve,
+      total_cost_cents: cost + resale, profit_cents: arv - resale - cost } };
   };
   return { price_basis: basis, price_cents: price, arv_cents: arv, base: one(reno, months), downside: one(Math.round(reno * 1.25), months + 3),
     financing_source: financing ? financing.source : null, meets_min_profit: one(reno, months).cash.profit_cents >= CAPITAL_SCREEN.min_profit_cents };
@@ -58,7 +74,8 @@ function capitalPlan({ price_cents: price, price_basis: basis, arv_cents: arv, r
  */
 function financedMaxOffer({ arv_cents: arv, renovation_cents: R, contingency_bps: cbps = 1000, holding_months: m, holding_monthly_cents: hold,
   closing_cents: close, resale_bps: rbps, min_profit_cents: minP, financing: f }) {
-  const fixed = R + Math.round((R * cbps) / 10000) + close + hold * m + (f.fees_cents || 0) + Math.round((arv * rbps) / 10000);
+  const fixed = R + Math.round((R * cbps) / 10000) + close + hold * m + (f.fees_cents || 0) + (f.draw_fee_cents || 0) * (f.draws || 4)
+    + Math.round((arv * rbps) / 10000);
   const k = f.points_bps / 10000 + (f.rate_bps / 10000) * (m / 12);            // finance cost per dollar borrowed
   const ltc = f.ltc_bps / 10000; const cap = Math.round((arv * f.ltv_arv_bps) / 10000);
   // Regime 1 (loan-to-cost binds): arv − fixed − P − k·ltc·(P + R) = minP
@@ -253,7 +270,10 @@ async function dailySummary(q, { today }) {
     approved_not_sent: (await one(`SELECT COUNT(*)::int n FROM estatenex_correspondence WHERE status='approved'`)).n,
     follow_ups_due: await all(`SELECT a.county, a.department, a.next_follow_up::text FROM estatenex_agency_relationships a WHERE a.next_follow_up <= $1::date ORDER BY a.next_follow_up`, [today]) };
   const partners = await all(`SELECT category, status, COUNT(*)::int n FROM estatenex_partners GROUP BY 1,2 ORDER BY 1,2`);
+  // Directive 010 §8: the founder action center, summarised. The full queue is GET /estatenex/founder-decisions.
+  const center = await require('./founder-decisions').actionCenter(q);
   const decisions = [];
+  if (center.count) decisions.push(`${center.count} item(s) in the founder action center.`);
   if (corr.awaiting_approval) decisions.push(`${corr.awaiting_approval} county letter(s) await approval with a confirmed sender and investment entity.`);
   if (!CAPITAL_SCREEN.capital_cents.confirmed) decisions.push('Available capital is unconfirmed; the capital screen uses $200,000.');
   if (!sources.some((s) => /deed|record|recorder/.test(s.key) && s.access_status === 'authorized')) decisions.push('No deed source is authorised — ownership can be verified only from manually obtained deeds.');
@@ -274,6 +294,7 @@ async function dailySummary(q, { today }) {
     correspondence: corr,
     partners,
     founder_decisions: decisions,
+    founder_queue: { pending: center.count, by_category: center.by_category, top: center.pending.slice(0, 5).map((p) => ({ rank: p.rank, category: p.category, title: p.title })) },
     transitional_source: 'County Property Watch reports remain a transitional source, imported manually as external reports; never authoritative.',
   };
 }
