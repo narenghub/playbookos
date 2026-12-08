@@ -9,7 +9,12 @@ const { query } = require('./db');
 //   metrics     activity-log metrics this role tracks
 //   baseline    daily effort baseline for performance scoring
 //
-// API tiers: self, sales, procurement, revenue, technical, intelligence, goals, admin, sitenex.
+// API tiers: self, sales, procurement, revenue, technical, intelligence, goals, admin, sitenex, estatenex.
+//
+// 'estatenex' gates the EstateNex real estate investment surface (internal only — never sold as SaaS).
+// The estatenex_team role holds it READ-ONLY today: every EstateNex route that exists is a GET, and 'rw'
+// would pre-authorise write routes that do not exist yet. Writes arrive with the acquisition workflow,
+// and every BINDING action (offer, contract, bid, money movement) goes through approvals regardless.
 //
 // 'sitenex' is the first tier that exists for an OUTSIDE account rather than an internal function. It
 // gates only the SiteNex referral surface. It is deliberately narrow and deliberately read-only for the
@@ -29,7 +34,7 @@ const BUILT_IN_ROLES = {
     display_name: 'Super Admin',
     level: 1, domain: 'global', data_scope: 'all',
     pages: '*',
-    tiers: { self: 'rw', sales: 'rw', procurement: 'rw', revenue: 'rw', technical: 'rw', intelligence: 'rw', goals: 'rw', admin: 'rw', sitenex: 'rw' },
+    tiers: { self: 'rw', sales: 'rw', procurement: 'rw', revenue: 'rw', technical: 'rw', intelligence: 'rw', goals: 'rw', admin: 'rw', sitenex: 'rw', estatenex: 'rw' },
     metrics: [],
     baseline: 3,
   },
@@ -37,7 +42,7 @@ const BUILT_IN_ROLES = {
     display_name: 'Admin',
     level: 2, domain: 'global', data_scope: 'all',
     pages: '*',
-    tiers: { self: 'rw', sales: 'rw', procurement: 'rw', revenue: 'rw', technical: 'rw', intelligence: 'rw', goals: 'rw', admin: 'rw', sitenex: 'rw' },
+    tiers: { self: 'rw', sales: 'rw', procurement: 'rw', revenue: 'rw', technical: 'rw', intelligence: 'rw', goals: 'rw', admin: 'rw', sitenex: 'rw', estatenex: 'rw' },
     metrics: ['team_reviews', 'orders_entered'],
     baseline: 3,
   },
@@ -132,6 +137,21 @@ const BUILT_IN_ROLES = {
     tiers: { self: 'rw', intelligence: 'r' },
     metrics: ['keywords_optimized', 'pages_indexed', 'backlinks_built', 'content_published'],
     baseline: 8,
+  },
+  // ── EstateNex — the real estate investment team ───────────────────────────────
+  // STAFF, not a partner: an acquisition analyst, an acquisitions manager, a project coordinator. They
+  // are scored and tasked like any other employee (no external:true). What they reach is EstateNex and
+  // their own work — no Abiozen sales, procurement or intelligence tiers. Access also requires holding
+  // 'estatenex' in user_products, granted on the invite or from Team Management.
+  //
+  // Read-only tier for now; see the header. A super admin or admin runs EstateNex with full access.
+  estatenex_team: {
+    display_name: 'EstateNex Team',
+    level: 5, domain: 'real_estate', data_scope: 'own',
+    pages: ['estatenex-command', 'estatenex-find', 'estatenex-early', 'estatenex-sources', 'estatenex-runs', 'estatenex-import', 'my-tasks', 'my-kpis', 'my-performance', 'my-activity', 'playbook', 'milestones'],
+    tiers: { self: 'rw', estatenex: 'r' },
+    metrics: ['properties_researched', 'owners_verified', 'deals_underwritten', 'sellers_contacted'],
+    baseline: 10,
   },
   // ── the first OUTSIDE role ───────────────────────────────────────────────────
   // A partner is not staff. This role exists so that nothing about an outside account

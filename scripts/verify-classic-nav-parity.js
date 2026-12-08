@@ -180,22 +180,16 @@ console.log(`${roles.length} roles\n`);
 // `spend` IS NO LONGER LISTED — it landed, so it is the baseline. Leaving it in expected a diff
 // that no longer exists, which is the fourth time this file has recorded exactly that drift. The
 // history block above is where a landed entry goes.
-//
-// 2026-12-02, Federal Workflow: the same TWO roles, and this time by a different mechanism worth
-// naming — not the admin-only list inside passesPageReads, but the FEDERAL nav section's own
-// `access:['admin']`. That section carries a note saying it was given its own access list rather
-// than inheriting a neighbour's, and this is the first entry added to it since. So the gate is the
-// section, and if any director role ever appears in this diff the section's access list has been
-// widened, which for this page would expose capability activation and proposal approval — the two
-// acts by which the company starts ASSERTING something to a federal agency.
-//
-// `approvals` IS NO LONGER LISTED — it landed, so it is the baseline. Leaving it in expected a
-// diff that no longer exists, which is the FIFTH time this file has recorded exactly that drift.
-// The pattern is now plain enough to state as a rule: an entry here is a claim about an
-// UNCOMMITTED change, and it must be retired in the same commit that lands it.
+// 2026-12-07, EstateNex: the same TWO roles gain `estatenex-command`, through the ESTATENEX section
+// (access: admin + the estatenex family) on [["estatenex"]] — a tier no Abiozen role holds, so no
+// director or team role can appear in this diff. The new estatenex_team role reports as NEW.
+// `approvals` IS NO LONGER LISTED — it landed, so it is the baseline.
+// 2026-12-07, EstateNex Property Intelligence (PR #3): the same TWO roles gain the four EstateNex
+// workspace pages, all on [["estatenex"]]. `estatenex-command` landed in the previous PR and is baseline.
 const EXPECTED = {
-  super_admin:          { gained: ['federal-workflow'], lost: [] },
-  admin:                { gained: ['federal-workflow'], lost: [] },
+  super_admin:          { gained: ['estatenex-early'], lost: [] },
+  admin:                { gained: ['estatenex-early'], lost: [] },
+  estatenex_team:       { gained: ['estatenex-early'], lost: [] },
 };
 // Retired to empty, because 'outreach' is now in the BASELINE. Left as-is it expected every unchanged
 // role to gain a page it already has — which is harmless only while no role's nav differs at all, and

@@ -812,6 +812,29 @@ pf_step "the migration chain widens the inquiry constraint, and did not drop it"
 pf_step "an uncleared release never serves, and a cleared one stays up" node scripts/check-release-boot-gate-db.js
 
 pf_step "the release posture is still inert where it must be" node scripts/check-release-safety-posture.js
+# Founder Directive 001 §2. Drives the real server against a migrated database in shadow AND enforce mode
+# with fixture accounts: nobody reaches a product they do not hold, EstateNex is closed to everyone not
+# granted it in BOTH modes, and enforce only ever refuses callers who lack the product. Exits 3 without
+# a Postgres server rather than passing quietly.
+pf_step "products stay isolated in shadow and enforce mode" node scripts/check-product-isolation-db.js
+# Founder Directive 001 §6. Attacks every rule the EstateNex schema claims to enforce, on a real migrated
+# server, each in its own savepoint with its SQLSTATE checked; then idempotency, seed preservation and an
+# acknowledged rollback that must leave every non-EstateNex table untouched.
+pf_step "the EstateNex schema enforces what it claims" node scripts/check-estatenex-schema-db.js
+# Founder Directive 002 §11. The real import and connector code on a migrated database, synthetic data and
+# fake HTTP only: no duplicate properties on repeated ingestion, history when an auction moves, is cancelled
+# or disappears, connectors refused until authorised, the four parcel-match outcomes, AI claims never
+# becoming properties.
+pf_step "EstateNex ingestion is idempotent and keeps history" node scripts/check-estatenex-ingest-db.js
+# Founder Directive 004. Contacts need provenance, a verified owner needs a deed, outbound contact is refused
+# unless the deal is at Outreach Approved or later with every gate open, opt-outs suppress permanently,
+# Outreach Approved needs a passing compliance review (with counsel's reference on any foreclosure signal),
+# and Illinois lease-back / repurchase structures are refused.
+pf_step "EstateNex early acquisition rules hold in the database" node scripts/check-estatenex-acquisition-db.js
+# Founder Directive 005 §8. Contact access is a named, scoped, compliance-approved, expiring grant that can only
+# be revoked (never widened, extended or deleted), and every contact access is logged append-only.
+pf_step "EstateNex delegated contact access is scoped, approved, revocable and logged" node scripts/check-estatenex-pilot-db.js
+pf_step "EstateNex ownership is verified only from reviewed documents; reviews and weights hold" node scripts/check-estatenex-readiness-db.js
 
 # ── FOUR GATES THAT PASSED BY HAND AND RAN IN NOTHING ────────────────────────
 #

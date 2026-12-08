@@ -99,7 +99,7 @@ test('every nav item has a page function somewhere', () => {
   //   2. 'x': async function ...                 a key inside the const pages = { ... } literal
   //   3. async 'x'() { ... }                     ES6 shorthand method in that same literal
   //   4. in an external bundle                   public/sitenex-phase3.js, public/labconnect.js
-  const EXTERNAL = ['public/sitenex-phase3.js', 'public/labconnect.js']
+  const EXTERNAL = ['public/sitenex-phase3.js', 'public/labconnect.js', 'public/estatenex.js']
     .map((p) => path.join(__dirname, '../..', p))
     .filter((p) => fs.existsSync(p))
     .map((p) => fs.readFileSync(p, 'utf8'))

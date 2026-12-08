@@ -438,6 +438,44 @@ const SCHEMA_STEPS = [
     run: () => runScript('scripts/migrate-registrations.js', { args: ['--apply'] }),
   },
   {
+    // EstateNex Phase 1 data foundation (Founder Directive 001 §6): sources, provisional property
+    // identity, facts with provenance, auctions, listings, comps, valuations, deals with approval and
+    // jurisdiction gates enforced by trigger, append-only history and audit. Seeds Illinois gates
+    // (outreach and assignment DISABLED) and the source registry (every source collection-disabled)
+    // with ON CONFLICT DO NOTHING, so a re-run never overwrites a decision made since.
+    name: 'EstateNex data foundation (v1)',
+    required: true,
+    run: (q) => applyVersioned(q, require('./estatenex/schema')),
+  },
+  {
+    // EstateNex early acquisition (Founder Directive 004): parties, restricted contacts with
+    // provenance, append-only suppressions, an outreach log whose trigger refuses outbound contact
+    // unless every gate is open, foreclosure cases, distress signals, append-only offer analyses and
+    // compliance reviews, and the deal rule that Outreach Approved needs a passing review (with
+    // counsel's reference where there is any foreclosure signal). Seeds early-distress sources,
+    // none enabled, ON CONFLICT DO NOTHING.
+    name: 'EstateNex early acquisition (v1)',
+    required: true,
+    run: (q) => applyVersioned(q, require('./estatenex/acquisition-schema')),
+  },
+  {
+    // EstateNex pilot (Founder Directive 005): delegated, revocable, logged contact access with a
+    // compliance approval reference and an expiry; registers the Directive 005 sources, none enabled.
+    name: 'EstateNex pilot (v1)',
+    required: true,
+    run: (q) => applyVersioned(q, require('./estatenex/pilot-schema')),
+  },
+  {
+    // EstateNex acquisition readiness (Founder Directive 006): evidence documents stored with their
+    // hash; ownership verified only from an uploaded recorded deed or title commitment, reviewed by a
+    // second person (a transfer number alone verifies nothing); comparable and valuation reviews;
+    // renovation scopes; scoring weights that total 100; a jurisdiction registry that cannot activate
+    // a state without a legal approval reference; the daily-cycle run log. All append-only.
+    name: 'EstateNex acquisition readiness (v1)',
+    required: true,
+    run: (q) => applyVersioned(q, require('./estatenex/readiness-schema')),
+  },
+  {
     name: 'PRPA intake schema (v3)',
     required: true,
     run: (q) => applyVersioned(q, require('./office/intake-schema')),

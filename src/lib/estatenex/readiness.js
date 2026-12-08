@@ -1,0 +1,353 @@
+'use strict';
+// ── ACQUISITION READINESS DOSSIER AND DAILY CYCLE (Founder Directive 006 §6–§10, §12, §13) ─────────
+//
+// Reads what the database holds about one property and puts the deterministic engines over it:
+// valuation (reviewed if a person reviewed it, preliminary otherwise), renovation (the latest scope,
+// or the Master Plan screening ALLOWANCE clearly labelled when no scope exists), scoring with separate
+// gates, the A/B/C/D strategy comparison, and an explicit readiness decision listing every blocker.
+// Nothing is written here except by the explicit run functions; nothing is inferred about the owner.
+
+const { reviewValuation, unadjustedIndication } = require('./valuation');
+const { blankScope } = require('./renovation');
+const { scoreOpportunity, DEFAULT_WEIGHTS } = require('./scoring');
+const { compareStrategies } = require('./strategies');
+const { SCREENING_ASSUMPTIONS, ILLINOIS_ASSESSMENT_LEVEL } = require('./pilot');
+const POLICY = require('./policy');
+const { miles } = require('./connectors/lake-tax-parcels');
+
+const BASE = { lat: 41.8853, lon: -87.6247, label: 'Chicago Loop (operating base)' };
+// Founder Directive 007 §8 — screening parameters, not guarantees. Capital is unconfirmed; the screen uses
+// the top of the stated range and says so.
+const CAPITAL_SCREEN = Object.freeze({ capital_cents: { min: 10000000, max: 20000000, confirmed: false },
+  purchase_band_cents: [6000000, 12000000], min_profit_cents: 3000000 });
+
+/**
+ * Per-property capital plan (Founder Directive 008 §6). Everything in integer cents.
+ *   price_cents      the PRICE BASIS: an asking price for a listed property; for a sheriff-sale property
+ *                    with no price, the maximum allowable offer — labelled as a ceiling, never a price.
+ *   financing        optional PUBLISHED lender terms {ltc_bps, ltv_arv_bps, rate_bps, points_bps, fees_cents,
+ *                    source}. Interest is charged on the whole loan for the whole hold (conservative).
+ * Returns the cash scenario, the financed scenario if terms are given, and the COMBINED downside of each
+ * (Directive 012 §1: resale −10%, renovation +25% and three more months, all at once). Profit is at the
+ * conservative ARV. Contingency defaults to the policy's 15%.
+ */
+function capitalPlan({ price_cents: price, price_basis: basis, arv_cents: arvIn, renovation_cents: reno, contingency_bps: cbps = POLICY.INVESTMENT_POLICY.contingency_bps,
+  holding_months: months, holding_monthly_cents: hold, closing_cents: close, resale_bps: rbps, financing = null }) {
+  const one = (arv, renoC, m) => {
+    const cont = Math.round((renoC * cbps) / 10000);
+    const holding = hold * m;
+    const resale = Math.round((arv * rbps) / 10000);
+    const base = price + renoC + cont + close + holding;
+    const cash = { cash_required_cents: base, total_cost_cents: base + resale, profit_cents: arv - resale - base };
+    if (!financing) return { cash };
+    const loan = Math.min(Math.round(((price + renoC) * financing.ltc_bps) / 10000), Math.round((arv * financing.ltv_arv_bps) / 10000));
+    const points = Math.round((loan * financing.points_bps) / 10000);
+    const interest = Math.round((loan * financing.rate_bps * m) / 120000);
+    // Directive 010 §5 — draw timing and reserves. Renovation money is lent in arrears: the lender advances
+    // the purchase share at closing and holds the rest back, reimbursing each completed tranche after its
+    // inspection. So the investor fronts every tranche, and the cash high-water mark is everything the
+    // investor ever puts in PLUS one tranche awaiting reimbursement. The reserve is held, not spent: months
+    // of interest the investor must be able to carry (lenders commonly ask for this as liquidity).
+    const draws = financing.draws || 4;
+    const drawFees = (financing.draw_fee_cents || 0) * draws;
+    const purchaseAdvance = Math.min(Math.round((price * financing.ltc_bps) / 10000), loan);
+    const holdback = loan - purchaseAdvance;
+    const cost = base + points + (financing.fees_cents || 0) + drawFees + interest;
+    const cashRequired = cost - loan;
+    const drawFloat = Math.ceil(holdback / draws);
+    const reserve = Math.round((loan * financing.rate_bps) / 120000) * (financing.reserve_months ?? 6);
+    return { cash, financed: { loan_cents: loan, points_cents: points, interest_cents: interest, fees_cents: financing.fees_cents || 0,
+      draw_fees_cents: drawFees, purchase_advance_cents: purchaseAdvance, renovation_holdback_cents: holdback,
+      cash_at_closing_cents: price + close + points + (financing.fees_cents || 0) - purchaseAdvance,
+      cash_required_cents: cashRequired, draw_float_cents: drawFloat, peak_cash_cents: cashRequired + drawFloat,
+      liquidity_reserve_cents: reserve, capital_needed_cents: cashRequired + drawFloat + reserve,
+      total_cost_cents: cost + resale, profit_cents: arv - resale - cost } };
+  };
+  const base = one(arvIn, reno, months);
+  const d = POLICY.downsideInputs({ arv_cents: arvIn, renovation_cents: reno, holding_months: months });
+  return { price_basis: basis, price_cents: price, arv_cents: arvIn, base, downside: one(d.arv_cents, d.renovation_cents, d.holding_months),
+    downside_case: POLICY.INVESTMENT_POLICY.downside.label,
+    financing_source: financing ? financing.source : null, meets_min_profit: base.cash.profit_cents >= CAPITAL_SCREEN.min_profit_cents };
+}
+
+/**
+ * Financed maximum allowable offer (Founder Directive 009 §5), solved independently of the cash ceiling.
+ * The highest price P at which profit at the conservative ARV still meets the minimum, when the purchase
+ * and renovation are financed on the given terms. Loan = min(ltc × (P + R), ltv_arv × ARV): two regimes,
+ * each linear in P. Interest is charged on the full loan for the whole hold (conservative). Returns null
+ * if no non-negative price works. Terms must name their source; a quote is not implied.
+ */
+function financedMaxOffer({ arv_cents: arv, renovation_cents: R, contingency_bps: cbps = POLICY.INVESTMENT_POLICY.contingency_bps, holding_months: m, holding_monthly_cents: hold,
+  closing_cents: close, resale_bps: rbps, min_profit_cents: minP, financing: f }) {
+  const fixed = R + Math.round((R * cbps) / 10000) + close + hold * m + (f.fees_cents || 0) + (f.draw_fee_cents || 0) * (f.draws || 4)
+    + Math.round((arv * rbps) / 10000);
+  const k = f.points_bps / 10000 + (f.rate_bps / 10000) * (m / 12);            // finance cost per dollar borrowed
+  const ltc = f.ltc_bps / 10000; const cap = Math.round((arv * f.ltv_arv_bps) / 10000);
+  // Regime 1 (loan-to-cost binds): arv − fixed − P − k·ltc·(P + R) = minP
+  const p1 = Math.floor((arv - fixed - minP - k * ltc * R) / (1 + k * ltc));
+  // Regime 2 (value cap binds): arv − fixed − P − k·cap = minP
+  const p2 = Math.floor(arv - fixed - minP - k * cap);
+  const r1ok = ltc * (p1 + R) <= cap; const r2ok = ltc * (p2 + R) >= cap;
+  const P = r1ok ? p1 : r2ok ? p2 : Math.min(p1, p2);
+  if (!(P >= 0)) return null;
+  const loan = Math.min(Math.round(ltc * (P + R)), cap);
+  return { max_offer_cents: P, loan_cents: loan, binding: loan === cap ? 'value cap' : 'loan-to-cost', financing_source: f.source };
+}
+
+/** Sheriff-sale screen: without a price, the plan is computed AT THE CEILING and says so (Directive 007 §7). */
+function capitalScreen(d) {
+  const A = d.strategies && d.strategies.A;
+  if (!A || A.max_offer_cents == null) return { status: 'insufficient_evidence', why: 'no conservative valuation or renovation basis' };
+  const [lo] = CAPITAL_SCREEN.purchase_band_cents;
+  // Directive 012 §1: the cash ceiling meets the projected-profit AND the combined-downside rule.
+  const mao = A.policy_max_offer_cents != null ? A.policy_max_offer_cents : A.max_offer_cents;
+  // The financed ceiling meets every rule (profit, combined downside, 25% return, $65,000 exposure) on assumed
+  // conservative terms until a lender quotes; the 20% contingency case is shown beside it.
+  const financed = d.policy_inputs ? POLICY.maxOffer({ ...d.policy_inputs, financing: POLICY.ASSUMED_FINANCING }) : null;
+  const sensitivity = d.policy_inputs ? POLICY.maxOffer({ ...d.policy_inputs, financing: POLICY.ASSUMED_FINANCING }, { contingency_bps: POLICY.INVESTMENT_POLICY.sensitivity_contingency_bps }) : null;
+  const policy = { cash_max_offer_cents: mao, cash_binding: A.binding || null,
+    financed_max_offer_cents: financed ? financed.max_offer_cents : null, financed_binding: financed ? financed.binding : null,
+    financed_max_offer_at_20pct_contingency_cents: sensitivity ? sensitivity.max_offer_cents : null,
+    financing_basis: POLICY.ASSUMED_FINANCING.source, rules: POLICY.INVESTMENT_POLICY.source };
+  const cash = A.cash_required_cents;
+  const cap = CAPITAL_SCREEN.capital_cents;
+  return { status: mao < lo ? 'below_band' : cash <= cap.max ? 'compatible' : 'above_capital', price_basis: 'ceiling — not a price',
+    max_offer_cents: mao, cash_required_at_ceiling_cents: cash, concurrent_at_min: Math.floor(cap.min / cash), concurrent_at_max: Math.floor(cap.max / cash),
+    downside_max_offer_cents: A.downside.max_offer_cents, capital_confirmed: cap.confirmed, policy };
+}
+
+const OPERATING_RADIUS_MILES = 60;
+
+async function load(q, propertyId) {
+  const one = async (sql, p) => (await q(sql, p)).rows[0];
+  const all = async (sql, p) => (await q(sql, p)).rows;
+  const p = await one(`SELECT id, state, county, normalized_address, parcel_id, identity_status, latitude, longitude FROM estatenex_properties WHERE id=$1`, [propertyId]);
+  if (!p) return null;
+  const facts = Object.fromEntries((await all(`SELECT field, value_numeric, value_text FROM estatenex_property_current_facts WHERE property_id=$1`, [propertyId]))
+    .map((f) => [f.field, f.value_numeric !== null ? Number(f.value_numeric) : f.value_text]));
+  const comps = await all(`SELECT s.id, s.comp_address AS address, s.sale_date::text, s.transaction_price, s.distance_miles, s.living_sqft, s.included AS rule_included,
+        s.adjustments->>'year_built' AS year_built, s.adjustments->>'property_class' AS property_class,
+        r.arms_length, r.arms_length_basis, r.condition, r.included, r.exclusion_reason, r.reviewer
+      FROM estatenex_comparable_sales s LEFT JOIN estatenex_comp_reviews_current r ON r.comp_id = s.id
+      WHERE s.subject_property_id=$1 ORDER BY s.distance_miles NULLS LAST, s.id`, [propertyId]);
+  const verifications = await all(`SELECT id, result, owner_name, ownership_type, document_ref, recording_date::text, reviewer, reviewed_at, conflict_note
+      FROM estatenex_ownership_verifications WHERE property_id=$1 ORDER BY id`, [propertyId]);
+  const documents = await all(`SELECT id, kind, document_ref, recording_date::text, filename, size_bytes, sha256, uploaded_by, uploaded_at
+      FROM estatenex_evidence_documents WHERE property_id=$1 ORDER BY id`, [propertyId]);
+  const valuationReviews = await all(`SELECT DISTINCT ON (target) id, target, status, result, reviewer, created_at FROM estatenex_valuation_reviews
+      WHERE property_id=$1 ORDER BY target, id DESC`, [propertyId]);
+  const scope = await one(`SELECT id, basis, status, result, prepared_by, created_at FROM estatenex_renovation_scopes WHERE property_id=$1 ORDER BY id DESC LIMIT 1`, [propertyId]);
+  const weights = (await one(`SELECT weights FROM estatenex_scoring_configs ORDER BY id DESC LIMIT 1`)) || { weights: DEFAULT_WEIGHTS };
+  const gates = Object.fromEntries((await all(`SELECT activity, status, basis FROM estatenex_jurisdiction_gates WHERE jurisdiction=$1`, [p.state])).map((g) => [g.activity, g]));
+  const compliance = await one(`SELECT r.result, r.counsel_ref FROM estatenex_compliance_reviews r JOIN estatenex_deals d ON d.id = r.deal_id
+      WHERE d.property_id=$1 ORDER BY r.id DESC LIMIT 1`, [propertyId]);
+  const owner = await one(`SELECT owner_name, instrument_ref, interest_from::text, verification_id FROM estatenex_ownership_records
+      WHERE property_id=$1 AND role='recorded_owner' AND verification_status='verified' AND interest_to IS NULL ORDER BY interest_from DESC NULLS LAST LIMIT 1`, [propertyId]);
+  const liens = await all(`SELECT lien_type, holder_name, recorded_amount, verified_payoff_amount FROM estatenex_liens WHERE property_id=$1`, [propertyId]);
+  const auction = await one(`SELECT plaintiff, scheduled_for, auction_status FROM estatenex_auctions WHERE property_id=$1 ORDER BY updated_at DESC LIMIT 1`, [propertyId]);
+  // Directive 012 §4–§5: the latest listing (asking price, type, status, listed date) and the verified access facts.
+  const listing = await one(`SELECT l.listing_type, l.listing_status, l.asking_price, l.listed_on::text, l.delisted_on::text, l.updated_at, s.key AS source_key
+      FROM estatenex_listings l JOIN estatenex_sources s ON s.id = l.source_id WHERE l.property_id=$1 ORDER BY l.updated_at DESC LIMIT 1`, [propertyId]);
+  const priceHistory = await all(`SELECT event_type, occurred_at::text, detail FROM estatenex_property_events WHERE property_id=$1 AND event_type IN ('listed','price_changed','delisted') ORDER BY occurred_at NULLS LAST, id`, [propertyId]);
+  const access = Object.fromEntries((await all(`SELECT field, value_text, verification_status FROM estatenex_property_current_facts
+      WHERE property_id=$1 AND field IN ('occupancy','inspection_access','seller_type') ORDER BY observed_at`, [propertyId])).map((f) => [f.field, f]));
+  const offerApproval = await one(`SELECT a.id, a.decided_by, a.decided_at FROM estatenex_approval_refs a JOIN estatenex_deals d ON d.id = a.deal_id
+      WHERE d.property_id=$1 AND a.action='enter:offer_approved' AND a.status='approved' ORDER BY a.id DESC LIMIT 1`, [propertyId]);
+  const salesNearby = await one(`SELECT COUNT(*)::int n FROM estatenex_comparable_sales WHERE subject_property_id=$1 AND distance_miles <= 0.5 AND sale_date > CURRENT_DATE - 365`, [propertyId]);
+  return { p, facts, comps, verifications, documents, valuationReviews, scope, weights: weights.weights, gates, compliance, owner, liens, auction, salesNearby: salesNearby.n,
+    listing, priceHistory, access, offerApproval };
+}
+
+function subjectOf(d) {
+  return { living_sqft: d.facts.living_sqft || null, year_built: d.facts.year_built || null, condition: undefined /* the assessor's condition code is not an inspection; a reviewer supplies it */, property_class: d.facts.property_class || null };
+}
+function compInputs(d) {
+  return d.comps.map((c) => ({ id: Number(c.id), address: c.address, price: Number(c.transaction_price), sale_date: c.sale_date, living_sqft: c.living_sqft,
+    year_built: c.year_built ? Number(c.year_built) : null, property_class: c.property_class, distance_miles: c.distance_miles === null ? null : Number(c.distance_miles),
+    arms_length: c.arms_length || 'unknown', arms_length_basis: c.arms_length_basis || null, condition: c.condition || null,
+    included: c.reviewer ? c.included : c.rule_included, exclusion_reason: c.reviewer ? c.exclusion_reason : (c.rule_included ? null : 'excluded by the selection rule') }));
+}
+
+/** Valuation: the latest stored review for the target, else an unreviewed preview over current comps. */
+function valuationFor(d, target, today) {
+  const stored = d.valuationReviews.find((v) => v.target === target);
+  if (stored) return { ...stored.result, review_id: stored.id, stored: true };
+  return { ...reviewValuation({ today, subject: subjectOf(d), target, reviewer: null, rates: {}, comps: compInputs(d) }), stored: false,
+    note: 'Preview over unreviewed comparables. No adjustments are applied until a reviewer sets rates; quartiles are of recorded prices.' };
+}
+
+function renovationFor(d) {
+  if (d.scope) return { ...d.scope.result, scope_id: d.scope.id };
+  const S = SCREENING_ASSUMPTIONS;
+  const sub = S.renovation_cents; const cont = Math.round((sub * S.contingency_bps) / 10000);
+  return { basis: 'screening', status: 'incomplete', pending_inspection: blankScope().map((s) => s.category), lines: blankScope(),
+    subtotal_cents: sub, contingency_bps: S.contingency_bps, contingency_cents: cont, total_cents: sub + cont,
+    total_meaning: `Master Plan screening allowance (${S.renovation_note}) — a company assumption, NOT an estimate for this property`, allowance: true };
+}
+
+function gatesFor(d) {
+  const latest = d.verifications[d.verifications.length - 1];
+  const title = latest && latest.result === 'conflict' ? 'fail'
+    : d.owner && d.documents.some((x) => x.kind === 'title_commitment') ? 'pass' : 'unknown';
+  const purchase = d.gates.purchase_contract;
+  const legal = purchase && purchase.status === 'allowed' ? 'pass' : 'unknown';
+  const compliance = d.compliance ? (d.compliance.result === 'pass' ? 'pass' : 'fail') : 'unknown';
+  return { legal, title, compliance, capital: 'unknown',
+    why: { legal: purchase ? `${d.p.state} purchase-contract gate: ${purchase.status} — ${purchase.basis}` : 'no purchase gate recorded',
+      title: title === 'pass' ? 'verified owner and a title commitment on file' : title === 'fail' ? 'the latest ownership verification is a conflict' : 'no title commitment; owner not verified from a deed',
+      compliance: d.compliance ? `latest compliance review: ${d.compliance.result}` : 'no compliance review (requires a deal record and counsel where foreclosure is involved)',
+      capital: 'no capital ledger in EstateNex; available capital not confirmed by the founder' } };
+}
+
+async function dossier(q, propertyId, opts = {}) {
+  const d = await dossierCore(q, propertyId, opts);
+  if (d) { d.capital_screen = capitalScreen(d); d.classification = require('./classification').classify(d); }
+  return d;
+}
+async function dossierCore(q, propertyId, { today, availableCapitalCents = null } = {}) {
+  const d = await load(q, propertyId);
+  if (!d) return null;
+  const arv = valuationFor(d, 'after_repair', today);
+  // As-is needs the subject's condition (set by an inspection). Without it, comparable prices are not an
+  // as-is value, so the preview is withheld rather than shown as a second copy of the ARV quartiles.
+  const asIsStored = d.valuationReviews.some((v) => v.target === 'as_is');
+  const asIs = asIsStored ? valuationFor(d, 'as_is', today)
+    : { status: 'unavailable', why: 'the subject\'s condition is unknown — an inspection sets it; until then no as-is value is derived from comparables', scenarios: null };
+  const reno = renovationFor(d);
+  const gates = gatesFor(d);
+  const S = SCREENING_ASSUMPTIONS;
+  const assessed = d.facts.assessed_value ? Math.round(d.facts.assessed_value / ILLINOIS_ASSESSMENT_LEVEL) : null;
+  const strategies = compareStrategies({ valuation: arv, as_is_value_cents: asIs.scenarios ? asIs.scenarios.conservative * 100 : (assessed ? assessed * 100 : null),
+    renovation: reno, min_profit_cents: S.min_profit_cents, available_capital_cents: availableCapitalCents, assignment_permitted: false, rental: null,
+    costs: { holding_months: S.holding_months, holding_cost_monthly_cents: S.holding_cost_monthly_cents, financing_cost_cents: S.financing_cost_cents,
+      acquisition_closing_cents: S.acquisition_closing_cents, resale_cost_bps: S.resale_cost_bps } });
+  const lat = d.p.latitude !== null ? Number(d.p.latitude) : null; const lon = d.p.longitude !== null ? Number(d.p.longitude) : null;
+  const dist = lat !== null && lon !== null ? Math.round(miles(BASE.lat, BASE.lon, lat, lon) * 10) / 10 : null;
+  const score = scoreOpportunity({ weights: d.weights, gates,
+    components: {
+      // Profitability needs a purchase price to measure against; there is none before a negotiation, so it
+      // stays missing (and lowers confidence) rather than being scored from the offer ceiling itself.
+      ...(availableCapitalCents && strategies.A && strategies.A.cash_required_cents !== null ? { capital_affordability: { cash_required_cents: strategies.A.cash_required_cents, available_capital_cents: availableCapitalCents } } : {}),
+      ...(arv.included ? { valuation_evidence: { status: arv.status, included: arv.included, spread_bps: arv.spread_bps } } : {}),
+      ...(reno.allowance ? {} : { renovation_feasibility: { status: reno.status, basis: reno.basis, total_cents: reno.total_cents, max_cents: 5000000 } }),
+      ownership_title_readiness: { owner_verified: !!d.owner, title_commitment: d.documents.some((x) => x.kind === 'title_commitment') },
+      local_resale_demand: { recorded_sales_12m_half_mile: d.salesNearby },
+      ...(dist !== null ? { operational_proximity: { miles_from_base: dist, max_miles: OPERATING_RADIUS_MILES } } : {}),
+    } });
+
+  const blockers = [];
+  if (d.p.identity_status !== 'verified') blockers.push({ item: 'Parcel identity', need: 'a person confirms the PIN against the county record (identity_status is ' + d.p.identity_status + ')' });
+  if (!d.owner) blockers.push({ item: 'Recorded legal ownership', need: 'upload the recorded deed (or a title commitment) and have a second person verify it' });
+  if (gates.title !== 'pass') blockers.push({ item: 'Title and payoff', need: 'title commitment; payoff statement for each mortgage; tax status' });
+  if (arv.status !== 'reviewed') blockers.push({ item: 'Comparable review', need: arv.not_reviewed_because.join('; ') });
+  if (reno.status !== 'complete' || reno.basis !== 'inspected') blockers.push({ item: 'Renovation scope', need: reno.allowance ? 'an inspection; every category is still "to inspect"' : `${reno.status} ${reno.basis} scope; inspected contractor quotes needed` });
+  if (gates.compliance !== 'pass') blockers.push({ item: 'Compliance review', need: gates.why.compliance });
+  if (gates.legal !== 'pass') blockers.push({ item: 'Legal approval', need: gates.why.legal });
+  if (gates.capital !== 'pass') blockers.push({ item: 'Capital', need: gates.why.capital });
+  const decision = blockers.length ? (strategies.A && strategies.A.viable === false ? 'defer' : 'research_required') : score.recommendation;
+  return {
+    property_id: d.p.id, as_of: today, address: d.p.normalized_address, parcel_id: d.p.parcel_id, identity_status: d.p.identity_status,
+    ownership: { verified_owner: d.owner || null, verifications: d.verifications, documents: d.documents.map(({ sha256, ...x }) => ({ ...x, sha256: sha256.slice(0, 12) })),
+      recorded_liens: d.liens, foreclosure_plaintiff_as_published: d.auction ? d.auction.plaintiff : null, auction: d.auction ? { scheduled_for: d.auction.scheduled_for, status: d.auction.auction_status } : null },
+    comparables: compInputs(d), unadjusted_indication: unadjustedIndication(d.facts.living_sqft, compInputs(d).filter((c) => c.included).map((c) => ({ price: c.price, living_sqft: c.living_sqft }))),
+    valuation: { after_repair: arv, as_is: asIs, assessor_implied_value: assessed ? { dollars: assessed, basis: 'assessed value ÷ ⅓ (35 ILCS 200/9-145) — an assessment, not a market value' } : null },
+    renovation: reno, gates, score, strategies, decision, blockers,
+    capital_screen: null,
+    listing: d.listing ? { ...d.listing, asking_price_cents: d.listing.asking_price !== null ? Math.round(Number(d.listing.asking_price) * 100) : null } : null,
+    price_history: d.priceHistory, access: d.access, offer_approval: d.offerApproval || null,
+    policy_inputs: arv.scenarios && arv.scenarios.conservative ? { arv_cents: arv.scenarios.conservative * 100,
+      renovation_cents: reno.subtotal_cents != null ? reno.subtotal_cents : reno.total_cents, holding_months: S.holding_months,
+      holding_monthly_cents: S.holding_cost_monthly_cents, closing_cents: S.acquisition_closing_cents, resale_bps: S.resale_cost_bps } : null,
+    contact_eligibility: 'Not evaluated here. No owner outreach is authorised (Directive 006 §8); contact eligibility needs a verified owner, a contact from an approved source, a suppression check and a passing compliance review.',
+  };
+}
+
+// ── DAILY INTELLIGENCE CYCLE (Directive 006 §12) ── prepared, not activated ───────────────────────
+// ESTATENEX_DAILY_CYCLE_ENABLED must be '1' to record a run. The preview computes the same summary
+// and writes nothing. Neither one collects from any source: collection runs are separate, per source,
+// and only for sources whose access review authorises it.
+function cycleEnabled(env = process.env) { return env.ESTATENEX_DAILY_CYCLE_ENABLED === '1'; }
+
+async function dailySummary(q, { today }) {
+  const all = async (sql, p = []) => (await q(sql, p)).rows;
+  const one = async (sql, p = []) => (await q(sql, p)).rows[0];
+  const since = `(($1::date - 1)::timestamp AT TIME ZONE 'America/Chicago')`;
+  const records = await one(`SELECT COUNT(*) FILTER (WHERE first_seen_at >= ${since})::int new_records,
+        COUNT(*) FILTER (WHERE last_changed_at >= ${since} AND first_seen_at < ${since})::int changed,
+        COUNT(*) FILTER (WHERE removed_at_source_at >= ${since})::int removed FROM estatenex_source_records`, [today]);
+  const cancellations = await all(`SELECT a.property_id, a.auction_status FROM estatenex_auctions a WHERE a.auction_status IN ('cancelled','postponed') AND a.updated_at >= ${since}`, [today]);
+  const early = await one(`SELECT COUNT(*)::int n FROM estatenex_foreclosure_cases WHERE observed_at >= ${since}`, [today]);
+  const ownership = await one(`SELECT COUNT(*) FILTER (WHERE result='verified')::int verified, COUNT(*) FILTER (WHERE result='conflict')::int conflicts,
+        COUNT(*) FILTER (WHERE reviewed_at >= ${since})::int today FROM estatenex_ownership_verifications`, [today]);
+  const tasks = await all(`SELECT task_type, status, COUNT(*)::int n FROM estatenex_research_tasks WHERE status IN ('open','in_progress','blocked') GROUP BY 1,2 ORDER BY 1,2`);
+  const runs = await all(`SELECT s.key, r.status, r.error_count, r.started_at FROM estatenex_collection_runs r JOIN estatenex_sources s ON s.id=r.source_id
+      WHERE r.started_at >= ${since} ORDER BY r.started_at DESC`, [today]);
+  const sources = await all(`SELECT key, access_status, collection_enabled, operational_status, last_success_at FROM estatenex_sources ORDER BY key`);
+  // Directive 007 §10: valuation readiness, capital-compatible opportunities, compliance blockers,
+  // correspondence follow-ups and partner readiness.
+  const researched = (await all(`SELECT DISTINCT subject_property_id AS id FROM estatenex_comparable_sales ORDER BY 1`)).map((r) => Number(r.id));
+  const dossiers = [];
+  for (const id of researched) { const x = await dossier(q, id, { today }); if (x) dossiers.push(x); }
+  const valuation = { researched: dossiers.length, reviewed_arv: dossiers.filter((x) => x.valuation.after_repair.status === 'reviewed').length,
+    comps_awaiting_review: (await one(`SELECT COUNT(*)::int n FROM estatenex_comparable_sales s WHERE NOT EXISTS (SELECT 1 FROM estatenex_comp_reviews r WHERE r.comp_id = s.id)`)).n };
+  const compatible = dossiers.filter((x) => x.capital_screen.status === 'compatible').map((x) => ({ property_id: x.property_id, address: x.address,
+    max_offer_cents: x.capital_screen.max_offer_cents, cash_required_at_ceiling_cents: x.capital_screen.cash_required_at_ceiling_cents, downside_max_offer_cents: x.capital_screen.downside_max_offer_cents, decision: x.decision }));
+  const gatesOff = (await all(`SELECT jurisdiction, activity FROM estatenex_jurisdiction_gates WHERE status='disabled' ORDER BY jurisdiction, activity`)).map((g) => `${g.jurisdiction} ${g.activity}`);
+  const compliance = { disabled_gates: gatesOff, properties_without_compliance_review: dossiers.filter((x) => x.gates.compliance !== 'pass').length };
+  const corr = { awaiting_approval: (await one(`SELECT COUNT(*)::int n FROM estatenex_correspondence WHERE status='draft'`)).n,
+    approved_not_sent: (await one(`SELECT COUNT(*)::int n FROM estatenex_correspondence WHERE status='approved'`)).n,
+    follow_ups_due: await all(`SELECT a.county, a.department, a.next_follow_up::text FROM estatenex_agency_relationships a WHERE a.next_follow_up <= $1::date ORDER BY a.next_follow_up`, [today]) };
+  const partners = await all(`SELECT category, status, COUNT(*)::int n FROM estatenex_partners GROUP BY 1,2 ORDER BY 1,2`);
+  // Directive 012 §4: every property in one stage, with the reason and the evidence needed to advance.
+  const totalProps = (await one(`SELECT COUNT(*)::int n FROM estatenex_properties`)).n;
+  const stageOf = (x) => x.classification.stage === 'rejected_or_deferred' ? x.classification.outcome : x.classification.stage;
+  const counts = { discovered: 0, screened: 0, verified: 0, inspection_ready: 0, acquisition_approved: 0, rejected: 0, deferred: 0 };
+  for (const x of dossiers) counts[stageOf(x)] += 1;
+  counts.discovered += totalProps - dossiers.length;
+  const pipeline = { counts, policy: POLICY.INVESTMENT_POLICY.source,
+    properties: dossiers.filter((x) => stageOf(x) !== 'discovered').map((x) => ({ property_id: x.property_id, address: x.address, stage: stageOf(x),
+      reason: x.classification.reason || null, evidence_to_advance: x.classification.evidence_to_advance,
+      asking_price_cents: x.classification.asking_price_cents, ceiling_cents: x.classification.ceiling_cents,
+      cash_ceiling_cents: x.capital_screen.policy ? x.capital_screen.policy.cash_max_offer_cents : null,
+      financed_ceiling_cents: x.capital_screen.policy ? x.capital_screen.policy.financed_max_offer_cents : null,
+      listed_on: x.listing ? x.listing.listed_on : null, listing_type: x.listing ? x.listing.listing_type : null })) };
+  // Directive 010 §8: the founder action center, summarised. The full queue is GET /estatenex/founder-decisions.
+  const center = await require('./founder-decisions').actionCenter(q);
+  const decisions = [];
+  if (center.count) decisions.push(`${center.count} item(s) in the founder action center.`);
+  if (corr.awaiting_approval) decisions.push(`${corr.awaiting_approval} county letter(s) await approval with a confirmed sender and investment entity.`);
+  if (!CAPITAL_SCREEN.capital_cents.confirmed) decisions.push('Available capital is unconfirmed; the capital screen uses $200,000.');
+  if (!sources.some((s) => /deed|record|recorder/.test(s.key) && s.access_status === 'authorized')) decisions.push('No deed source is authorised — ownership can be verified only from manually obtained deeds.');
+  const disabledForErrors = runs.filter((r) => r.status === 'failed');
+  if (disabledForErrors.length) decisions.push(`${disabledForErrors.length} collection run(s) failed in the last day — review before the next scheduled run.`);
+  return {
+    run_date: today,
+    new_records: records.new_records, changed_records: records.changed, removed_at_source: records.removed,
+    auction_cancellations_or_postponements: cancellations,
+    early_foreclosure_records: early.n,
+    ownership: ownership,
+    open_research: tasks,
+    collection_runs: runs.map((r) => ({ source: r.key, status: r.status, errors: r.error_count })),
+    source_readiness: sources.map((s) => ({ key: s.key, access: s.access_status, enabled: s.collection_enabled, status: s.operational_status, last_success_at: s.last_success_at })),
+    valuation_readiness: valuation,
+    capital_compatible: compatible,
+    compliance_blockers: compliance,
+    correspondence: corr,
+    partners,
+    founder_decisions: decisions,
+    pipeline,
+    founder_queue: { pending: center.count, by_category: center.by_category, top: center.pending.slice(0, 5).map((p) => ({ rank: p.rank, category: p.category, title: p.title })) },
+    transitional_source: 'County Property Watch reports remain a transitional source, imported manually as external reports; never authoritative.',
+  };
+}
+
+async function runDailyCycle(q, { today, by, trigger = 'manual', env = process.env }) {
+  if (!cycleEnabled(env)) { const e = new Error('the daily intelligence cycle is not activated (ESTATENEX_DAILY_CYCLE_ENABLED)'); e.status = 409; throw e; }
+  const summary = await dailySummary(q, { today });
+  const status = summary.collection_runs.some((r) => r.status === 'failed') ? 'partial' : 'succeeded';
+  const row = (await q(`INSERT INTO estatenex_daily_runs (run_date, trigger, status, summary, started_by) VALUES ($1,$2,$3,$4,$5) RETURNING id, created_at`,
+    [today, trigger, status, JSON.stringify(summary), by])).rows[0];
+  return { id: row.id, created_at: row.created_at, status, summary };
+}
+
+module.exports = { financedMaxOffer, capitalPlan, capitalScreen, CAPITAL_SCREEN, dossier, valuationFor, compInputs, subjectOf, renovationFor, gatesFor, load, dailySummary, runDailyCycle, cycleEnabled, BASE, OPERATING_RADIUS_MILES };

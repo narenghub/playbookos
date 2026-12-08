@@ -1,0 +1,222 @@
+'use strict';
+// Founder Directive 006 §6, §7, §9, §10 — the deterministic engines. Figures hand-computed.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { reviewValuation, ValuationInputError } = require('./valuation');
+const { estimateRenovation, blankScope, RenovationInputError, CATEGORIES } = require('./renovation');
+const { scoreOpportunity, ScoringInputError, DEFAULT_WEIGHTS } = require('./scoring');
+const { compareStrategies } = require('./strategies');
+
+const SUBJECT = { living_sqft: 1280, year_built: 1962, condition: 'unrenovated', property_class: 'RES' };
+const RATES = { size_per_sqft: 50, age_per_year: 500, condition_step: 20000 };
+const COMPS = [
+  { id: 1, price: 140000, sale_date: '2026-02-12', living_sqft: 1512, year_built: 1955, condition: 'average', arms_length: 'verified_arms_length', arms_length_basis: 'fixture: listing history', included: true, property_class: 'RES', distance_miles: 0.21 },
+  { id: 2, price: 182900, sale_date: '2026-07-14', living_sqft: 1125, year_built: 1960, condition: 'renovated', arms_length: 'verified_arms_length', arms_length_basis: 'fixture', included: true, property_class: 'RES', distance_miles: 0.26 },
+  { id: 3, price: 110000, sale_date: '2026-05-26', living_sqft: 1094, year_built: 1950, condition: 'unrenovated', arms_length: 'verified_arms_length', arms_length_basis: 'fixture', included: true, property_class: 'RES', distance_miles: 0.28 },
+  { id: 4, price: 92000, sale_date: '2026-07-15', living_sqft: 1214, year_built: 1955, condition: 'unrenovated', arms_length: 'not_arms_length', arms_length_basis: 'fixture', included: false, exclusion_reason: 'transfer from a lender (REO)', property_class: 'RES', distance_miles: 0.23 },
+];
+const VAL = { today: '2026-12-07', subject: SUBJECT, target: 'after_repair', reviewer: 'Fixture Reviewer', rates: RATES, comps: COMPS };
+
+test('valuation: size, age and condition adjustments line by line; quartile scenarios', () => {
+  const v = reviewValuation(VAL);
+  assert.equal(v.status, 'reviewed');
+  assert.deepEqual(v.comps.map((c) => c.adjusted_price), [151900, 191650, 165300, 92000 + (1280 - 1214) * 50 + 7 * 500 + 2 * 20000]);
+  assert.deepEqual(v.comps[0].adjustments, { size: -11600, age: 3500, condition: 20000 });
+  assert.deepEqual(v.scenarios, { conservative: 158600, base: 165300, optimistic: 178475 });
+  assert.equal(v.included, 3);
+});
+
+test('valuation: anything short of three verified, reviewed comparables stays preliminary', () => {
+  const unknownArms = reviewValuation({ ...VAL, comps: COMPS.map((c, i) => (i === 0 ? { ...c, arms_length: 'unknown' } : c)) });
+  assert.equal(unknownArms.status, 'preliminary');
+  assert.ok(unknownArms.not_reviewed_because.some((w) => /not verified as arm's length/.test(w)));
+  assert.equal(reviewValuation({ ...VAL, reviewer: '' }).status, 'preliminary');
+  assert.equal(reviewValuation({ ...VAL, rates: { ...RATES, age_per_year: undefined } }).status, 'preliminary');
+  assert.equal(reviewValuation({ ...VAL, comps: COMPS.slice(1) }).status, 'preliminary');
+  assert.equal(reviewValuation({ ...VAL, target: 'as_is', subject: { ...SUBJECT, condition: undefined } }).status, 'preliminary', 'as-is needs the subject condition');
+});
+
+test('valuation: refuses an included non-arm\'s-length sale, an unexplained exclusion, an unsupported verification, and distress inputs', () => {
+  assert.throws(() => reviewValuation({ ...VAL, comps: [{ ...COMPS[3], included: true }] }), ValuationInputError);
+  assert.throws(() => reviewValuation({ ...VAL, comps: [{ ...COMPS[0], included: false }] }), ValuationInputError);
+  assert.throws(() => reviewValuation({ ...VAL, comps: [{ ...COMPS[0], arms_length_basis: '' }] }), ValuationInputError);
+  assert.throws(() => reviewValuation({ ...VAL, days_to_sale: 30 }), ValuationInputError);
+});
+
+test('renovation: every category starts at "to inspect"; an incomplete scope is a floor, never a cost', () => {
+  assert.equal(blankScope().length, CATEGORIES.length);
+  assert.ok(blankScope().every((i) => i.status === 'to_inspect'));
+  const r = estimateRenovation({ basis: 'screening', cost_book_ref: 'FX book 1', items: [{ category: 'painting', status: 'in_scope', quantity: 1280, unit: 'sqft', unit_cost_cents: 300 }] });
+  assert.equal(r.status, 'incomplete');
+  assert.equal(r.subtotal_cents, 384000);
+  assert.equal(r.contingency_cents, 57600);           // 15% default
+  assert.match(r.total_meaning, /floor/);
+  assert.equal(r.pending_inspection.length, CATEGORIES.length - 1);
+});
+
+test('renovation: a complete inspected scope needs quote references; defects are never inferred', () => {
+  const all = CATEGORIES.map((category) => ({ category, status: 'not_needed' }));
+  all[0] = { category: 'roofing', status: 'in_scope', labor_cents: 400000, materials_cents: 350000, quote_ref: 'FX-Q1' };
+  const ok = estimateRenovation({ basis: 'inspected', items: all, contingency_bps: 1000 });
+  assert.equal(ok.status, 'complete'); assert.equal(ok.total_cents, 825000);
+  all[0] = { ...all[0], quote_ref: undefined };
+  assert.equal(estimateRenovation({ basis: 'inspected', items: all }).status, 'invalid');
+  for (const k of ['year_built', 'age', 'foreclosure_status']) assert.throws(() => estimateRenovation({ basis: 'screening', items: [], [k]: 1 }), RenovationInputError);
+  assert.equal(estimateRenovation({ basis: 'screening', items: [{ category: 'other', status: 'to_inspect', note: 'garage door' }] }).status, 'incomplete', 'ordinary words like "garage" are fine');
+});
+
+test('scoring: weights must total 100; missing evidence lowers confidence; gates hold the recommendation', () => {
+  assert.throws(() => scoreOpportunity({ weights: { ...DEFAULT_WEIGHTS, profitability: 30 } }), ScoringInputError);
+  const s = scoreOpportunity({ components: { profitability: { conservative_profit_cents: 3000000, min_profit_cents: 3000000 },
+    capital_affordability: { cash_required_cents: 10000000, available_capital_cents: 15000000 } }, gates: { legal: 'pass', title: 'pass', compliance: 'pass', capital: 'pass' } });
+  assert.equal(s.components.profitability.points, 12.5);
+  assert.equal(s.components.capital_affordability.points, 6.7);
+  assert.equal(s.confidence_pct, 45);
+  assert.equal(s.recommendation, 'research_further');
+  const strong = scoreOpportunity({ components: { profitability: { conservative_profit_cents: 6000000, min_profit_cents: 3000000 },
+    capital_affordability: { cash_required_cents: 0, available_capital_cents: 1 }, valuation_evidence: { status: 'reviewed', included: 5, spread_bps: 1000 },
+    renovation_feasibility: { status: 'complete', basis: 'inspected', total_cents: 1, max_cents: 2 }, ownership_title_readiness: { owner_verified: true, title_commitment: true },
+    local_resale_demand: { recorded_sales_12m_half_mile: 20 }, operational_proximity: { miles_from_base: 0 } }, gates: { legal: 'pass', title: 'pass', compliance: 'unknown', capital: 'pass' } });
+  assert.equal(strong.score, 100);
+  assert.equal(strong.recommendation, 'research_further', 'a perfect score is held by one open gate');
+  assert.equal(scoreOpportunity({ components: {}, gates: { legal: 'fail' } }).recommendation, 'reject_or_defer');
+  assert.throws(() => scoreOpportunity({ components: { profitability: { days_to_sale: 10 } } }), ScoringInputError);
+});
+
+test('strategies: A computed at the conservative value with a downside; B and C held without legal basis or rent', () => {
+  const v = reviewValuation(VAL);
+  const reno = estimateRenovation({ basis: 'screening', cost_book_ref: 'FX', items: CATEGORIES.map((category) => ({ category, status: category === 'kitchen' ? 'in_scope' : 'not_needed', quantity: 1, unit_cost_cents: 2000000 })) });
+  const r = compareStrategies({ valuation: v, as_is_value_cents: 5000000, renovation: reno, min_profit_cents: 3000000, available_capital_cents: 15000000,
+    costs: { holding_months: 4, holding_cost_monthly_cents: 150000, financing_cost_cents: 0, acquisition_closing_cents: 300000, resale_cost_bps: 700 } });
+  // conservative ARV 158,600: costs 23,000 reno + 6,000 holding + 3,000 closing + 11,102 resale = 43,102; MAO = 158,600 − 43,102 − 30,000 = 85,498
+  assert.equal(r.A.max_offer_cents, 8549800);
+  // combined downside (Directive 012 §1): ARV 142,740 (−10%); renovation 28,750 (+25%); 7 months 10,500; closing 3,000;
+  // resale 7% of 142,740 = 9,991.80; floor 10,000 → 142,740 − 28,750 − 10,500 − 3,000 − 9,991.80 − 10,000 = 80,498.20
+  assert.equal(r.A.downside.max_offer_cents, 8049820);
+  assert.equal(r.A.policy_max_offer_cents, 8049820); assert.equal(r.A.binding, 'combined downside');
+  assert.equal(r.B.status, 'held'); assert.equal(r.C.status, 'held');
+  assert.equal(r.D.verdict, 'continue research');
+});
+
+test('capital screen: a ceiling is never a price; no assessment-implied signal (Directive 008 §6)', () => {
+  const { capitalScreen } = require('./readiness');
+  const A = (mao, cash) => ({ strategies: { A: { max_offer_cents: mao, cash_required_cents: cash, downside: { max_offer_cents: mao - 1500000 } } } });
+  assert.equal(capitalScreen(A(3600000, 8625000)).status, 'below_band');
+  const ok = capitalScreen(A(11842125, 16867125));
+  assert.equal(ok.status, 'compatible'); assert.equal(ok.price_basis, 'ceiling — not a price'); assert.equal(ok.concurrent_at_max, 1);
+  assert.ok(!('discount_to_assessor_implied_pct' in ok) && !('assessor_implied_cents' in ok));
+  assert.equal(capitalScreen(A(18015000, 25000000)).status, 'above_capital');
+});
+
+test('capital plan per property: cash and financed scenarios, hand-computed (Directive 008 §6)', () => {
+  const { capitalPlan } = require('./readiness');
+  const p = capitalPlan({ price_cents: 10000000, price_basis: 'asking price', arv_cents: 20000000, renovation_cents: 4000000, contingency_bps: 1000,
+    holding_months: 4, holding_monthly_cents: 150000, closing_cents: 300000, resale_bps: 700,
+    financing: { ltc_bps: 8500, ltv_arv_bps: 7000, rate_bps: 1200, points_bps: 200, fees_cents: 150000, source: 'fixture terms' } });
+  // cash: 100,000 + 40,000 + 4,000 + 3,000 + 6,000 = 153,000; resale 14,000; profit 200,000 − 14,000 − 153,000 = 33,000
+  assert.deepEqual(p.base.cash, { cash_required_cents: 15300000, total_cost_cents: 16700000, profit_cents: 3300000 });
+  // loan = min(85% × 140,000 = 119,000, 70% × 200,000 = 140,000) = 119,000; points 2,380; interest 119,000 × 12% × 4/12 = 4,760
+  assert.equal(p.base.financed.loan_cents, 11900000); assert.equal(p.base.financed.points_cents, 238000); assert.equal(p.base.financed.interest_cents, 476000);
+  // cost 153,000 + 2,380 + 1,500 + 4,760 = 161,640; cash 161,640 − 119,000 = 42,640; profit 200,000 − 14,000 − 161,640 = 24,360
+  assert.equal(p.base.financed.cash_required_cents, 4264000); assert.equal(p.base.financed.profit_cents, 2436000);
+  assert.equal(p.meets_min_profit, true);
+  // combined downside: resale 180,000 (−10%), renovation 50,000 (+25%), 7 months —
+  // cash profit 180,000 − 12,600 − (100,000 + 50,000 + 5,000 + 3,000 + 10,500) = −1,100
+  assert.equal(p.downside.cash.profit_cents, -110000);
+});
+
+test('financed maximum offer is solved independently and is consistent with the financed capital plan (Directive 009 §5)', () => {
+  const { financedMaxOffer, capitalPlan } = require('./readiness');
+  const terms = { ltc_bps: 8500, ltv_arv_bps: 8000, rate_bps: 1350, points_bps: 250, fees_cents: 150000, source: 'fixture' };
+  const base = { arv_cents: 21362500, renovation_cents: 3750000, contingency_bps: 1000, holding_months: 4, holding_monthly_cents: 150000, closing_cents: 300000, resale_bps: 700 };
+  const r = financedMaxOffer({ ...base, min_profit_cents: 3000000, financing: terms });
+  assert.equal(r.binding, 'loan-to-cost');
+  // At that price the financed profit is the minimum (to within a dollar of rounding), and a dollar more misses it.
+  const at = capitalPlan({ ...base, price_cents: r.max_offer_cents, price_basis: 'x', financing: terms }).base.financed.profit_cents;
+  assert.ok(at >= 3000000 - 100 && at <= 3000000 + 100, `profit at the financed ceiling ${at}`);
+  assert.ok(r.max_offer_cents < 11842125, 'financed ceiling is below the cash ceiling for the same property');
+  // a tight value cap switches regime
+  const capped = financedMaxOffer({ ...base, min_profit_cents: 3000000, financing: { ...terms, ltv_arv_bps: 3000 } });
+  assert.equal(capped.binding, 'value cap');
+  assert.equal(financedMaxOffer({ ...base, arv_cents: 5000000, min_profit_cents: 3000000, financing: terms }), null);
+});
+
+test('financed capital plan counts draw float, draw fees and a liquidity reserve (Directive 010 §5)', () => {
+  const { capitalPlan, financedMaxOffer } = require('./readiness');
+  const terms = { ltc_bps: 8500, ltv_arv_bps: 8000, rate_bps: 1200, points_bps: 200, fees_cents: 100000, draws: 4, draw_fee_cents: 25000, reserve_months: 6, source: 'fixture' };
+  const p = capitalPlan({ price_cents: 10000000, price_basis: 'x', arv_cents: 20000000, renovation_cents: 4000000, contingency_bps: 1000,
+    holding_months: 4, holding_monthly_cents: 150000, closing_cents: 300000, resale_bps: 700, financing: terms }).base.financed;
+  // loan min(85% × 140,000, 80% × 200,000) = 119,000; points 2,380; interest 119,000 × 12% × 4/12 = 4,760
+  assert.equal(p.loan_cents, 11900000); assert.equal(p.points_cents, 238000); assert.equal(p.interest_cents, 476000);
+  // 85,000 advanced at closing, 34,000 held back for renovation draws; 4 draws × $250
+  assert.equal(p.purchase_advance_cents, 8500000); assert.equal(p.renovation_holdback_cents, 3400000); assert.equal(p.draw_fees_cents, 100000);
+  // at closing: 100,000 + 3,000 + 2,380 + 1,000 − 85,000 = 21,380
+  assert.equal(p.cash_at_closing_cents, 2138000);
+  // all-in cost 153,000 + 2,380 + 1,000 + 1,000 + 4,760 = 162,140; own cash 43,140; one tranche in arrears 8,500 → peak 51,640
+  assert.equal(p.cash_required_cents, 4314000); assert.equal(p.draw_float_cents, 850000); assert.equal(p.peak_cash_cents, 5164000);
+  // reserve: six months of interest, 1,190 × 6 = 7,140 → capital needed 58,780; profit 200,000 − 14,000 − 162,140 = 23,860
+  assert.equal(p.liquidity_reserve_cents, 714000); assert.equal(p.capital_needed_cents, 5878000); assert.equal(p.profit_cents, 2386000);
+  // the financed ceiling includes the draw fees: profit at it is still the minimum
+  const base = { arv_cents: 20000000, renovation_cents: 4000000, contingency_bps: 1000, holding_months: 4, holding_monthly_cents: 150000, closing_cents: 300000, resale_bps: 700 };
+  const r = financedMaxOffer({ ...base, min_profit_cents: 3000000, financing: terms });
+  const at = capitalPlan({ ...base, price_cents: r.max_offer_cents, price_basis: 'x', financing: terms }).base.financed.profit_cents;
+  assert.ok(at >= 3000000 - 100 && at <= 3000000 + 100, `profit at the financed ceiling ${at}`);
+});
+
+test('investment policy: every rule evaluated; the ceiling passes and a dollar more fails (Directive 012 §1)', () => {
+  const { evaluate, maxOffer, INVESTMENT_POLICY: P, ASSUMED_FINANCING } = require('./policy');
+  const { capitalPlan } = require('./readiness');
+  assert.equal(P.contingency_bps, 1500);
+  const inputs = { arv_cents: 18000000, renovation_cents: 2500000, holding_months: 4, holding_monthly_cents: 150000, closing_cents: 300000, resale_bps: 700, financing: ASSUMED_FINANCING };
+  // the combined downside is applied in full: lowering only the resale, or only the renovation, gives a higher downside profit
+  const plan = capitalPlan({ ...inputs, price_cents: 8000000, price_basis: 'x' });
+  const resaleOnly = capitalPlan({ ...inputs, arv_cents: 16200000, price_cents: 8000000, price_basis: 'x' }).base.financed.profit_cents;
+  assert.ok(plan.downside.financed.profit_cents < resaleOnly, 'combined downside is worse than the resale cut alone');
+  const r = maxOffer(inputs);
+  assert.ok(r.at_ceiling.pass);
+  const over = evaluate(capitalPlan({ ...inputs, contingency_bps: 1500, price_cents: r.max_offer_cents + 100, price_basis: 'x' }));
+  assert.equal(over.pass, false); assert.deepEqual(r.binding, over.failed);
+  // the 20% sensitivity case can only lower the ceiling
+  assert.ok(maxOffer(inputs, { contingency_bps: P.sensitivity_contingency_bps }).max_offer_cents < r.max_offer_cents);
+  // cash basis: return on invested cash is measured on the cash required. At $100,000: 100,000 + 37,500 + 5,625 + 3,000
+  // + 6,000 = 152,125 invested; profit 200,000 − 14,000 − 152,125 = 33,875 — profitable, but 22.3% < 25%, so it fails
+  const cash = evaluate(capitalPlan({ ...inputs, financing: null, arv_cents: 20000000, renovation_cents: 3750000, price_cents: 10000000, price_basis: 'x' }));
+  assert.equal(cash.rules[0].value_cents, 3387500); assert.equal(cash.rules[2].value_bps, 2226);
+  // and its combined downside: 180,000 − 12,600 − (100,000 + 46,875 + 7,031.25 + 3,000 + 10,500) = −6.25
+  assert.equal(cash.rules[1].value_cents, -625);
+  assert.deepEqual(cash.failed, ['combined downside profit', 'return on invested cash']);
+  // no price works when the value cannot carry the costs
+  assert.equal(maxOffer({ ...inputs, arv_cents: 6000000 }), null);
+});
+
+test('acquisition classification: one stage each, with the reason and the evidence to advance (Directive 012 §4)', () => {
+  const { classify } = require('./classification');
+  const V = (status) => ({ after_repair: { status } });
+  const pass = { title: 'pass', legal: 'pass', compliance: 'pass', why: {} };
+  const fact = (v) => ({ value_text: v, verification_status: 'verified' });
+  const base = { policy_inputs: { arv_cents: 1 }, capital_screen: { policy: { cash_max_offer_cents: 7000000, financed_max_offer_cents: 8000000 } },
+    identity_status: 'verified', ownership: { verified_owner: { owner_name: 'x' } }, valuation: V('reviewed'), gates: pass,
+    listing: { listing_status: 'active', asking_price_cents: 7900000 }, access: { occupancy: fact('vacant'), inspection_access: fact('confirmed') },
+    renovation: { basis: 'inspected', status: 'complete' }, offer_approval: { id: 1 } };
+  assert.equal(classify(base).stage, 'acquisition_approved');
+  assert.equal(classify({ ...base, offer_approval: null }).stage, 'inspection_ready');
+  const v = classify({ ...base, access: { occupancy: fact('vacant') } });
+  assert.equal(v.stage, 'verified'); assert.deepEqual(v.evidence_to_advance, ['confirmed inspection access']);
+  // an unverified vacancy claim does not count
+  assert.equal(classify({ ...base, access: { occupancy: { value_text: 'vacant', verification_status: 'unverified' }, inspection_access: fact('confirmed') } }).stage, 'verified');
+  const sc = classify({ ...base, valuation: V('preliminary') });
+  assert.equal(sc.stage, 'screened'); assert.ok(sc.evidence_to_advance[0].includes('reviewed ARV'));
+  assert.equal(classify({ ...base, policy_inputs: null, capital_screen: {} }).stage, 'discovered');
+  // the qualifying ceiling is the FINANCED policy ceiling (the cash one is never used); above it is deferred, with the price to watch for
+  assert.equal(classify({ ...base, capital_screen: { policy: { cash_max_offer_cents: 99999999, financed_max_offer_cents: 7000000 } } }).outcome, 'deferred');
+  const d = classify({ ...base, listing: { listing_status: 'active', asking_price_cents: 9990000 } });
+  assert.equal(d.outcome, 'deferred'); assert.equal(d.reason, 'asking $99,900 is above the policy ceiling $80,000');
+  assert.ok(d.evidence_to_advance[0].startsWith('a price at or below $80,000'));
+  // no price meets the policy → rejected; occupied → deferred; title conflict → rejected; listing gone → rejected
+  assert.equal(classify({ ...base, capital_screen: { policy: { cash_max_offer_cents: null, financed_max_offer_cents: null } } }).outcome, 'rejected');
+  assert.equal(classify({ ...base, access: { occupancy: fact('occupied') } }).outcome, 'deferred');
+  assert.equal(classify({ ...base, gates: { ...pass, title: 'fail' } }).outcome, 'rejected');
+  assert.equal(classify({ ...base, listing: { listing_status: 'sold', asking_price_cents: 1 } }).reason, 'the listing is sold');
+  // auction-only properties are deferred, not inspectable
+  assert.equal(classify({ ...base, listing: null, ownership: { verified_owner: {}, auction: { status: 'scheduled' } } }).outcome, 'deferred');
+});
