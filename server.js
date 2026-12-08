@@ -376,6 +376,7 @@ cron.schedule('30 6 * * *', withAlerts('estatenex-daily-briefing', async () => {
     await c.query(`SELECT set_config('estatenex.actor', 'cron:estatenex-daily-briefing', true)`);
     return readiness.runDailyCycle((sql, p) => c.query(sql, p), { today, by: 'cron:estatenex-daily-briefing', trigger: 'scheduled' });
   });
+  if (r.skipped) { console.log(`[CRON] EstateNex daily briefing — ${today} already recorded as run ${r.id}; this replica recorded nothing`); return; }
   console.log(`[CRON] EstateNex daily briefing — run ${r.id} ${r.status}: ${r.summary.new_records} new records, ${r.summary.capital_compatible.length} capital-compatible, ${r.summary.founder_decisions.length} decisions`);
 }), { timezone: 'America/Chicago' });
 

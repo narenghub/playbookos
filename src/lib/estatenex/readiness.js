@@ -341,8 +341,22 @@ async function dailySummary(q, { today }) {
   };
 }
 
+// ONE SCHEDULED RUN PER CHICAGO DAY, ENFORCED BY THE DATABASE (founder acceptance, 8 Dec 2026).
+// The cron fires once per process, so with N replicas it fires N times. The guard is a transaction-
+// scoped advisory lock keyed on the run date, then a look for that date's scheduled row: a second
+// replica waits on the lock, sees the first replica's committed row, and records nothing.
+// REQUIREMENT: `q` must be ONE connection inside an open transaction — server.js runs the cron in
+// withTransaction. A pool-level q would take the lock on one connection and insert on another, and
+// pg_advisory_xact_lock outside a transaction releases at the end of its own statement.
+// Manual runs (the founder's button) are deliberately not limited.
+const SCHEDULED_LOCK_CLASS = 610617001; // fixed namespace for this lock, distinct from any other advisory lock
 async function runDailyCycle(q, { today, by, trigger = 'manual', env = process.env }) {
   if (!cycleEnabled(env)) { const e = new Error('the daily intelligence cycle is not activated (ESTATENEX_DAILY_CYCLE_ENABLED)'); e.status = 409; throw e; }
+  if (trigger === 'scheduled') {
+    await q(`SELECT pg_advisory_xact_lock($1::int, hashtext($2::text))`, [SCHEDULED_LOCK_CLASS, String(today)]);
+    const prior = (await q(`SELECT id, created_at, status FROM estatenex_daily_runs WHERE run_date = $1 AND trigger = 'scheduled' ORDER BY id LIMIT 1`, [today])).rows[0];
+    if (prior) return { id: prior.id, created_at: prior.created_at, status: prior.status, skipped: 'already_ran_today', summary: null };
+  }
   const summary = await dailySummary(q, { today });
   const status = summary.collection_runs.some((r) => r.status === 'failed') ? 'partial' : 'succeeded';
   const row = (await q(`INSERT INTO estatenex_daily_runs (run_date, trigger, status, summary, started_by) VALUES ($1,$2,$3,$4,$5) RETURNING id, created_at`,

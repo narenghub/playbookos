@@ -209,6 +209,38 @@ async function main() {
 
   await c.query('ROLLBACK');
   c.release();
+
+  // ── ONE SCHEDULED DAILY RUN PER DAY, ACROSS REPLICAS ──────────────────────────────────────────
+  // Two connections stand in for two replicas whose crons fire together. This cluster is disposable,
+  // so the rows are committed for real — the guard is only meaningful across committed transactions.
+  {
+    const R = require('../src/lib/estatenex/readiness');
+    const envOn = { ESTATENEX_DAILY_CYCLE_ENABLED: '1' };
+    const DAY = '2031-01-15';
+    const a = await pool.connect(); const b = await pool.connect();
+    try {
+      for (const [cl, who] of [[a, 'fx-replica-a'], [b, 'fx-replica-b']]) { await cl.query('BEGIN'); await cl.query(`SELECT set_config('estatenex.actor', $1, true)`, [who]); }
+      const ra = await R.runDailyCycle((s, p) => a.query(s, p), { today: DAY, by: 'fx-replica-a', trigger: 'scheduled', env: envOn });
+      let bDone = false;
+      const pb = R.runDailyCycle((s, p) => b.query(s, p), { today: DAY, by: 'fx-replica-b', trigger: 'scheduled', env: envOn }).then((r) => { bDone = true; return r; });
+      await new Promise((r) => setTimeout(r, 400));
+      if (!bDone && !ra.skipped) ok('the second replica waits while the first holds the day'); else bad(`second replica did not wait (done=${bDone}, first skipped=${ra.skipped})`);
+      await a.query('COMMIT');
+      const rb = await pb; await b.query('COMMIT');
+      if (rb.skipped === 'already_ran_today' && String(rb.id) === String(ra.id)) ok('the second replica records nothing and reports the first run');
+      else bad(`second replica result ${JSON.stringify({ skipped: rb.skipped, id: rb.id, first: ra.id })}`);
+      const n = await one(`SELECT COUNT(*)::int n FROM estatenex_daily_runs WHERE run_date = $1 AND trigger = 'scheduled'`, [DAY]);
+      if (n.n === 1) ok('exactly one scheduled run recorded for the day'); else bad(`${n.n} scheduled runs recorded for ${DAY}`);
+      await a.query('BEGIN'); await a.query(`SELECT set_config('estatenex.actor', 'fx-founder', true)`);
+      const rm = await R.runDailyCycle((s, p) => a.query(s, p), { today: DAY, by: 'fx-founder', trigger: 'manual', env: envOn });
+      await a.query('COMMIT');
+      if (!rm.skipped && rm.summary) ok('a manual run on the same day is still recorded'); else bad('manual run was blocked');
+    } catch (e) {
+      await a.query('ROLLBACK').catch(() => {}); await b.query('ROLLBACK').catch(() => {});
+      bad(`daily-run guard: ${e.message.slice(0, 200)}`);
+    } finally { a.release(); b.release(); }
+  }
+
   await pool.end();
 }
 const one2 = async (c, sql, p) => (await c.query(sql, p)).rows[0];
