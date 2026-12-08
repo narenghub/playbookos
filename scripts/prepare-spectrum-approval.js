@@ -41,8 +41,11 @@
 const crypto = require('crypto');
 const { query } = require('../src/lib/db');
 const SUP = require('../src/lib/agents/supplier-email-approval');
-const LEDGER_RUNS = require('../src/lib/run-ledger');
-const { resolveCompanyContext } = require('../src/lib/office/context');
+// run-ledger exports a FACTORY, not the methods. `require(...).createRun` is undefined, which
+// would fail at the first call with a message that looks like a missing dependency rather than a
+// construction mistake. Every real caller does it this way.
+const LEDGER_RUNS = require('../src/lib/run-ledger').ledger({ query });
+const { resolveCompanyContext, resolveObjectiveContext } = require('../src/lib/office/context');
 
 const RECIPIENT = 'sales@spectrumchemical.com';
 const SUPPLIER = {
@@ -150,6 +153,41 @@ async function main() {
     process.exit(2);
   }
 
+  // ── THE OBJECTIVE THIS LETTER SERVES ──────────────────────────────────────
+  //
+  // agent_runs carries `FOREIGN KEY (objective_id, company_id) REFERENCES objectives (id,
+  // company_id) MATCH FULL`. MATCH FULL means BOTH columns null or BOTH set and matching — so a
+  // run cannot name a company without naming the objective that company is pursuing. Supplying
+  // only companyId fails with fk_agent_runs_objective_company, which is the constraint doing its
+  // job: it refuses a run that belongs to a company but to no stated purpose.
+  //
+  // This is not a hoop to jump through. `obj-abiozen-first-governed-rfq` is literally "Obtain a
+  // qualified supplier quotation through governed RFQ outreach" — which is what this letter is
+  // for. Resolved by id and re-checked here rather than assumed, so a renamed or deactivated
+  // objective stops this script instead of producing an approval attached to nothing meaningful.
+  // Reached through resolveObjectiveContext, NOT a direct SELECT. check-office-scope-discipline.js
+  // caught the direct query and refused the push, which is the scanner working: kernel tables are
+  // reached only through src/lib/office/scope.js, so the table name lives in the accessor and any
+  // query added later is caught rather than silently permitted.
+  //
+  // It is also the better call. The company is READ FROM the objective rather than supplied
+  // alongside it, so the two cannot disagree, and the accessor already refuses an objective that
+  // is not `active` — "an objective that is not active is not a licence to execute". My own
+  // version re-implemented that check less well.
+  const OBJECTIVE_ID = 'obj-abiozen-first-governed-rfq';
+  let objCtx;
+  try {
+    objCtx = await resolveObjectiveContext({ objectiveId: OBJECTIVE_ID });
+  } catch (e) {
+    console.error(`REFUSED  ${e && e.message}`);
+    process.exit(2);
+  }
+  if (objCtx.companyId !== co.id) {
+    console.error(`REFUSED  objective ${OBJECTIVE_ID} belongs to ${objCtx.companyId}, not `
+      + `${co.id}. A supplier letter must not be filed against another company's objective.`);
+    process.exit(2);
+  }
+
   // ── THE RUN THAT OWNS THE DECISION ────────────────────────────────────────
   const intentKey = `supplier-development:spectrum:${crypto.createHash('sha256')
     .update(HTML).digest('hex').slice(0, 16)}`;
@@ -160,6 +198,7 @@ async function main() {
     agent: 'supplier-outreach',
     product: 'office',
     companyId: co.id,
+    objectiveId: objCtx.objectiveId,
     intentKey,
     attempt: 1,
   });
@@ -195,6 +234,7 @@ async function main() {
   say('PENDING APPROVAL CREATED — nothing has been transmitted');
   say(line);
   say(`  company          ${co.display_name || co.slug} (${co.id})`);
+  say(`  objective        ${objCtx.objectiveId} (autonomy: ${objCtx.autonomyTier})`);
   say(`  run              ${runId}`);
   say(`  approval id      ${prep.approvalId}`);
   say(`  status           ${prep.status}${prep.alreadyPending ? ' (already waiting — idempotent)' : ''}`);
@@ -202,9 +242,19 @@ async function main() {
   say(`  signatory        ${signer.email}`);
   say(`  transport digest ${prep.transportDigest}`);
   say('');
-  say('  REVIEW AND RELEASE IT HERE:');
-  say(`    https://one.playnexa.ai/#approvals`);
-  say(`    open approval ${prep.approvalId}, read the frozen letter, then Approve.`);
+  // ── THE ROUTE IS A CLICK, NOT A URL ───────────────────────────────────────
+  //
+  // Do NOT print https://one.playnexa.ai/#approvals. The SPA has NO hash routing: public/index.html
+  // registers no `hashchange` handler and never calls navigate() from window.location, and the only
+  // hash it reads at all is `accept-invite`. That link loads the dashboard and silently does
+  // nothing — the worst kind of wrong, because it looks like it worked.
+  //
+  // So the honest instruction is the one a person can actually follow.
+  say('  REVIEW AND RELEASE IT:');
+  say('    1. open  https://one.playnexa.ai  and sign in');
+  say("    2. click 'Approvals' in the left navigation");
+  say(`    3. find approval  ${prep.approvalId}`);
+  say('    4. read the frozen letter, then Approve');
   say('');
   say('  Nothing reaches Spectrum until that decision is recorded AND the release script runs.');
   say(line);
