@@ -39,7 +39,22 @@ const { query } = require('../lib/db');
 const { authMiddleware, adminOnly } = require('../lib/core');
 const SCOPE = require('../lib/office/scope');
 const APPROVAL = require('../lib/agents/buyer-email-approval');
+const SUPPLIER_APPROVAL = require('../lib/agents/supplier-email-approval');
 const { resolveCompanyForReadSession } = require('../lib/office/context');
+
+// ── EVERY KIND THAT TRANSMITS BYTES OUT OF THE COMPANY ──────────────────────
+//
+// The two checks in validity() were keyed on the buyer kind with `===`. That was correct while
+// buyer email was the only externally-transmitting approval, and it became WRONG the moment a
+// second one existed: a new kind would have skipped both warnings, so the approver would see a row
+// that looks reviewable while the checks saying "nothing ties this to the bytes that would be sent"
+// and "no signatory is recorded" had quietly stopped applying.
+//
+// An equality is a statement about ONE kind. Membership is a statement about the PROPERTY that
+// actually matters — this payload becomes bytes leaving the company — so a kind added later
+// inherits the warnings by being listed here, and the failure mode of forgetting is a missing entry
+// in one visible list rather than a silently unguarded approval.
+const DIGEST_BEARING_KINDS = new Set([APPROVAL.ACTION_KIND, SUPPLIER_APPROVAL.ACTION_KIND]);
 
 const router = express.Router();
 
@@ -103,12 +118,12 @@ function validity(row, { now = new Date(), ttlMinutes = APPROVAL.APPROVAL_TTL_MI
     }
   }
   const payload = row.action_payload || {};
-  if (row.action_kind === APPROVAL.ACTION_KIND && !payload.transport_digest) {
+  if (DIGEST_BEARING_KINDS.has(row.action_kind) && !payload.transport_digest) {
     reasons.push({ code: 'no_digest',
       detail: 'this payload records no transport digest, so nothing can tie it to the bytes that '
         + 'would be sent; it will be refused at release' });
   }
-  if (row.action_kind === APPROVAL.ACTION_KIND
+  if (DIGEST_BEARING_KINDS.has(row.action_kind)
       && !payload.signed_by_email && !payload.signed_by_user_id) {
     reasons.push({ code: 'no_signatory',
       detail: 'this payload records no signatory, so there is no way to verify that whoever the '
