@@ -82,9 +82,24 @@ const HEADERS = { 'User-Agent': 'PlaybookOS/1.0 (+https://app.playnexa.ai)' };
 //
 // The codes that actually carry addressable supply notices are 325199 and 325998, with 325413 for
 // diagnostic reagents. Those are the addition that matters.
+//
+// NARROWED 2026-12-08, on owner direction, after qualifying all 452 harvested notices. The
+// 2026-12-01 correction above ADDED the supply codes and REMOVED NOTHING, so the six legacy codes
+// kept filling the board faster than the new ones could fill it usefully: 541715 alone accounted
+// for 138 of 452 — thirty per cent of the pipeline in R&D-services notices Abiozen cannot bid.
+// 541715 is therefore dropped from routine discovery. 325180 (other basic inorganic chemical) is
+// added as an owner-prioritised supply code that was simply missing.
+//
+// 325411, 541380, 325412, 541714 and 621511 STAY, at the owner's "selective coverage" direction and
+// for the same reason 6505 stays below: a notice nobody here can bid is the evidence for the
+// exclusion. They are kept deliberately, not by inertia — and 541714 and 621511 are the next
+// candidates if the board proves too thin to read, which is an owner decision, not a code one.
 const DEFAULT_NAICS = [
-  '325412', '325411', '541380', '541714', '541715', '621511',
-  '325199', '325998', '325413', '424690',
+  // Owner-prioritised supply codes first. Ordering is for the reader: the harvest queries every
+  // filter in the list (see harvest()), so position does not decide what gets fetched.
+  '325199', '325998', '325180', '325413', '424690',
+  // Retained for exclusion evidence, not for bidding.
+  '325412', '325411', '541380', '541714', '621511',
 ];
 
 // PRODUCT SERVICE CODES. What the government is BUYING, which is a better question than who it
@@ -96,7 +111,13 @@ const DEFAULT_NAICS = [
 // 6505 is harvested anyway, deliberately. A notice nobody here can bid is still worth holding: it
 // is the evidence FOR the exclusion, and a board that silently omits it cannot show the owner why
 // the pipeline is thin. src/lib/office/opportunity-relevance.js marks them, it does not drop them.
-const DEFAULT_PSC = ['6810', '6550', '6640', '6505'];
+//
+// 6850 ADDED 2026-12-08, on owner direction. It is Miscellaneous Chemical Specialties — solvents,
+// reagents and specialty preparations — and it was absent, which is why a board built to sell
+// specialty chemicals returned none: not a scoring problem, the query was never made. 6810 and 6850
+// are now the two codes this pipeline exists for; 6640 (laboratory equipment and supplies) carries
+// the consumables; 6550 (in-vitro diagnostics) and 6505 are coverage and evidence respectively.
+const DEFAULT_PSC = ['6810', '6850', '6640', '6550', '6505'];
 
 // A SILENT FILTER FAILURE, measured 2026-12-01 — the reason queries are built through buildQuery()
 // instead of by string concatenation at the call site.
