@@ -21,7 +21,7 @@ module.exports = [
   { key: 'il_dupage_recorder', state: 'IL', county: 'DuPage', department: 'Recorder of Deeds', official_contact: '630-407-5400 · online documents at recorder.dupageco.org', contact_basis: 'official_site',
     data_available: 'Indexed documents and images from 16 Mar 1961', permitted_usage: 'To confirm',
     subscription_options: 'To confirm', api_bulk: 'To confirm', freshness: 'Documents searchable within 24 hours of recording (per the Recorder)', source_keys: [] },
-  { key: 'il_will_recorder', state: 'IL', county: 'Will', department: 'Recorder of Deeds', official_contact: '58 E Clinton St, Joliet · 815-740-4637', contact_basis: 'directory_to_confirm',
+  { key: 'il_will_recorder', state: 'IL', county: 'Will', department: 'Recorder of Deeds', official_contact: 'willcountyrecorder.com · 158 N Scott St, Joliet · 815-740-4637', contact_basis: 'directory_to_confirm',
     data_available: 'Recorded land records', permitted_usage: 'To confirm', subscription_options: 'To confirm', api_bulk: 'To confirm', freshness: 'To confirm', source_keys: [] },
   // Founder Directive 012 §3: county treasurers (tax-delinquent records) and land bank authorities. A tax-sale
   // purchase buys a LIEN, not the property; a delinquency list is a discovery signal only, never an acquisition.
@@ -38,4 +38,16 @@ module.exports = [
     data_available: 'Land bank inventory; buyer pre-qualification', permitted_usage: 'Purchase programme rules to confirm', subscription_options: 'Pre-qualification application', api_bulk: 'To confirm', freshness: 'To confirm', source_keys: [] },
   { key: 'il_south_suburban_land_bank', state: 'IL', county: 'Cook', department: 'South Suburban Land Bank and Development Authority (south Cook and Will)', official_contact: 'sslbda.org · 708-381-0871 (to confirm)', contact_basis: 'directory_to_confirm',
     data_available: 'Land bank inventory in member municipalities', permitted_usage: 'Purchase programme rules to confirm', subscription_options: 'To confirm', api_bulk: 'To confirm', freshness: 'To confirm', source_keys: [] },
+  // Court records (operational authorization §2). The Illinois judiciary is not subject to FOIA: access to
+  // compiled court data is discretionary, under each circuit's own policy. Case-by-case lookups stay manual.
+  { key: 'il_cook_court_bulk_data', state: 'IL', county: 'Cook', department: 'Circuit Court of Cook County — Office of the Chief Judge (Bulk Electronic Data Dissemination Policy)', official_contact: 'Written request to the Chief Judge, per the policy linked from cookcountyil.gov', contact_basis: 'official_site',
+    data_available: 'Compiled court record data (e.g. Chancery mortgage foreclosure filings) on approval', permitted_usage: 'Written request; Chief Judge approval required',
+    subscription_options: 'To confirm', api_bulk: 'Bulk electronic data on approval', freshness: 'To confirm', source_keys: [] },
+  { key: 'il_lake_circuit_clerk', state: 'IL', county: 'Lake', department: 'Clerk of the Circuit Court (19th Judicial Circuit)', official_contact: 'lakecountycircuitclerk.org · 847-377-3380', contact_basis: 'official_site',
+    data_available: 'Civil case dockets incl. mortgage foreclosure (registered remote access); compiled records under the circuit policy', permitted_usage: '19th Circuit Policy on Public Access to Compiled Court Records',
+    subscription_options: 'Registered online access', api_bulk: 'Compiled records on request', freshness: 'To confirm', source_keys: [] },
+  { key: 'il_dupage_circuit_clerk', state: 'IL', county: 'DuPage', department: 'Clerk of the Circuit Court (18th Judicial Circuit)', official_contact: 'DuPage Circuit Clerk website', contact_basis: 'directory_to_confirm',
+    data_available: 'Civil case dockets incl. mortgage foreclosure', permitted_usage: 'To confirm', subscription_options: 'To confirm', api_bulk: 'To confirm', freshness: 'To confirm', source_keys: [] },
+  { key: 'il_will_circuit_clerk', state: 'IL', county: 'Will', department: 'Clerk of the Circuit Court (12th Judicial Circuit)', official_contact: 'Will Circuit Clerk website', contact_basis: 'directory_to_confirm',
+    data_available: 'Civil case dockets incl. mortgage foreclosure', permitted_usage: 'To confirm', subscription_options: 'To confirm', api_bulk: 'To confirm', freshness: 'To confirm', source_keys: [] },
 ];
