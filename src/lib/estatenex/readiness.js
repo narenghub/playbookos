@@ -18,28 +18,50 @@ const BASE = { lat: 41.8853, lon: -87.6247, label: 'Chicago Loop (operating base
 // Founder Directive 007 §8 — screening parameters, not guarantees. Capital is unconfirmed; the screen uses
 // the top of the stated range and says so.
 const CAPITAL_SCREEN = Object.freeze({ capital_cents: { min: 10000000, max: 20000000, confirmed: false },
-  purchase_band_cents: [6000000, 12000000], min_profit_cents: 3000000, deep_discount_pct: 40 });
+  purchase_band_cents: [6000000, 12000000], min_profit_cents: 3000000 });
 
-/** Is this property compatible with the capital plan at its CONSERVATIVE value? A maximum allowable
- *  offer is a ceiling we would pay, not a price anyone has offered (Directive 007 §7). */
+/**
+ * Per-property capital plan (Founder Directive 008 §6). Everything in integer cents.
+ *   price_cents      the PRICE BASIS: an asking price for a listed property; for a sheriff-sale property
+ *                    with no price, the maximum allowable offer — labelled as a ceiling, never a price.
+ *   financing        optional PUBLISHED lender terms {ltc_bps, ltv_arv_bps, rate_bps, points_bps, fees_cents,
+ *                    source}. Interest is charged on the whole loan for the whole hold (conservative).
+ * Returns the cash scenario, the financed scenario if terms are given, and the downside of each
+ * (renovation +25%, three more months). Profit is at the conservative ARV.
+ */
+function capitalPlan({ price_cents: price, price_basis: basis, arv_cents: arv, renovation_cents: reno, contingency_bps: cbps = 1000,
+  holding_months: months, holding_monthly_cents: hold, closing_cents: close, resale_bps: rbps, financing = null }) {
+  const one = (renoC, m) => {
+    const cont = Math.round((renoC * cbps) / 10000);
+    const holding = hold * m;
+    const resale = Math.round((arv * rbps) / 10000);
+    const base = price + renoC + cont + close + holding;
+    const cash = { cash_required_cents: base, total_cost_cents: base + resale, profit_cents: arv - resale - base };
+    if (!financing) return { cash };
+    const loan = Math.min(Math.round(((price + renoC) * financing.ltc_bps) / 10000), Math.round((arv * financing.ltv_arv_bps) / 10000));
+    const points = Math.round((loan * financing.points_bps) / 10000);
+    const interest = Math.round((loan * financing.rate_bps * m) / 120000);
+    const cost = base + points + (financing.fees_cents || 0) + interest;
+    return { cash, financed: { loan_cents: loan, points_cents: points, interest_cents: interest, fees_cents: financing.fees_cents || 0,
+      cash_required_cents: cost - loan, total_cost_cents: cost + resale, profit_cents: arv - resale - cost } };
+  };
+  return { price_basis: basis, price_cents: price, arv_cents: arv, base: one(reno, months), downside: one(Math.round(reno * 1.25), months + 3),
+    financing_source: financing ? financing.source : null, meets_min_profit: one(reno, months).cash.profit_cents >= CAPITAL_SCREEN.min_profit_cents };
+}
+
+/** Sheriff-sale screen: without a price, the plan is computed AT THE CEILING and says so (Directive 007 §7). */
 function capitalScreen(d) {
   const A = d.strategies && d.strategies.A;
   if (!A || A.max_offer_cents == null) return { status: 'insufficient_evidence', why: 'no conservative valuation or renovation basis' };
-  const [lo, hi] = CAPITAL_SCREEN.purchase_band_cents;
+  const [lo] = CAPITAL_SCREEN.purchase_band_cents;
   const mao = A.max_offer_cents;
-  if (mao < lo) return { status: 'below_band', max_offer_cents: mao, why: `at the conservative value a purchase must be under $${Math.round(mao / 100).toLocaleString()} to keep the $30,000 target profit — below the $60,000–$120,000 band` };
-  const price = Math.min(mao, hi);
-  const cash = A.cash_required_cents - (mao - price);
+  const cash = A.cash_required_cents;
   const cap = CAPITAL_SCREEN.capital_cents;
-  // How far below the county's implied market level a band-capped purchase would be. A screening signal,
-  // not a price: the deeper the discount, the less likely an arm's-length seller accepts it.
-  const implied = d.valuation && d.valuation.assessor_implied_value ? d.valuation.assessor_implied_value.dollars * 100 : null;
-  const discount = implied ? Math.round((1 - price / implied) * 100) : null;
-  return { status: cash <= cap.max ? 'compatible' : 'above_capital', max_offer_cents: mao, screening_price_cents: price, cash_required_cents: cash,
-    assessor_implied_cents: implied, discount_to_assessor_implied_pct: discount, deep_discount: discount !== null && discount > CAPITAL_SCREEN.deep_discount_pct,
-    concurrent_at_min: Math.floor(cap.min / cash), concurrent_at_max: Math.floor(cap.max / cash), downside_max_offer_cents: A.downside.max_offer_cents,
-    downside_in_band: A.downside.max_offer_cents >= lo, capital_confirmed: cap.confirmed };
+  return { status: mao < lo ? 'below_band' : cash <= cap.max ? 'compatible' : 'above_capital', price_basis: 'ceiling — not a price',
+    max_offer_cents: mao, cash_required_at_ceiling_cents: cash, concurrent_at_min: Math.floor(cap.min / cash), concurrent_at_max: Math.floor(cap.max / cash),
+    downside_max_offer_cents: A.downside.max_offer_cents, capital_confirmed: cap.confirmed };
 }
+
 const OPERATING_RADIUS_MILES = 60;
 
 async function load(q, propertyId) {
@@ -201,7 +223,7 @@ async function dailySummary(q, { today }) {
   const valuation = { researched: dossiers.length, reviewed_arv: dossiers.filter((x) => x.valuation.after_repair.status === 'reviewed').length,
     comps_awaiting_review: (await one(`SELECT COUNT(*)::int n FROM estatenex_comparable_sales s WHERE NOT EXISTS (SELECT 1 FROM estatenex_comp_reviews r WHERE r.comp_id = s.id)`)).n };
   const compatible = dossiers.filter((x) => x.capital_screen.status === 'compatible').map((x) => ({ property_id: x.property_id, address: x.address,
-    max_offer_cents: x.capital_screen.max_offer_cents, cash_required_cents: x.capital_screen.cash_required_cents, downside_in_band: x.capital_screen.downside_in_band, decision: x.decision }));
+    max_offer_cents: x.capital_screen.max_offer_cents, cash_required_at_ceiling_cents: x.capital_screen.cash_required_at_ceiling_cents, downside_max_offer_cents: x.capital_screen.downside_max_offer_cents, decision: x.decision }));
   const gatesOff = (await all(`SELECT jurisdiction, activity FROM estatenex_jurisdiction_gates WHERE status='disabled' ORDER BY jurisdiction, activity`)).map((g) => `${g.jurisdiction} ${g.activity}`);
   const compliance = { disabled_gates: gatesOff, properties_without_compliance_review: dossiers.filter((x) => x.gates.compliance !== 'pass').length };
   const corr = { awaiting_approval: (await one(`SELECT COUNT(*)::int n FROM estatenex_correspondence WHERE status='draft'`)).n,
@@ -242,4 +264,4 @@ async function runDailyCycle(q, { today, by, trigger = 'manual', env = process.e
   return { id: row.id, created_at: row.created_at, status, summary };
 }
 
-module.exports = { capitalScreen, CAPITAL_SCREEN, dossier, valuationFor, compInputs, subjectOf, renovationFor, gatesFor, load, dailySummary, runDailyCycle, cycleEnabled, BASE, OPERATING_RADIUS_MILES };
+module.exports = { capitalPlan, capitalScreen, CAPITAL_SCREEN, dossier, valuationFor, compInputs, subjectOf, renovationFor, gatesFor, load, dailySummary, runDailyCycle, cycleEnabled, BASE, OPERATING_RADIUS_MILES };

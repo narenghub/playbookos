@@ -95,16 +95,28 @@ test('strategies: A computed at the conservative value with a downside; B and C 
   assert.equal(r.D.verdict, 'continue research');
 });
 
-test('capital screen (Directive 007 §8): a ceiling below the band is not compatible; cash is taken at the band-capped price', () => {
+test('capital screen: a ceiling is never a price; no assessment-implied signal (Directive 008 §6)', () => {
   const { capitalScreen } = require('./readiness');
   const A = (mao, cash) => ({ strategies: { A: { max_offer_cents: mao, cash_required_cents: cash, downside: { max_offer_cents: mao - 1500000 } } } });
   assert.equal(capitalScreen(A(3600000, 8625000)).status, 'below_band');
-  const ok = capitalScreen(A(11842125, 16800000));
-  assert.equal(ok.status, 'compatible'); assert.equal(ok.screening_price_cents, 11842125); assert.equal(ok.concurrent_at_max, 1);
-  const capped = capitalScreen(A(18015000, 25000000));       // ceiling above the band: cash at $120,000, not at the ceiling
-  assert.equal(capped.screening_price_cents, 12000000); assert.equal(capped.cash_required_cents, 25000000 - 6015000);
-  assert.equal(capitalScreen(A(48937500, 60000000)).status, 'above_capital', '$600,000 − ($489,375 − $120,000) is still over $200,000');
-  const priced = capitalScreen({ ...A(11842125, 16800000), valuation: { assessor_implied_value: { dollars: 217494 } } });
-  assert.equal(priced.status, 'compatible'); assert.equal(priced.discount_to_assessor_implied_pct, 46); assert.equal(priced.deep_discount, true);
-  assert.equal(capitalScreen({ strategies: { A: null } }).status, 'insufficient_evidence');
+  const ok = capitalScreen(A(11842125, 16867125));
+  assert.equal(ok.status, 'compatible'); assert.equal(ok.price_basis, 'ceiling — not a price'); assert.equal(ok.concurrent_at_max, 1);
+  assert.ok(!('discount_to_assessor_implied_pct' in ok) && !('assessor_implied_cents' in ok));
+  assert.equal(capitalScreen(A(18015000, 25000000)).status, 'above_capital');
+});
+
+test('capital plan per property: cash and financed scenarios, hand-computed (Directive 008 §6)', () => {
+  const { capitalPlan } = require('./readiness');
+  const p = capitalPlan({ price_cents: 10000000, price_basis: 'asking price', arv_cents: 20000000, renovation_cents: 4000000, contingency_bps: 1000,
+    holding_months: 4, holding_monthly_cents: 150000, closing_cents: 300000, resale_bps: 700,
+    financing: { ltc_bps: 8500, ltv_arv_bps: 7000, rate_bps: 1200, points_bps: 200, fees_cents: 150000, source: 'fixture terms' } });
+  // cash: 100,000 + 40,000 + 4,000 + 3,000 + 6,000 = 153,000; resale 14,000; profit 200,000 − 14,000 − 153,000 = 33,000
+  assert.deepEqual(p.base.cash, { cash_required_cents: 15300000, total_cost_cents: 16700000, profit_cents: 3300000 });
+  // loan = min(85% × 140,000 = 119,000, 70% × 200,000 = 140,000) = 119,000; points 2,380; interest 119,000 × 12% × 4/12 = 4,760
+  assert.equal(p.base.financed.loan_cents, 11900000); assert.equal(p.base.financed.points_cents, 238000); assert.equal(p.base.financed.interest_cents, 476000);
+  // cost 153,000 + 2,380 + 1,500 + 4,760 = 161,640; cash 161,640 − 119,000 = 42,640; profit 200,000 − 14,000 − 161,640 = 24,360
+  assert.equal(p.base.financed.cash_required_cents, 4264000); assert.equal(p.base.financed.profit_cents, 2436000);
+  assert.equal(p.meets_min_profit, true);
+  // downside: renovation 50,000, 7 months — cash profit 200,000 − 14,000 − (100,000 + 50,000 + 5,000 + 3,000 + 10,500) = 17,500
+  assert.equal(p.downside.cash.profit_cents, 1750000);
 });
