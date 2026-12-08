@@ -242,9 +242,19 @@ async function main() {
   say(`  signatory        ${signer.email}`);
   say(`  transport digest ${prep.transportDigest}`);
   say('');
-  say('  REVIEW AND RELEASE IT HERE:');
-  say(`    https://one.playnexa.ai/#approvals`);
-  say(`    open approval ${prep.approvalId}, read the frozen letter, then Approve.`);
+  // ── THE ROUTE IS A CLICK, NOT A URL ───────────────────────────────────────
+  //
+  // Do NOT print https://one.playnexa.ai/#approvals. The SPA has NO hash routing: public/index.html
+  // registers no `hashchange` handler and never calls navigate() from window.location, and the only
+  // hash it reads at all is `accept-invite`. That link loads the dashboard and silently does
+  // nothing — the worst kind of wrong, because it looks like it worked.
+  //
+  // So the honest instruction is the one a person can actually follow.
+  say('  REVIEW AND RELEASE IT:');
+  say('    1. open  https://one.playnexa.ai  and sign in');
+  say("    2. click 'Approvals' in the left navigation");
+  say(`    3. find approval  ${prep.approvalId}`);
+  say('    4. read the frozen letter, then Approve');
   say('');
   say('  Nothing reaches Spectrum until that decision is recorded AND the release script runs.');
   say(line);
