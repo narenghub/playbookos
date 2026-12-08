@@ -90,20 +90,27 @@ const HEADERS = { 'User-Agent': 'PlaybookOS/1.0 (+https://app.playnexa.ai)' };
 // 541715 is therefore dropped from routine discovery. 325180 (other basic inorganic chemical) is
 // added as an owner-prioritised supply code that was simply missing.
 //
-// 325411, 541380, 541714 and 621511 STAY, at the owner's "selective coverage" direction. They are
-// kept deliberately, not by inertia — and 541714 and 621511 are the next candidates if the board
-// proves too thin to read, which is an owner decision, not a code one. 541714 is the SIBLING of
-// the removed 541715 (biotechnology R&D against physical/engineering/life-sciences R&D); it is
-// flagged for that decision rather than removed with it, because the owner's instruction named one
-// code and not the other, and guessing which he meant is not a judgement this file gets to make.
+// 325411 and 541380 STAY, at the owner's "selective coverage" direction.
 //
-// 325412 was here too and is now REMOVED — see the 2026-12-08 note under DEFAULT_PSC.
+// ── 541714 AND 621511 REMOVED 2026-12-08, ON OWNER DIRECTION ────────────────
+//
+// *"Remove 541714 and 621511 from ABIOZEN's default discovery unless a specific commercial use is
+// demonstrated."* None was. 541714 is the sibling of the already-removed 541715 — biotechnology
+// R&D against physical/engineering/life-sciences R&D — and 621511 is medical laboratories; both
+// are SERVICES, and Abiozen supplies materials. Measured on the board before removal: 16 and 15
+// current notices respectively, none of them a purchase of anything.
+//
+// What that leaves is a materials-only discovery profile, which is what the business actually is.
+//
+// 325412 was here too and is REMOVED — see the 2026-12-08 note under DEFAULT_PSC. The same
+// distinction applies to all three: discovery stops asking for them; classification and every
+// stored row are untouched.
 const DEFAULT_NAICS = [
   // Owner-prioritised supply codes first. Ordering is for the reader: the harvest queries every
   // filter in the list (see harvest()), so position does not decide what gets fetched.
   '325199', '325998', '325180', '325413', '424690',
-  // Retained for exclusion evidence, not for bidding.
-  '325411', '541380', '541714', '621511',
+  // Retained at the owner's "selective coverage" direction.
+  '325411', '541380',
 ];
 
 // PRODUCT SERVICE CODES. What the government is BUYING, which is a better question than who it
