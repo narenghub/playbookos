@@ -34,7 +34,8 @@ const CATEGORY_LABELS = Object.freeze({
 const LETTER_ORDER = ['il_lake_clerk_recording', 'il_lake_gis', 'il_lake_sheriff_judicial_sales', 'il_cook_assessor_data',
   'il_cook_clerk_recordings', 'il_dupage_recorder', 'il_will_recorder',
   // Directive 012 §3: treasurers and land banks follow the recorders
-  'il_cook_treasurer', 'il_south_suburban_land_bank', 'il_cook_land_bank', 'il_lake_treasurer', 'il_will_treasurer', 'il_dupage_treasurer'];
+  'il_cook_treasurer', 'il_south_suburban_land_bank', 'il_cook_land_bank', 'il_lake_treasurer', 'il_will_treasurer', 'il_dupage_treasurer',
+  'il_lake_circuit_clerk', 'il_cook_court_bulk_data', 'il_will_circuit_clerk', 'il_dupage_circuit_clerk'];
 
 async function request(q, { category, action_key, scope, title, detail = null, priority = 5, by }) {
   if (!DECISION_CATEGORIES.includes(category)) {
