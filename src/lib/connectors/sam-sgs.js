@@ -90,16 +90,20 @@ const HEADERS = { 'User-Agent': 'PlaybookOS/1.0 (+https://app.playnexa.ai)' };
 // 541715 is therefore dropped from routine discovery. 325180 (other basic inorganic chemical) is
 // added as an owner-prioritised supply code that was simply missing.
 //
-// 325411, 541380, 325412, 541714 and 621511 STAY, at the owner's "selective coverage" direction and
-// for the same reason 6505 stays below: a notice nobody here can bid is the evidence for the
-// exclusion. They are kept deliberately, not by inertia — and 541714 and 621511 are the next
-// candidates if the board proves too thin to read, which is an owner decision, not a code one.
+// 325411, 541380, 541714 and 621511 STAY, at the owner's "selective coverage" direction. They are
+// kept deliberately, not by inertia — and 541714 and 621511 are the next candidates if the board
+// proves too thin to read, which is an owner decision, not a code one. 541714 is the SIBLING of
+// the removed 541715 (biotechnology R&D against physical/engineering/life-sciences R&D); it is
+// flagged for that decision rather than removed with it, because the owner's instruction named one
+// code and not the other, and guessing which he meant is not a judgement this file gets to make.
+//
+// 325412 was here too and is now REMOVED — see the 2026-12-08 note under DEFAULT_PSC.
 const DEFAULT_NAICS = [
   // Owner-prioritised supply codes first. Ordering is for the reader: the harvest queries every
   // filter in the list (see harvest()), so position does not decide what gets fetched.
   '325199', '325998', '325180', '325413', '424690',
   // Retained for exclusion evidence, not for bidding.
-  '325412', '325411', '541380', '541714', '621511',
+  '325411', '541380', '541714', '621511',
 ];
 
 // PRODUCT SERVICE CODES. What the government is BUYING, which is a better question than who it
@@ -115,9 +119,28 @@ const DEFAULT_NAICS = [
 // 6850 ADDED 2026-12-08, on owner direction. It is Miscellaneous Chemical Specialties — solvents,
 // reagents and specialty preparations — and it was absent, which is why a board built to sell
 // specialty chemicals returned none: not a scoring problem, the query was never made. 6810 and 6850
-// are now the two codes this pipeline exists for; 6640 (laboratory equipment and supplies) carries
-// the consumables; 6550 (in-vitro diagnostics) and 6505 are coverage and evidence respectively.
-const DEFAULT_PSC = ['6810', '6850', '6640', '6550', '6505'];
+// are now the two codes this pipeline exists for; 6640 carries the consumables; 6550 (in-vitro
+// diagnostics) is coverage.
+//
+// ── 6505 REMOVED FROM DISCOVERY, 2026-12-08, ON OWNER DIRECTION ─────────────
+//
+// The paragraph above argued 6505 should be harvested as the evidence FOR the exclusion. The owner
+// answered that argument directly: *"Historical exclusion evidence does not require continuously
+// discovering irrelevant notices."* He is right, and the measurement agrees — on the pre-release
+// board 6505 held 26 current notices, 24 of them NAICS 325412 finished drugs, headed by "VA Loma
+// Linda FDG", a radiopharmaceutical. Abiozen holds no FDA establishment registration, no DEA
+// registration and no state wholesale drug distributor licence, so not one of them was ever
+// biddable. The evidence was made once; it does not need re-making every three hours.
+//
+// NAICS 325412 is removed from DEFAULT_NAICS above for the same reason and by the same directive.
+//
+// WHAT IS DELIBERATELY NOT REMOVED: the 6505 and 325412 CLASSIFICATION rules in
+// opportunity-relevance.js and opportunity-qualify.js, and every stored row carrying those codes.
+// Discovery decides what we go looking for; classification decides what a record MEANS once held,
+// and a different company profile — or a stored 2026 notice read in 2027 — still needs the second.
+// Owner directive: *"Preserve historical records and do not remove classifications legitimately
+// required by other company profiles."*
+const DEFAULT_PSC = ['6810', '6850', '6640', '6550'];
 
 // A SILENT FILTER FAILURE, measured 2026-12-01 — the reason queries are built through buildQuery()
 // instead of by string concatenation at the call site.
