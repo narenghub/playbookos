@@ -120,3 +120,19 @@ test('capital plan per property: cash and financed scenarios, hand-computed (Dir
   // downside: renovation 50,000, 7 months — cash profit 200,000 − 14,000 − (100,000 + 50,000 + 5,000 + 3,000 + 10,500) = 17,500
   assert.equal(p.downside.cash.profit_cents, 1750000);
 });
+
+test('financed maximum offer is solved independently and is consistent with the financed capital plan (Directive 009 §5)', () => {
+  const { financedMaxOffer, capitalPlan } = require('./readiness');
+  const terms = { ltc_bps: 8500, ltv_arv_bps: 8000, rate_bps: 1350, points_bps: 250, fees_cents: 150000, source: 'fixture' };
+  const base = { arv_cents: 21362500, renovation_cents: 3750000, contingency_bps: 1000, holding_months: 4, holding_monthly_cents: 150000, closing_cents: 300000, resale_bps: 700 };
+  const r = financedMaxOffer({ ...base, min_profit_cents: 3000000, financing: terms });
+  assert.equal(r.binding, 'loan-to-cost');
+  // At that price the financed profit is the minimum (to within a dollar of rounding), and a dollar more misses it.
+  const at = capitalPlan({ ...base, price_cents: r.max_offer_cents, price_basis: 'x', financing: terms }).base.financed.profit_cents;
+  assert.ok(at >= 3000000 - 100 && at <= 3000000 + 100, `profit at the financed ceiling ${at}`);
+  assert.ok(r.max_offer_cents < 11842125, 'financed ceiling is below the cash ceiling for the same property');
+  // a tight value cap switches regime
+  const capped = financedMaxOffer({ ...base, min_profit_cents: 3000000, financing: { ...terms, ltv_arv_bps: 3000 } });
+  assert.equal(capped.binding, 'value cap');
+  assert.equal(financedMaxOffer({ ...base, arv_cents: 5000000, min_profit_cents: 3000000, financing: terms }), null);
+});

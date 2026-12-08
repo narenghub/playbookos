@@ -49,6 +49,29 @@ function capitalPlan({ price_cents: price, price_basis: basis, arv_cents: arv, r
     financing_source: financing ? financing.source : null, meets_min_profit: one(reno, months).cash.profit_cents >= CAPITAL_SCREEN.min_profit_cents };
 }
 
+/**
+ * Financed maximum allowable offer (Founder Directive 009 §5), solved independently of the cash ceiling.
+ * The highest price P at which profit at the conservative ARV still meets the minimum, when the purchase
+ * and renovation are financed on the given terms. Loan = min(ltc × (P + R), ltv_arv × ARV): two regimes,
+ * each linear in P. Interest is charged on the full loan for the whole hold (conservative). Returns null
+ * if no non-negative price works. Terms must name their source; a quote is not implied.
+ */
+function financedMaxOffer({ arv_cents: arv, renovation_cents: R, contingency_bps: cbps = 1000, holding_months: m, holding_monthly_cents: hold,
+  closing_cents: close, resale_bps: rbps, min_profit_cents: minP, financing: f }) {
+  const fixed = R + Math.round((R * cbps) / 10000) + close + hold * m + (f.fees_cents || 0) + Math.round((arv * rbps) / 10000);
+  const k = f.points_bps / 10000 + (f.rate_bps / 10000) * (m / 12);            // finance cost per dollar borrowed
+  const ltc = f.ltc_bps / 10000; const cap = Math.round((arv * f.ltv_arv_bps) / 10000);
+  // Regime 1 (loan-to-cost binds): arv − fixed − P − k·ltc·(P + R) = minP
+  const p1 = Math.floor((arv - fixed - minP - k * ltc * R) / (1 + k * ltc));
+  // Regime 2 (value cap binds): arv − fixed − P − k·cap = minP
+  const p2 = Math.floor(arv - fixed - minP - k * cap);
+  const r1ok = ltc * (p1 + R) <= cap; const r2ok = ltc * (p2 + R) >= cap;
+  const P = r1ok ? p1 : r2ok ? p2 : Math.min(p1, p2);
+  if (!(P >= 0)) return null;
+  const loan = Math.min(Math.round(ltc * (P + R)), cap);
+  return { max_offer_cents: P, loan_cents: loan, binding: loan === cap ? 'value cap' : 'loan-to-cost', financing_source: f.source };
+}
+
 /** Sheriff-sale screen: without a price, the plan is computed AT THE CEILING and says so (Directive 007 §7). */
 function capitalScreen(d) {
   const A = d.strategies && d.strategies.A;
@@ -264,4 +287,4 @@ async function runDailyCycle(q, { today, by, trigger = 'manual', env = process.e
   return { id: row.id, created_at: row.created_at, status, summary };
 }
 
-module.exports = { capitalPlan, capitalScreen, CAPITAL_SCREEN, dossier, valuationFor, compInputs, subjectOf, renovationFor, gatesFor, load, dailySummary, runDailyCycle, cycleEnabled, BASE, OPERATING_RADIUS_MILES };
+module.exports = { financedMaxOffer, capitalPlan, capitalScreen, CAPITAL_SCREEN, dossier, valuationFor, compInputs, subjectOf, renovationFor, gatesFor, load, dailySummary, runDailyCycle, cycleEnabled, BASE, OPERATING_RADIUS_MILES };
