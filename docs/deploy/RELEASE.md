@@ -263,7 +263,7 @@ echo $?
 #    cphi_reconcile_runs records target 'production' with the database identity hash — so a
 #    rehearsal and the real thing stay distinguishable afterwards.
 
-# ── CHECKPOINT 3 — the 64-step migration, as the migrator, app still serving the OLD release.
+# ── CHECKPOINT 3 — the 68-step migration, as the migrator, app still serving the OLD release.
 #    Safe in this order because the schema is additive: the old release runs against it unchanged.
 railway ssh 'node scripts/migrate.js'
 echo $?                            # must be 0, or stop — do NOT merge on a failed migration

@@ -99,6 +99,7 @@ const EXPECTED_INTERVAL_MINUTES = Object.freeze({
   // with the repo's own previousFire() gives a largest gap of 1440 minutes, and the control
   // `0 8 * * *` above gives the same — which checks the method and not only the answer.
   'daily-gmail-archive-retention': 1440,
+  'estatenex-daily-briefing': 1440,               // 30 6 * * * America/Chicago — a no-op until ESTATENEX_DAILY_CYCLE_ENABLED=1
   'daily-9cst-inquiry-agent': 1440,
   'nightly-23cst-research-agent': 1440,
   // ── daily, weekdays only: the Friday-to-Monday gap is normal ──

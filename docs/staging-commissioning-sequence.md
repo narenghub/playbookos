@@ -67,7 +67,7 @@ railway ssh --service Postgres --environment staging \
 and in this project that is Postgres — which is right here by accident and wrong everywhere else.
 
 **Do not skip this stage because the migration is additive.** "It is additive" is a property of the
-migration, not of the run: 64 steps against a database nobody has a copy of is a decision with no
+migration, not of the run: 68 steps against a database nobody has a copy of is a decision with no
 undo.
 
 ---
@@ -84,7 +84,7 @@ stop is deliberate: on 2026-09-30 a suite and a `git push` were one `&&` chain a
 tests shipped.
 
 The migration runs as the **migrator** identity, separately from the application — the ENG-003
-split. Already proven on a disposable cluster: the merged 64-step chain applies to a clean database,
+split. Already proven on a disposable cluster: the merged 68-step chain applies to a clean database,
 exit 0, idempotent on a second run, and the server's own readiness check then passes.
 
 ---

@@ -65,7 +65,7 @@ Deploying first does not degrade gracefully. It does not serve at all — which 
 the migration comes first.
 
 ⚠️ **`release.sh` refuses to release to production without `RELEASE_DELTA_DUMP`.** That refusal is
-load-bearing: it is the rehearsal of the 64-step chain against real production data, which has **not
+load-bearing: it is the rehearsal of the 68-step chain against real production data, which has **not
 been done** (item 7, below). Do not set that variable to a convenient fixture to get past the
 refusal.
 
@@ -121,7 +121,7 @@ push is a fast-forward.
 ⚠️ **Pushing an older ancestor is NOT a rollback.** Measured: `! [rejected] (non-fast-forward)`,
 exit 1. It is not a gentler option that happens to be refused; it does not work.
 
-⚠️ **And the absence of new migrations does NOT prove the database is unchanged.** The 64-step chain
+⚠️ **And the absence of new migrations does NOT prove the database is unchanged.** The 68-step chain
 is additive, but "additive" is a property of the migration, not of the run. A code revert returns the
 code; it does not return the schema. **This is why stage 2's dump refusal matters and why item 7 is
 still open.**
@@ -132,7 +132,7 @@ still open.**
 
 | # | Precondition | State |
 |---|---|---|
-| 1 | **Rehearsal of the 64-step chain against a real production dump** | ⚠️ **NOT DONE.** No authorized dump is available. The two dumps on this machine are ~0.52 and ~0.54 MiB against production's **29.67 MiB** — about 1/57th the bytes. They carry 155 and 161 tables, which *looks* production-shaped, and that is the trap: **table count is not data.** A fixture with the right schema and almost no rows cannot exercise production's constraints, indexes, column types or row values |
+| 1 | **Rehearsal of the 68-step chain against a real production dump** | ⚠️ **NOT DONE.** No authorized dump is available. The two dumps on this machine are ~0.52 and ~0.54 MiB against production's **29.67 MiB** — about 1/57th the bytes. They carry 155 and 161 tables, which *looks* production-shaped, and that is the trap: **table count is not data.** A fixture with the right schema and almost no rows cannot exercise production's constraints, indexes, column types or row values |
 | 2 | **`DATABASE_URL` rotated** | ⚠️ not done. Superuser role, published password. The highest-severity open item |
 | 3 | **ENG-003 roles activated in production** | ⚠️ not done. `MIGRATION_DATABASE_URL` is identical to `DATABASE_URL`; both are `postgres`. The application holds DDL rights at all times, so the runtime/migration split is nominal |
 | 4 | **Staging commissioned first** | ⚠️ not done — `docs/staging-commissioning-sequence.md`. Production should not be the first environment this candidate's migration runs against |
