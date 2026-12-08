@@ -175,9 +175,40 @@ function usage(reason) {
       return;
     }
 
+    // ── WHAT ELSE IS CLEARED, READ RATHER THAN ASSERTED ──────────────────────
+    //
+    // This line used to end "No other commit is." Nothing had queried that, and it was FALSE:
+    // recordRelease is a single-row `INSERT ... ON CONFLICT (commit_sha) DO UPDATE` that deletes
+    // nothing, so every previously cleared commit stays cleared and a rollback target stays
+    // bootable.
+    //
+    // Found on 2026-12-08 during a production release, where the sentence read as a rollback
+    // verdict — "the commit you would roll back to is no longer cleared" — and had to be checked
+    // against the database to be disbelieved. That is the exact defect this tool exists to remove,
+    // printed by the tool itself: a measurement standing in for the property.
+    //
+    // A FAILED READ IS NOT AN EMPTY LEDGER. If the question cannot be asked, this says so rather
+    // than reporting zero, for the same reason releaseIsCleared distinguishes unreadable from
+    // absent.
+    let otherLine;
+    try {
+      const { rows: others } = await query(
+        `SELECT commit_sha FROM release_migrations
+          WHERE commit_sha <> $1 AND schema_verified
+          ORDER BY migrated_at DESC`, [SHA]);
+      otherLine = others.length === 0
+        ? '  No other commit is cleared.'
+        : `  ${others.length} other commit(s) remain cleared and bootable (rollback targets): `
+          + `${others.slice(0, 3).map((r) => r.commit_sha.slice(0, 12)).join(', ')}`
+          + `${others.length > 3 ? ', …' : ''}`;
+    } catch (e) {
+      otherLine = `  Could not read which other commits are cleared — ${e.message}`;
+    }
+
     log(`\n${bar()}`);
     log(`  recorded: ${row.commit_sha}  kind=${row.kind}  at=${row.migrated_at.toISOString()}`);
-    log(`  This commit is now cleared to boot. No other commit is.`);
+    log(`  This commit is now cleared to boot.`);
+    log(otherLine);
     log(bar());
     log(`RELEASE_MIGRATION_OK ${SHA} ${row.kind}`);
     code = 0;

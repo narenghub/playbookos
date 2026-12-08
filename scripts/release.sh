@@ -47,6 +47,27 @@ DEPLOY=""
 BASE="${RELEASE_BASE_URL:-https://one.playnexa.ai}"
 SERVICE="${RELEASE_SERVICE:-playbookos}"
 
+# ── WHICH ENVIRONMENT IS THIS SEQUENCE ACTING ON? ────────────────────────────
+#
+# Every `railway` call below named --service and NOT --environment, so the environment came from
+# whatever the CLI happened to be linked to. Invisible local state decided which environment got
+# migrated and deployed, and the same command did different things on two machines. `railway link`
+# is one keystroke away from making this sequence migrate staging and redeploy production.
+#
+# It is also why STAGING HAD NO ORDERED PATH AT ALL. Staging auto-deploys on push, so on
+# 2026-12-08 a push put the new commit into staging before any ledger row existed for it; the boot
+# gate refused — correctly, fail-closed, old container still serving — but the deploy was futile
+# and knowable as futile in advance. The sequence that prevents exactly that could not be aimed at
+# staging, because it could not name an environment.
+#
+# Explicit, defaulted to production, and PRINTED in step 0 so the operator reads which environment
+# they are acting on before any gate runs.
+#
+# This does not turn staging's auto-deploy off — that is Railway configuration, not a repository
+# setting. It makes the ordered path available for staging; production already deploys this way.
+ENVIRONMENT="${RELEASE_ENVIRONMENT:-production}"
+RW_TARGET=(--service "$SERVICE" --environment "$ENVIRONMENT")
+
 # Step 2's output is kept so step 2b can assert WHICH credential the migration used. It holds the
 # migrator's log, which names the connection SOURCE and the role but never the URL — migrate.js
 # prints `connection: MIGRATION_DATABASE_URL`, not its value. Removed on exit either way.
@@ -82,6 +103,13 @@ SHA=$(printf '%s' "$SHA" | tr 'A-F' 'a-f')
 
 # ── 0. THE TREE IS THE COMMIT ────────────────────────────────────────────────
 step "0. release identity"
+echo "  target      : service=$SERVICE  environment=$ENVIRONMENT"
+echo "  health base : $BASE"
+case "$ENVIRONMENT" in
+  production) : ;;
+  *) echo "  NOTE: this is NOT production. RELEASE_BASE_URL must point at $ENVIRONMENT or step 5" \
+          "will read the wrong /health and pass against the wrong environment." ;;
+esac
 HEAD=$(git rev-parse HEAD) || die "not a git repository" 2
 case "$HEAD" in
   "$SHA"*) : ;;
@@ -208,7 +236,7 @@ fi
 # its connection source and role, and step 2b below asserts it. Forcing precedence with an argument
 # would hide the value's origin behind a leak; asserting the outcome reveals it without one.
 step "2. release migration${COMPAT:+ (compatibility only)}"
-railway run --service "$SERVICE" -- \
+railway run "${RW_TARGET[@]}" -- \
   env RELEASE_COMMIT_SHA="$SHA" node scripts/release-migrate.js --apply $COMPAT 2>&1 | tee "$MIGLOG"
 rc="${PIPESTATUS[0]}"   # NOT $? — that is tee's status. CLAUDE.md names this exact substitution.
 [ "$rc" -eq 0 ] || die "the migration job exited $rc. Nothing was recorded, so this commit is not cleared."
@@ -247,7 +275,7 @@ fi
 # A separate process, a separate connection, reading as the application role. Step 2 saying so is
 # not what clears this release; this is.
 step "3. independent ledger verification"
-railway run --service "$SERVICE" -- node scripts/check-release-cleared.js "$SHA"
+railway run "${RW_TARGET[@]}" -- node scripts/check-release-cleared.js "$SHA"
 rc=$?
 [ "$rc" -eq 0 ] || die "the ledger does NOT clear ${SHA:0:12} (exit $rc). Deployment refused."
 echo "  ok    the database confirms ${SHA:0:12} is cleared"
@@ -259,7 +287,7 @@ if [ -z "$DEPLOY" ]; then
   echo
   echo "  Deploy is deliberately NOT automatic. When you are ready:"
   echo
-  echo "      git push                       # or: railway redeploy --service $SERVICE"
+  echo "      git push                       # or: railway redeploy --service $SERVICE --environment $ENVIRONMENT"
   echo "      scripts/wait-for-deploy.sh $SHA $BASE ; echo \$?"
   echo "      scripts/smoke-deployed.sh $SHA ; echo \$?"
   bar
@@ -296,7 +324,7 @@ fi
 # Step 5 remains the verdict regardless — it reads the commit /health actually reports — so this
 # makes the right outcome likely rather than merely detectable after the fact.
 step "4. deploy ${SHA:0:12}"
-railway redeploy --service "$SERVICE" --commit "$SHA" --yes
+railway redeploy "${RW_TARGET[@]}" --commit "$SHA" --yes
 rc=$?
 # Deliberately NOT a gate. This command exits 0 on DEPLOY_STATUS_UNKNOWN, so a non-zero is worth
 # reporting but a zero proves nothing. The verdict is step 5.

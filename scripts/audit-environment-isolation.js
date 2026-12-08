@@ -154,7 +154,42 @@ const CREDENTIALS = [
 
 const present = (n) => typeof process.env[n] === 'string' && process.env[n].trim() !== '';
 
+// ── ANSWERING THE VALUE QUESTION WITHOUT HANDLING A VALUE ───────────────────
+//
+// Run this in each environment with the SAME --salt and compare the two outputs. Equal
+// fingerprints mean the same secret is in force in both; different fingerprints are proof of
+// separation. Nothing is printed but a name and a hash.
+//
+// The salt is REQUIRED and has no default. An unsalted sha256 of a short or low-entropy secret is
+// a dictionary lookup, so a "fingerprint" that leaked the value it was meant to protect would be
+// this file's own defect class, one layer down. Use a throwaway salt per comparison.
+function emitFingerprints() {
+  const arg = process.argv.find((a) => a.startsWith('--salt='));
+  const salt = arg ? arg.slice('--salt='.length) : '';
+  if (salt.length < 16) {
+    process.stderr.write('REFUSED  --salt=<at least 16 chars> is required; an unsalted hash of a '
+      + 'secret can be reversed by dictionary.\n');
+    return 2;
+  }
+  const { createHash } = require('node:crypto');
+  log(`\n${bar('═')}`);
+  log('CREDENTIAL FINGERPRINTS — compare across environments; values are never printed');
+  log(bar('═'));
+  log(`  environment : ${process.env.RAILWAY_ENVIRONMENT_NAME || '(not a Railway deploy)'}`);
+  log('');
+  for (const c of CREDENTIALS) {
+    if (!present(c.name)) { log(`  absent            ${c.name}`); continue; }
+    const fp = createHash('sha256').update(salt).update('\0').update(process.env[c.name]).digest('hex');
+    log(`  ${fp.slice(0, 16)}  ${c.name}`);
+  }
+  log('');
+  log('  Equal fingerprint under the same salt = the same secret is in force in both.');
+  return 0;
+}
+
 async function main() {
+  if (process.argv.includes('--emit-fingerprints')) { process.exitCode = emitFingerprints(); return; }
+
   const envName = process.env.RAILWAY_ENVIRONMENT_NAME || process.env.RAILWAY_ENVIRONMENT || '(not a Railway deploy)';
   const isProd = EXPECT_PRODUCTION || /^production$/i.test(String(envName));
 
@@ -184,9 +219,30 @@ async function main() {
       const bad = here && !isProd && FAILING.includes(group);
       if (bad) {
         fail++;
-        findings.push(`${c.name} — ${c.can}`);
-        log(`  ${group === 'shared' ? 'SHARED    ' : group === 'placeholder' ? 'PLACEHOLD ' : 'REACHABLE '} ${c.name}`);
+        findings.push(`${c.name} — DEFINED HERE — ${c.can}`);
+        // ── THE LABEL MUST NAME THE MEASUREMENT, NOT A STRONGER CLAIM ────────
+        //
+        // `present()` tests whether a NAME is defined in this process. The label on this line used
+        // to read SHARED, which is a claim about a VALUE — that the same secret is in force in two
+        // environments. One does not establish the other, and on 2026-12-02 it was actively wrong:
+        // TRIGGERS_SECRET, PLAYBOOKOS_WEBHOOK_SECRET and ENGAGEMENT_SECRET had been regenerated as
+        // independent staging values, and this still printed SHARED at them because the names
+        // matched. Proving the values differed took salted fingerprints compared inside production.
+        //
+        // The VERDICT is unchanged and deliberately so: for these classes, a credential being
+        // defined in a non-production environment at all is the failure, whatever its value. Only
+        // the claim is corrected — a weaker verdict here would be modifying the audit to obtain a
+        // passing result, which is the one thing it must never do.
+        //
+        // --compare-fingerprints turns the value question into an answered one. Without it this
+        // reports what it measured and says so.
+        const label = group === 'placeholder' ? 'PLACEHOLD ' : group === 'shared' ? 'DEFINED   ' : 'REACHABLE ';
+        log(`  ${label} ${c.name}`);
         log(`             ${c.channel} — ${c.can}`);
+        if (group === 'shared') {
+          log('             measured: this NAME is defined here. Value not compared against '
+            + 'production — see --emit-fingerprints.');
+        }
       } else if (here) {
         log(`  present    ${c.name}  (${c.channel})`);
       } else {
