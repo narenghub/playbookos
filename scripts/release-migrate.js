@@ -85,7 +85,25 @@ function usage(reason) {
 
 (async () => {
   if (!SHA) usage('RELEASE_COMMIT_SHA is required — the gate is only meaningful against an exact commit');
-  if (!/^[0-9a-f]{7,40}$/.test(SHA)) usage(`RELEASE_COMMIT_SHA does not look like a commit sha: ${SHA}`);
+  // ── THE FULL SHA, NOT AN ABBREVIATION ──────────────────────────────────────
+  //
+  // This accepted {7,40} and the usage text said "<full sha>". A comment is not a control, and on
+  // 2026-12-08 that gap cost a failed production deploy: the row was written with a 7-character
+  // abbreviation, and the boot gate looks up RAILWAY_GIT_COMMIT_SHA, which Railway supplies in
+  // full. `WHERE commit_sha = $1` then matched nothing, so the gate reported "no successful
+  // migration is recorded" for a commit whose migration had in fact run to completion.
+  //
+  // The failure mode is the bad one: it looks like success. release-migrate prints "This commit is
+  // now cleared to boot", exits 0, and the clearance it wrote is unreachable by the only consumer
+  // that reads it. Nothing is wrong with the database, and the deploy fails anyway.
+  //
+  // So the length is now exact. An abbreviation is refused at the point it is supplied, where the
+  // operator can still fix it, rather than discovered twenty minutes later in a boot log.
+  if (!/^[0-9a-f]{40}$/.test(SHA)) {
+    usage(`RELEASE_COMMIT_SHA must be the FULL 40-character sha, not an abbreviation: ${SHA} `
+      + `(${SHA.length} chars). The boot gate matches RAILWAY_GIT_COMMIT_SHA exactly, so a short `
+      + 'sha writes a ledger row that can never be found. Use: git rev-parse <ref>');
+  }
   if (!APPLY) usage('refusing to run without --apply');
 
   log(`\n${bar()}\nRELEASE MIGRATION — ${SHA}\n${bar()}`);
