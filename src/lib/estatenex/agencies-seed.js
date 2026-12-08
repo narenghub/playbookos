@@ -23,4 +23,19 @@ module.exports = [
     subscription_options: 'To confirm', api_bulk: 'To confirm', freshness: 'Documents searchable within 24 hours of recording (per the Recorder)', source_keys: [] },
   { key: 'il_will_recorder', state: 'IL', county: 'Will', department: 'Recorder of Deeds', official_contact: '58 E Clinton St, Joliet · 815-740-4637', contact_basis: 'directory_to_confirm',
     data_available: 'Recorded land records', permitted_usage: 'To confirm', subscription_options: 'To confirm', api_bulk: 'To confirm', freshness: 'To confirm', source_keys: [] },
+  // Founder Directive 012 §3: county treasurers (tax-delinquent records) and land bank authorities. A tax-sale
+  // purchase buys a LIEN, not the property; a delinquency list is a discovery signal only, never an acquisition.
+  { key: 'il_cook_treasurer', state: 'IL', county: 'Cook', department: 'Treasurer, Tax Sales', official_contact: 'cookcountytreasurer.com (tax sale pages)', contact_basis: 'official_site',
+    data_available: 'Annual Tax Sale delinquency lists; tax status by PIN; Scavenger Sale results (open data)', permitted_usage: 'To confirm for internal investment research',
+    subscription_options: 'Delinquent general tax list $250; special assessment list $250; weekly removals $100 (via cooktaxsale.com)', api_bulk: 'Electronic lists; open-data tables', freshness: 'Annual sale (tax year 2023 sale 15 Dec 2026)', source_keys: [] },
+  { key: 'il_lake_treasurer', state: 'IL', county: 'Lake', department: 'Treasurer', official_contact: 'lakecountyil.gov Treasurer pages', contact_basis: 'directory_to_confirm',
+    data_available: 'Tax status; annual tax sale list', permitted_usage: 'To confirm', subscription_options: 'To confirm', api_bulk: 'To confirm', freshness: 'To confirm', source_keys: [] },
+  { key: 'il_dupage_treasurer', state: 'IL', county: 'DuPage', department: 'Treasurer', official_contact: 'dupagecounty.gov Treasurer pages', contact_basis: 'directory_to_confirm',
+    data_available: 'Tax status; annual tax sale list', permitted_usage: 'To confirm', subscription_options: 'To confirm', api_bulk: 'To confirm', freshness: 'To confirm', source_keys: [] },
+  { key: 'il_will_treasurer', state: 'IL', county: 'Will', department: 'Treasurer', official_contact: 'willcountyillinois.com Treasurer pages', contact_basis: 'directory_to_confirm',
+    data_available: 'Tax status; annual tax sale list', permitted_usage: 'To confirm', subscription_options: 'To confirm', api_bulk: 'To confirm', freshness: 'To confirm', source_keys: [] },
+  { key: 'il_cook_land_bank', state: 'IL', county: 'Cook', department: 'Cook County Land Bank Authority', official_contact: 'cookcountylandbank.org · info@cookcountylandbank.org (to confirm)', contact_basis: 'directory_to_confirm',
+    data_available: 'Land bank inventory; buyer pre-qualification', permitted_usage: 'Purchase programme rules to confirm', subscription_options: 'Pre-qualification application', api_bulk: 'To confirm', freshness: 'To confirm', source_keys: [] },
+  { key: 'il_south_suburban_land_bank', state: 'IL', county: 'Cook', department: 'South Suburban Land Bank and Development Authority (south Cook and Will)', official_contact: 'sslbda.org · 708-381-0871 (to confirm)', contact_basis: 'directory_to_confirm',
+    data_available: 'Land bank inventory in member municipalities', permitted_usage: 'Purchase programme rules to confirm', subscription_options: 'To confirm', api_bulk: 'To confirm', freshness: 'To confirm', source_keys: [] },
 ];

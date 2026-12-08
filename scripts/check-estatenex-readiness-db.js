@@ -146,7 +146,8 @@ async function main() {
 
   // ── Directive 007 §3: county relationships and the correspondence approval queue ──
   const rel = await one2(c, `SELECT COUNT(*)::int n, COUNT(*) FILTER (WHERE approval_status='not_contacted')::int nc FROM estatenex_agency_relationships`, []);
-  if (rel.n === 7 && rel.nc === 7) ok('seven county relationships registered, none contacted'); else bad(`relationships ${JSON.stringify(rel)}`);
+  const nSeed = require('../src/lib/estatenex/agencies-seed').length;
+  if (nSeed === 13 && rel.n === nSeed && rel.nc === nSeed) ok('thirteen agency relationships registered (recorders, treasurers, land banks), none contacted'); else bad(`relationships ${JSON.stringify(rel)} seed ${nSeed}`);
   const relId = (await c.query(`SELECT id FROM estatenex_agency_relationships WHERE key='il_lake_clerk_recording'`)).rows[0].id;
   const letter = async () => (await c.query(`INSERT INTO estatenex_correspondence (relationship_id,direction,subject,body,status,created_by)
       VALUES ($1,'outbound','FX subject','FX body','draft','fx-drafter') RETURNING id`, [relId])).rows[0].id;

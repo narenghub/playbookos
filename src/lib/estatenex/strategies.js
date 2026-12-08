@@ -2,7 +2,8 @@
 // ── ACQUISITION STRATEGY COMPARISON (Founder Directive 006 §10) ────────────────
 //
 // For one researched property, side by side, each at the CONSERVATIVE valuation and with a downside:
-//   A  local fix-and-flip              — offer engine at conservative ARV; downside: renovation +25%, 3 more months.
+//   A  local fix-and-flip              — offer engine at conservative ARV; COMBINED downside (Directive 012 §1):
+//                                        resale −10%, renovation +25%, 3 more months, which must still clear $10,000.
 //   B  regional investor transaction   — wholesale engine; HELD unless assignment is legally available.
 //   C  long-term rental                — rental engine; HELD without a rent figure.
 //   D  reject or defer                 — the reasons, from the gates and the economics.
@@ -10,6 +11,7 @@
 
 const { analyzeOffer } = require('./offer');
 const { analyzeRental } = require('./rental');
+const { INVESTMENT_POLICY, downsideInputs } = require('./policy');
 
 function compareStrategies(x) {
   const { valuation, as_is_value_cents: asIs, renovation, costs, seller = null, assignment_permitted: assignOk = false,
@@ -29,11 +31,18 @@ function compareStrategies(x) {
     min_profit_cents: minProfit, seller });
   if (cons && renoCents) {
     const a = analyzeOffer(base(cons, renoCents, costs.holding_months));
-    const down = analyzeOffer(base(cons, Math.round(renoCents * 1.25), costs.holding_months + 3));
+    const dn = downsideInputs({ arv_cents: cons, renovation_cents: renoCents, holding_months: costs.holding_months });
+    const down = analyzeOffer({ ...base(dn.arv_cents, dn.renovation_cents, dn.holding_months), min_profit_cents: INVESTMENT_POLICY.min_downside_profit_cents });
+    const baseMao = a.result ? a.result.maximum_allowable_offer_cents : null;
+    const downMao = down.result ? down.result.maximum_allowable_offer_cents : null;
     const cash = a.result ? a.result.maximum_allowable_offer_cents + a.result.total_costs_excluding_purchase_cents - Math.round((cons * costs.resale_cost_bps) / 10000) : null;
     out.A = { status: a.status, max_offer_cents: a.result && a.result.maximum_allowable_offer_cents, viable: a.result && a.result.viable,
       cash_required_cents: cash, capital_fits: capital ? cash !== null && cash <= capital : null,
-      downside: { case: 'renovation +25%, three more months', max_offer_cents: down.result && down.result.maximum_allowable_offer_cents, viable: down.result && down.result.viable },
+      downside: { case: INVESTMENT_POLICY.downside.label, min_profit_cents: INVESTMENT_POLICY.min_downside_profit_cents,
+        max_offer_cents: downMao, viable: down.result && down.result.viable },
+      // The cash ceiling meets BOTH the projected-profit and the downside rule: the lower of the two.
+      policy_max_offer_cents: baseMao !== null && downMao !== null ? Math.min(baseMao, downMao) : null,
+      binding: baseMao !== null && downMao !== null ? (downMao < baseMao ? 'combined downside' : 'projected profit') : null,
       not_approvable: a.not_approvable };
     if (a.result && !a.result.viable) out.D.reasons.push('A: no positive purchase price at the required profit on the conservative valuation');
     if (capital && cash !== null && cash > capital) out.D.reasons.push(`A: cash required exceeds available capital`);

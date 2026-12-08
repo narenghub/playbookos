@@ -12,6 +12,7 @@ const { blankScope } = require('./renovation');
 const { scoreOpportunity, DEFAULT_WEIGHTS } = require('./scoring');
 const { compareStrategies } = require('./strategies');
 const { SCREENING_ASSUMPTIONS, ILLINOIS_ASSESSMENT_LEVEL } = require('./pilot');
+const POLICY = require('./policy');
 const { miles } = require('./connectors/lake-tax-parcels');
 
 const BASE = { lat: 41.8853, lon: -87.6247, label: 'Chicago Loop (operating base)' };
@@ -26,12 +27,13 @@ const CAPITAL_SCREEN = Object.freeze({ capital_cents: { min: 10000000, max: 2000
  *                    with no price, the maximum allowable offer — labelled as a ceiling, never a price.
  *   financing        optional PUBLISHED lender terms {ltc_bps, ltv_arv_bps, rate_bps, points_bps, fees_cents,
  *                    source}. Interest is charged on the whole loan for the whole hold (conservative).
- * Returns the cash scenario, the financed scenario if terms are given, and the downside of each
- * (renovation +25%, three more months). Profit is at the conservative ARV.
+ * Returns the cash scenario, the financed scenario if terms are given, and the COMBINED downside of each
+ * (Directive 012 §1: resale −10%, renovation +25% and three more months, all at once). Profit is at the
+ * conservative ARV. Contingency defaults to the policy's 15%.
  */
-function capitalPlan({ price_cents: price, price_basis: basis, arv_cents: arv, renovation_cents: reno, contingency_bps: cbps = 1000,
+function capitalPlan({ price_cents: price, price_basis: basis, arv_cents: arvIn, renovation_cents: reno, contingency_bps: cbps = POLICY.INVESTMENT_POLICY.contingency_bps,
   holding_months: months, holding_monthly_cents: hold, closing_cents: close, resale_bps: rbps, financing = null }) {
-  const one = (renoC, m) => {
+  const one = (arv, renoC, m) => {
     const cont = Math.round((renoC * cbps) / 10000);
     const holding = hold * m;
     const resale = Math.round((arv * rbps) / 10000);
@@ -61,8 +63,11 @@ function capitalPlan({ price_cents: price, price_basis: basis, arv_cents: arv, r
       liquidity_reserve_cents: reserve, capital_needed_cents: cashRequired + drawFloat + reserve,
       total_cost_cents: cost + resale, profit_cents: arv - resale - cost } };
   };
-  return { price_basis: basis, price_cents: price, arv_cents: arv, base: one(reno, months), downside: one(Math.round(reno * 1.25), months + 3),
-    financing_source: financing ? financing.source : null, meets_min_profit: one(reno, months).cash.profit_cents >= CAPITAL_SCREEN.min_profit_cents };
+  const base = one(arvIn, reno, months);
+  const d = POLICY.downsideInputs({ arv_cents: arvIn, renovation_cents: reno, holding_months: months });
+  return { price_basis: basis, price_cents: price, arv_cents: arvIn, base, downside: one(d.arv_cents, d.renovation_cents, d.holding_months),
+    downside_case: POLICY.INVESTMENT_POLICY.downside.label,
+    financing_source: financing ? financing.source : null, meets_min_profit: base.cash.profit_cents >= CAPITAL_SCREEN.min_profit_cents };
 }
 
 /**
@@ -72,7 +77,7 @@ function capitalPlan({ price_cents: price, price_basis: basis, arv_cents: arv, r
  * each linear in P. Interest is charged on the full loan for the whole hold (conservative). Returns null
  * if no non-negative price works. Terms must name their source; a quote is not implied.
  */
-function financedMaxOffer({ arv_cents: arv, renovation_cents: R, contingency_bps: cbps = 1000, holding_months: m, holding_monthly_cents: hold,
+function financedMaxOffer({ arv_cents: arv, renovation_cents: R, contingency_bps: cbps = POLICY.INVESTMENT_POLICY.contingency_bps, holding_months: m, holding_monthly_cents: hold,
   closing_cents: close, resale_bps: rbps, min_profit_cents: minP, financing: f }) {
   const fixed = R + Math.round((R * cbps) / 10000) + close + hold * m + (f.fees_cents || 0) + (f.draw_fee_cents || 0) * (f.draws || 4)
     + Math.round((arv * rbps) / 10000);
@@ -94,12 +99,21 @@ function capitalScreen(d) {
   const A = d.strategies && d.strategies.A;
   if (!A || A.max_offer_cents == null) return { status: 'insufficient_evidence', why: 'no conservative valuation or renovation basis' };
   const [lo] = CAPITAL_SCREEN.purchase_band_cents;
-  const mao = A.max_offer_cents;
+  // Directive 012 §1: the cash ceiling meets the projected-profit AND the combined-downside rule.
+  const mao = A.policy_max_offer_cents != null ? A.policy_max_offer_cents : A.max_offer_cents;
+  // The financed ceiling meets every rule (profit, combined downside, 25% return, $65,000 exposure) on assumed
+  // conservative terms until a lender quotes; the 20% contingency case is shown beside it.
+  const financed = d.policy_inputs ? POLICY.maxOffer({ ...d.policy_inputs, financing: POLICY.ASSUMED_FINANCING }) : null;
+  const sensitivity = d.policy_inputs ? POLICY.maxOffer({ ...d.policy_inputs, financing: POLICY.ASSUMED_FINANCING }, { contingency_bps: POLICY.INVESTMENT_POLICY.sensitivity_contingency_bps }) : null;
+  const policy = { cash_max_offer_cents: mao, cash_binding: A.binding || null,
+    financed_max_offer_cents: financed ? financed.max_offer_cents : null, financed_binding: financed ? financed.binding : null,
+    financed_max_offer_at_20pct_contingency_cents: sensitivity ? sensitivity.max_offer_cents : null,
+    financing_basis: POLICY.ASSUMED_FINANCING.source, rules: POLICY.INVESTMENT_POLICY.source };
   const cash = A.cash_required_cents;
   const cap = CAPITAL_SCREEN.capital_cents;
   return { status: mao < lo ? 'below_band' : cash <= cap.max ? 'compatible' : 'above_capital', price_basis: 'ceiling — not a price',
     max_offer_cents: mao, cash_required_at_ceiling_cents: cash, concurrent_at_min: Math.floor(cap.min / cash), concurrent_at_max: Math.floor(cap.max / cash),
-    downside_max_offer_cents: A.downside.max_offer_cents, capital_confirmed: cap.confirmed };
+    downside_max_offer_cents: A.downside.max_offer_cents, capital_confirmed: cap.confirmed, policy };
 }
 
 const OPERATING_RADIUS_MILES = 60;
@@ -131,8 +145,17 @@ async function load(q, propertyId) {
       WHERE property_id=$1 AND role='recorded_owner' AND verification_status='verified' AND interest_to IS NULL ORDER BY interest_from DESC NULLS LAST LIMIT 1`, [propertyId]);
   const liens = await all(`SELECT lien_type, holder_name, recorded_amount, verified_payoff_amount FROM estatenex_liens WHERE property_id=$1`, [propertyId]);
   const auction = await one(`SELECT plaintiff, scheduled_for, auction_status FROM estatenex_auctions WHERE property_id=$1 ORDER BY updated_at DESC LIMIT 1`, [propertyId]);
+  // Directive 012 §4–§5: the latest listing (asking price, type, status, listed date) and the verified access facts.
+  const listing = await one(`SELECT l.listing_type, l.listing_status, l.asking_price, l.listed_on::text, l.delisted_on::text, l.updated_at, s.key AS source_key
+      FROM estatenex_listings l JOIN estatenex_sources s ON s.id = l.source_id WHERE l.property_id=$1 ORDER BY l.updated_at DESC LIMIT 1`, [propertyId]);
+  const priceHistory = await all(`SELECT event_type, occurred_at::text, detail FROM estatenex_property_events WHERE property_id=$1 AND event_type IN ('listed','price_changed','delisted') ORDER BY occurred_at NULLS LAST, id`, [propertyId]);
+  const access = Object.fromEntries((await all(`SELECT field, value_text, verification_status FROM estatenex_property_current_facts
+      WHERE property_id=$1 AND field IN ('occupancy','inspection_access','seller_type') ORDER BY observed_at`, [propertyId])).map((f) => [f.field, f]));
+  const offerApproval = await one(`SELECT a.id, a.decided_by, a.decided_at FROM estatenex_approval_refs a JOIN estatenex_deals d ON d.id = a.deal_id
+      WHERE d.property_id=$1 AND a.action='enter:offer_approved' AND a.status='approved' ORDER BY a.id DESC LIMIT 1`, [propertyId]);
   const salesNearby = await one(`SELECT COUNT(*)::int n FROM estatenex_comparable_sales WHERE subject_property_id=$1 AND distance_miles <= 0.5 AND sale_date > CURRENT_DATE - 365`, [propertyId]);
-  return { p, facts, comps, verifications, documents, valuationReviews, scope, weights: weights.weights, gates, compliance, owner, liens, auction, salesNearby: salesNearby.n };
+  return { p, facts, comps, verifications, documents, valuationReviews, scope, weights: weights.weights, gates, compliance, owner, liens, auction, salesNearby: salesNearby.n,
+    listing, priceHistory, access, offerApproval };
 }
 
 function subjectOf(d) {
@@ -178,7 +201,7 @@ function gatesFor(d) {
 
 async function dossier(q, propertyId, opts = {}) {
   const d = await dossierCore(q, propertyId, opts);
-  if (d) d.capital_screen = capitalScreen(d);
+  if (d) { d.capital_screen = capitalScreen(d); d.classification = require('./classification').classify(d); }
   return d;
 }
 async function dossierCore(q, propertyId, { today, availableCapitalCents = null } = {}) {
@@ -230,6 +253,11 @@ async function dossierCore(q, propertyId, { today, availableCapitalCents = null 
     valuation: { after_repair: arv, as_is: asIs, assessor_implied_value: assessed ? { dollars: assessed, basis: 'assessed value ÷ ⅓ (35 ILCS 200/9-145) — an assessment, not a market value' } : null },
     renovation: reno, gates, score, strategies, decision, blockers,
     capital_screen: null,
+    listing: d.listing ? { ...d.listing, asking_price_cents: d.listing.asking_price !== null ? Math.round(Number(d.listing.asking_price) * 100) : null } : null,
+    price_history: d.priceHistory, access: d.access, offer_approval: d.offerApproval || null,
+    policy_inputs: arv.scenarios && arv.scenarios.conservative ? { arv_cents: arv.scenarios.conservative * 100,
+      renovation_cents: reno.subtotal_cents != null ? reno.subtotal_cents : reno.total_cents, holding_months: S.holding_months,
+      holding_monthly_cents: S.holding_cost_monthly_cents, closing_cents: S.acquisition_closing_cents, resale_bps: S.resale_cost_bps } : null,
     contact_eligibility: 'Not evaluated here. No owner outreach is authorised (Directive 006 §8); contact eligibility needs a verified owner, a contact from an approved source, a suppression check and a passing compliance review.',
   };
 }
@@ -270,6 +298,19 @@ async function dailySummary(q, { today }) {
     approved_not_sent: (await one(`SELECT COUNT(*)::int n FROM estatenex_correspondence WHERE status='approved'`)).n,
     follow_ups_due: await all(`SELECT a.county, a.department, a.next_follow_up::text FROM estatenex_agency_relationships a WHERE a.next_follow_up <= $1::date ORDER BY a.next_follow_up`, [today]) };
   const partners = await all(`SELECT category, status, COUNT(*)::int n FROM estatenex_partners GROUP BY 1,2 ORDER BY 1,2`);
+  // Directive 012 §4: every property in one stage, with the reason and the evidence needed to advance.
+  const totalProps = (await one(`SELECT COUNT(*)::int n FROM estatenex_properties`)).n;
+  const stageOf = (x) => x.classification.stage === 'rejected_or_deferred' ? x.classification.outcome : x.classification.stage;
+  const counts = { discovered: 0, screened: 0, verified: 0, inspection_ready: 0, acquisition_approved: 0, rejected: 0, deferred: 0 };
+  for (const x of dossiers) counts[stageOf(x)] += 1;
+  counts.discovered += totalProps - dossiers.length;
+  const pipeline = { counts, policy: POLICY.INVESTMENT_POLICY.source,
+    properties: dossiers.filter((x) => stageOf(x) !== 'discovered').map((x) => ({ property_id: x.property_id, address: x.address, stage: stageOf(x),
+      reason: x.classification.reason || null, evidence_to_advance: x.classification.evidence_to_advance,
+      asking_price_cents: x.classification.asking_price_cents, ceiling_cents: x.classification.ceiling_cents,
+      cash_ceiling_cents: x.capital_screen.policy ? x.capital_screen.policy.cash_max_offer_cents : null,
+      financed_ceiling_cents: x.capital_screen.policy ? x.capital_screen.policy.financed_max_offer_cents : null,
+      listed_on: x.listing ? x.listing.listed_on : null, listing_type: x.listing ? x.listing.listing_type : null })) };
   // Directive 010 §8: the founder action center, summarised. The full queue is GET /estatenex/founder-decisions.
   const center = await require('./founder-decisions').actionCenter(q);
   const decisions = [];
@@ -294,6 +335,7 @@ async function dailySummary(q, { today }) {
     correspondence: corr,
     partners,
     founder_decisions: decisions,
+    pipeline,
     founder_queue: { pending: center.count, by_category: center.by_category, top: center.pending.slice(0, 5).map((p) => ({ rank: p.rank, category: p.category, title: p.title })) },
     transitional_source: 'County Property Watch reports remain a transitional source, imported manually as external reports; never authoritative.',
   };

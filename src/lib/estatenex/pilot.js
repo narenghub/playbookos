@@ -21,7 +21,8 @@ const BASE = Object.freeze({ label: 'Chicago Loop office', lat: 41.8853, lon: -8
 const SCREENING_ASSUMPTIONS = Object.freeze({
   basis: 'Master Plan proposed screening targets — company assumptions, not property-specific estimates',
   renovation_cents: 3750000, renovation_note: 'midpoint of the $25K–$50K target renovation range',
-  contingency_bps: 1000, holding_months: 4, holding_cost_monthly_cents: 150000,
+  contingency_bps: require('./policy').INVESTMENT_POLICY.contingency_bps, // Directive 012 §1: 15%
+  holding_months: 4, holding_cost_monthly_cents: 150000,
   financing_cost_cents: 0, financing_note: 'cash purchase assumed; no lender terms exist',
   acquisition_closing_cents: 300000, resale_cost_bps: 700, min_profit_cents: 3000000, min_profit_note: 'Master Plan minimum projected flip profit',
 });
