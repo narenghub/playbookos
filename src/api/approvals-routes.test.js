@@ -91,6 +91,31 @@ test('a payload with no digest or no signatory is flagged before a human grants 
     .some((r) => r.code === 'no_signatory'));
 });
 
+// ── THE GUARD COVERS EVERY EXTERNALLY-TRANSMITTING KIND, NOT ONE OF THEM ────
+//
+// These two checks were keyed on the buyer kind with `===`. That was correct while buyer email was
+// the only externally-transmitting approval, and it silently stopped applying the moment a second
+// one existed — so a supplier approval would have been shown as reviewable while the two warnings
+// that protect the approver had quietly switched off.
+//
+// This is the regression test for that. It fails if anyone narrows the guard back to one kind.
+
+test('a supplier email with no digest is flagged exactly as a buyer email is', () => {
+  const SUPPLIER_KIND = require('../lib/agents/supplier-email-approval').ACTION_KIND;
+  const noDigest = { ...PAYLOAD }; delete noDigest.transport_digest;
+  assert.ok(ROUTES.validity(row({ action_kind: SUPPLIER_KIND, action_payload: noDigest })).reasons
+    .some((r) => r.code === 'no_digest'),
+  'the supplier kind must inherit the no_digest warning; an equality check would skip it');
+});
+
+test('a supplier email with no signatory is flagged exactly as a buyer email is', () => {
+  const SUPPLIER_KIND = require('../lib/agents/supplier-email-approval').ACTION_KIND;
+  const noSig = { ...PAYLOAD }; delete noSig.signed_by_email; delete noSig.signed_by_user_id;
+  assert.ok(ROUTES.validity(row({ action_kind: SUPPLIER_KIND, action_payload: noSig })).reasons
+    .some((r) => r.code === 'no_signatory'),
+  'the supplier kind must inherit the no_signatory warning');
+});
+
 // ── SELF-APPROVAL: DETECTED ALWAYS, BLOCKED ONLY BY POLICY ───────────────────
 
 test('self-approval is detected by user id, email, or the frozen signatory', () => {
