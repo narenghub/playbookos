@@ -15,6 +15,31 @@ const { SCREENING_ASSUMPTIONS, ILLINOIS_ASSESSMENT_LEVEL } = require('./pilot');
 const { miles } = require('./connectors/lake-tax-parcels');
 
 const BASE = { lat: 41.8853, lon: -87.6247, label: 'Chicago Loop (operating base)' };
+// Founder Directive 007 §8 — screening parameters, not guarantees. Capital is unconfirmed; the screen uses
+// the top of the stated range and says so.
+const CAPITAL_SCREEN = Object.freeze({ capital_cents: { min: 10000000, max: 20000000, confirmed: false },
+  purchase_band_cents: [6000000, 12000000], min_profit_cents: 3000000, deep_discount_pct: 40 });
+
+/** Is this property compatible with the capital plan at its CONSERVATIVE value? A maximum allowable
+ *  offer is a ceiling we would pay, not a price anyone has offered (Directive 007 §7). */
+function capitalScreen(d) {
+  const A = d.strategies && d.strategies.A;
+  if (!A || A.max_offer_cents == null) return { status: 'insufficient_evidence', why: 'no conservative valuation or renovation basis' };
+  const [lo, hi] = CAPITAL_SCREEN.purchase_band_cents;
+  const mao = A.max_offer_cents;
+  if (mao < lo) return { status: 'below_band', max_offer_cents: mao, why: `at the conservative value a purchase must be under $${Math.round(mao / 100).toLocaleString()} to keep the $30,000 target profit — below the $60,000–$120,000 band` };
+  const price = Math.min(mao, hi);
+  const cash = A.cash_required_cents - (mao - price);
+  const cap = CAPITAL_SCREEN.capital_cents;
+  // How far below the county's implied market level a band-capped purchase would be. A screening signal,
+  // not a price: the deeper the discount, the less likely an arm's-length seller accepts it.
+  const implied = d.valuation && d.valuation.assessor_implied_value ? d.valuation.assessor_implied_value.dollars * 100 : null;
+  const discount = implied ? Math.round((1 - price / implied) * 100) : null;
+  return { status: cash <= cap.max ? 'compatible' : 'above_capital', max_offer_cents: mao, screening_price_cents: price, cash_required_cents: cash,
+    assessor_implied_cents: implied, discount_to_assessor_implied_pct: discount, deep_discount: discount !== null && discount > CAPITAL_SCREEN.deep_discount_pct,
+    concurrent_at_min: Math.floor(cap.min / cash), concurrent_at_max: Math.floor(cap.max / cash), downside_max_offer_cents: A.downside.max_offer_cents,
+    downside_in_band: A.downside.max_offer_cents >= lo, capital_confirmed: cap.confirmed };
+}
 const OPERATING_RADIUS_MILES = 60;
 
 async function load(q, propertyId) {
@@ -89,7 +114,12 @@ function gatesFor(d) {
       capital: 'no capital ledger in EstateNex; available capital not confirmed by the founder' } };
 }
 
-async function dossier(q, propertyId, { today, availableCapitalCents = null } = {}) {
+async function dossier(q, propertyId, opts = {}) {
+  const d = await dossierCore(q, propertyId, opts);
+  if (d) d.capital_screen = capitalScreen(d);
+  return d;
+}
+async function dossierCore(q, propertyId, { today, availableCapitalCents = null } = {}) {
   const d = await load(q, propertyId);
   if (!d) return null;
   const arv = valuationFor(d, 'after_repair', today);
@@ -137,6 +167,7 @@ async function dossier(q, propertyId, { today, availableCapitalCents = null } = 
     comparables: compInputs(d), unadjusted_indication: unadjustedIndication(d.facts.living_sqft, compInputs(d).filter((c) => c.included).map((c) => ({ price: c.price, living_sqft: c.living_sqft }))),
     valuation: { after_repair: arv, as_is: asIs, assessor_implied_value: assessed ? { dollars: assessed, basis: 'assessed value ÷ ⅓ (35 ILCS 200/9-145) — an assessment, not a market value' } : null },
     renovation: reno, gates, score, strategies, decision, blockers,
+    capital_screen: null,
     contact_eligibility: 'Not evaluated here. No owner outreach is authorised (Directive 006 §8); contact eligibility needs a verified owner, a contact from an approved source, a suppression check and a passing compliance review.',
   };
 }
@@ -162,7 +193,24 @@ async function dailySummary(q, { today }) {
   const runs = await all(`SELECT s.key, r.status, r.error_count, r.started_at FROM estatenex_collection_runs r JOIN estatenex_sources s ON s.id=r.source_id
       WHERE r.started_at >= ${since} ORDER BY r.started_at DESC`, [today]);
   const sources = await all(`SELECT key, access_status, collection_enabled, operational_status, last_success_at FROM estatenex_sources ORDER BY key`);
+  // Directive 007 §10: valuation readiness, capital-compatible opportunities, compliance blockers,
+  // correspondence follow-ups and partner readiness.
+  const researched = (await all(`SELECT DISTINCT subject_property_id AS id FROM estatenex_comparable_sales ORDER BY 1`)).map((r) => Number(r.id));
+  const dossiers = [];
+  for (const id of researched) { const x = await dossier(q, id, { today }); if (x) dossiers.push(x); }
+  const valuation = { researched: dossiers.length, reviewed_arv: dossiers.filter((x) => x.valuation.after_repair.status === 'reviewed').length,
+    comps_awaiting_review: (await one(`SELECT COUNT(*)::int n FROM estatenex_comparable_sales s WHERE NOT EXISTS (SELECT 1 FROM estatenex_comp_reviews r WHERE r.comp_id = s.id)`)).n };
+  const compatible = dossiers.filter((x) => x.capital_screen.status === 'compatible').map((x) => ({ property_id: x.property_id, address: x.address,
+    max_offer_cents: x.capital_screen.max_offer_cents, cash_required_cents: x.capital_screen.cash_required_cents, downside_in_band: x.capital_screen.downside_in_band, decision: x.decision }));
+  const gatesOff = (await all(`SELECT jurisdiction, activity FROM estatenex_jurisdiction_gates WHERE status='disabled' ORDER BY jurisdiction, activity`)).map((g) => `${g.jurisdiction} ${g.activity}`);
+  const compliance = { disabled_gates: gatesOff, properties_without_compliance_review: dossiers.filter((x) => x.gates.compliance !== 'pass').length };
+  const corr = { awaiting_approval: (await one(`SELECT COUNT(*)::int n FROM estatenex_correspondence WHERE status='draft'`)).n,
+    approved_not_sent: (await one(`SELECT COUNT(*)::int n FROM estatenex_correspondence WHERE status='approved'`)).n,
+    follow_ups_due: await all(`SELECT a.county, a.department, a.next_follow_up::text FROM estatenex_agency_relationships a WHERE a.next_follow_up <= $1::date ORDER BY a.next_follow_up`, [today]) };
+  const partners = await all(`SELECT category, status, COUNT(*)::int n FROM estatenex_partners GROUP BY 1,2 ORDER BY 1,2`);
   const decisions = [];
+  if (corr.awaiting_approval) decisions.push(`${corr.awaiting_approval} county letter(s) await approval with a confirmed sender and investment entity.`);
+  if (!CAPITAL_SCREEN.capital_cents.confirmed) decisions.push('Available capital is unconfirmed; the capital screen uses $200,000.');
   if (!sources.some((s) => /deed|record|recorder/.test(s.key) && s.access_status === 'authorized')) decisions.push('No deed source is authorised — ownership can be verified only from manually obtained deeds.');
   const disabledForErrors = runs.filter((r) => r.status === 'failed');
   if (disabledForErrors.length) decisions.push(`${disabledForErrors.length} collection run(s) failed in the last day — review before the next scheduled run.`);
@@ -175,6 +223,11 @@ async function dailySummary(q, { today }) {
     open_research: tasks,
     collection_runs: runs.map((r) => ({ source: r.key, status: r.status, errors: r.error_count })),
     source_readiness: sources.map((s) => ({ key: s.key, access: s.access_status, enabled: s.collection_enabled, status: s.operational_status, last_success_at: s.last_success_at })),
+    valuation_readiness: valuation,
+    capital_compatible: compatible,
+    compliance_blockers: compliance,
+    correspondence: corr,
+    partners,
     founder_decisions: decisions,
     transitional_source: 'County Property Watch reports remain a transitional source, imported manually as external reports; never authoritative.',
   };
@@ -189,4 +242,4 @@ async function runDailyCycle(q, { today, by, trigger = 'manual', env = process.e
   return { id: row.id, created_at: row.created_at, status, summary };
 }
 
-module.exports = { dossier, valuationFor, compInputs, subjectOf, renovationFor, gatesFor, load, dailySummary, runDailyCycle, cycleEnabled, BASE, OPERATING_RADIUS_MILES };
+module.exports = { capitalScreen, CAPITAL_SCREEN, dossier, valuationFor, compInputs, subjectOf, renovationFor, gatesFor, load, dailySummary, runDailyCycle, cycleEnabled, BASE, OPERATING_RADIUS_MILES };

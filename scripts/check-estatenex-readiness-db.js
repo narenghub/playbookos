@@ -144,6 +144,42 @@ async function main() {
   await allowed('moving Indiana to approved-for-research', () => c.query(`UPDATE estatenex_jurisdictions SET status='approved_for_research', updated_by='fx' WHERE state='IN'`));
   await expect('editing the daily run log', '23514', async () => { await c.query(`INSERT INTO estatenex_daily_runs (run_date,trigger,status,summary,started_by) VALUES ('2026-12-07','manual','succeeded','{}','fx')`); await c.query(`DELETE FROM estatenex_daily_runs`); });
 
+  // ── Directive 007 §3: county relationships and the correspondence approval queue ──
+  const rel = await one2(c, `SELECT COUNT(*)::int n, COUNT(*) FILTER (WHERE approval_status='not_contacted')::int nc FROM estatenex_agency_relationships`, []);
+  if (rel.n === 7 && rel.nc === 7) ok('seven county relationships registered, none contacted'); else bad(`relationships ${JSON.stringify(rel)}`);
+  const relId = (await c.query(`SELECT id FROM estatenex_agency_relationships WHERE key='il_lake_clerk_recording'`)).rows[0].id;
+  const letter = async () => (await c.query(`INSERT INTO estatenex_correspondence (relationship_id,direction,subject,body,status,created_by)
+      VALUES ($1,'outbound','FX subject','FX body','draft','fx-drafter') RETURNING id`, [relId])).rows[0].id;
+  const L1 = await letter();
+  const approve = (id, o = {}) => c.query(`UPDATE estatenex_correspondence SET status='approved', sender_name=$2, sender_email=$3, investment_entity=$4, approved_by=$5, approved_at=NOW() WHERE id=$1`,
+    [id, o.name ?? 'FX Sender', o.email ?? 'sender@example.invalid', o.entity ?? 'FX Holdings LLC', o.by ?? 'fx-founder']);
+  await expect('a letter recorded as sent straight from draft', '23514', () => c.query(`UPDATE estatenex_correspondence SET status='sent', sent_by='fx', sent_at=NOW() WHERE id=$1`, [L1]));
+  await expect('approving a letter with no confirmed investment entity', '23514', () => approve(L1, { entity: ' ' }));
+  await expect('approving a letter with no sender identity', '23514', () => approve(L1, { name: '' }));
+  await expect('the drafter approving their own letter', '23514', () => approve(L1, { by: 'fx-drafter' }));
+  const L0 = (await c.query(`INSERT INTO estatenex_correspondence (relationship_id,direction,subject,body,status,created_by)
+      VALUES ($1,'outbound','FX subject','FX body — [name], [investment entity]','draft','fx-drafter') RETURNING id`, [relId])).rows[0].id;
+  await expect('approving a letter that still has signature placeholders', '23514', () => approve(L0));
+  await allowed('the founder approves with sender and entity confirmed', () => approve(L1));
+  await expect('editing an approved letter', '23514', () => c.query(`UPDATE estatenex_correspondence SET body='changed' WHERE id=$1`, [L1]));
+  await expect('recording a send with no sender of record', '23514', () => c.query(`UPDATE estatenex_correspondence SET status='sent' WHERE id=$1`, [L1]));
+  await expect('recording a send while changing the approved wording', '23514', () => c.query(`UPDATE estatenex_correspondence SET status='sent', sent_by='fx-sender', sent_at=NOW(), body='different words' WHERE id=$1`, [L1]));
+  await allowed('recording that a person sent the approved letter', () => c.query(`UPDATE estatenex_correspondence SET status='sent', sent_by='fx-sender', sent_at=NOW() WHERE id=$1`, [L1]));
+  await expect('changing a sent letter', '23514', () => c.query(`UPDATE estatenex_correspondence SET follow_up_on='2027-01-15' WHERE id=$1`, [L1]));
+  await expect('deleting correspondence', '23514', () => c.query(`DELETE FROM estatenex_correspondence WHERE id=$1`, [L1]));
+  await allowed('an agency reply recorded as inbound', () => c.query(`INSERT INTO estatenex_correspondence (relationship_id,direction,subject,body,status,received_at,created_by) VALUES ($1,'inbound','Re: FX','FX summary of reply','received',NOW(),'fx')`, [relId]));
+  await expect("marking terms confirmed without the permitted use", '23514', () => c.query(`UPDATE estatenex_agency_relationships SET approval_status='terms_confirmed', permitted_usage=NULL, updated_by='fx' WHERE id=$1`, [relId]));
+
+  // ── Directive 007 §9: partners ──
+  const partner = (o = {}) => { const r = { category: 'inspector', name: 'FX Inspections', status: 'identified', updated_by: 'fx', ...o };
+    const k = Object.keys(r); return c.query(`INSERT INTO estatenex_partners (${k.join(',')}) VALUES (${k.map((_, i) => `$${i + 1}`).join(',')}) RETURNING id`, k.map((x) => r[x])); };
+  await expect('a partner approved with no evaluation or licence check', '23514', () => partner({ status: 'approved' }));
+  const lic = { license_type: 'Illinois home inspector', license_number: 'FX-450.000', license_verified_on: '2026-12-07', license_verification_source: 'IDFPR license lookup', evaluation: { insurance: 'confirmed' }, evaluated_by: 'fx' };
+  await expect('a licence marked verified with no source', '23514', () => partner({ ...lic, license_verification_source: null }));
+  await allowed('a partner approved after evaluation and a licence check', () => partner({ ...lic, status: 'approved' }));
+  await expect('a partner engaged without an approval reference', '23514', () => partner({ ...lic, status: 'engaged', engagement_scope: 'one inspection', engagement_approved_by: 'fx-founder' }));
+  await expect('an unknown partner category', '23514', () => partner({ category: 'wholesaler' }));
+
   await c.query('ROLLBACK');
   c.release();
   await pool.end();
@@ -154,6 +190,6 @@ main()
   .catch((e) => { bad(`harness error: ${e && e.stack ? e.stack.split('\n').slice(0, 4).join(' | ') : e}`); })
   .finally(() => {
     stopTlsCluster();
-    console.log(fail ? `\nFAIL — ${fail} rule${fail === 1 ? '' : 's'} did not hold` : '\nPASS — ownership is verified only from reviewed documents; reviews, weights and jurisdictions hold');
+    console.log(fail ? `\nFAIL — ${fail} rule${fail === 1 ? '' : 's'} did not hold` : '\nPASS — ownership from reviewed documents; reviews, weights, jurisdictions, correspondence approval and partners hold');
     process.exit(fail ? 1 : 0);
   });

@@ -475,6 +475,15 @@ router.post('/estatenex/pilot/research', ...gate, async (req, res) => {
     const queue = await pilot.researchQueue(q0, { today });
     const want = Array.isArray((req.body || {}).property_ids) && req.body.property_ids.length ? req.body.property_ids.map(Number) : queue.pilot_ids;
     const pins = Object.fromEntries(queue.queue.filter((r) => r.candidate_pin).map((r) => [String(r.property_id), r.candidate_pin]));
+    // Directive 007 §4: named properties outside the sale window (or with no sale scheduled) are researched
+    // too, from their latest parcel match — still only when that match has exactly one candidate parcel.
+    const outside = want.filter((id) => !pins[String(id)]);
+    if (outside.length) {
+      for (const m of (await q0(`SELECT DISTINCT ON (property_id) property_id, candidate_pins FROM estatenex_parcel_matches
+          WHERE property_id = ANY($1) ORDER BY property_id, id DESC`, [outside])).rows) {
+        if (Array.isArray(m.candidate_pins) && m.candidate_pins.length === 1) pins[String(m.property_id)] = m.candidate_pins[0];
+      }
+    }
     const source = await ingest.getSource(q0, 'il_lake_tax_parcel_info');
     if (!source.collection_enabled) return res.status(409).json({ error: 'il_lake_tax_parcel_info is not enabled; record its access review first' });
     const client = politeClient({ accessMethod: source.access_method, minIntervalMs: source.rate_limit_ms, maxRequests: source.max_requests_per_run });
@@ -703,6 +712,113 @@ router.get('/estatenex/daily-cycle/preview', ...gate, async (req, res) => {
 router.post('/estatenex/daily-cycle/run', ...gate, async (req, res) => {
   try { res.json(await asActor(req, (q) => readiness.runDailyCycle(q, { today: chicagoToday(), by: userLabel(req), trigger: 'manual' }))); }
   catch (e) { if (e.status) return res.status(e.status).json({ error: e.message }); fail(res, e, 'run the daily cycle'); }
+});
+
+// ── COUNTY RELATIONSHIPS, CORRESPONDENCE APPROVAL QUEUE, PARTNERS (Founder Directive 007 §3, §9) ──
+// EstateNex never sends correspondence. A letter is drafted, approved by the super admin with the
+// confirmed sender and investment entity, sent by a PERSON outside the system, and then recorded here.
+router.get('/estatenex/agencies', ...gate, async (req, res) => {
+  try {
+    const agencies = (await query(`SELECT * FROM estatenex_agency_relationships ORDER BY state, county, department`)).rows;
+    const letters = (await query(`SELECT id, relationship_id, direction, subject, body, status, sender_name, investment_entity, approved_by, approved_at,
+        sent_by, sent_at, received_at, follow_up_on, created_by, created_at FROM estatenex_correspondence ORDER BY id`)).rows;
+    res.json(agencies.map((a) => ({ ...a, correspondence: letters.filter((l) => String(l.relationship_id) === String(a.id)) })));
+  } catch (e) { fail(res, e, 'list county relationships'); }
+});
+router.post('/estatenex/agencies/:id/status', ...gate, async (req, res) => {
+  try {
+    const id = propId(req); if (!id) return res.status(400).json({ error: 'bad id' });
+    const b = req.body || {};
+    const r = await asActor(req, async (q) => (await q(`UPDATE estatenex_agency_relationships SET approval_status = COALESCE($2, approval_status), next_follow_up = COALESCE($3::date, next_follow_up),
+        permitted_usage = COALESCE($4, permitted_usage), subscription_options = COALESCE($5, subscription_options), freshness = COALESCE($6, freshness),
+        updated_by = $7, updated_at = NOW() WHERE id = $1 RETURNING id, approval_status, next_follow_up`,
+      [id, b.approval_status || null, b.next_follow_up || null, b.permitted_usage || null, b.subscription_options || null, b.freshness || null, userLabel(req)])).rows[0]);
+    if (!r) return res.status(404).json({ error: 'not found' });
+    res.json(r);
+  } catch (e) { pgRefusal(res, e); }
+});
+router.post('/estatenex/agencies/:id/correspondence', ...gate, async (req, res) => {
+  try {
+    const id = propId(req); if (!id) return res.status(400).json({ error: 'bad id' });
+    const b = req.body || {};
+    const inbound = b.direction === 'inbound';
+    const r = await asActor(req, async (q) => (await q(`INSERT INTO estatenex_correspondence (relationship_id, direction, subject, body, status, received_at, follow_up_on, created_by)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id, status`,
+      [id, inbound ? 'inbound' : 'outbound', b.subject, b.body, inbound ? 'received' : 'draft', inbound ? (b.received_at || new Date()) : null, b.follow_up_on || null, userLabel(req)])).rows[0]);
+    res.json(r);
+  } catch (e) { pgRefusal(res, e); }
+});
+router.post('/estatenex/correspondence/:id/approve', ...gate, superAdminOnly, async (req, res) => {
+  try {
+    const id = propId(req); if (!id) return res.status(400).json({ error: 'bad id' });
+    const b = req.body || {};
+    const r = await asActor(req, async (q) => {
+      const cur = (await q(`SELECT body, created_by FROM estatenex_correspondence WHERE id=$1 AND direction='outbound'`, [id])).rows[0];
+      if (!cur) return null;
+      if (cur.created_by === userLabel(req)) throw Object.assign(new Error('refused: the person who drafted a letter cannot approve it'), { status: 409 });
+      // The signature placeholders are filled from the confirmed sender details; the database refuses any left over.
+      const fill = { '[name]': b.sender_name, '[investment entity]': b.investment_entity, '[email]': b.sender_email, '[phone]': b.sender_phone };
+      let body = cur.body;
+      for (const [k, v] of Object.entries(fill)) if (v) body = body.split(k).join(String(v));
+      const left = (body.match(/\[(name|investment entity|phone|email)\]/g) || []);
+      if (left.length) throw Object.assign(new Error(`refused: the letter still has ${[...new Set(left)].join(', ')} — supply sender_name, investment_entity, sender_email and sender_phone`), { status: 409 });
+      return (await q(`UPDATE estatenex_correspondence SET status='approved', body=$6, sender_name=$2, sender_email=$3, investment_entity=$4,
+          approved_by=$5, approved_at=NOW() WHERE id=$1 RETURNING id, status, approved_at`,
+        [id, b.sender_name || null, b.sender_email || null, b.investment_entity || null, userLabel(req), body])).rows[0];
+    });
+    if (!r) return res.status(404).json({ error: 'not found' });
+    res.json(r);
+  } catch (e) { if (e.status) return res.status(e.status).json({ error: e.message }); pgRefusal(res, e); }
+});
+router.post('/estatenex/correspondence/:id/record-sent', ...gate, async (req, res) => {
+  try {
+    const id = propId(req); if (!id) return res.status(400).json({ error: 'bad id' });
+    const b = req.body || {};
+    const r = await asActor(req, async (q) => (await q(`UPDATE estatenex_correspondence SET status='sent', sent_by=$2, sent_at=COALESCE($3::timestamptz, NOW()), follow_up_on=COALESCE($4::date, follow_up_on)
+        WHERE id=$1 RETURNING id, status, sent_at`, [id, userLabel(req), b.sent_at || null, b.follow_up_on || null])).rows[0]);
+    if (!r) return res.status(404).json({ error: 'not found' });
+    res.json(r);
+  } catch (e) { pgRefusal(res, e); }
+});
+router.post('/estatenex/correspondence/:id/withdraw', ...gate, async (req, res) => {
+  try {
+    const id = propId(req); if (!id) return res.status(400).json({ error: 'bad id' });
+    const r = await asActor(req, async (q) => (await q(`UPDATE estatenex_correspondence SET status='withdrawn' WHERE id=$1 RETURNING id, status`, [id])).rows[0]);
+    if (!r) return res.status(404).json({ error: 'not found' });
+    res.json(r);
+  } catch (e) { pgRefusal(res, e); }
+});
+router.get('/estatenex/partners', ...gate, async (req, res) => {
+  try { res.json((await query(`SELECT * FROM estatenex_partners ORDER BY category, name`)).rows); }
+  catch (e) { fail(res, e, 'list partners'); }
+});
+router.post('/estatenex/partners', ...gate, async (req, res) => {
+  try {
+    const b = req.body || {};
+    if (['approved', 'engaged'].includes(b.status)) return res.status(409).json({ error: 'refused: add the partner first, then approve or engage through the status route' });
+    const r = await asActor(req, async (q) => (await q(`INSERT INTO estatenex_partners (category, name, organization, business_contact, service_area, license_type, license_number,
+        license_verified_on, license_verification_source, notes, status, updated_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,COALESCE($11,'identified'),$12) RETURNING id, status`,
+      [b.category, b.name, b.organization || null, b.business_contact || null, b.service_area || null, b.license_type || null, b.license_number || null,
+        b.license_verified_on || null, b.license_verification_source || null, b.notes || null, b.status || null, userLabel(req)])).rows[0]);
+    res.json(r);
+  } catch (e) { pgRefusal(res, e); }
+});
+// Evaluation and approval: admin. Engagement (a paid service): super admin only, with an approval reference.
+router.post('/estatenex/partners/:id/status', ...gate, async (req, res) => {
+  try {
+    const id = propId(req); if (!id) return res.status(400).json({ error: 'bad id' });
+    const b = req.body || {};
+    if (b.status === 'engaged' && req.user.role !== 'super_admin') return res.status(403).json({ error: 'only the super admin can engage a paid service' });
+    const r = await asActor(req, async (q) => (await q(`UPDATE estatenex_partners SET status=$2, evaluation=COALESCE($3::jsonb, evaluation), evaluated_by=CASE WHEN $3::jsonb IS NULL THEN evaluated_by ELSE $6 END,
+        license_type=COALESCE($7, license_type), license_number=COALESCE($8, license_number), license_verified_on=COALESCE($9::date, license_verified_on),
+        license_verification_source=COALESCE($10, license_verification_source), engagement_scope=COALESCE($4, engagement_scope),
+        engagement_approved_by=CASE WHEN $2='engaged' THEN $6 ELSE engagement_approved_by END, engagement_approval_ref=COALESCE($5, engagement_approval_ref),
+        updated_by=$6, updated_at=NOW() WHERE id=$1 RETURNING id, status`,
+      [id, b.status, b.evaluation ? JSON.stringify(b.evaluation) : null, b.engagement_scope || null, b.engagement_approval_ref || null, userLabel(req),
+        b.license_type || null, b.license_number || null, b.license_verified_on || null, b.license_verification_source || null])).rows[0]);
+    if (!r) return res.status(404).json({ error: 'not found' });
+    res.json(r);
+  } catch (e) { pgRefusal(res, e); }
 });
 
 // ── CONTACTS: personal information (Directive 004 §4, Directive 005 §8) ──

@@ -285,6 +285,20 @@ cron.schedule('11,26,41,56 * * * *', withAlerts('heartbeat-watchdog', async () =
     + `alert_failures_24h=${r.channel.failures24h} recipient=${r.channel.recipient}`);
 }));
 
+// Daily 06:30 Chicago: the EstateNex morning briefing (Founder Directives 006 §12, 007 §10). It runs every day
+// so the watchdog sees it, but does NOTHING unless ESTATENEX_DAILY_CYCLE_ENABLED=1 (founder approval after
+// production validation). It collects from no source: it summarises what authorised collection recorded.
+cron.schedule('30 6 * * *', withAlerts('estatenex-daily-briefing', async () => {
+  const readiness = require('./src/lib/estatenex/readiness');
+  if (!readiness.cycleEnabled()) { console.log('[CRON] EstateNex daily briefing — not activated (ESTATENEX_DAILY_CYCLE_ENABLED)'); return; }
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+  const r = await require('./src/lib/db').withTransaction(async (c) => {
+    await c.query(`SELECT set_config('estatenex.actor', 'cron:estatenex-daily-briefing', true)`);
+    return readiness.runDailyCycle((sql, p) => c.query(sql, p), { today, by: 'cron:estatenex-daily-briefing', trigger: 'scheduled' });
+  });
+  console.log(`[CRON] EstateNex daily briefing — run ${r.id} ${r.status}: ${r.summary.new_records} new records, ${r.summary.capital_compatible.length} capital-compatible, ${r.summary.founder_decisions.length} decisions`);
+}), { timezone: 'America/Chicago' });
+
 // Daily: retention sweep for the encrypted Gmail draft archive (owner-approved clean-up, 5 Dec 2026).
 // Decrypts a sample to prove the key still opens the archive, and reports rows past the 90-day
 // retention. It purges ONLY rows whose manifest has an owner purge approval; the database trigger

@@ -30,9 +30,16 @@ const OWNERSHIP_TYPES = ['individual', 'joint_tenancy', 'tenancy_by_entirety', '
 const VERIFY_RESULTS = ['verified', 'rejected', 'conflict'];
 const JURISDICTION_STATUSES = ['research', 'approved_for_research', 'active'];
 const MAX_DOC_BYTES = 10 * 1024 * 1024;
+// Founder Directive 007 §3 and §9 — the county relationship registry, its correspondence approval queue,
+// and the professional partner registry.
+const RELATIONSHIP_STATUSES = ['not_contacted', 'draft_ready', 'approved_to_send', 'sent', 'responded', 'terms_confirmed', 'declined', 'on_hold'];
+const CORRESPONDENCE_STATUSES = ['draft', 'approved', 'sent', 'received', 'withdrawn'];
+const PARTNER_CATEGORIES = ['attorney', 'title_escrow', 'broker', 'appraiser', 'general_contractor', 'inspector', 'lender', 'property_manager'];
+const PARTNER_STATUSES = ['identified', 'under_evaluation', 'approved', 'engaged', 'rejected', 'inactive'];
 
 const CREATED_TABLES = Object.freeze(['estatenex_evidence_documents', 'estatenex_ownership_verifications', 'estatenex_comp_reviews',
-  'estatenex_valuation_reviews', 'estatenex_renovation_scopes', 'estatenex_scoring_configs', 'estatenex_jurisdictions', 'estatenex_daily_runs']);
+  'estatenex_valuation_reviews', 'estatenex_renovation_scopes', 'estatenex_scoring_configs', 'estatenex_jurisdictions', 'estatenex_daily_runs',
+  'estatenex_agency_relationships', 'estatenex_correspondence', 'estatenex_partners']);
 const ROLLBACK_ORDER = Object.freeze([...CREATED_TABLES].reverse());
 const PRECONDITIONS = Object.freeze([
   { name: 'EstateNex pilot applied', table: 'estatenex_contact_access_grants', what: `the pilot module (${P.VERSION}) must be applied first` },
@@ -246,6 +253,116 @@ const DDL = [
   ...appendOnly('estatenex_daily_runs'),
   // Evidence documents are not copied into the audit log (it would duplicate the file bytes); the
   // table is append-only and records who uploaded what, when, with its hash.
+  // ── county relationships (Directive 007 §3) ──
+  `CREATE TABLE IF NOT EXISTS estatenex_agency_relationships (
+     id                 BIGSERIAL PRIMARY KEY,
+     key                TEXT NOT NULL UNIQUE CHECK (key ~ '^[a-z0-9_]+$'),
+     state              TEXT NOT NULL CHECK (state ~ '^[A-Z]{2}$'),
+     county             TEXT NOT NULL,
+     department         TEXT NOT NULL,
+     official_contact   TEXT,
+     contact_basis      TEXT NOT NULL CHECK (contact_basis IN ('official_site','directory_to_confirm','unknown')),
+     data_available     TEXT,
+     permitted_usage    TEXT,
+     subscription_options TEXT,
+     api_bulk           TEXT,
+     freshness          TEXT,
+     source_keys        TEXT[] NOT NULL DEFAULT '{}',
+     approval_status    TEXT NOT NULL DEFAULT 'not_contacted' CHECK (approval_status IN (${q(RELATIONSHIP_STATUSES)})),
+     next_follow_up     DATE,
+     updated_by         TEXT NOT NULL,
+     updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     CHECK (approval_status <> 'terms_confirmed' OR length(btrim(coalesce(permitted_usage, ''))) > 0)
+   )`,
+  `DROP TRIGGER IF EXISTS trg_estatenex_agency_relationships_audit ON estatenex_agency_relationships`,
+  `CREATE TRIGGER trg_estatenex_agency_relationships_audit AFTER INSERT OR UPDATE ON estatenex_agency_relationships FOR EACH ROW EXECUTE FUNCTION estatenex_audit()`,
+
+  // Correspondence: EstateNex never sends anything. 'sent' records that a PERSON sent an approved letter.
+  // Approval needs the confirmed sender identity and investment entity (Directive 007 §3) and a different
+  // person from the drafter; once approved the wording and the sender are frozen.
+  `CREATE TABLE IF NOT EXISTS estatenex_correspondence (
+     id               BIGSERIAL PRIMARY KEY,
+     relationship_id  BIGINT NOT NULL REFERENCES estatenex_agency_relationships(id) ON DELETE RESTRICT,
+     direction        TEXT NOT NULL CHECK (direction IN ('outbound','inbound')),
+     subject          TEXT NOT NULL CHECK (length(btrim(subject)) > 0),
+     body             TEXT NOT NULL CHECK (length(btrim(body)) > 0),
+     status           TEXT NOT NULL CHECK (status IN (${q(CORRESPONDENCE_STATUSES)})),
+     sender_name      TEXT,
+     sender_email     TEXT CHECK (sender_email IS NULL OR sender_email ~ '^[^@[:space:]]+@[^@[:space:]]+\\.[^@[:space:]]+$'),
+     investment_entity TEXT,
+     approved_by      TEXT,
+     approved_at      TIMESTAMPTZ,
+     sent_by          TEXT,
+     sent_at          TIMESTAMPTZ,
+     received_at      TIMESTAMPTZ,
+     follow_up_on     DATE,
+     created_by       TEXT NOT NULL,
+     created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     CHECK (direction = 'outbound' OR (status = 'received' AND received_at IS NOT NULL)),
+     CHECK (direction = 'inbound' OR status IN ('draft','approved','sent','withdrawn')),
+     CHECK (status NOT IN ('approved','sent') OR (length(btrim(coalesce(sender_name,''))) > 0 AND sender_email IS NOT NULL
+            AND length(btrim(coalesce(investment_entity,''))) > 0 AND approved_by IS NOT NULL AND approved_at IS NOT NULL)),
+     CHECK (approved_by IS NULL OR approved_by <> created_by),
+     -- an approved letter carries no unfilled placeholder such as [name] or [investment entity]
+     CHECK (status NOT IN ('approved','sent') OR body !~ '\\[(name|investment entity|phone|email)\\]'),
+     CHECK (status <> 'sent' OR (sent_by IS NOT NULL AND sent_at IS NOT NULL))
+   )`,
+  `CREATE OR REPLACE FUNCTION estatenex_correspondence_guard() RETURNS trigger AS $fn$
+     BEGIN
+       IF TG_OP = 'DELETE' THEN RAISE EXCEPTION 'estatenex correspondence: records are kept; withdraw a draft instead' USING ERRCODE = 'check_violation'; END IF;
+       IF OLD.status IN ('sent','received','withdrawn') THEN
+         RAISE EXCEPTION 'estatenex correspondence: a % letter is final', OLD.status USING ERRCODE = 'check_violation';
+       END IF;
+       IF NOT ((OLD.status = 'draft' AND NEW.status IN ('draft','approved','withdrawn')) OR (OLD.status = 'approved' AND NEW.status IN ('sent','withdrawn'))) THEN
+         RAISE EXCEPTION 'estatenex correspondence: % → % is not allowed', OLD.status, NEW.status USING ERRCODE = 'check_violation';
+       END IF;
+       IF OLD.status = 'approved' AND (NEW.subject, NEW.body, NEW.sender_name, NEW.sender_email, NEW.investment_entity, NEW.approved_by, NEW.approved_at)
+            IS DISTINCT FROM (OLD.subject, OLD.body, OLD.sender_name, OLD.sender_email, OLD.investment_entity, OLD.approved_by, OLD.approved_at) THEN
+         RAISE EXCEPTION 'estatenex correspondence: an approved letter cannot be changed; withdraw it and draft a new one' USING ERRCODE = 'check_violation';
+       END IF;
+       IF NEW.relationship_id <> OLD.relationship_id OR NEW.direction <> OLD.direction OR NEW.created_by <> OLD.created_by THEN
+         RAISE EXCEPTION 'estatenex correspondence: recipient, direction and drafter are fixed' USING ERRCODE = 'check_violation';
+       END IF;
+       RETURN NEW;
+     END; $fn$ LANGUAGE plpgsql`,
+  `DROP TRIGGER IF EXISTS trg_estatenex_correspondence_guard ON estatenex_correspondence`,
+  `CREATE TRIGGER trg_estatenex_correspondence_guard BEFORE UPDATE OR DELETE ON estatenex_correspondence FOR EACH ROW EXECUTE FUNCTION estatenex_correspondence_guard()`,
+  `DROP TRIGGER IF EXISTS trg_estatenex_correspondence_audit ON estatenex_correspondence`,
+  `CREATE TRIGGER trg_estatenex_correspondence_audit AFTER INSERT OR UPDATE ON estatenex_correspondence FOR EACH ROW EXECUTE FUNCTION estatenex_audit()`,
+
+  // ── professional partners (Directive 007 §9) ── business contacts only; nobody is engaged without approval
+  `CREATE TABLE IF NOT EXISTS estatenex_partners (
+     id                 BIGSERIAL PRIMARY KEY,
+     category           TEXT NOT NULL CHECK (category IN (${q(PARTNER_CATEGORIES)})),
+     name               TEXT NOT NULL CHECK (length(btrim(name)) > 0),
+     organization       TEXT,
+     business_contact   TEXT,
+     service_area       TEXT,
+     license_type       TEXT,
+     license_number     TEXT,
+     license_verified_on DATE,
+     license_verification_source TEXT,
+     evaluation         JSONB NOT NULL DEFAULT '{}'::jsonb,
+     evaluated_by       TEXT,
+     status             TEXT NOT NULL DEFAULT 'identified' CHECK (status IN (${q(PARTNER_STATUSES)})),
+     engagement_scope   TEXT,
+     engagement_approved_by TEXT,
+     engagement_approval_ref TEXT,
+     notes              TEXT,
+     updated_by         TEXT NOT NULL,
+     updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     CHECK (jsonb_typeof(evaluation) = 'object'),
+     CHECK (license_verified_on IS NULL OR length(btrim(coalesce(license_verification_source,''))) > 0),
+     -- Approved means evaluated, and licensed where Illinois licenses the trade (contractors are licensed
+     -- by municipality, so a general contractor needs the license reference it holds there).
+     CHECK (status NOT IN ('approved','engaged') OR (evaluation <> '{}'::jsonb AND evaluated_by IS NOT NULL
+            AND license_verified_on IS NOT NULL AND length(btrim(coalesce(license_number,''))) > 0)),
+     CHECK (status <> 'engaged' OR (length(btrim(coalesce(engagement_scope,''))) > 0 AND engagement_approved_by IS NOT NULL
+            AND length(btrim(coalesce(engagement_approval_ref,''))) > 0))
+   )`,
+  `DROP TRIGGER IF EXISTS trg_estatenex_partners_audit ON estatenex_partners`,
+  `CREATE TRIGGER trg_estatenex_partners_audit AFTER INSERT OR UPDATE ON estatenex_partners FOR EACH ROW EXECUTE FUNCTION estatenex_audit()`,
+
   ...['estatenex_ownership_verifications', 'estatenex_comp_reviews', 'estatenex_valuation_reviews',
     'estatenex_renovation_scopes', 'estatenex_scoring_configs'].flatMap(audited),
 ];
@@ -254,6 +371,8 @@ const SEED_ACTOR = `migration:${VERSION}`;
 const lit = (v) => (v === null || v === undefined ? 'NULL' : `'${String(v).replace(/'/g, "''")}'`);
 // Research as of 7 December 2026. Every row is 'research' — nothing here activates a market.
 const JURISDICTION_SEED = require('./jurisdictions-seed');
+// Public agency contact details only (official sites, 7 Dec 2026). No correspondence text lives in the repo.
+const AGENCY_SEED = require('./agencies-seed');
 const SEED = [
   `INSERT INTO estatenex_scoring_configs (weights, note, set_by)
    SELECT '${JSON.stringify(DEFAULT_WEIGHTS)}'::jsonb, 'Founder Directive 006 §6 initial weights', '${SEED_ACTOR}'
@@ -263,6 +382,11 @@ const SEED = [
    VALUES ${JURISDICTION_SEED.map((j) => `(${[j.state, j.name, 'research', j.foreclosure_process, j.data_sources, j.transaction_rules, j.licensing,
     j.acquisition_partners, j.operating_costs, j.open_questions, j.researched_at].map(lit).join(', ')}, '${SEED_ACTOR}')`).join(',\n          ')}
    ON CONFLICT (state) DO NOTHING`,
+  `INSERT INTO estatenex_agency_relationships (key, state, county, department, official_contact, contact_basis, data_available, permitted_usage,
+       subscription_options, api_bulk, freshness, source_keys, approval_status, updated_by)
+   VALUES ${AGENCY_SEED.map((a) => `(${[a.key, a.state, a.county, a.department, a.official_contact, a.contact_basis, a.data_available, a.permitted_usage,
+    a.subscription_options, a.api_bulk, a.freshness].map(lit).join(', ')}, ARRAY[${(a.source_keys || []).map(lit).join(',')}]::text[], 'not_contacted', '${SEED_ACTOR}')`).join(',\n          ')}
+   ON CONFLICT (key) DO NOTHING`,
 ];
 
 // Run BEFORE this module's tables are dropped: the column on a foundation table references them.
@@ -272,10 +396,12 @@ const ROLLBACK_EXTRA_DDL = Object.freeze([
   'DROP VIEW IF EXISTS estatenex_comp_reviews_current',
   'DROP FUNCTION IF EXISTS estatenex_ownership_verification_gate() CASCADE',
   'DROP FUNCTION IF EXISTS estatenex_ownership_verification_apply() CASCADE',
-  ...CREATED_TABLES.filter((t) => t !== 'estatenex_jurisdictions').map((t) => `DROP FUNCTION IF EXISTS ${t}_append_only() CASCADE`),
+  'DROP FUNCTION IF EXISTS estatenex_correspondence_guard() CASCADE',
+  ...CREATED_TABLES.filter((t) => !['estatenex_jurisdictions', 'estatenex_agency_relationships', 'estatenex_correspondence', 'estatenex_partners'].includes(t)).map((t) => `DROP FUNCTION IF EXISTS ${t}_append_only() CASCADE`),
 ]);
 
 module.exports = {
   VERSION, CREATED_TABLES, ROLLBACK_ORDER, PRECONDITIONS, ROLLBACK_EXTRA_DDL, SEED, SEED_ACTOR, DDL: [...DDL, ...SEED],
+  RELATIONSHIP_STATUSES, CORRESPONDENCE_STATUSES, PARTNER_CATEGORIES, PARTNER_STATUSES, AGENCY_SEED,
   DOC_KINDS, OWNERSHIP_DOC_KINDS, OWNERSHIP_TYPES, VERIFY_RESULTS, JURISDICTION_STATUSES, MAX_DOC_BYTES, JURISDICTION_SEED,
 };

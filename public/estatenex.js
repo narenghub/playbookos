@@ -461,7 +461,36 @@ async function enSourcesPage() {
     + '<td>' + (s.base_url ? enLink(s.base_url, 'official ↗') : enDash) + '</td></tr>').join('');
   c.innerHTML = '<div class="sn"><div class="sn-head"><div><h2>Source Registry</h2><p class="sn-sub">Every data source, its access basis and its health. <strong>A source is collected automatically only after a person records an authorised access review</strong> with the permitted usage and the terms; the database refuses anything else. Public accessibility is not permission.</p></div></div>'
     + '<div class="sn-table-wrap"><table class="sn-table"><thead><tr><th>Source</th><th>Jurisdiction</th><th>Access</th><th>Permitted usage / terms</th><th>Schedule / status</th><th>Last success</th><th>Records</th><th>Cost · reliability · contact</th><th></th></tr></thead><tbody>' + rows + '</tbody></table></div></div>';
+  c.querySelector('.sn').insertAdjacentHTML('beforeend', '<div id="en-agencies"></div><div id="en-partners"></div>');
+  enLoadRegistries();
 }
+
+// ── County relationships, correspondence approval queue, partners (Directive 007 §3, §9) ──
+// Nothing here sends anything: a letter is approved with a confirmed sender and entity, sent by a person, then recorded.
+async function enLoadRegistries() {
+  const host = document.getElementById('en-agencies'); const ph = document.getElementById('en-partners');
+  if (!host) return;
+  const [ag, pa] = await Promise.all([apGet('/estatenex/agencies'), apGet('/estatenex/partners')]);
+  if (!ag.ok) { host.innerHTML = apErrorCard('County relationships', ag, 'enLoadRegistries()'); return; }
+  const ST = { not_contacted: 's-new', draft_ready: 's-proposal_sent', approved_to_send: 's-proposal_sent', sent: 's-proposal_sent', responded: 's-signed', terms_confirmed: 's-signed', declined: 's-lost', on_hold: 's-new' };
+  const rows = ag.data.map(a => {
+    const letters = (a.correspondence || []).map(l => pill(l.status === 'draft' ? 's-new' : l.status === 'approved' ? 's-proposal_sent' : 's-signed', l.direction + ' · ' + l.status) + ' <span class="sn-fine">' + enEsc(l.subject) + '</span>').join('<br>');
+    return '<tr><td><span class="sn-strong">' + enEsc(a.county + ' — ' + a.department) + '</span><span class="sn-sub2">' + enEsc(a.official_contact || '') + (a.contact_basis !== 'official_site' ? ' (confirm)' : '') + '</span></td>'
+      + '<td class="sn-fine">' + enEsc(a.data_available || '') + '</td><td class="sn-fine">' + enEsc(a.permitted_usage || '') + '</td>'
+      + '<td class="sn-fine">' + enEsc(a.subscription_options || '') + '<br>' + enEsc(a.api_bulk || '') + '</td><td class="sn-fine">' + enEsc(a.freshness || '') + '</td>'
+      + '<td>' + pill(ST[a.approval_status] || 's-new', a.approval_status.replace(/_/g, ' ')) + (a.next_follow_up ? '<span class="sn-sub2">follow up ' + enEsc(String(a.next_follow_up).slice(0, 10)) + '</span>' : '') + '</td>'
+      + '<td>' + (letters || '<span class="sn-fine">none</span>') + '</td></tr>';
+  }).join('');
+  host.innerHTML = enPanel('County relationships', '<div class="sn-table-wrap"><table class="sn-table"><thead><tr><th>Agency</th><th>Data</th><th>Permitted use</th><th>Subscription / API</th><th>Freshness</th><th>Status</th><th>Correspondence</th></tr></thead><tbody>' + rows + '</tbody></table></div>',
+    'EstateNex never sends letters. Approval requires a confirmed sender and investment entity.');
+  if (!ph) return;
+  if (!pa.ok) { ph.innerHTML = apErrorCard('Professional partners', pa, 'enLoadRegistries()'); return; }
+  const prow = pa.data.map(p => '<tr><td>' + enEsc(p.category.replace(/_/g, ' ')) + '</td><td><span class="sn-strong">' + enEsc(p.name) + '</span><span class="sn-sub2">' + enEsc(p.organization || '') + '</span></td>'
+    + '<td class="sn-fine">' + enEsc([p.license_type, p.license_number].filter(Boolean).join(' · ')) + (p.license_verified_on ? '<br>verified ' + enEsc(String(p.license_verified_on).slice(0, 10)) : '') + '</td>'
+    + '<td>' + pill(p.status === 'approved' || p.status === 'engaged' ? 's-signed' : p.status === 'rejected' ? 's-lost' : 's-new', p.status.replace(/_/g, ' ')) + '</td></tr>').join('');
+  ph.innerHTML = enPanel('Professional partners', prow ? '<table class="sn-table"><tbody>' + prow + '</tbody></table>' : '<p class="sn-fine">No partners recorded yet. Nobody is engaged without founder approval.</p>');
+}
+window.enLoadRegistries = enLoadRegistries;
 
 /* ── COLLECTION HISTORY ───────────────────────────────────────────────── */
 async function enRunsPage() {

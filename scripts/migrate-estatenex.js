@@ -63,6 +63,7 @@ Usage: node scripts/migrate-estatenex.js --check | --apply | --rollback --i-unde
     if (t === 'estatenex_sources') sql += ` WHERE key <> ALL($1)`;
     if (t === 'estatenex_scoring_configs') sql += ` WHERE set_by <> '${readiness.SEED_ACTOR}'`;
     if (t === 'estatenex_jurisdictions') sql += ` WHERE updated_by <> '${readiness.SEED_ACTOR}'`;
+    if (t === 'estatenex_agency_relationships') sql += ` WHERE updated_by <> '${readiness.SEED_ACTOR}'`;
     if (t === 'estatenex_audit_log') sql += ` WHERE COALESCE(actor,'') <> ''`;
     const n = (await query(sql, t === 'estatenex_sources' ? [SEED_SOURCE_KEYS] : [])).rows[0].n;
     if (n) counts[t] = n;

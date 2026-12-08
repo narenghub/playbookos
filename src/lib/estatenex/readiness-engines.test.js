@@ -94,3 +94,17 @@ test('strategies: A computed at the conservative value with a downside; B and C 
   assert.equal(r.B.status, 'held'); assert.equal(r.C.status, 'held');
   assert.equal(r.D.verdict, 'continue research');
 });
+
+test('capital screen (Directive 007 §8): a ceiling below the band is not compatible; cash is taken at the band-capped price', () => {
+  const { capitalScreen } = require('./readiness');
+  const A = (mao, cash) => ({ strategies: { A: { max_offer_cents: mao, cash_required_cents: cash, downside: { max_offer_cents: mao - 1500000 } } } });
+  assert.equal(capitalScreen(A(3600000, 8625000)).status, 'below_band');
+  const ok = capitalScreen(A(11842125, 16800000));
+  assert.equal(ok.status, 'compatible'); assert.equal(ok.screening_price_cents, 11842125); assert.equal(ok.concurrent_at_max, 1);
+  const capped = capitalScreen(A(18015000, 25000000));       // ceiling above the band: cash at $120,000, not at the ceiling
+  assert.equal(capped.screening_price_cents, 12000000); assert.equal(capped.cash_required_cents, 25000000 - 6015000);
+  assert.equal(capitalScreen(A(48937500, 60000000)).status, 'above_capital', '$600,000 − ($489,375 − $120,000) is still over $200,000');
+  const priced = capitalScreen({ ...A(11842125, 16800000), valuation: { assessor_implied_value: { dollars: 217494 } } });
+  assert.equal(priced.status, 'compatible'); assert.equal(priced.discount_to_assessor_implied_pct, 46); assert.equal(priced.deep_discount, true);
+  assert.equal(capitalScreen({ strategies: { A: null } }).status, 'insufficient_evidence');
+});

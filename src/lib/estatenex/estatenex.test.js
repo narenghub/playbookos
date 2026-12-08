@@ -61,6 +61,10 @@ const REVIEWED_WRITES = [
   'post /estatenex/properties/:id/documents', 'post /estatenex/properties/:id/ownership-verifications', 'post /estatenex/comp-reviews',
   'post /estatenex/properties/:id/valuation-reviews', 'post /estatenex/properties/:id/renovation-scopes', 'post /estatenex/scoring-config',
   'post /estatenex/daily-cycle/run',
+  // Founder Directive 007
+  'post /estatenex/agencies/:id/status', 'post /estatenex/agencies/:id/correspondence', 'post /estatenex/correspondence/:id/approve',
+  'post /estatenex/correspondence/:id/record-sent', 'post /estatenex/correspondence/:id/withdraw', 'post /estatenex/partners',
+  'post /estatenex/partners/:id/status',
 ];
 
 test('contact access is decided by an active grant, not by role; every access and refusal is logged', async () => {
