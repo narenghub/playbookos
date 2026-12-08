@@ -531,6 +531,9 @@ router.post('/estatenex/properties/:id/ownership', ...gate, async (req, res) => 
     if (!acq.OWNERSHIP_ROLES.includes(b.role)) return res.status(400).json({ error: `role must be one of ${acq.OWNERSHIP_ROLES.join(', ')}` });
     if (!b.owner_name || !b.source_key) return res.status(400).json({ error: 'owner_name and source_key are required' });
     const verified = b.verification_status === 'verified';
+    // Directive 006 §5: a recorded owner is verified only through an ownership verification made from an
+    // uploaded deed or title commitment and reviewed by a second person — never from a transfer number here.
+    if (verified && b.role === 'recorded_owner') return res.status(409).json({ error: 'refused: verify a recorded owner through POST /estatenex/properties/:id/ownership-verifications, from an uploaded deed' });
     const r = await asActor(req, async (q) => {
       const src = (await q(`SELECT id FROM estatenex_sources WHERE key=$1`, [b.source_key])).rows[0];
       if (!src) throw Object.assign(new Error('unknown source'), { status: 400 });
@@ -542,6 +545,164 @@ router.post('/estatenex/properties/:id/ownership', ...gate, async (req, res) => 
     });
     res.json(r);
   } catch (e) { res.status(e.status || (e.code === '23514' ? 409 : 500)).json({ error: e.code === '23514' ? `refused: ${e.message}` : e.message }); }
+});
+
+// ── ACQUISITION READINESS (Founder Directive 006) ──────────────────────────────
+// Evidence documents (stored bytes + SHA-256), ownership verification by a second person, comparable
+// and valuation reviews, renovation scopes, scoring weights, jurisdictions, the readiness dossier and
+// the daily cycle (prepared, off unless ESTATENEX_DAILY_CYCLE_ENABLED=1). Nothing here contacts anyone.
+const readinessSchema = require('../lib/estatenex/readiness-schema');
+const readiness = require('../lib/estatenex/readiness');
+const { reviewValuation, ValuationInputError } = require('../lib/estatenex/valuation');
+const { estimateRenovation, RenovationInputError } = require('../lib/estatenex/renovation');
+const { validateWeights, ScoringInputError } = require('../lib/estatenex/scoring');
+const crypto = require('crypto');
+const DOC_MIME = ['application/pdf', 'image/png', 'image/jpeg', 'image/tiff'];
+const propId = (req) => { const id = Number(req.params.id); return Number.isSafeInteger(id) && id > 0 ? id : null; };
+const userLabel = (req) => String(req.user.id);
+const rawDoc = express.raw({ type: 'application/octet-stream', limit: readinessSchema.MAX_DOC_BYTES });
+
+router.get('/estatenex/properties/:id/readiness', ...gate, async (req, res) => {
+  try {
+    const id = propId(req); if (!id) return res.status(400).json({ error: 'bad property id' });
+    const r = await readiness.dossier((sql, p) => query(sql, p), id, { today: chicagoToday() });
+    if (!r) return res.status(404).json({ error: 'not found' });
+    res.json(r);
+  } catch (e) { fail(res, e, 'build the readiness dossier'); }
+});
+router.get('/estatenex/properties/:id/documents', ...gate, async (req, res) => {
+  try {
+    const id = propId(req); if (!id) return res.status(400).json({ error: 'bad property id' });
+    res.json((await query(`SELECT d.id, d.kind, d.document_ref, d.recording_date, d.filename, d.mime_type, d.size_bytes, d.sha256, d.obtained_via, d.uploaded_by, d.uploaded_at, s.key AS source_key
+        FROM estatenex_evidence_documents d JOIN estatenex_sources s ON s.id = d.source_id WHERE d.property_id=$1 ORDER BY d.id`, [id])).rows);
+  } catch (e) { fail(res, e, 'list evidence documents'); }
+});
+router.get('/estatenex/documents/:id/content', ...gate, async (req, res) => {
+  try {
+    const id = propId(req); if (!id) return res.status(400).json({ error: 'bad document id' });
+    const d = (await query(`SELECT filename, mime_type, content, sha256 FROM estatenex_evidence_documents WHERE id=$1`, [id])).rows[0];
+    if (!d) return res.status(404).json({ error: 'not found' });
+    res.set({ 'Content-Type': d.mime_type, 'Content-Disposition': `attachment; filename="${d.filename.replace(/[^\w.\- ]/g, '_')}"`, 'X-Content-SHA256': d.sha256, 'Cache-Control': 'no-store' });
+    res.send(d.content);
+  } catch (e) { fail(res, e, 'read the document'); }
+});
+// Upload: the body is the file (application/octet-stream); metadata in the query string.
+router.post('/estatenex/properties/:id/documents', ...gate, rawDoc, async (req, res) => {
+  try {
+    const id = propId(req); if (!id) return res.status(400).json({ error: 'bad property id' });
+    const m = req.query || {};
+    if (!Buffer.isBuffer(req.body) || !req.body.length) return res.status(400).json({ error: 'send the file as the request body (application/octet-stream)' });
+    if (!readinessSchema.DOC_KINDS.includes(m.kind)) return res.status(400).json({ error: `kind must be one of ${readinessSchema.DOC_KINDS.join(', ')}` });
+    if (!DOC_MIME.includes(m.mime_type)) return res.status(400).json({ error: `mime_type must be one of ${DOC_MIME.join(', ')}` });
+    if (!m.source_key || !m.obtained_via || !m.filename) return res.status(400).json({ error: 'source_key, obtained_via and filename are required' });
+    const sha = crypto.createHash('sha256').update(req.body).digest('hex');
+    if (m.sha256 && m.sha256 !== sha) return res.status(400).json({ error: 'the file does not match the sha256 you sent' });
+    const r = await asActor(req, async (q) => {
+      const src = (await q(`SELECT id FROM estatenex_sources WHERE key=$1`, [m.source_key])).rows[0];
+      if (!src) throw Object.assign(new Error('unknown source'), { status: 400 });
+      return (await q(`INSERT INTO estatenex_evidence_documents (property_id, kind, document_ref, recording_date, source_id, obtained_via, filename, mime_type, size_bytes, sha256, content, uploaded_by)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id, sha256, uploaded_at`,
+        [id, m.kind, m.document_ref || null, m.recording_date || null, src.id, m.obtained_via, m.filename, m.mime_type, req.body.length, sha, req.body, userLabel(req)])).rows[0];
+    });
+    res.json(r);
+  } catch (e) { if (e.status) return res.status(e.status).json({ error: e.message }); pgRefusal(res, e); }
+});
+// The reviewer is the caller; the preparer is whoever uploaded the evidence. The database refuses a
+// person verifying their own upload, a document that is not a deed or title commitment, a mismatch with
+// the deed's number or date, and an older deed displacing a newer verified owner.
+router.post('/estatenex/properties/:id/ownership-verifications', ...gate, async (req, res) => {
+  try {
+    const id = propId(req); if (!id) return res.status(400).json({ error: 'bad property id' });
+    const b = req.body || {};
+    if (!readinessSchema.VERIFY_RESULTS.includes(b.result)) return res.status(400).json({ error: `result must be one of ${readinessSchema.VERIFY_RESULTS.join(', ')}` });
+    if (!Number.isSafeInteger(b.evidence_document_id)) return res.status(400).json({ error: 'evidence_document_id is required: verification is made from an uploaded document' });
+    const r = await asActor(req, async (q) => {
+      const d = (await q(`SELECT uploaded_by FROM estatenex_evidence_documents WHERE id=$1 AND property_id=$2`, [b.evidence_document_id, id])).rows[0];
+      if (!d) throw Object.assign(new Error('that document is not on this property'), { status: 400 });
+      if (d.uploaded_by === userLabel(req)) throw Object.assign(new Error('refused: the person who uploaded the evidence cannot also verify it — a second person reviews'), { status: 409 });
+      const pin = (await q(`SELECT parcel_id FROM estatenex_properties WHERE id=$1`, [id])).rows[0];
+      return (await q(`INSERT INTO estatenex_ownership_verifications (property_id, parcel_id, result, owner_name, ownership_type, evidence_document_id, document_ref, recording_date,
+            representatives, history, conflict_note, notes, prepared_by, reviewer)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING id, result, reviewed_at`,
+        [id, b.parcel_id || (pin && pin.parcel_id), b.result, b.owner_name || null, b.ownership_type || null, b.evidence_document_id, b.document_ref || null, b.recording_date || null,
+          JSON.stringify(Array.isArray(b.representatives) ? b.representatives : []), JSON.stringify(Array.isArray(b.history) ? b.history : []),
+          b.conflict_note || null, b.notes || null, d.uploaded_by, userLabel(req)])).rows[0];
+    });
+    res.json(r);
+  } catch (e) { if (e.status) return res.status(e.status).json({ error: e.message }); pgRefusal(res, e); }
+});
+router.post('/estatenex/comp-reviews', ...gate, async (req, res) => {
+  try {
+    const b = req.body || {};
+    if (!Number.isSafeInteger(b.comp_id)) return res.status(400).json({ error: 'comp_id is required' });
+    const r = await asActor(req, async (q) => (await q(`INSERT INTO estatenex_comp_reviews (comp_id, arms_length, arms_length_basis, condition, included, exclusion_reason, reviewer)
+        VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id, reviewed_at`,
+      [b.comp_id, b.arms_length, b.arms_length_basis || null, b.condition || null, b.included === true, b.exclusion_reason || null, userLabel(req)])).rows[0]);
+    res.json(r);
+  } catch (e) { pgRefusal(res, e); }
+});
+router.post('/estatenex/properties/:id/valuation-reviews', ...gate, async (req, res) => {
+  try {
+    const id = propId(req); if (!id) return res.status(400).json({ error: 'bad property id' });
+    const b = req.body || {};
+    const today = chicagoToday();
+    const r = await asActor(req, async (q) => {
+      const d = await readiness.load(q, id);
+      if (!d) throw Object.assign(new Error('not found'), { status: 404 });
+      const inputs = { today, subject: { ...readiness.subjectOf(d), ...(b.subject_condition ? { condition: b.subject_condition } : {}) }, target: b.target,
+        reviewer: userLabel(req), rates: b.rates || {}, comps: readiness.compInputs(d) };
+      const result = reviewValuation(inputs);
+      const row = (await q(`INSERT INTO estatenex_valuation_reviews (property_id, target, engine_version, inputs, result, status, reviewer, created_by)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id, created_at`,
+        [id, result.target, result.engine_version, JSON.stringify(inputs), JSON.stringify(result), result.status, result.status === 'reviewed' ? userLabel(req) : null, userLabel(req)])).rows[0];
+      return { id: row.id, created_at: row.created_at, ...result };
+    });
+    res.json(r);
+  } catch (e) {
+    if (e instanceof ValuationInputError) return res.status(400).json({ error: e.message });
+    if (e.status) return res.status(e.status).json({ error: e.message });
+    pgRefusal(res, e);
+  }
+});
+router.post('/estatenex/properties/:id/renovation-scopes', ...gate, async (req, res) => {
+  try {
+    const id = propId(req); if (!id) return res.status(400).json({ error: 'bad property id' });
+    const b = req.body || {};
+    const { inspection_document_id: docId, ...input } = b;
+    const result = estimateRenovation(input);
+    const r = await asActor(req, async (q) => (await q(`INSERT INTO estatenex_renovation_scopes (property_id, basis, engine_version, items, result, status, inspection_document_id, prepared_by)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id, created_at`,
+      [id, result.basis, result.engine_version, JSON.stringify(input.items || []), JSON.stringify(result), result.status, Number.isSafeInteger(docId) ? docId : null, userLabel(req)])).rows[0]);
+    res.json({ id: r.id, created_at: r.created_at, ...result });
+  } catch (e) {
+    if (e instanceof RenovationInputError) return res.status(400).json({ error: e.message });
+    pgRefusal(res, e);
+  }
+});
+router.get('/estatenex/scoring-config', ...gate, async (req, res) => {
+  try { res.json((await query(`SELECT id, weights, note, set_by, set_at FROM estatenex_scoring_configs ORDER BY id DESC LIMIT 5`)).rows); }
+  catch (e) { fail(res, e, 'read the scoring configuration'); }
+});
+router.post('/estatenex/scoring-config', ...gate, superAdminOnly, async (req, res) => {
+  try {
+    const b = req.body || {};
+    try { validateWeights({ ...(b.weights || {}) }); } catch (e) { if (e instanceof ScoringInputError) return res.status(400).json({ error: e.message }); throw e; }
+    const r = await asActor(req, async (q) => (await q(`INSERT INTO estatenex_scoring_configs (weights, note, set_by) VALUES ($1,$2,$3) RETURNING id, set_at`,
+      [JSON.stringify(b.weights), b.note || null, userLabel(req)])).rows[0]);
+    res.json(r);
+  } catch (e) { pgRefusal(res, e); }
+});
+router.get('/estatenex/jurisdictions', ...gate, async (req, res) => {
+  try { res.json((await query(`SELECT * FROM estatenex_jurisdictions ORDER BY state`)).rows); }
+  catch (e) { fail(res, e, 'list jurisdictions'); }
+});
+router.get('/estatenex/daily-cycle/preview', ...gate, async (req, res) => {
+  try { res.json({ activated: readiness.cycleEnabled(), ...(await readiness.dailySummary((sql, p) => query(sql, p), { today: chicagoToday() })) }); }
+  catch (e) { fail(res, e, 'preview the daily cycle'); }
+});
+router.post('/estatenex/daily-cycle/run', ...gate, async (req, res) => {
+  try { res.json(await asActor(req, (q) => readiness.runDailyCycle(q, { today: chicagoToday(), by: userLabel(req), trigger: 'manual' }))); }
+  catch (e) { if (e.status) return res.status(e.status).json({ error: e.message }); fail(res, e, 'run the daily cycle'); }
 });
 
 // ── CONTACTS: personal information (Directive 004 §4, Directive 005 §8) ──

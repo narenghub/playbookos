@@ -18,7 +18,8 @@
 const schema = require('../src/lib/estatenex/schema');
 const acquisition = require('../src/lib/estatenex/acquisition-schema');
 const pilot = require('../src/lib/estatenex/pilot-schema');
-const MODULES = [schema, acquisition, pilot];                     // apply order; rollback runs it reversed
+const readiness = require('../src/lib/estatenex/readiness-schema');
+const MODULES = [schema, acquisition, pilot, readiness];                     // apply order; rollback runs it reversed
 const ALL_TABLES = MODULES.flatMap((m) => m.CREATED_TABLES);
 const SEED_SOURCE_KEYS = [...schema.SOURCE_REGISTRY_SEED, ...acquisition.ACQUISITION_SOURCE_SEED, ...pilot.PILOT_SOURCE_SEED].map((s) => s.key);
 
@@ -60,6 +61,8 @@ Usage: node scripts/migrate-estatenex.js --check | --apply | --rollback --i-unde
     let sql = `SELECT COUNT(*)::int n FROM ${t}`;
     if (t === 'estatenex_jurisdiction_gates') sql += ` WHERE decided_by <> '${schema.SEED_ACTOR}'`;
     if (t === 'estatenex_sources') sql += ` WHERE key <> ALL($1)`;
+    if (t === 'estatenex_scoring_configs') sql += ` WHERE set_by <> '${readiness.SEED_ACTOR}'`;
+    if (t === 'estatenex_jurisdictions') sql += ` WHERE updated_by <> '${readiness.SEED_ACTOR}'`;
     if (t === 'estatenex_audit_log') sql += ` WHERE COALESCE(actor,'') <> ''`;
     const n = (await query(sql, t === 'estatenex_sources' ? [SEED_SOURCE_KEYS] : [])).rows[0].n;
     if (n) counts[t] = n;
@@ -70,7 +73,10 @@ Usage: node scripts/migrate-estatenex.js --check | --apply | --rollback --i-unde
     console.log('Export it first. To drop it anyway add --even-with-data.');
     process.exit(2);
   }
-  // Newest module first: the pilot's tables reference users and the acquisition module's world.
+  // Newest module first. Readiness: its column on ownership_records goes before its tables.
+  for (const stmt of readiness.ROLLBACK_EXTRA_DDL) await query(stmt);
+  for (const t of readiness.ROLLBACK_ORDER) { await query(`DROP TABLE IF EXISTS ${t}`); console.log(`  dropped ${t}`); }
+  // The pilot's tables reference users and the acquisition module's world.
   for (const t of pilot.ROLLBACK_ORDER) { await query(`DROP TABLE IF EXISTS ${t}`); console.log(`  dropped ${t}`); }
   for (const stmt of pilot.ROLLBACK_EXTRA_DDL) await query(stmt);
   // Then the acquisition module: its trigger, view and columns sit on foundation tables.

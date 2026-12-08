@@ -91,7 +91,10 @@ async function main() {
     `INSERT INTO estatenex_ownership_records (property_id,owner_name,role,party_id,instrument_ref,source_id,verification_status,verified_by,verified_at)
      VALUES ($1,$2,$3,$4,$5,$6,$7,${status === 'verified' ? `'fx-analyst',NOW()` : 'NULL,NULL'})`, [p1, name, role, owner, deed, src, status]);
   await expect('a recorded owner marked verified with no deed reference', '23514', () => own('recorded_owner', 'verified', null));
-  await allowed('a recorded owner verified against a recorded deed', () => own('recorded_owner', 'verified', 'FX DOC 2019-000123'));
+  // Directive 006 §5 tightened this rule: a deed reference alone no longer verifies. A verified recorded
+  // owner exists only as the product of a reviewed ownership verification (check-estatenex-readiness-db.js).
+  await expect('a recorded owner marked verified with only a deed reference (Directive 006 §5)', '23514', () => own('recorded_owner', 'verified', 'FX DOC 2019-000123'));
+  await allowed('a recorded owner taken from a recorded deed, unverified', () => own('recorded_owner', 'unverified', 'FX DOC 2019-000123'));
   await allowed('a taxpayer of record kept in its own role', () => own('taxpayer_of_record', 'unverified', null, 'FX TAXPAYER'));
   await allowed('an occupant and a borrower are distinct roles', async () => { await own('occupant', 'unverified', null, 'FX OCCUPANT'); await own('borrower', 'unverified', null); });
   await expect('an unknown ownership role', '23514', () => own('owner_maybe', 'unverified', null));

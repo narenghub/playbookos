@@ -231,9 +231,10 @@ window.enShowProperty = async function enShowProperty(id) {
       + ['title_search', 'lien_search', 'site_visit', 'confirm_with_source', 'comparable_sales', 'occupancy_check'].map(t => '<option value="' + t + '">' + t.replace(/_/g, ' ') + '</option>').join('')
       + '</select><button class="btn-primary sn-btn-sm" onclick="enAddTask(' + Number(p.id) + ')">Add task</button></div>')
     + enPanel('History', events ? '<table class="sn-table"><tbody>' + events + '</tbody></table>' : '<p class="sn-fine">No events.</p>', 'append-only')
-    + '<div id="en-acq-' + Number(p.id) + '"></div>' + '<div id="en-360-' + Number(p.id) + '"></div>';
+    + '<div id="en-acq-' + Number(p.id) + '"></div>' + '<div id="en-360-' + Number(p.id) + '"></div>' + '<div id="en-ready-' + Number(p.id) + '"></div>';
   enLoadAcquisition(Number(p.id));
   enLoad360(Number(p.id));
+  enLoadReadiness(Number(p.id));
 };
 
 // ── Early acquisition: timeline, distress evidence and compliance for one property ──
@@ -304,6 +305,40 @@ async function enLoad360(id) {
     + enPanel('Property Intelligence 360', '<table class="sn-table"><tbody>' + rows + '</tbody></table>', 'as of ' + d.as_of + ' · missing items stay unavailable');
 }
 window.enLoad360 = enLoad360;
+
+// ── Acquisition readiness (Directive 006): ownership evidence, valuation scenarios, renovation, score, strategies ──
+const enUsd = (cents) => cents == null ? enDash : '$' + Math.round(cents / 100).toLocaleString();
+const enUsdD = (d) => d == null ? enDash : '$' + Math.round(d).toLocaleString();
+async function enLoadReadiness(id) {
+  const host = document.getElementById('en-ready-' + id);
+  if (!host) return;
+  const got = await apGet('/estatenex/properties/' + id + '/readiness');
+  if (!got.ok) { host.innerHTML = apErrorCard('Acquisition readiness', got, 'enLoadReadiness(' + id + ')'); return; }
+  const d = got.data;
+  const own = d.ownership.verified_owner
+    ? '<p>' + pill('s-signed', 'verified') + ' <strong>' + enEsc(d.ownership.verified_owner.owner_name) + '</strong> <span class="sn-fine">deed ' + enEsc(d.ownership.verified_owner.instrument_ref) + ', recorded ' + enEsc(d.ownership.verified_owner.interest_from) + '</span></p>'
+    : '<p>' + pill('s-lost', 'not verified') + ' <span class="sn-fine">Upload the recorded deed; a second person verifies it. A transfer number alone verifies nothing.</span></p>';
+  const docs = d.ownership.documents.map(x => '<tr><td>' + enEsc(x.kind.replace(/_/g, ' ')) + '</td><td>' + enEsc(x.document_ref || '') + '</td><td class="nowrap">' + enEsc(x.recording_date || '') + '</td><td class="sn-fine">' + enEsc(x.filename) + ' · ' + enEsc(x.sha256) + '…</td></tr>').join('');
+  const v = d.valuation.after_repair;
+  const sc = v.scenarios ? ['conservative', 'base', 'optimistic'].map(k => enStat(k, enUsdD(v.scenarios[k]))).join('') : '<p class="sn-fine">Fewer than one included comparable.</p>';
+  const why = (v.not_reviewed_because || []).map(w => '<li>' + enEsc(w) + '</li>').join('');
+  const r = d.renovation;
+  const A = d.strategies.A;
+  const strat = '<table class="sn-table"><tbody>'
+    + '<tr><td><strong>A — local fix-and-flip</strong></td><td>' + (A ? 'maximum offer ' + enUsd(A.max_offer_cents) + ' (' + enEsc(A.status) + '); downside ' + enUsd(A.downside.max_offer_cents) : enDash) + '</td></tr>'
+    + '<tr><td><strong>B — regional investor</strong></td><td>' + enEsc(d.strategies.B ? (d.strategies.B.reason || d.strategies.B.status) : '—') + '</td></tr>'
+    + '<tr><td><strong>C — long-term rental</strong></td><td>' + enEsc(d.strategies.C ? (d.strategies.C.reason || d.strategies.C.status) : '—') + '</td></tr>'
+    + '<tr><td><strong>D — reject or defer</strong></td><td>' + enEsc(d.strategies.D.verdict) + (d.strategies.D.reasons.length ? ': ' + enEsc(d.strategies.D.reasons.join('; ')) : '') + '</td></tr></tbody></table>';
+  const gates = Object.entries(d.gates).filter(([k]) => k !== 'why').map(([k, s]) => '<tr><td>' + enEsc(k) + '</td><td>' + pill(s === 'pass' ? 's-signed' : s === 'fail' ? 's-lost' : 's-new', s) + '</td><td class="sn-fine">' + enEsc(d.gates.why[k]) + '</td></tr>').join('');
+  const blockers = d.blockers.map(b => '<li><strong>' + enEsc(b.item) + '</strong> — ' + enEsc(b.need) + '</li>').join('');
+  host.innerHTML = enPanel('Readiness decision', '<p>' + pill(d.decision === 'proceed_to_offer_review' ? 's-signed' : 's-lost', d.decision.replace(/_/g, ' ')) + '</p>' + (blockers ? '<ul>' + blockers + '</ul>' : ''), 'no outreach, offer or transaction is authorised')
+    + enPanel('Recorded ownership', own + (docs ? '<table class="sn-table"><tbody>' + docs + '</tbody></table>' : '<p class="sn-fine">No evidence documents uploaded.</p>'))
+    + enPanel('After-repair value — comparable review', '<p>' + pill(v.status === 'reviewed' ? 's-signed' : 's-new', v.status) + ' <span class="sn-fine">' + enEsc(v.included + ' included comparables') + '</span></p><div class="sn-stats">' + sc + '</div>' + (why ? '<ul class="sn-fine">' + why + '</ul>' : ''), v.stored ? 'review #' + v.review_id : 'preview — not reviewed')
+    + enPanel('Renovation', '<p>' + pill(r.status === 'complete' ? 's-signed' : 's-new', r.basis + ' · ' + r.status) + ' ' + enUsd(r.total_cents) + ' <span class="sn-fine">' + enEsc(r.total_meaning) + '</span></p>')
+    + enPanel('Score and gates', '<p><strong>' + d.score.score + '</strong> / 100 · confidence ' + d.score.confidence_pct + '% · ' + enEsc(d.score.recommendation.replace(/_/g, ' ')) + '</p><table class="sn-table"><tbody>' + gates + '</tbody></table>', d.score.note)
+    + enPanel('Strategies (conservative valuation)', strat);
+}
+window.enLoadReadiness = enLoadReadiness;
 
 
 // ── EARLY ACQUISITION page: the daily briefing (Directive 004 §12) ──

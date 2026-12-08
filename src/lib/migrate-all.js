@@ -455,6 +455,16 @@ const SCHEMA_STEPS = [
     run: (q) => applyVersioned(q, require('./estatenex/pilot-schema')),
   },
   {
+    // EstateNex acquisition readiness (Founder Directive 006): evidence documents stored with their
+    // hash; ownership verified only from an uploaded recorded deed or title commitment, reviewed by a
+    // second person (a transfer number alone verifies nothing); comparable and valuation reviews;
+    // renovation scopes; scoring weights that total 100; a jurisdiction registry that cannot activate
+    // a state without a legal approval reference; the daily-cycle run log. All append-only.
+    name: 'EstateNex acquisition readiness (v1)',
+    required: true,
+    run: (q) => applyVersioned(q, require('./estatenex/readiness-schema')),
+  },
+  {
     name: 'PRPA intake schema (v3)',
     required: true,
     run: (q) => applyVersioned(q, require('./office/intake-schema')),

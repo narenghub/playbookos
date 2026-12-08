@@ -96,7 +96,7 @@ async function researchProperty(q, { client, propertyId, pin, today, by, runId }
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NULL,TRUE,$10,$11,$12,NULL) RETURNING id`,
       [propertyId, `${c.situs_addr_line_1}, ${c.situs_addr_city || ''}`.trim(), c.sale_date, c.sale_amt1, c.distance_miles,
         c.liv_sq_ft ? Math.round(c.liv_sq_ft) : null, c.bedroom_count ?? null, c.baths || null, c.condition || null,
-        JSON.stringify({ recorded_document: c.doc_num1, pin: c.PIN, selection: found.rules.note }), by, source.id])).rows[0].id;
+        JSON.stringify({ recorded_document: c.doc_num1, pin: c.PIN, year_built: c.improve_year_built || null, property_class: c.prop_class_pardat || null, selection: found.rules.note }), by, source.id])).rows[0].id;
     compIds.push(id);
   }
   out.steps.push({ step: 'comparables', result: `${found.comps.length} selected within ${found.radius_miles} mi since ${found.since}` });

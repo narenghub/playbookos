@@ -741,6 +741,7 @@ pf_step "EstateNex early acquisition rules hold in the database" node scripts/ch
 # Founder Directive 005 §8. Contact access is a named, scoped, compliance-approved, expiring grant that can only
 # be revoked (never widened, extended or deleted), and every contact access is logged append-only.
 pf_step "EstateNex delegated contact access is scoped, approved, revocable and logged" node scripts/check-estatenex-pilot-db.js
+pf_step "EstateNex ownership is verified only from reviewed documents; reviews and weights hold" node scripts/check-estatenex-readiness-db.js
 
 pf_verdict
 exit $?

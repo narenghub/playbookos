@@ -19,6 +19,7 @@ const { startTlsCluster, stopTlsCluster } = require('./lib/pg-tls-cluster');
 const schema = require('../src/lib/estatenex/schema');
 const acquisition = require('../src/lib/estatenex/acquisition-schema');
 const pilot = require('../src/lib/estatenex/pilot-schema');
+const readiness = require('../src/lib/estatenex/readiness-schema');
 
 const ROOT = path.join(__dirname, '..');
 const PORT = 55993;
@@ -377,7 +378,7 @@ async function main() {
   else bad(`rollback: exit ${r2.code}, ${left} estatenex tables left, ${fns} functions left, others ${others}→${othersAfter}, users ${usersBefore}→${usersAfter}`);
   const re = node('scripts/migrate-estatenex.js', ['--apply'], env);
   const back = (await Q(`SELECT COUNT(*)::int n FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE' AND table_name LIKE 'estatenex\\_%'`)).rows[0].n;
-  if (re.code === 0 && back === schema.CREATED_TABLES.length + acquisition.CREATED_TABLES.length + pilot.CREATED_TABLES.length) ok('re-apply after rollback restores the full schema, all three modules'); else bad(`re-apply after rollback: exit ${re.code}, ${back} tables`);
+  if (re.code === 0 && back === schema.CREATED_TABLES.length + acquisition.CREATED_TABLES.length + pilot.CREATED_TABLES.length + readiness.CREATED_TABLES.length) ok('re-apply after rollback restores the full schema, all four modules'); else bad(`re-apply after rollback: exit ${re.code}, ${back} tables`);
 
   await pool.end();
 }
