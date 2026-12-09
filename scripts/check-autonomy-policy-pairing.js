@@ -41,6 +41,12 @@ const SCAN_DIRS = ['src', 'scripts'];
 const AUTHORIZE = 'considerForAutoApproval';
 const RECHECK = 'revalidateForRelease';
 
+// A CALL, not a mention. The first version matched the bare name, and the first file it flagged was
+// the route test asserting that the founder surface does NOT call it — a true positive by the rule
+// and a false one in substance. Requiring the open parenthesis is both more precise and more
+// honest about what the check claims: that the authorization is INVOKED without its recheck.
+const callsIt = (code, name) => new RegExp(`${name}\\s*\\(`).test(code);
+
 // The module that DEFINES both, and its own tests, are not callers.
 const EXEMPT = new Set([
   path.join('src', 'lib', 'office', 'autonomy-policy.js'),
@@ -83,8 +89,8 @@ function violations(files, rootDir) {
     const rel = path.relative(rootDir, abs);
     if (EXEMPT.has(rel)) continue;
     const c = code(fs.readFileSync(abs, 'utf8'));
-    if (!c.includes(AUTHORIZE)) continue;
-    if (!c.includes(RECHECK)) out.push(rel);
+    if (!callsIt(c, AUTHORIZE)) continue;
+    if (!callsIt(c, RECHECK)) out.push(rel);
   }
   return out;
 }
@@ -174,6 +180,18 @@ try {
     ok('negative control: a COMMENTED-OUT recheck does not satisfy the pairing');
   } else {
     bad('negative control FAILED: a commented-out recheck was accepted as present');
+  }
+
+  // The control that caught this check's own first version: a file that NAMES the authorization
+  // without calling it — a test asserting it is absent, for instance — is not a caller.
+  const mention = mk(path.join('src', 'planted-mention-only.js'),
+    `const assert = require('node:assert');\n`
+    + `assert.doesNotMatch(SRC, /${AUTHORIZE}/, 'this surface must not auto-approve');\n`
+    + `const names = ['${AUTHORIZE}', '${RECHECK}'];\nmodule.exports = { names };\n`);
+  if (!violations([mention], tmp).length) {
+    ok('negative control: naming the authorization without calling it is NOT a caller');
+  } else {
+    bad('negative control FAILED: a mention was treated as a call');
   }
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });

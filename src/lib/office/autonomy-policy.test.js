@@ -692,3 +692,59 @@ test('revocation without a reason is refused', async () => {
   const { deps } = fakeDb({});
   assert.equal((await policy.revokePolicy(CTX, { policyId: 'pol-rfq' }, deps)).reason, 'no_reason');
 });
+
+// ═══ PART I — pause is reversible, revoke is terminal ══════════════════════
+
+test('A PAUSED POLICY AUTHORIZES NOTHING', async () => {
+  const { deps, calls } = fakeDb({ approval: pendingApproval({ to: 'a@x.com' }), policies: [makePolicy({ status: 'paused' })], enactor: ADMIN });
+  const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, deps);
+  assert.equal(r.autoApproved, false);
+  assert.equal(r.reason, 'no_active_policy', 'a paused policy must not even be a candidate');
+  assert.equal(calls.filter((c) => isApprovalWrite(c.sql)).length, 0);
+});
+
+test('pause is arbitrated on active, resume on paused — so neither revives a revoked policy', async () => {
+  const { deps, calls } = fakeDb({ policies: [makePolicy()] });
+  assert.equal((await policy.pausePolicy(CTX, { policyId: 'pol-rfq', reason: 'reviewing the terms' }, deps)).paused, true);
+  const pauseSql = calls.find((c) => /SET status='paused'/.test(c.sql));
+  assert.match(pauseSql.sql, /status='active'/, 'pause must demand the status it expects to find');
+
+  const { deps: d2, calls: c2 } = fakeDb({ policies: [makePolicy({ status: 'paused' })] });
+  assert.equal((await policy.resumePolicy(CTX, { policyId: 'pol-rfq', reason: 'review complete' }, d2)).resumed, true);
+  const resumeSql = c2.find((c) => /SET status='active'/.test(c.sql));
+  assert.match(resumeSql.sql, /status='paused'/,
+    'resume must demand paused, or it would be a route back from revoked — which is terminal');
+});
+
+test('pause and resume both require a reason', async () => {
+  const { deps } = fakeDb({ policies: [makePolicy()] });
+  assert.equal((await policy.pausePolicy(CTX, { policyId: 'pol-rfq' }, deps)).reason, 'no_reason');
+  assert.equal((await policy.resumePolicy(CTX, { policyId: 'pol-rfq' }, deps)).reason, 'no_reason');
+});
+
+test('THE TERMS ARE FROZEN WHILE PAUSED TOO', () => {
+  // Freezing only on 'active' would leave pause → rewrite the terms → resume as a way to change
+  // what a human approved, which is the exact binding the trigger exists to protect.
+  const ddl = policy.DDL.join('\n');
+  assert.match(ddl, /IF OLD\.status IN \('active','paused'\)/,
+    'the freeze trigger must cover paused, or a pause becomes an edit window');
+  assert.match(ddl, /CHECK \(status IN \('pending','active','paused','revoked','superseded'\)\)/);
+});
+
+test('usage is reported for today and cumulatively', async () => {
+  const { deps } = fakeDb({ usage: { [`pol-rfq|${policy.dayBucket(NOW)}`]: 3, 'pol-rfq|total': 11 } });
+  // The fake answers the usage SELECT from its own map.
+  const withSelect = {
+    now: () => NOW,
+    query: async (sql, params) => {
+      if (/SELECT bucket, used FROM office_autonomy_policy_usage/.test(String(sql).replace(/\s+/g, ' '))) {
+        return { rows: [{ bucket: policy.dayBucket(NOW), used: 3 }, { bucket: 'total', used: 11 }] };
+      }
+      return deps.query(sql, params);
+    },
+  };
+  const u = await policy.usageFor(CTX, 'pol-rfq', {}, withSelect);
+  assert.equal(u.today, 3);
+  assert.equal(u.total, 11);
+  assert.equal(u.day_bucket, policy.dayBucket(NOW));
+});

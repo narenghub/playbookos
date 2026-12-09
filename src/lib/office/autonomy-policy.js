@@ -82,7 +82,16 @@ autonomy.registerScopes({
   workflows: ['policy-authorization'],
 });
 
-const STATUSES = ['pending', 'active', 'revoked', 'superseded'];
+// `paused` is REVERSIBLE and `revoked` is TERMINAL, and the difference is deliberate. Revoking
+// leaves a policy unenactable for ever: terms are frozen once active, and enactPolicy demands
+// status='pending', so a revoked policy cannot come back without a new proposal and a new human
+// approval. The founder asked for both verbs (directive §2: "review, enact, pause and revoke"), and
+// giving pause the terminal meaning would have made the gentler control the destructive one.
+//
+// Pause is NOT a second kill switch. The kill switch stays supreme and additive and can halt every
+// policy decision by agent name; pause is a property of one policy, and `withinBounds` ignores it
+// for free because it already requires status='active'.
+const STATUSES = ['pending', 'active', 'paused', 'revoked', 'superseded'];
 
 // A policy may only ever authorize capabilities the kill switch knows how to stop. A capability
 // that cannot be stopped by name must not become autonomous: K8's rule applied to authorization.
@@ -135,7 +144,7 @@ const DDL = [
      revoke_reason  TEXT,
      PRIMARY KEY (company_id, id),
      CONSTRAINT office_autonomy_policies_status_check
-       CHECK (status IN ('pending','active','revoked','superseded')),
+       CHECK (status IN ('pending','active','paused','revoked','superseded')),
      -- An ACTIVE policy without a named enactor and a bound approval is the state this module
      -- exists to make unreachable. The check is here so it is unreachable from a psql session too,
      -- which is outside the reach of any JavaScript guard.
@@ -146,6 +155,12 @@ const DDL = [
    )`,
   `CREATE INDEX IF NOT EXISTS idx_office_autonomy_policies_live
      ON office_autonomy_policies (company_id, status)`,
+  // `CREATE TABLE IF NOT EXISTS` does not alter a table that already exists, so a dev database
+  // created before `paused` existed would keep the old CHECK and reject every pause with a
+  // constraint violation. Idempotent and additive: it only ever widens the accepted set.
+  `ALTER TABLE office_autonomy_policies DROP CONSTRAINT IF EXISTS office_autonomy_policies_status_check`,
+  `ALTER TABLE office_autonomy_policies ADD CONSTRAINT office_autonomy_policies_status_check
+     CHECK (status IN ('pending','active','paused','revoked','superseded'))`,
 
   // ── TERMS ARE IMMUTABLE ONCE ACTIVE ──────────────────────────────────────
   //
@@ -155,7 +170,10 @@ const DDL = [
   // convention, because a convention is a thing a later migration forgets.
   `CREATE OR REPLACE FUNCTION office_autonomy_policies_freeze() RETURNS trigger AS $fn$
    BEGIN
-     IF OLD.status = 'active' AND (
+     -- 'paused' is included deliberately. Freezing only on 'active' would leave the sequence
+     -- pause → rewrite the terms → resume as a way to change what a human approved, which is the
+     -- exact binding this trigger exists to protect.
+     IF OLD.status IN ('active','paused') AND (
           NEW.action_kinds IS DISTINCT FROM OLD.action_kinds
        OR NEW.agents       IS DISTINCT FROM OLD.agents
        OR NEW.bounds       IS DISTINCT FROM OLD.bounds
@@ -602,6 +620,58 @@ async function revokePolicy(ctx, { policyId, actorUserId, reason }, deps = {}) {
   return row ? { revoked: true, policyId: row.id } : { revoked: false, reason: 'not_found_or_already_revoked' };
 }
 
+// ── PAUSE AND RESUME ────────────────────────────────────────────────────────
+//
+// Reversible, arbitrated on the status it expects to find, and never a route back into `active`
+// for anything that was revoked: `resumePolicy` demands status='paused', so a revoked policy stays
+// revoked. The terms are frozen in both states, so a pause cannot be used to rewrite what the
+// founder approved.
+async function pausePolicy(ctx, { policyId, actorUserId, reason }, deps = {}) {
+  assertContext(ctx);
+  if (!policyId) return { paused: false, reason: 'no_policy_id' };
+  if (!reason) return { paused: false, reason: 'no_reason' };
+  const res = await q(deps)(
+    `UPDATE office_autonomy_policies SET status='paused'
+      WHERE company_id=$1 AND id=$2 AND status='active'
+      RETURNING id, status`,
+    [ctx.companyId, policyId]
+  );
+  const row = res.rows[0];
+  await logEvent(ctx, { policyId, outcome: row ? 'paused' : 'pause_noop', reason, actor: actorUserId || null }, deps);
+  return row ? { paused: true, policyId: row.id } : { paused: false, reason: 'not_active' };
+}
+
+async function resumePolicy(ctx, { policyId, actorUserId, reason }, deps = {}) {
+  assertContext(ctx);
+  if (!policyId) return { resumed: false, reason: 'no_policy_id' };
+  if (!reason) return { resumed: false, reason: 'no_reason' };
+  const res = await q(deps)(
+    `UPDATE office_autonomy_policies SET status='active'
+      WHERE company_id=$1 AND id=$2 AND status='paused'
+      RETURNING id, status`,
+    [ctx.companyId, policyId]
+  );
+  const row = res.rows[0];
+  await logEvent(ctx, { policyId, outcome: row ? 'resumed' : 'resume_noop', reason, actor: actorUserId || null }, deps);
+  return row ? { resumed: true, policyId: row.id } : { resumed: false, reason: 'not_paused' };
+}
+
+// What a policy has spent of its limits. Read-only, for the founder interface — the authoritative
+// decision is still the atomic claim, not this view, because a number read and then acted on is
+// the lost update this module exists to avoid.
+async function usageFor(ctx, policyId, { now = null } = {}, deps = {}) {
+  assertContext(ctx);
+  const at = now === null ? clock(deps) : now;
+  const res = await q(deps)(
+    `SELECT bucket, used FROM office_autonomy_policy_usage
+      WHERE company_id=$1 AND policy_id=$2 AND bucket IN ($3,'total')`,
+    [ctx.companyId, policyId, dayBucket(at)]
+  );
+  const by = {};
+  for (const r of res.rows) by[r.bucket] = Number(r.used) || 0;
+  return { today: by[dayBucket(at)] || 0, total: by.total || 0, day_bucket: dayBucket(at) };
+}
+
 async function listPolicies(ctx, { status = null } = {}, deps = {}) {
   assertContext(ctx);
   const res = await q(deps)(
@@ -922,7 +992,7 @@ module.exports = {
   ENACT_ACTION_KIND, ENACTOR_ROLES, DDL,
   migrateAutonomyPolicy,
   termsOf, termsDigest, digestOfRow, withinBounds,
-  proposePolicy, enactPolicy, revokePolicy, listPolicies,
+  proposePolicy, enactPolicy, revokePolicy, pausePolicy, resumePolicy, listPolicies, usageFor,
   claimUsage, releaseUsage, dayBucket,
   considerForAutoApproval, revalidateForRelease,
 };

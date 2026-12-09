@@ -332,6 +332,12 @@ app.use('/api', require('./src/api/spend.routes'));
 // The one door a human decides through (CEO decision 2026-11-11, priority 2). It approves and
 // rejects; it cannot send. A released approval must still pass every STOP at the transport.
 app.use('/api', require('./src/api/approvals.routes'));
+// The founder's policy surface (Phase B §2): review, enact, pause, resume, revoke, and halt every
+// policy decision. It APPROVES NOTHING — a policy becomes enactable only once an
+// `autonomy.policy.enact` approval has been approved through the route above, and that approval's
+// frozen payload must carry the policy's id and the sha256 of its exact terms. So this spends the
+// one approval authority rather than adding a second, and `halt` writes the existing kill switch.
+app.use('/api', require('./src/api/autonomy-policies.routes'));
 // The workflow half of the federal surface: capability registration, assignments and their
 // acknowledgment/completion/escalation, verification-task settlement, proposal assembly, owner
 // approval, and submission/outcome RECORDING. Mounted after prpa.routes so a collision would be

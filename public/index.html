@@ -1004,6 +1004,10 @@ const NAV_SECTIONS = [
     // Where a held action is actually decided. The Decision Queue only POINTS at decisions; this
     // is the one surface that takes one.
     {id:'approvals', label:'Approvals', icon:'✍️'},
+    // Operating policies: what the office may do without asking. Beside Approvals because it is
+    // the same authority seen from the other end - one decides a single action, the other a
+    // class of them. Admin-only, like its sibling.
+    {id:'autonomy', label:'Operating Policies', icon:'🛡️'},
     {id:'spend', label:'AI Spend', icon:'💵'},
     {id:'performance', label:'Performance', icon:'🏆'},
   ]},
@@ -6019,6 +6023,172 @@ window.spendPage = async function spendPage() {
 };
 
 pages['spend'] = window.spendPage;
+
+// ── OPERATING POLICIES — what the office may do without asking ────────────────
+//
+// Phase B directive §2: "Provide a simple authenticated founder interface to review, enact, pause
+// and revoke operating policies. The founder should not need to execute command-line scripts for
+// routine policy management."
+//
+// EVERY handler an inline onclick reaches is assigned as window.name = async function name(...).
+// Annex B hoists a plain function declaration out of a block but NOT an async one, so a
+// block-scoped async handler throws ReferenceError on click and does nothing visible. CLAUDE.md
+// records that; this page obeys it.
+//
+// THIS PAGE DECIDES NOTHING ITSELF. Enacting requires an already-approved autonomy.policy.enact
+// approval, granted on the Approvals screen — so the authority still flows through the one
+// approval system and this page only spends it.
+window.autoEsc = function autoEsc(s) {
+  return String(s === null || s === undefined ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+};
+
+window.autonomyReason = function autonomyReason(verb) {
+  var r = window.prompt('Why are you about to ' + verb + '? (recorded, at least 10 characters)');
+  if (r === null) return null;
+  if (String(r).trim().length < 10) {
+    window.alert('A reason of at least 10 characters is required. Nothing was changed.');
+    return null;
+  }
+  return String(r).trim();
+};
+
+window.autonomyAct = async function autonomyAct(id, verb) {
+  var reason = window.autonomyReason(verb + ' this policy');
+  if (reason === null) return;
+  var d = await API('/autonomy/policies/' + encodeURIComponent(id) + '/' + verb,
+    { method: 'POST', body: JSON.stringify({ reason: reason }) });
+  if (!d || d.error || d.reason) {
+    window.alert('Not changed: ' + ((d && (d.error || d.reason)) || 'no response'));
+  }
+  await window.autonomyPage();
+};
+
+window.autonomyEnact = async function autonomyEnact(id) {
+  if (!window.confirm('Enact ' + id + '?\n\nThe office will then take these actions without asking '
+    + 'you each time, within the approved terms. You can pause or revoke it at any moment.')) return;
+  var d = await API('/autonomy/policies/' + encodeURIComponent(id) + '/enact', { method: 'POST', body: '{}' });
+  if (!d || !d.enacted) {
+    window.alert('Not enacted: ' + ((d && (d.error || d.reason)) || 'no response')
+      + ((d && d.detail) ? '\n\n' + d.detail : ''));
+  }
+  await window.autonomyPage();
+};
+
+window.autonomyHalt = async function autonomyHalt(lift) {
+  var reason = window.autonomyReason((lift ? 'lift the halt on' : 'halt') + ' all policy decisions');
+  if (reason === null) return;
+  var d = await API(lift ? '/autonomy/release-halt' : '/autonomy/halt',
+    { method: 'POST', body: JSON.stringify({ reason: reason }) });
+  if (!d || d.error) window.alert('Failed: ' + ((d && d.error) || 'no response'));
+  await window.autonomyPage();
+};
+
+window.autonomyPage = async function autonomyPage() {
+  // 'content', not 'page-content'. There is no element with that id anywhere in this file, and a
+  // null host returns cleanly having painted nothing — leaving "Loading..." on screen for ever.
+  var host = document.getElementById('content');
+  if (!host) return;
+  host.innerHTML = '<h2 style="margin:0 0 4px">Operating policies</h2>'
+    + '<p style="color:var(--gray);font-size:13px;margin:0 0 14px">Reading what the office is allowed to do...</p>';
+
+  var d = await API('/autonomy/policies');
+  if (!d || d.error) {
+    // A failure here must never look like "no policies". An empty list that actually means "the
+    // tables are not migrated" reads as "nothing is authorized", which is the most dangerous
+    // possible misreading of this screen.
+    host.innerHTML = '<h2 style="margin:0 0 10px">Operating policies</h2>'
+      + '<div class="card"><p style="margin:0;color:#9A2B2A"><b>The policy list could not be read. '
+      + 'This is NOT the same as "no policies are active."</b></p>'
+      + '<p style="margin:6px 0 0;font-size:12px;color:#555">' + window.autoEsc((d && d.error) || 'no response') + '</p></div>';
+    return;
+  }
+
+  var a = d.autonomy || {};
+  var banner = '';
+  if (a.policy_decisions_halted === true || a.global_stop === true) {
+    banner = '<div class="card" style="border-left:4px solid #9A2B2A;background:#fdf3f3">'
+      + '<b style="color:#9A2B2A">Policy decisions are halted.</b> '
+      + '<span style="font-size:12px;color:#555">' + window.autoEsc(a.halt_reason || a.global_stop_reason || '') + '</span>'
+      + (a.global_stop === true
+        ? '<div style="font-size:12px;color:#555;margin-top:6px">A GLOBAL stop is in force, which this page cannot lift.</div>'
+        : '<div style="margin-top:8px"><button class="btn" onclick="window.autonomyHalt(true)">Lift the halt</button></div>')
+      + '</div>';
+  } else if (a.policy_decisions_halted === null) {
+    banner = '<div class="card" style="border-left:4px solid #B07D00;background:#fffaf0">'
+      + '<b style="color:#8a6100">Whether autonomy is halted could not be determined.</b>'
+      + '<div style="font-size:12px;color:#555;margin-top:4px">Treat this as unknown, not as running.</div></div>';
+  } else {
+    banner = '<div class="card"><button class="btn" style="background:#9A2B2A;color:#fff" '
+      + 'onclick="window.autonomyHalt(false)">Halt all policy decisions</button>'
+      + '<span style="font-size:12px;color:#555;margin-left:10px">Immediate, no deploy. Individual '
+      + 'approvals are unaffected.</span></div>';
+  }
+
+  var list = (d.policies || []);
+  var body = '';
+  if (!list.length) {
+    body = '<div class="card"><p style="margin:0"><b>No policies exist.</b></p>'
+      + '<p style="margin:6px 0 0;font-size:13px;color:#555">The office therefore asks you about every '
+      + 'consequential action, which is the current and intended state.</p></div>';
+  }
+
+  for (var i = 0; i < list.length; i++) {
+    var p = list[i];
+    var tone = p.status === 'active' ? '#1D9E75' : (p.status === 'paused' ? '#B07D00'
+      : (p.status === 'revoked' ? '#9A2B2A' : '#1B3A6B'));
+    var blocking = (p.blocking || []);
+    var ready = blocking.some(function (b) { return b.code === 'ready_to_enact'; });
+    var realBlocks = blocking.filter(function (b) { return b.code !== 'ready_to_enact'; });
+
+    var btns = '';
+    if (p.status === 'pending' && ready) {
+      btns += '<button class="btn" onclick="window.autonomyEnact(\'' + window.autoEsc(p.id) + '\')">Enact</button> ';
+    }
+    if (p.status === 'active') {
+      btns += '<button class="btn" onclick="window.autonomyAct(\'' + window.autoEsc(p.id) + '\',\'pause\')">Pause</button> ';
+    }
+    if (p.status === 'paused') {
+      btns += '<button class="btn" onclick="window.autonomyAct(\'' + window.autoEsc(p.id) + '\',\'resume\')">Resume</button> ';
+    }
+    if (p.status === 'active' || p.status === 'paused' || p.status === 'pending') {
+      btns += '<button class="btn" onclick="window.autonomyAct(\'' + window.autoEsc(p.id) + '\',\'revoke\')">Revoke</button>';
+    }
+
+    var b = p.bounds || {};
+    var limits = [];
+    if (b.max_per_day !== undefined) limits.push((p.usage ? p.usage.today : '?') + ' of ' + b.max_per_day + ' today');
+    if (b.max_total !== undefined) limits.push((p.usage ? p.usage.total : '?') + ' of ' + b.max_total + ' in total');
+    if (b.max_amount_usd !== undefined) limits.push('at most $' + b.max_amount_usd + ' per action');
+    if (b.recipient_domains) limits.push('recipients: ' + (b.recipient_domains.length ? b.recipient_domains.join(', ') : 'NONE SET'));
+
+    body += '<div class="card" style="border-left:4px solid ' + tone + '">'
+      + '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:10px">'
+      + '<div><b>' + window.autoEsc(p.id) + '</b> <span style="font-size:11px;color:#666">v' + window.autoEsc(p.version) + '</span>'
+      + '<div style="font-size:13px;color:#333;margin-top:2px">' + window.autoEsc(p.title) + '</div></div>'
+      + '<span style="font-size:11px;font-weight:700;color:' + tone + ';text-transform:uppercase">' + window.autoEsc(p.status) + '</span>'
+      + '</div>'
+      + '<div style="font-size:12px;color:#555;margin-top:8px">'
+      + 'may do <b>' + window.autoEsc((p.action_kinds || []).join(', ')) + '</b>'
+      + ' as <b>' + window.autoEsc((p.agents || ['any agent']).join(', ')) + '</b>'
+      + (p.expires_at ? ' - until ' + window.autoEsc(String(p.expires_at).slice(0, 10)) : ' - no expiry')
+      + '</div>'
+      + (limits.length ? '<div style="font-size:12px;color:#555;margin-top:4px">' + window.autoEsc(limits.join(' - ')) + '</div>' : '')
+      + (p.enacted_by ? '<div style="font-size:11px;color:#777;margin-top:4px">authority: ' + window.autoEsc(p.enacted_by) + '</div>' : '')
+      + realBlocks.map(function (x) {
+        return '<div style="font-size:12px;color:#8a6100;margin-top:6px">! ' + window.autoEsc(x.detail || x.code) + '</div>';
+      }).join('')
+      + (btns ? '<div style="margin-top:10px">' + btns + '</div>' : '')
+      + '</div>';
+  }
+
+  host.innerHTML = '<h2 style="margin:0 0 4px">Operating policies</h2>'
+    + '<p style="color:var(--gray);font-size:13px;margin:0 0 14px">What the office may do without asking you '
+    + 'each time. Everything else still comes to you as an individual approval.</p>'
+    + banner + body;
+};
+pages['autonomy'] = window.autonomyPage;
+
 window.orDays = function orDays(d) { window._orDays = d; pages['outreach'](); };
 
 // ── ACTIONS ───────────────────────────────────────────────────────────────────
