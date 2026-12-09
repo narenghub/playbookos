@@ -782,7 +782,8 @@ pf_step "the release sequence refuses at every gate, and deploys the exact commi
 
 # The application must not be able to reach the migrator's credential. Scans src/ and server.js
 # with comments stripped, asserts src/lib/db.js builds its pool from DATABASE_URL, asserts
-# railway.json declares no privileged pre-deploy, and PLANTS a violation in a copy of the tree —
+# the Railway configuration (.railway/railway.ts, or a railway.json if one returns) declares no
+# privileged pre-deploy, and PLANTS a violation in a copy of the tree —
 # because a clean sweep and a broken sweep look identical from the outside. It states in its own
 # output the half it cannot prove: whether the variable is PRESENT in the application service's
 # environment is a Railway placement fact, not a repository fact, and remains an owner action.

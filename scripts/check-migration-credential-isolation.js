@@ -171,29 +171,50 @@ if (!fs.existsSync(dbPath)) {
 //      it would have to run under.
 //
 // So this asserts the absence. A removal with nothing watching it comes back.
-const railwayPath = path.join(ROOT, 'railway.json');
-if (!fs.existsSync(railwayPath)) {
-  note('railway.json is absent — the pre-deploy assertion was skipped, not passed');
-} else {
-  let cfg = null;
-  try { cfg = JSON.parse(fs.readFileSync(railwayPath, 'utf8')); } catch (e) {
-    bad('railway.json does not parse', e.message);
+// Railway configuration moved from Config as Code (railway.json) to Infrastructure as Code
+// (.railway/railway.ts) on 2026-12-09. Both are inspected: the IaC file is what Railway reads now,
+// and a railway.json that comes back must not reintroduce the pre-deploy either. Having NEITHER is a
+// failure, not a skip — "skipped" was how this assertion would have gone quiet on the migration.
+const DDL = /migrate|ALTER\s+TABLE|CREATE\s+TABLE|--apply/i;
+function preDeployFindings(root) {
+  const out = { files: 0, commands: [], errors: [] };
+  const json = path.join(root, 'railway.json');
+  if (fs.existsSync(json)) {
+    out.files += 1;
+    try {
+      const cfg = JSON.parse(fs.readFileSync(json, 'utf8'));
+      const pre = cfg.deploy && cfg.deploy.preDeployCommand;
+      for (const c of pre == null ? [] : (Array.isArray(pre) ? pre : [pre])) out.commands.push({ file: 'railway.json', cmd: String(c) });
+    } catch (e) { out.errors.push(`railway.json does not parse: ${e.message}`); }
   }
-  if (cfg) {
-    const pre = cfg.deploy && cfg.deploy.preDeployCommand;
-    const cmds = pre == null ? [] : (Array.isArray(pre) ? pre : [String(pre)]);
-    if (!cmds.length) {
-      ok('railway.json declares no preDeployCommand on the application service');
-    } else {
-      // A pre-deploy is not forbidden outright — a read-only check would be fine. DDL is not.
-      const ddl = cmds.filter((c) => /migrate|ALTER\s+TABLE|CREATE\s+TABLE|--apply/i.test(String(c)));
-      ddl.length
-        ? bad(`railway.json runs ${ddl.length} privileged pre-deploy command(s) on the application service`,
-          `${ddl.join(' | ')}\n          Migrations belong in the release path (scripts/release.sh → `
-          + 'release-migrate.js) under MIGRATION_DATABASE_URL, not on every deploy under the '
-          + "application's own credential.")
-        : ok(`railway.json's ${cmds.length} pre-deploy command(s) apply no schema changes`);
-    }
+  const ts = path.join(root, '.railway', 'railway.ts');
+  if (fs.existsSync(ts)) {
+    out.files += 1;
+    // Comments stripped, so prose about pre-deploys is not a declaration. Any key whose name says
+    // pre-deploy is collected with the rest of its line: the DSL's exact field name is not
+    // documented, so the match is on the name, not on one spelling of it.
+    const src = fs.readFileSync(ts, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1');
+    const re = /["']?pre[-_]?deploy\w*["']?\s*:\s*([^\n]*)/gi;
+    let m;
+    while ((m = re.exec(src))) out.commands.push({ file: '.railway/railway.ts', cmd: m[1].trim() });
+  }
+  return out;
+}
+{
+  const f = preDeployFindings(ROOT);
+  for (const e of f.errors) bad(e);
+  if (!f.files) {
+    bad('neither .railway/railway.ts nor railway.json exists', 'the pre-deploy assertion has nothing to inspect');
+  } else if (!f.commands.length) {
+    ok('the Railway configuration declares no pre-deploy command on the application service');
+  } else {
+    const ddl = f.commands.filter((c) => DDL.test(c.cmd));
+    ddl.length
+      ? bad(`the Railway configuration runs ${ddl.length} privileged pre-deploy command(s) on the application service`,
+        `${ddl.map((c) => `${c.file}: ${c.cmd}`).join(' | ')}\n          Migrations belong in the release path (scripts/release.sh → `
+        + 'release-migrate.js) under MIGRATION_DATABASE_URL, not on every deploy under the '
+        + "application's own credential.")
+      : ok(`the Railway configuration's ${f.commands.length} pre-deploy command(s) apply no schema changes`);
   }
 }
 
@@ -227,6 +248,15 @@ try {
     ? ok('planted control: a comment-only mention is NOT counted')
     : bad('planted control: a comment was counted as a read',
       'the check would be permanently red for documentation and would get disabled');
+  // The pre-deploy check bites too: a copy with the removed DDL pre-deploy put back.
+  fs.mkdirSync(path.join(tmp, '.railway'), { recursive: true });
+  fs.writeFileSync(path.join(tmp, '.railway', 'railway.ts'),
+    '// preDeployCommand: prose only, not a declaration\nservice("x", {\n  preDeployCommand: "node scripts/migrate-inquiry-direction-check.js --apply",\n});\n');
+  const pd = preDeployFindings(tmp).commands.filter((c) => DDL.test(c.cmd));
+  pd.length === 1
+    ? ok('planted control: a privileged pre-deploy in .railway/railway.ts is caught (and its comment is not)')
+    : bad(`planted control: the pre-deploy check found ${pd.length} privileged command(s), expected 1`,
+      'the Railway configuration assertion cannot be trusted');
 } catch (e) {
   bad('the planted control could not run', e.message);
 } finally {
