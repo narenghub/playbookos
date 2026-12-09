@@ -563,6 +563,46 @@ const SCHEMA_STEPS = [
     required: true,
     run: (q) => q(require('./agents/draft-archive').DDL),
   },
+
+  // ── CLOUD OFFICE PHASE B (owner authorization 2026-12-09 §2) ───────────────
+  //
+  // Eleven new tables across four modules. Registered here, not applied at runtime, for the same
+  // reason as every step above (ENG-003): a table the application creates for itself needs the
+  // application to hold DDL.
+  //
+  // ADDITIVE, AND MEASURED AS SUCH. Every statement in all four DDL lists touches only these
+  // eleven tables; the only existing object any of them names is companies(id), as a foreign key.
+  // No ALTER, no DROP and no rename reaches a table that already carries production data.
+  //
+  // Each list re-runs on every migration, so each is idempotent: CREATE ... IF NOT EXISTS
+  // throughout, and the six statements that cannot carry IF NOT EXISTS — one widened CHECK
+  // constraint and five append-only triggers — are each preceded by their own DROP ... IF EXISTS.
+  //
+  // APPLYING THESE CANNOT CHANGE BEHAVIOUR. All four modules ship inert: a policy authorizes
+  // nothing until a founder enacts it through an approved approval, a campaign sends nothing until
+  // it is active, and the registry and the lifecycle links are records of work rather than
+  // permission to do any. The tables exist so the surfaces above them have somewhere to write.
+  {
+    name: 'office autonomy policies',
+    required: true,
+    run: (q) => require('./office/autonomy-policy').migrateAutonomyPolicy({ query: q }),
+  },
+  {
+    name: 'office agent sessions + work claims',
+    required: true,
+    run: (q) => require('./office/agent-registry').migrateAgentRegistry({ query: q }),
+  },
+  {
+    name: 'office campaigns',
+    required: true,
+    run: (q) => require('./office/campaign').migrateCampaigns({ query: q }),
+  },
+  {
+    name: 'office commercial lifecycle links',
+    required: true,
+    run: (q) => require('./office/commercial-lifecycle').migrateCommercialLifecycle({ query: q }),
+  },
+
   {
     // LAST on purpose, and it stays last through every merge. This creates the table boot reads to
     // decide whether a build may run, and the row recording a release is written only after every
