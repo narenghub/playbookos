@@ -42,9 +42,14 @@ async function call(endpoint, params, tag) {
   const t0 = Date.now();
   const r = await fetch(url, { headers: { Accept: 'application/json', 'X-Api-Key': KEY } });
   const body = await r.json().catch(() => null);
+  if (r.status === 401 || r.status === 403) {
+    fs.writeFileSync(path.join(OUT, `${tag}.json`), JSON.stringify({ status: r.status, at: new Date().toISOString(), body }, null, 2));
+    throw new Error(`RentCast refused the key (HTTP ${r.status}): ${body && (body.message || body.error) || 'no message'} — check the key and that an API plan is selected`);
+  }
   fs.writeFileSync(path.join(OUT, `${tag}.json`), JSON.stringify({ status: r.status, ms: Date.now() - t0, at: new Date().toISOString(), body }, null, 2));
   await new Promise((z) => setTimeout(z, 300));
-  return { status: r.status, body };
+  // Only a 2xx response is data; an error body must never be read as a record.
+  return { status: r.status, body: r.ok ? body : null };
 }
 const first = (b) => (Array.isArray(b) ? b[0] : b) || null;
 const has = (v) => v !== undefined && v !== null && v !== '';
