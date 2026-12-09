@@ -3152,7 +3152,7 @@ module.exports = {
     spend: [],
     dangerous: false,
     implies: [],
-    defaultDeny: true,
+    defaultDeny: false, // the EstateNex associate's operational writes (founder approval, 9 Dec 2026), scoped in the router
   },
   {
     key: 'estatenex.research_tasks.update',
@@ -3164,7 +3164,7 @@ module.exports = {
     spend: [],
     dangerous: false,
     implies: [],
-    defaultDeny: true,
+    defaultDeny: false, // the EstateNex associate's operational writes (founder approval, 9 Dec 2026), scoped in the router
   },
   {
     key: 'estatenex.page_estatenex_early.view',
@@ -3296,7 +3296,7 @@ module.exports = {
     spend: [],
     dangerous: true,
     implies: [],
-    defaultDeny: true,
+    defaultDeny: false, // reachable by template; the time-limited contact-access grant (contactsGate) is the control
   },
   {
     key: 'estatenex.contacts.list',
@@ -3308,7 +3308,7 @@ module.exports = {
     spend: [],
     dangerous: true,
     implies: [],
-    defaultDeny: true,
+    defaultDeny: false, // reachable by template; the time-limited contact-access grant (contactsGate) is the control
   },
   {
     key: 'estatenex.contacts.create',
@@ -3320,7 +3320,7 @@ module.exports = {
     spend: [],
     dangerous: true,
     implies: [],
-    defaultDeny: true,
+    defaultDeny: false, // reachable by template; the time-limited contact-access grant (contactsGate) is the control
   },
   {
     key: 'estatenex.suppressions.create',
@@ -3332,7 +3332,7 @@ module.exports = {
     spend: [],
     dangerous: true,
     implies: [],
-    defaultDeny: true,
+    defaultDeny: false, // reachable by template; the time-limited contact-access grant (contactsGate) is the control
   },
   {
     key: 'estatenex.outreach_log.create',
@@ -3344,7 +3344,7 @@ module.exports = {
     spend: [],
     dangerous: true,
     implies: [],
-    defaultDeny: true,
+    defaultDeny: false, // reachable by template; the time-limited contact-access grant (contactsGate) is the control
   },
   {
     key: 'estatenex.contact_access.list',
@@ -3464,7 +3464,7 @@ module.exports = {
     spend: [],
     dangerous: false,
     implies: [],
-    defaultDeny: true,
+    defaultDeny: false, // the EstateNex associate's operational writes (founder approval, 9 Dec 2026), scoped in the router
   },
   {
     key: 'estatenex.ownership_verifications.create',
@@ -3476,7 +3476,7 @@ module.exports = {
     spend: [],
     dangerous: false,
     implies: [],
-    defaultDeny: true,
+    defaultDeny: false, // the EstateNex associate's operational writes (founder approval, 9 Dec 2026), scoped in the router
   },
   {
     key: 'estatenex.comp_reviews.create',
@@ -3488,7 +3488,7 @@ module.exports = {
     spend: [],
     dangerous: false,
     implies: [],
-    defaultDeny: true,
+    defaultDeny: false, // the EstateNex associate's operational writes (founder approval, 9 Dec 2026), scoped in the router
   },
   {
     key: 'estatenex.valuation_reviews.create',
@@ -3584,7 +3584,7 @@ module.exports = {
     spend: [],
     dangerous: false,
     implies: [],
-    defaultDeny: true,
+    defaultDeny: false, // the EstateNex associate's operational writes (founder approval, 9 Dec 2026), scoped in the router
   },
   {
     key: 'estatenex.founder_decisions.list',
@@ -3656,7 +3656,7 @@ module.exports = {
     spend: [],
     dangerous: false,
     implies: [],
-    defaultDeny: true,
+    defaultDeny: false, // the EstateNex associate's operational writes (founder approval, 9 Dec 2026), scoped in the router
   },
   {
     key: 'estatenex.correspondence.withdraw',

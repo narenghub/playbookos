@@ -122,12 +122,18 @@ test('the EstateNex router writes only through the reviewed list', () => {
   assert.deepEqual(writes.sort(), [...REVIEWED_WRITES].sort());
 });
 
-test('the EstateNex team role cannot reach any EstateNex write feature', () => {
+// The associate's operational writes (founder approval, 9 Dec 2026). Exactly these, scoped in the router to
+// properties with an open task assigned to them; associate-workspace.test.js proves the scoping.
+const OPERATIONAL_WRITES = ['estatenex.research_tasks.create', 'estatenex.research_tasks.update', 'estatenex.documents.upload',
+  'estatenex.ownership_verifications.create', 'estatenex.comp_reviews.create', 'estatenex.correspondence.create',
+  'estatenex.correspondence.record_sent'];
+
+test('the EstateNex team role reaches only the grant-gated contact writes and the approved operational writes', () => {
   const { TEMPLATES } = require('../permissions/templates');
   const { FEATURES } = require('../permissions/registry');
   const byKey = Object.fromEntries(FEATURES.map(f => [f.key, f]));
   const writes = TEMPLATES.estatenex_team.grants.filter(k => k.startsWith('estatenex.') && byKey[k].surface === 'api_route' && !/^GET /.test(byKey[k].ref));
-  assert.deepEqual(writes.sort(), [...GRANT_GATED_CONTACT_WRITES].sort(), 'the team may write only grant-gated contact records');
+  assert.deepEqual(writes.sort(), [...GRANT_GATED_CONTACT_WRITES, ...OPERATIONAL_WRITES].sort(), 'the team may write only grant-gated contact records and the approved operational writes');
   assert.equal(require('../roles').getRoleTier('estatenex_team', 'estatenex'), 'r');
 });
 
@@ -143,7 +149,7 @@ test('only admin and super_admin hold the estatenex tier besides the EstateNex t
   assert.deepEqual(holders.sort(), ['admin', 'estatenex_team', 'super_admin']);
 });
 
-test('the estatenex_team template grants no other product and no EstateNex write', () => {
+test('the estatenex_team template grants no other product, no founder decisions and no unapproved EstateNex write', () => {
   const grants = templates.estatenex_team.grants;
   const foreign = grants.filter(k => /^(revenue|procurement|intelligence|growth|sitenex|golfnex|team)\./.test(k)
     || ['admin.users.list', 'admin.roles.list', 'admin.targets.list'].includes(k));
@@ -151,8 +157,9 @@ test('the estatenex_team template grants no other product and no EstateNex write
   const byKey = Object.fromEntries(FEATURES.map(f => [f.key, f]));
   for (const k of grants) assert.ok(byKey[k], `template grants unregistered feature ${k}`);
   const enWrites = grants.filter(k => k.startsWith('estatenex.') && byKey[k].surface === 'api_route'
-    && !/^GET /.test(byKey[k].ref) && !GRANT_GATED_CONTACT_WRITES.includes(k));
+    && !/^GET /.test(byKey[k].ref) && !GRANT_GATED_CONTACT_WRITES.includes(k) && !OPERATIONAL_WRITES.includes(k));
   assert.deepEqual(enWrites, []);
+  assert.deepEqual(grants.filter((k) => k.startsWith('estatenex.founder_decisions.')), [], 'founder decisions are not the associate\'s');
 });
 
 test('binding lifecycle steps are human-approval gates', () => {

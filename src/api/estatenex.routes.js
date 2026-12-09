@@ -20,6 +20,7 @@
 const express = require('express');
 const { query, withTransaction } = require('../lib/db');
 const { authMiddleware, requireTier, requireTierRead } = require('../lib/core');
+const { getRoleTier } = require('../lib/roles');
 const { overview } = require('../lib/estatenex/plan');
 const { effectiveProducts } = require('../lib/products/held');
 const ingest = require('../lib/estatenex/ingest');
@@ -52,6 +53,38 @@ async function requireEstateNexGrant(req, res, next) {
   }
 }
 const gate = [authMiddleware, requireTier('estatenex'), requireEstateNexGrant];
+
+// ── THE ASSOCIATE'S SIX OPERATIONAL WRITES (founder approval, 9 Dec 2026) ──────
+// The EstateNex Team role holds EstateNex READ-only, so `gate` refuses every write it makes. Exactly six
+// routes use `opGate` instead: research tasks (create, update), evidence upload, ownership verification,
+// comparable review, correspondence drafting, and recording an APPROVED letter as sent. Every other write
+// keeps `gate`, so it stays with admin and super admin.
+//
+// Admin and super admin (tier 'rw') keep full scope. The team role gets 'assigned' scope: it writes only on
+// a property where it holds an open research task assigned to it, and updates only its own tasks. The
+// boundary is still the server's: authMiddleware, the EstateNex grant (refused without 'estatenex' in
+// user_products, whatever PRODUCT_BOUNDARY_MODE says), then this. Revoking the grant or deactivating the
+// account closes all six. Approval, founder decisions, contact grants, sources, imports and settings are
+// not reachable from here.
+const OPERATIONAL_WRITER_ROLES = new Set(['estatenex_team']);
+function operationalWriter(req, res, next) {
+  const access = getRoleTier(req.user.role, 'estatenex');
+  if (access === 'rw') { req.estatenexScope = 'full'; return next(); }
+  if (access === 'r' && OPERATIONAL_WRITER_ROLES.has(req.user.role)) { req.estatenexScope = 'assigned'; return next(); }
+  return res.status(403).json({ error: `Role "${req.user.role}" lacks write access to estatenex` });
+}
+const opGate = [authMiddleware, requireTierRead('estatenex'), requireEstateNexGrant, operationalWriter];
+// Full scope, or an open task on this property assigned to the caller.
+async function assignedOnProperty(q, req, propertyId) {
+  if (req.estatenexScope === 'full') return true;
+  return (await q(`SELECT 1 FROM estatenex_research_tasks WHERE property_id = $1 AND assigned_to = $2 AND status NOT IN ('done','cancelled') LIMIT 1`,
+    [propertyId, String(req.user.id)])).rows.length > 0;
+}
+const NOT_ASSIGNED = Object.assign(new Error('refused: this property has no open research task assigned to you'), { status: 403 });
+// Reads that stay with admin and super admin: the founder's decisions and the scoring policy.
+function fullScopeRead(req, res, next) {
+  return getRoleTier(req.user.role, 'estatenex') === 'rw' ? next() : res.status(403).json({ error: 'restricted to EstateNex administrators' });
+}
 const fail = (res, e, what) => { console.error(`[estatenex] ${what}:`, e.message); res.status(500).json({ error: `could not ${what}` }); };
 // Every write runs in one transaction carrying the actor, which the audit triggers record.
 const asActor = (req, fn) => withTransaction(async (c) => {
@@ -391,26 +424,50 @@ router.post('/estatenex/parcel-matches', ...gate, async (req, res) => {
   }
 });
 
-router.post('/estatenex/research-tasks', ...gate, async (req, res) => {
+router.post('/estatenex/research-tasks', ...opGate, async (req, res) => {
   try {
-    const { property_id: propertyId, task_type: taskType, title, due_on: dueOn } = req.body || {};
+    const { property_id: propertyId, task_type: taskType, title, due_on: dueOn, assigned_to: assignTo } = req.body || {};
     if (!Number.isInteger(Number(propertyId)) || !taskType || !title) return res.status(400).json({ error: 'property_id, task_type and title are required' });
-    const t = await asActor(req, async (q) => (await q(`INSERT INTO estatenex_research_tasks (property_id, task_type, title, due_on, created_by, assigned_to)
-                                                       VALUES ($1,$2,$3,$4,$5,$5) RETURNING *`, [Number(propertyId), String(taskType), String(title).slice(0, 300), dueOn || null, String(req.user.id)])).rows[0]);
+    // An associate adds follow-up tasks on a property already assigned to them, always to themselves.
+    // Only full scope assigns a property to someone, and only to an active account holding EstateNex.
+    if (req.estatenexScope !== 'full' && assignTo !== undefined && String(assignTo) !== String(req.user.id)) {
+      return res.status(403).json({ error: 'refused: only an EstateNex administrator assigns tasks to someone else' });
+    }
+    const assignee = req.estatenexScope === 'full' && assignTo !== undefined ? String(assignTo) : String(req.user.id);
+    const t = await asActor(req, async (q) => {
+      if (!(await assignedOnProperty(q, req, Number(propertyId)))) throw NOT_ASSIGNED;
+      if (assignee !== String(req.user.id)) {
+        const ok = (await q(`SELECT 1 FROM users u WHERE u.id = $1 AND COALESCE(u.is_active, 1) = 1
+            AND (u.role = 'super_admin' OR EXISTS (SELECT 1 FROM user_products p WHERE p.user_id = u.id AND p.product = 'estatenex'))`, [assignee])).rows.length;
+        if (!ok) throw Object.assign(new Error('the assignee is not an active account holding EstateNex'), { status: 400 });
+      }
+      return (await q(`INSERT INTO estatenex_research_tasks (property_id, task_type, title, due_on, created_by, assigned_to)
+                       VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`, [Number(propertyId), String(taskType), String(title).slice(0, 300), dueOn || null, String(req.user.id), assignee])).rows[0];
+    });
     res.json(t);
-  } catch (e) { res.status(400).json({ error: e.message }); }
+  } catch (e) { res.status(e.status || 400).json({ error: e.message }); }
 });
 
-router.put('/estatenex/research-tasks/:id', ...gate, async (req, res) => {
+router.put('/estatenex/research-tasks/:id', ...opGate, async (req, res) => {
   try {
-    const { status, outcome_note: note } = req.body || {};
+    const { status, outcome_note: note, assigned_to: assignTo } = req.body || {};
     if (!schema.TASK_STATUSES.includes(status)) return res.status(400).json({ error: `status must be one of ${schema.TASK_STATUSES.join(', ')}` });
-    const t = await asActor(req, async (q) => (await q(`UPDATE estatenex_research_tasks SET status=$2, outcome_note=COALESCE($3, outcome_note),
-                                                       completed_at = CASE WHEN $2='done' THEN NOW() ELSE NULL END WHERE id=$1 RETURNING *`,
-    [Number(req.params.id), status, note || null])).rows[0]);
+    if (assignTo !== undefined && req.estatenexScope !== 'full') return res.status(403).json({ error: 'refused: only an EstateNex administrator reassigns a task' });
+    const t = await asActor(req, async (q) => {
+      if (assignTo !== undefined) {
+        const ok = (await q(`SELECT 1 FROM users u WHERE u.id = $1 AND COALESCE(u.is_active, 1) = 1
+            AND (u.role = 'super_admin' OR EXISTS (SELECT 1 FROM user_products p WHERE p.user_id = u.id AND p.product = 'estatenex'))`, [String(assignTo)])).rows.length;
+        if (!ok) throw Object.assign(new Error('the assignee is not an active account holding EstateNex'), { status: 400 });
+      }
+      // Assigned scope: only a task assigned to the caller. Someone else's task is "not found", not "forbidden".
+      return (await q(`UPDATE estatenex_research_tasks SET status=$2, outcome_note=COALESCE($3, outcome_note),
+                         completed_at = CASE WHEN $2='done' THEN NOW() ELSE NULL END, assigned_to = COALESCE($5, assigned_to)
+                       WHERE id=$1 AND ($4::text IS NULL OR assigned_to = $4) RETURNING *`,
+      [Number(req.params.id), status, note || null, req.estatenexScope === 'full' ? null : String(req.user.id), assignTo !== undefined ? String(assignTo) : null])).rows[0];
+    });
     if (!t) return res.status(404).json({ error: 'not found' });
     res.json(t);
-  } catch (e) { res.status(400).json({ error: e.message }); }
+  } catch (e) { res.status(e.status || 400).json({ error: e.message }); }
 });
 
 // ══ EARLY ACQUISITION (Founder Directive 004) ═══════════════════════════════
@@ -596,7 +653,7 @@ router.get('/estatenex/documents/:id/content', ...gate, async (req, res) => {
   } catch (e) { fail(res, e, 'read the document'); }
 });
 // Upload: the body is the file (application/octet-stream); metadata in the query string.
-router.post('/estatenex/properties/:id/documents', ...gate, rawDoc, async (req, res) => {
+router.post('/estatenex/properties/:id/documents', ...opGate, rawDoc, async (req, res) => {
   try {
     const id = propId(req); if (!id) return res.status(400).json({ error: 'bad property id' });
     const m = req.query || {};
@@ -607,6 +664,7 @@ router.post('/estatenex/properties/:id/documents', ...gate, rawDoc, async (req, 
     const sha = crypto.createHash('sha256').update(req.body).digest('hex');
     if (m.sha256 && m.sha256 !== sha) return res.status(400).json({ error: 'the file does not match the sha256 you sent' });
     const r = await asActor(req, async (q) => {
+      if (!(await assignedOnProperty(q, req, id))) throw NOT_ASSIGNED;
       const src = (await q(`SELECT id FROM estatenex_sources WHERE key=$1`, [m.source_key])).rows[0];
       if (!src) throw Object.assign(new Error('unknown source'), { status: 400 });
       return (await q(`INSERT INTO estatenex_evidence_documents (property_id, kind, document_ref, recording_date, source_id, obtained_via, filename, mime_type, size_bytes, sha256, content, uploaded_by)
@@ -619,13 +677,14 @@ router.post('/estatenex/properties/:id/documents', ...gate, rawDoc, async (req, 
 // The reviewer is the caller; the preparer is whoever uploaded the evidence. The database refuses a
 // person verifying their own upload, a document that is not a deed or title commitment, a mismatch with
 // the deed's number or date, and an older deed displacing a newer verified owner.
-router.post('/estatenex/properties/:id/ownership-verifications', ...gate, async (req, res) => {
+router.post('/estatenex/properties/:id/ownership-verifications', ...opGate, async (req, res) => {
   try {
     const id = propId(req); if (!id) return res.status(400).json({ error: 'bad property id' });
     const b = req.body || {};
     if (!readinessSchema.VERIFY_RESULTS.includes(b.result)) return res.status(400).json({ error: `result must be one of ${readinessSchema.VERIFY_RESULTS.join(', ')}` });
     if (!Number.isSafeInteger(b.evidence_document_id)) return res.status(400).json({ error: 'evidence_document_id is required: verification is made from an uploaded document' });
     const r = await asActor(req, async (q) => {
+      if (!(await assignedOnProperty(q, req, id))) throw NOT_ASSIGNED;
       const d = (await q(`SELECT uploaded_by FROM estatenex_evidence_documents WHERE id=$1 AND property_id=$2`, [b.evidence_document_id, id])).rows[0];
       if (!d) throw Object.assign(new Error('that document is not on this property'), { status: 400 });
       if (d.uploaded_by === userLabel(req)) throw Object.assign(new Error('refused: the person who uploaded the evidence cannot also verify it — a second person reviews'), { status: 409 });
@@ -640,15 +699,20 @@ router.post('/estatenex/properties/:id/ownership-verifications', ...gate, async 
     res.json(r);
   } catch (e) { if (e.status) return res.status(e.status).json({ error: e.message }); pgRefusal(res, e); }
 });
-router.post('/estatenex/comp-reviews', ...gate, async (req, res) => {
+router.post('/estatenex/comp-reviews', ...opGate, async (req, res) => {
   try {
     const b = req.body || {};
     if (!Number.isSafeInteger(b.comp_id)) return res.status(400).json({ error: 'comp_id is required' });
-    const r = await asActor(req, async (q) => (await q(`INSERT INTO estatenex_comp_reviews (comp_id, arms_length, arms_length_basis, condition, included, exclusion_reason, reviewer)
-        VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id, reviewed_at`,
-      [b.comp_id, b.arms_length, b.arms_length_basis || null, b.condition || null, b.included === true, b.exclusion_reason || null, userLabel(req)])).rows[0]);
+    const r = await asActor(req, async (q) => {
+      const c = (await q(`SELECT subject_property_id FROM estatenex_comparable_sales WHERE id=$1`, [b.comp_id])).rows[0];
+      if (!c) throw Object.assign(new Error('comparable sale not found'), { status: 404 });
+      if (!(await assignedOnProperty(q, req, Number(c.subject_property_id)))) throw NOT_ASSIGNED;
+      return (await q(`INSERT INTO estatenex_comp_reviews (comp_id, arms_length, arms_length_basis, condition, included, exclusion_reason, reviewer)
+          VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id, reviewed_at`,
+        [b.comp_id, b.arms_length, b.arms_length_basis || null, b.condition || null, b.included === true, b.exclusion_reason || null, userLabel(req)])).rows[0];
+    });
     res.json(r);
-  } catch (e) { pgRefusal(res, e); }
+  } catch (e) { if (e.status) return res.status(e.status).json({ error: e.message }); pgRefusal(res, e); }
 });
 router.post('/estatenex/properties/:id/valuation-reviews', ...gate, async (req, res) => {
   try {
@@ -737,7 +801,7 @@ router.post('/estatenex/agencies/:id/status', ...gate, async (req, res) => {
     res.json(r);
   } catch (e) { pgRefusal(res, e); }
 });
-router.post('/estatenex/agencies/:id/correspondence', ...gate, async (req, res) => {
+router.post('/estatenex/agencies/:id/correspondence', ...opGate, async (req, res) => {
   try {
     const id = propId(req); if (!id) return res.status(400).json({ error: 'bad id' });
     const b = req.body || {};
@@ -770,12 +834,17 @@ router.post('/estatenex/correspondence/:id/approve', ...gate, superAdminOnly, as
     res.json(r);
   } catch (e) { if (e.status) return res.status(e.status).json({ error: e.message }); pgRefusal(res, e); }
 });
-router.post('/estatenex/correspondence/:id/record-sent', ...gate, async (req, res) => {
+router.post('/estatenex/correspondence/:id/record-sent', ...opGate, async (req, res) => {
   try {
     const id = propId(req); if (!id) return res.status(400).json({ error: 'bad id' });
     const b = req.body || {};
-    const r = await asActor(req, async (q) => (await q(`UPDATE estatenex_correspondence SET status='sent', sent_by=$2, sent_at=COALESCE($3::timestamptz, NOW()), follow_up_on=COALESCE($4::date, follow_up_on)
-        WHERE id=$1 RETURNING id, status, sent_at`, [id, userLabel(req), b.sent_at || null, b.follow_up_on || null])).rows[0]);
+    // Evidence of sending is required of everyone (the database enforces it too): the sent message's
+    // reference, e.g. "Sent from research@… 9 Dec 14:02, Gmail message id …". Only an APPROVED letter can
+    // become sent, and its content cannot change on the way (the correspondence guard trigger).
+    const evidence = typeof b.evidence === 'string' ? b.evidence.trim() : '';
+    if (evidence.length < 10) return res.status(400).json({ error: 'evidence is required: how and where the approved letter was sent (at least 10 characters)' });
+    const r = await asActor(req, async (q) => (await q(`UPDATE estatenex_correspondence SET status='sent', sent_by=$2, sent_at=COALESCE($3::timestamptz, NOW()), follow_up_on=COALESCE($4::date, follow_up_on),
+        sent_evidence=$5 WHERE id=$1 AND direction='outbound' RETURNING id, status, sent_at`, [id, userLabel(req), b.sent_at || null, b.follow_up_on || null, evidence.slice(0, 2000)])).rows[0]);
     if (!r) return res.status(404).json({ error: 'not found' });
     res.json(r);
   } catch (e) { pgRefusal(res, e); }
@@ -826,7 +895,7 @@ router.post('/estatenex/partners/:id/status', ...gate, async (req, res) => {
 // action + scope: an approval already recorded is returned, not asked for again. Deciding is the super
 // admin's alone and records a decision only; nothing is sent, opened, signed or paid from here.
 const founderDecisions = require('../lib/estatenex/founder-decisions');
-router.get('/estatenex/founder-decisions', ...gate, async (req, res) => {
+router.get('/estatenex/founder-decisions', ...gate, fullScopeRead, async (req, res) => {
   try { res.json(await founderDecisions.actionCenter((sql, p) => query(sql, p))); }
   catch (e) { fail(res, e, 'founder action center'); }
 });

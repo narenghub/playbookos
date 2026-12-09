@@ -165,7 +165,8 @@ async function main() {
   await expect('editing an approved letter', '23514', () => c.query(`UPDATE estatenex_correspondence SET body='changed' WHERE id=$1`, [L1]));
   await expect('recording a send with no sender of record', '23514', () => c.query(`UPDATE estatenex_correspondence SET status='sent' WHERE id=$1`, [L1]));
   await expect('recording a send while changing the approved wording', '23514', () => c.query(`UPDATE estatenex_correspondence SET status='sent', sent_by='fx-sender', sent_at=NOW(), body='different words' WHERE id=$1`, [L1]));
-  await allowed('recording that a person sent the approved letter', () => c.query(`UPDATE estatenex_correspondence SET status='sent', sent_by='fx-sender', sent_at=NOW() WHERE id=$1`, [L1]));
+  await expect('recording a send with no evidence of sending', '23514', () => c.query(`UPDATE estatenex_correspondence SET status='sent', sent_by='fx-sender', sent_at=NOW() WHERE id=$1`, [L1]));
+  await allowed('recording that a person sent the approved letter, with evidence', () => c.query(`UPDATE estatenex_correspondence SET status='sent', sent_by='fx-sender', sent_at=NOW(), sent_evidence='FX mailbox, message id 1' WHERE id=$1`, [L1]));
   await expect('changing a sent letter', '23514', () => c.query(`UPDATE estatenex_correspondence SET follow_up_on='2027-01-15' WHERE id=$1`, [L1]));
   await expect('deleting correspondence', '23514', () => c.query(`DELETE FROM estatenex_correspondence WHERE id=$1`, [L1]));
   await allowed('an agency reply recorded as inbound', () => c.query(`INSERT INTO estatenex_correspondence (relationship_id,direction,subject,body,status,received_at,created_by) VALUES ($1,'inbound','Re: FX','FX summary of reply','received',NOW(),'fx')`, [relId]));

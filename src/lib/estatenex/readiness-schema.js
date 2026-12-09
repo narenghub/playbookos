@@ -410,8 +410,29 @@ const DDL = [
 
   ...['estatenex_ownership_verifications', 'estatenex_comp_reviews', 'estatenex_valuation_reviews',
     'estatenex_renovation_scopes', 'estatenex_scoring_configs'].flatMap(audited),
+
+  // ── the associate workspace (founder approval, 9 Dec 2026) ──
+  // Recording a letter as sent needs evidence of how and where it went. NOT VALID: letters already sent
+  // keep their record (they are final and cannot be updated); every new transition to 'sent' is checked.
+  `ALTER TABLE estatenex_correspondence ADD COLUMN IF NOT EXISTS sent_evidence TEXT`,
+  `DO $do$ BEGIN
+     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'estatenex_correspondence_sent_evidence') THEN
+       ALTER TABLE estatenex_correspondence ADD CONSTRAINT estatenex_correspondence_sent_evidence
+         CHECK (status <> 'sent' OR length(btrim(coalesce(sent_evidence, ''))) >= 10) NOT VALID;
+     END IF; END $do$`,
+  // Research tasks are now written by associates: every create, status change and reassignment is audited.
+  `DROP TRIGGER IF EXISTS trg_estatenex_research_tasks_audit ON estatenex_research_tasks`,
+  `CREATE TRIGGER trg_estatenex_research_tasks_audit AFTER INSERT OR UPDATE ON estatenex_research_tasks FOR EACH ROW EXECUTE FUNCTION estatenex_audit()`,
 ];
 
+// Objects added to existing tables after first release. `scripts/migrate-estatenex.js --check` asserts each,
+// because a table that exists can still be missing a column the routes write (the shared boot check
+// deliberately names no EstateNex table — isolation.test.js).
+const REQUIRED_OBJECTS = Object.freeze([
+  { kind: 'column', table: 'estatenex_correspondence', name: 'sent_evidence' },
+  { kind: 'constraint', table: 'estatenex_correspondence', name: 'estatenex_correspondence_sent_evidence' },
+  { kind: 'trigger', table: 'estatenex_research_tasks', name: 'trg_estatenex_research_tasks_audit' },
+]);
 const SEED_ACTOR = `migration:${VERSION}`;
 const lit = (v) => (v === null || v === undefined ? 'NULL' : `'${String(v).replace(/'/g, "''")}'`);
 // Research as of 7 December 2026. Every row is 'research' — nothing here activates a market.
@@ -447,7 +468,7 @@ const ROLLBACK_EXTRA_DDL = Object.freeze([
 ]);
 
 module.exports = {
-  VERSION, CREATED_TABLES, ROLLBACK_ORDER, PRECONDITIONS, ROLLBACK_EXTRA_DDL, SEED, SEED_ACTOR, DDL: [...DDL, ...SEED],
+  VERSION, CREATED_TABLES, ROLLBACK_ORDER, REQUIRED_OBJECTS, PRECONDITIONS, ROLLBACK_EXTRA_DDL, SEED, SEED_ACTOR, DDL: [...DDL, ...SEED],
   RELATIONSHIP_STATUSES, CORRESPONDENCE_STATUSES, DECISION_CATEGORIES, DECISION_STATUSES, PARTNER_CATEGORIES, PARTNER_STATUSES, AGENCY_SEED,
   DOC_KINDS, OWNERSHIP_DOC_KINDS, OWNERSHIP_TYPES, VERIFY_RESULTS, JURISDICTION_STATUSES, MAX_DOC_BYTES, JURISDICTION_SEED,
 };
