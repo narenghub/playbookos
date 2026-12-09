@@ -1,0 +1,195 @@
+{
+  "_about": {
+    "source": "Founder directive 2026-12-09 §5 — first autonomous operating policies, conservative initial configuration for founder enactment.",
+    "company": "ABIOZEN LLC — the first real-company pilot (§4).",
+    "status": "PROPOSED ONLY. Nothing here is enacted. With no policy enacted the individual approval requirement remains applicable, which is §2's own instruction.",
+    "enforced_vs_documented": "Fields under `terms` are ENFORCED by src/lib/office/autonomy-policy.js and are covered by the terms digest the enacting approval is bound to. Fields under `governance` are DOCUMENTATION: they record the founder's intent for review and audit, and the mechanism does not read them. That distinction is stated rather than blurred, because a limit nobody enforces reads as protection.",
+    "capability_ceiling": "A policy may only name a capability the kill switch can stop by name: email.send, whatsapp.send, llm.call. Anything else is refused at proposal (K8 applied to authorization). So 'prepare a quotation' is llm.call; 'send it' is email.send; 'commit to it' is neither and stays human.",
+    "budgets": "`release_cap_usd` is passed to release()'s EXISTING budget gate (office/budget.js, K5). There is no second budget system here. AI spend continues to be governed by that gate and reported on the AI-cost dashboard."
+  },
+
+  "policies": [
+    {
+      "id": "abz-A-lead-research",
+      "letter": "A",
+      "title": "Lead research and CRM enrichment",
+      "enactable_now": true,
+      "terms": {
+        "actionKinds": ["llm.call"],
+        "agents": ["research-agent", "prospecting", "research-intelligence"],
+        "bounds": { "max_per_day": 200, "max_total": 4000, "release_cap_usd": 15 },
+        "expiresAt": "2027-03-09T00:00:00Z"
+      },
+      "reason": "Reasoning-only lead research and CRM enrichment. Reads public and already-held records, writes to our own CRM. Transmits nothing to anybody.",
+      "governance": {
+        "permitted_action_types": ["read public sources", "classify and score a lead", "enrich an existing CRM record", "write internal research notes"],
+        "recipient_restrictions": "None applicable: no outbound communication is authorized by this policy.",
+        "compliance_controls": ["no personal data beyond business contact fields", "no broker or scraped personal contact data", "record the source of every enrichment"],
+        "prohibited": ["any outbound message", "paid data purchases", "storing personal data not required for a business contact"],
+        "escalation": ["a lead that appears to be a sanctioned entity", "any requirement for a paid data source", "daily ceiling reached three days running"]
+      }
+    },
+
+    {
+      "id": "abz-B-supplier-inquiry",
+      "letter": "B",
+      "title": "Nonbinding supplier inquiries to verified business contacts",
+      "enactable_now": "requires verified supplier domains",
+      "terms": {
+        "actionKinds": ["email.send"],
+        "agents": ["procurement-agent", "supplier-outreach"],
+        "bounds": {
+          "recipient_domains": [],
+          "require_fields": ["subject", "body", "signed_by_email"],
+          "max_per_day": 10,
+          "max_total": 200,
+          "release_cap_usd": 5
+        },
+        "expiresAt": "2027-01-09T00:00:00Z"
+      },
+      "reason": "Nonbinding price and availability inquiries to suppliers we have already qualified. Asks for information; commits to nothing.",
+      "governance": {
+        "permitted_action_types": ["request price and lead time", "request a specification or CoA", "ask whether a material is available"],
+        "recipient_restrictions": "ONLY the literal domains in `recipient_domains`, which the founder or Raj must supply from the qualified-supplier list. The proposal script REFUSES to propose this policy while that list is empty, rather than proposing a policy that silently refuses everything.",
+        "compliance_controls": ["every message explicitly nonbinding", "signatory must be a currently active person — release() revalidates this", "no price or volume commitment", "no country-of-origin or TAA representation"],
+        "prohibited": ["binding purchase orders", "credit applications", "quantity commitments", "any statement that Abiozen holds a certification it does not hold", "any claim that the Buffalo Grove laboratory is operational"],
+        "escalation": ["a supplier asks for a commitment or a PO", "a supplier requests credit terms", "a quote arrives above the policy's financial ceiling", "any mention of a controlled or scheduled substance"]
+      }
+    },
+
+    {
+      "id": "abz-D-routine-followup",
+      "letter": "D",
+      "title": "Routine supplier follow-ups",
+      "enactable_now": "requires verified supplier domains",
+      "terms": {
+        "actionKinds": ["email.send"],
+        "agents": ["procurement-agent", "supplier-outreach"],
+        "bounds": {
+          "recipient_domains": [],
+          "require_fields": ["subject", "body", "signed_by_email", "in_reply_to"],
+          "max_per_day": 10,
+          "max_total": 150,
+          "release_cap_usd": 5
+        },
+        "expiresAt": "2027-01-09T00:00:00Z"
+      },
+      "reason": "A single polite follow-up on an inquiry we already sent and to which no reply has arrived. Same supplier domains as policy B.",
+      "governance": {
+        "permitted_action_types": ["one follow-up on an unanswered inquiry", "acknowledge a received quotation"],
+        "recipient_restrictions": "Same verified supplier domains as B. `in_reply_to` is required, so a follow-up must reference the thread it follows — a first-contact message cannot be sent under this policy.",
+        "compliance_controls": ["at most one follow-up per thread", "no follow-up after an explicit decline", "nonbinding language throughout"],
+        "prohibited": ["repeated chasing", "contacting a supplier who has declined", "escalating to a different person at the same supplier without human review"],
+        "escalation": ["two unanswered inquiries to the same supplier", "a supplier asks to stop being contacted"]
+      },
+      "note_on_customer_followups": "§5 D names customer follow-ups as well. They are NOT included here: a customer follow-up is addressed to whoever enquired, and `recipient_domains` cannot express 'the person who wrote to us'. See `blocked_pending_capability` below."
+    },
+
+    {
+      "id": "abz-E-inquiry-classification",
+      "letter": "E",
+      "title": "Inbound inquiry classification and triage",
+      "enactable_now": true,
+      "terms": {
+        "actionKinds": ["llm.call"],
+        "agents": ["inquiry-agent", "customer-agent"],
+        "bounds": { "max_per_day": 150, "max_total": 3000, "release_cap_usd": 10 },
+        "expiresAt": "2027-03-09T00:00:00Z"
+      },
+      "reason": "Classify, triage and route an inbound inquiry, and draft a reply for a human to send. Classification only — the reply is not authorized to go out under this policy.",
+      "governance": {
+        "permitted_action_types": ["classify an inbound inquiry", "detect spam", "extract the product and quantity asked for", "draft a reply for human review", "open an internal task"],
+        "recipient_restrictions": "None applicable: this policy authorizes no sending.",
+        "compliance_controls": ["a drafted reply is marked as a draft and routed to a person", "no commitment language in a draft"],
+        "prohibited": ["sending any reply", "quoting a price to a customer", "accepting an order"],
+        "escalation": ["an inquiry naming a controlled substance", "an inquiry from a sanctioned or screened entity", "a complaint or legal notice", "anything the classifier scores as low confidence"]
+      },
+      "note_on_routine_responses": "§5 E names 'routine informational responses' too. The sending half is NOT included — see `blocked_pending_capability`."
+    },
+
+    {
+      "id": "abz-F-rfq-quotation-prep",
+      "letter": "F",
+      "title": "RFQ and quotation preparation",
+      "enactable_now": true,
+      "terms": {
+        "actionKinds": ["llm.call"],
+        "agents": ["procurement-agent", "sales-agent"],
+        "bounds": { "max_per_day": 60, "max_total": 1200, "release_cap_usd": 20 },
+        "expiresAt": "2027-03-09T00:00:00Z"
+      },
+      "reason": "Prepare RFQ text and draft customer quotations from real catalogue, supplier and landed-cost data. Preparation only: every quotation still reaches a buyer through the existing approval and release path.",
+      "governance": {
+        "permitted_action_types": ["draft RFQ text", "assemble a quotation from catalogue and landed cost", "compute margin", "prepare quotation evidence"],
+        "recipient_restrictions": "None applicable: no sending is authorized. Transmission of a quotation remains an individually approved act.",
+        "compliance_controls": ["pricing must come from the authoritative catalogue bridge, not the Algolia index", "every quotation carries its evidence", "no certification or laboratory claim beyond what the certification record supports", "no country-of-origin or TAA representation without evidence"],
+        "prohibited": ["sending a quotation", "binding pricing", "quoting a product with no verified availability or positive margin", "quoting from the 114-record search index as if it were the catalogue"],
+        "escalation": ["negative or unverifiable margin", "a requested product we cannot source", "any federal solicitation requiring a representation we cannot make"]
+      }
+    },
+
+    {
+      "id": "abz-G-product-pricing-intelligence",
+      "letter": "G",
+      "title": "Product, inventory and pricing intelligence",
+      "enactable_now": true,
+      "terms": {
+        "actionKinds": ["llm.call"],
+        "agents": ["research-agent", "reorder-agent", "procurement-agent"],
+        "bounds": { "max_per_day": 120, "max_total": 2500, "release_cap_usd": 15 },
+        "expiresAt": "2027-03-09T00:00:00Z"
+      },
+      "reason": "Maintain catalogue, inventory and pricing intelligence from our own records and supplier data already held. Reads and writes our own systems; transmits nothing.",
+      "governance": {
+        "permitted_action_types": ["reconcile catalogue against supplier data", "flag stale or missing pricing", "compute landed cost", "propose a reorder", "classify a supplier catalogue line"],
+        "recipient_restrictions": "None applicable.",
+        "compliance_controls": ["never publish a product without verified availability, pricing, documentation, positive margin and fulfilment capability", "precursor and identity screening unchanged"],
+        "prohibited": ["publishing a product", "placing a reorder", "changing a published price without human review"],
+        "escalation": ["a precursor or controlled-substance flag", "a supplier price change beyond a material threshold", "a catalogue line whose margin turns negative"]
+      }
+    },
+
+    {
+      "id": "abz-H-order-monitoring",
+      "letter": "H",
+      "title": "Order monitoring",
+      "enactable_now": true,
+      "terms": {
+        "actionKinds": ["llm.call"],
+        "agents": ["revenue-agent", "customer-agent"],
+        "bounds": { "max_per_day": 100, "max_total": 2000, "release_cap_usd": 10 },
+        "expiresAt": "2027-03-09T00:00:00Z"
+      },
+      "reason": "Monitor open orders and fulfilment against our own records, and raise internal tasks and exceptions. Monitoring only.",
+      "governance": {
+        "permitted_action_types": ["detect a late or stalled order", "reconcile fulfilment against an order", "open an internal exception", "prepare a status summary for a person"],
+        "recipient_restrictions": "None applicable: no customer-facing message is authorized.",
+        "compliance_controls": ["real order records only — no simulated or synthetic order may be reported as revenue"],
+        "prohibited": ["sending a status update to a customer", "changing an order", "issuing a refund or credit"],
+        "escalation": ["an order late beyond its committed date", "a fulfilment exception", "any discrepancy between invoiced and delivered"]
+      },
+      "note_on_status_updates": "§5 H names 'nonbinding customer status updates'. The sending half is NOT included — see `blocked_pending_capability`."
+    }
+  ],
+
+  "blocked_pending_capability": [
+    {
+      "letter": "C",
+      "title": "Targeted customer outreach campaigns",
+      "why_not_proposed": "§6 requires suppression lists, unsubscribe handling, bounce thresholds and complaint controls for any campaign, and none of those exist in this repository. §6 also says explicitly: 'Do not treat access to a contact database or an existing Apollo sequence as authorization to send.' Proposing a campaign policy before those controls exist would be proposing exactly that.",
+      "missing_capability": [
+        "a suppression list consulted at send time, not at list-build time",
+        "unsubscribe link generation and an honoured unsubscribe state",
+        "bounce and complaint thresholds that halt a campaign automatically",
+        "a campaign object with objective, audience, authorized sender, content limits, follow-up rules and termination conditions"
+      ],
+      "also_missing_in_the_mechanism": "A campaign's recipients are prospects, so `recipient_domains` cannot bound them. A new bound is needed — recipients drawn from a named, human-approved audience list — and it must be evaluated against the stored payload like every other bound."
+    },
+    {
+      "letter": "E (reply half) and H (update half), and D's customer follow-ups",
+      "title": "Replying to whoever wrote to us",
+      "why_not_proposed": "The only recipient restriction the mechanism has is a literal domain allowlist. 'The person who sent us this inquiry' and 'the customer on this order' cannot be expressed as a domain list, and widening the allowlist to make them fit would authorize sending to every address at those domains.",
+      "missing_capability": "A `recipient_from_payload_reference` bound: the recipient must equal an address already recorded on the referenced inquiry or order, verified from our own records rather than from the payload's own say-so. That is the correct next bound to build, and it is small."
+    }
+  ]
+}
