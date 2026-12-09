@@ -367,16 +367,27 @@ cron.schedule('11,26,41,56 * * * *', withAlerts('heartbeat-watchdog', async () =
 
 // Daily 06:30 Chicago: the EstateNex morning briefing (Founder Directives 006 §12, 007 §10). It runs every day
 // so the watchdog sees it, but does NOTHING unless ESTATENEX_DAILY_CYCLE_ENABLED=1 (founder approval after
-// production validation). It collects from no source: it summarises what authorised collection recorded.
+// production validation). It first COLLECTS from every source that has an authorised access review and
+// collection enabled (collect.js; founder standing authorization 8 Dec 2026), then records the briefing.
+// The whole cycle holds one transaction-scoped advisory lock for the day: a second replica fails to take
+// it and does nothing, so nothing is collected twice; runDailyCycle's own guard still stands behind it.
 cron.schedule('30 6 * * *', withAlerts('estatenex-daily-briefing', async () => {
   const readiness = require('./src/lib/estatenex/readiness');
   if (!readiness.cycleEnabled()) { console.log('[CRON] EstateNex daily briefing — not activated (ESTATENEX_DAILY_CYCLE_ENABLED)'); return; }
+  const db = require('./src/lib/db');
   const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
-  const r = await require('./src/lib/db').withTransaction(async (c) => {
+  const r = await db.withTransaction(async (c) => {
     await c.query(`SELECT set_config('estatenex.actor', 'cron:estatenex-daily-briefing', true)`);
-    return readiness.runDailyCycle((sql, p) => c.query(sql, p), { today, by: 'cron:estatenex-daily-briefing', trigger: 'scheduled' });
+    const got = (await c.query(`SELECT pg_try_advisory_xact_lock(610617002, hashtext($1::text)) AS got`, [today])).rows[0].got;
+    if (!got) return { skipped: 'another replica holds the cycle for today' };
+    const prior = (await c.query(`SELECT id FROM estatenex_daily_runs WHERE run_date = $1 AND trigger = 'scheduled' ORDER BY id LIMIT 1`, [today])).rows[0];
+    if (prior) return { id: prior.id, skipped: 'already_ran_today' };
+    let collection;
+    try { collection = await require('./src/lib/estatenex/collect').collectEnabled({ query: db.query, withTransaction: db.withTransaction, today }); }
+    catch (e) { collection = { attempted: false, reason: `collection step failed: ${e.message}`, sources: [] }; }
+    return readiness.runDailyCycle((sql, p) => c.query(sql, p), { today, by: 'cron:estatenex-daily-briefing', trigger: 'scheduled', collection });
   });
-  if (r.skipped) { console.log(`[CRON] EstateNex daily briefing — ${today} already recorded as run ${r.id}; this replica recorded nothing`); return; }
+  if (r.skipped) { console.log(`[CRON] EstateNex daily briefing — ${today}: ${r.skipped}${r.id ? ` (run ${r.id})` : ''}; this replica recorded nothing`); return; }
   console.log(`[CRON] EstateNex daily briefing — run ${r.id} ${r.status}: ${r.summary.new_records} new records, ${r.summary.capital_compatible.length} capital-compatible, ${r.summary.founder_decisions.length} decisions`);
 }), { timezone: 'America/Chicago' });
 

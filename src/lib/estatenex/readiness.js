@@ -350,15 +350,18 @@ async function dailySummary(q, { today }) {
 // pg_advisory_xact_lock outside a transaction releases at the end of its own statement.
 // Manual runs (the founder's button) are deliberately not limited.
 const SCHEDULED_LOCK_CLASS = 610617001; // fixed namespace for this lock, distinct from any other advisory lock
-async function runDailyCycle(q, { today, by, trigger = 'manual', env = process.env }) {
+async function runDailyCycle(q, { today, by, trigger = 'manual', env = process.env, collection = null }) {
   if (!cycleEnabled(env)) { const e = new Error('the daily intelligence cycle is not activated (ESTATENEX_DAILY_CYCLE_ENABLED)'); e.status = 409; throw e; }
   if (trigger === 'scheduled') {
     await q(`SELECT pg_advisory_xact_lock($1::int, hashtext($2::text))`, [SCHEDULED_LOCK_CLASS, String(today)]);
     const prior = (await q(`SELECT id, created_at, status FROM estatenex_daily_runs WHERE run_date = $1 AND trigger = 'scheduled' ORDER BY id LIMIT 1`, [today])).rows[0];
     if (prior) return { id: prior.id, created_at: prior.created_at, status: prior.status, skipped: 'already_ran_today', summary: null };
   }
-  const summary = await dailySummary(q, { today });
-  const status = summary.collection_runs.some((r) => r.status === 'failed') ? 'partial' : 'succeeded';
+  // `collection` is what the scheduled cycle collected this morning (collect.js), reported per source:
+  // attempted or not and why, run id, counts, errors. A manual run has none and says so.
+  const summary = { ...(await dailySummary(q, { today })), collection: collection || { attempted: false, reason: `${trigger} run: no collection step` } };
+  const collectionFailed = collection && collection.sources.some((s) => s.attempted && s.status === 'failed');
+  const status = (collectionFailed || summary.collection_runs.some((r) => r.status === 'failed')) ? 'partial' : 'succeeded';
   const row = (await q(`INSERT INTO estatenex_daily_runs (run_date, trigger, status, summary, started_by) VALUES ($1,$2,$3,$4,$5) RETURNING id, created_at`,
     [today, trigger, status, JSON.stringify(summary), by])).rows[0];
   return { id: row.id, created_at: row.created_at, status, summary };
