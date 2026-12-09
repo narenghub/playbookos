@@ -112,3 +112,32 @@ test('C6 — a connector error on one property does not stop the others, and is 
     assert.deepStrictEqual(r.sources[0].outcomes, { verified: 2 });
   } finally { h.restore(); }
 });
+
+function cycleTx({ got, prior }) {
+  const seen = [];
+  const withTransaction = async (fn) => fn({ query: async (sql) => {
+    seen.push(sql);
+    if (/pg_try_advisory_xact_lock/.test(sql)) return { rows: [{ got }] };
+    if (/FROM estatenex_daily_runs/.test(sql)) return { rows: prior ? [{ id: prior }] : [] };
+    return { rows: [] };
+  } });
+  return { withTransaction, seen };
+}
+
+test('C7 — a replica that cannot take the day lock does nothing: no collection, no run', async () => {
+  const t = cycleTx({ got: false });
+  let collected = false;
+  const query = async () => { collected = true; return { rows: [] }; };
+  const r = await collect.runScheduledCycle({ query, withTransaction: t.withTransaction, today: '2026-12-09', env: { ESTATENEX_DAILY_CYCLE_ENABLED: '1' } });
+  assert.match(r.skipped, /another replica/);
+  assert.strictEqual(collected, false, 'collection ran without the lock');
+});
+
+test('C8 — a day already recorded is skipped before any collection', async () => {
+  const t = cycleTx({ got: true, prior: 41 });
+  let collected = false;
+  const query = async () => { collected = true; return { rows: [] }; };
+  const r = await collect.runScheduledCycle({ query, withTransaction: t.withTransaction, today: '2026-12-09', env: { ESTATENEX_DAILY_CYCLE_ENABLED: '1' } });
+  assert.deepStrictEqual(r, { id: 41, skipped: 'already_ran_today' });
+  assert.strictEqual(collected, false);
+});

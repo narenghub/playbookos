@@ -131,4 +131,24 @@ async function collectEnabled({ query, withTransaction, today, env = process.env
   return { started_at, finished_at: new Date().toISOString(), sources: [parcels, research], research_tasks_created: tasks_created };
 }
 
-module.exports = { collectEnabled, matchParcels, researchParcels, openIdentityTasks, MATCH_LIMIT, RESEARCH_LIMIT, ACTOR };
+// THE 06:30 SCHEDULED CYCLE, end to end: one transaction holds a transaction-scoped advisory lock for the
+// day for the whole cycle (collection + briefing). A second replica fails to take it and does nothing, so
+// nothing is collected twice; readiness.runDailyCycle's own one-run-per-day guard stands behind it.
+const CYCLE_LOCK_CLASS = 610617002;
+async function runScheduledCycle({ query, withTransaction, today, env = process.env, makeClient }) {
+  const readiness = require('./readiness');
+  const by = 'cron:estatenex-daily-briefing';
+  return withTransaction(async (c) => {
+    await c.query(`SELECT set_config('estatenex.actor', $1, true)`, [by]);
+    const got = (await c.query(`SELECT pg_try_advisory_xact_lock($1::int, hashtext($2::text)) AS got`, [CYCLE_LOCK_CLASS, String(today)])).rows[0].got;
+    if (!got) return { skipped: 'another replica holds the cycle for today' };
+    const prior = (await c.query(`SELECT id FROM estatenex_daily_runs WHERE run_date = $1 AND trigger = 'scheduled' ORDER BY id LIMIT 1`, [today])).rows[0];
+    if (prior) return { id: prior.id, skipped: 'already_ran_today' };
+    let collection;
+    try { collection = await collectEnabled({ query, withTransaction, today, env, makeClient }); }
+    catch (e) { collection = { attempted: false, reason: `collection step failed: ${e.message}`, sources: [] }; }
+    return readiness.runDailyCycle((sql, p) => c.query(sql, p), { today, by, trigger: 'scheduled', env, collection });
+  });
+}
+
+module.exports = { collectEnabled, runScheduledCycle, matchParcels, researchParcels, openIdentityTasks, MATCH_LIMIT, RESEARCH_LIMIT, ACTOR, CYCLE_LOCK_CLASS };

@@ -376,17 +376,7 @@ cron.schedule('30 6 * * *', withAlerts('estatenex-daily-briefing', async () => {
   if (!readiness.cycleEnabled()) { console.log('[CRON] EstateNex daily briefing — not activated (ESTATENEX_DAILY_CYCLE_ENABLED)'); return; }
   const db = require('./src/lib/db');
   const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
-  const r = await db.withTransaction(async (c) => {
-    await c.query(`SELECT set_config('estatenex.actor', 'cron:estatenex-daily-briefing', true)`);
-    const got = (await c.query(`SELECT pg_try_advisory_xact_lock(610617002, hashtext($1::text)) AS got`, [today])).rows[0].got;
-    if (!got) return { skipped: 'another replica holds the cycle for today' };
-    const prior = (await c.query(`SELECT id FROM estatenex_daily_runs WHERE run_date = $1 AND trigger = 'scheduled' ORDER BY id LIMIT 1`, [today])).rows[0];
-    if (prior) return { id: prior.id, skipped: 'already_ran_today' };
-    let collection;
-    try { collection = await require('./src/lib/estatenex/collect').collectEnabled({ query: db.query, withTransaction: db.withTransaction, today }); }
-    catch (e) { collection = { attempted: false, reason: `collection step failed: ${e.message}`, sources: [] }; }
-    return readiness.runDailyCycle((sql, p) => c.query(sql, p), { today, by: 'cron:estatenex-daily-briefing', trigger: 'scheduled', collection });
-  });
+  const r = await require('./src/lib/estatenex/collect').runScheduledCycle({ query: db.query, withTransaction: db.withTransaction, today });
   if (r.skipped) { console.log(`[CRON] EstateNex daily briefing — ${today}: ${r.skipped}${r.id ? ` (run ${r.id})` : ''}; this replica recorded nothing`); return; }
   console.log(`[CRON] EstateNex daily briefing — run ${r.id} ${r.status}: ${r.summary.new_records} new records, ${r.summary.capital_compatible.length} capital-compatible, ${r.summary.founder_decisions.length} decisions`);
 }), { timezone: 'America/Chicago' });
