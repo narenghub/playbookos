@@ -99,16 +99,21 @@ const bad = (m, d) => { fail += 1; console.log(`  FAIL  ${m}${d ? `\n          $
 
 console.log(`\n${'─'.repeat(78)}\nDEPLOY ORDERING — migration before the container serves\n${'─'.repeat(78)}`);
 
-const cfgPath = path.join(ROOT, 'railway.json');
-if (!fs.existsSync(cfgPath)) {
-  bad('railway.json is missing',
-    'without it the deploy has no declared pre-deploy step and a merge to main starts the new '
-    + 'release with no migration ahead of it');
+// The deploy configuration lives in .railway/railway.ts since 2026-12-09 (railway.json before that,
+// and still read if it returns). scripts/lib/railway-config.js reads either into one shape.
+const { readRailwayConfig } = require('./lib/railway-config');
+const rc = readRailwayConfig(ROOT);
+for (const e of rc.errors) bad(e);
+for (const u of rc.unparsed) {
+  bad(`the Railway configuration has a field this check cannot read: ${u}`,
+    'write it as a string literal so the release checks can verify it, rather than letting it pass unseen');
+}
+if (!rc.files.length) {
+  bad('no Railway deploy configuration (.railway/railway.ts or railway.json)',
+    'without it the deploy has no declared health check or start command for these assertions to verify');
 } else {
-  let cfg = null;
-  try { cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')); } catch (e) {
-    bad('railway.json is not valid JSON', e.message);
-  }
+  const cfg = { deploy: { preDeployCommand: rc.preDeploy.length ? rc.preDeploy.map((x) => x.cmd) : null,
+    healthcheckPath: rc.healthcheckPath, startCommand: rc.startCommand } };
 
   if (cfg) {
     const deploy = cfg.deploy || {};

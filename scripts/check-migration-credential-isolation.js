@@ -176,29 +176,10 @@ if (!fs.existsSync(dbPath)) {
 // and a railway.json that comes back must not reintroduce the pre-deploy either. Having NEITHER is a
 // failure, not a skip — "skipped" was how this assertion would have gone quiet on the migration.
 const DDL = /migrate|ALTER\s+TABLE|CREATE\s+TABLE|--apply/i;
+const { readRailwayConfig } = require('./lib/railway-config');
 function preDeployFindings(root) {
-  const out = { files: 0, commands: [], errors: [] };
-  const json = path.join(root, 'railway.json');
-  if (fs.existsSync(json)) {
-    out.files += 1;
-    try {
-      const cfg = JSON.parse(fs.readFileSync(json, 'utf8'));
-      const pre = cfg.deploy && cfg.deploy.preDeployCommand;
-      for (const c of pre == null ? [] : (Array.isArray(pre) ? pre : [pre])) out.commands.push({ file: 'railway.json', cmd: String(c) });
-    } catch (e) { out.errors.push(`railway.json does not parse: ${e.message}`); }
-  }
-  const ts = path.join(root, '.railway', 'railway.ts');
-  if (fs.existsSync(ts)) {
-    out.files += 1;
-    // Comments stripped, so prose about pre-deploys is not a declaration. Any key whose name says
-    // pre-deploy is collected with the rest of its line: the DSL's exact field name is not
-    // documented, so the match is on the name, not on one spelling of it.
-    const src = fs.readFileSync(ts, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1');
-    const re = /["']?pre[-_]?deploy\w*["']?\s*:\s*([^\n]*)/gi;
-    let m;
-    while ((m = re.exec(src))) out.commands.push({ file: '.railway/railway.ts', cmd: m[1].trim() });
-  }
-  return out;
+  const rc = readRailwayConfig(root);
+  return { files: rc.files.length, commands: rc.preDeploy, errors: rc.errors };
 }
 {
   const f = preDeployFindings(ROOT);
