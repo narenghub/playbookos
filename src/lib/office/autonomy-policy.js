@@ -1,149 +1,128 @@
 // ── POLICY-BASED AUTHORIZATION ───────────────────────────────────────────────
 //
-// Master Directive §5: "Design policy-based authorization as a governed evolution of the existing
-// system, not a second approval system."
+// Directive 2026-12-09 §2 approves implementing this mechanism, and names what it must do. Each
+// requirement and where it is met:
 //
-// ── THE PROBLEM THIS SOLVES, STATED EXACTLY ──────────────────────────────────
+//   "versioned"                               → `version` + `supersedes`; terms are frozen by a
+//                                               database trigger once active, so a new version is
+//                                               a new row and never an edit of a live one.
+//   "revocable"                               → revokePolicy(), available from any status.
+//   "time-bounded where appropriate"          → `expires_at`; checked against an injected clock.
+//   "restricted to authorized companies,
+//    agents, action classes and operating
+//    limits"                                  → company_id (and every statement scoped by it),
+//                                               `agents[]`, `action_kinds[]`, `bounds`.
+//   "Validate that the approval used to enact
+//    a policy is explicitly bound to that
+//    exact policy and its immutable terms"    → enactPolicy() requires an APPROVED approval of
+//                                               kind `autonomy.policy.enact` whose frozen payload
+//                                               carries this policy's id AND the sha256 of its
+//                                               terms. A different approval, a pending one, or one
+//                                               naming different terms is refused.
+//   "must not bypass any applicable stop or
+//    revoked authority"                       → checkStopped on every evaluation, and the enacting
+//                                               human's authority is REVALIDATED at use time, so a
+//                                               policy enacted by someone who has since left goes
+//                                               inert without anyone remembering to revoke it.
+//   "Recheck policy validity and applicable
+//    limits immediately before consequential
+//    execution"                               → revalidateForRelease(), to be called immediately
+//                                               before release(). scripts/check-autonomy-policy-
+//                                               pairing.js fails the build if a caller uses the
+//                                               authorization without the recheck.
+//   "Enforce atomic usage accounting so
+//    concurrent agents cannot exceed policy
+//    limits"                                  → claimUsage(): a single conditional UPSERT whose
+//                                               WHERE clause is the limit. Two concurrent agents
+//                                               cannot both claim the last unit, because the
+//                                               database decides, not a read-then-write.
 //
-// The office can reason, prepare and queue. It cannot act without a human deciding each item.
-// `autonomy.js` can only STOP — its own header says "there is no ALLOW row type at all" — and
-// `office/approval.js` requires a recorded human decision per action. Both are correct. Together
-// they mean autonomous revenue generation is impossible by construction, which was the intent
-// while the ceiling was zero.
+// ── WHAT THIS IS NOT ─────────────────────────────────────────────────────────
 //
-// Raising that ceiling needs a way to say: this agent may do THIS CLASS of action, within THESE
-// bounds, without an individual approval. That sentence does not exist anywhere in the system.
-// This module is that sentence, and nothing more.
+// Not a second approval system and not a bypass. prepare() and release() are untouched. A policy
+// supplies only the DECISION, through the same arbitrated kernel path a human uses
+// (scope.decideApproval, which updates only WHERE status='pending'). The payload stays immutable,
+// release() stays the single-use sole route to it, and the signatory and budget gates still run.
 //
-// ── WHAT IT IS NOT ───────────────────────────────────────────────────────────
+// A policy moves an item from "waiting for a human" to "approved". It cannot move it from
+// "approved" to "done". Nothing here sends anything.
 //
-// It is NOT a second approval system, and it is not a bypass. It does not touch `prepare()` and it
-// does not touch `release()`. The chain is unchanged in shape:
+// ── UNPROVABLE IS REFUSED ────────────────────────────────────────────────────
 //
-//     prepare()  →  a decision is recorded  →  release()  →  execute
+// A ceiling with no readable amount, an allowlist with no readable recipient, two different
+// amounts in one payload, a recipient-shaped field this module cannot parse, an agent restriction
+// with no agent supplied, or a bound it does not recognise — each refuses. Absence of evidence is
+// not evidence of compliance. That is the lesson release()'s signatory check paid for: "an approval
+// whose payload cannot say who the letter is from is the case with the LEAST evidence, and it was
+// getting the least scrutiny."
 //
-// All this module does is supply the DECISION, through the same arbitrated kernel path a human
-// uses (`scope.decideApproval`, which updates only `WHERE status = 'pending'`). Everything
-// downstream is untouched: the payload is still immutable by database trigger, `release()` is
-// still the only route to it, still single-use, still digest-bound, still subject to the
-// signatory and budget gates. A policy cannot make an action happen. It can only answer the
-// question a human would otherwise answer, and only when the answer is provable.
+// ── IT SHIPS INERT ───────────────────────────────────────────────────────────
 //
-// ── WHY A POLICY STILL TRACES TO A HUMAN ─────────────────────────────────────
-//
-// `propose()` is open — any agent or operator may say "this class of thing should be routine".
-// Only `enact()` makes a policy live, and it demands a named, ACTIVE, admin-tier person **and** an
-// approval id, checked against `users` at write time. That is deliberately the
-// `capability-registry.js` pattern, for the reason recorded there: a single
-// `upsert(…, { active: true })` would make the second step a parameter, "and a parameter is what a
-// batch script sets to true".
-//
-// So autonomous action always traces to a human decision. The decision is simply made ONCE over a
-// class instead of n times over instances — which is the whole of what "minimal founder
-// intervention" can honestly mean.
-//
-// ── FIVE PROPERTIES THAT ARE STRUCTURAL, NOT PROMISES ────────────────────────
-//
-//   1. A STOP ALWAYS WINS. `autonomy.checkStopped` is consulted on every evaluation and any
-//      applicable stop refuses, with a refusal recorded. The kill switch stays supreme and
-//      additive: this module adds no ALLOW row to `autonomy_stops` and cannot, because it does
-//      not write that table.
-//
-//   2. BOUNDS ARE CHECKED AGAINST THE STORED PAYLOAD, RE-READ FROM THE DATABASE. Never against an
-//      argument. A caller cannot describe its own action favourably, because the caller's
-//      description is not consulted — `scope.approvalForReview` supplies the frozen artefact a
-//      human would have read.
-//
-//   3. UNPROVABLE IS REFUSED, NOT WAVED THROUGH. If a policy declares a ceiling and the payload
-//      carries no amount this module can read, the action does not fall inside the bound — it
-//      cannot be shown to, which is not the same thing. Same for a recipient rule against a
-//      payload whose recipient fields cannot all be identified. This is the lesson the
-//      `release()` signatory check paid for: "an approval whose payload cannot say who the letter
-//      is from is the case with the LEAST evidence, and it was getting the least scrutiny."
-//
-//   4. FAIL CLOSED EVERYWHERE. Any error — database, evaluation, a malformed policy — leaves the
-//      item PENDING. The safe default is that a human sees it. There is no code path in which a
-//      thrown exception results in an approval.
-//
-//   5. IT SHIPS INERT. No policy exists. With no policy enacted, `considerForAutoApproval` always
-//      leaves the item pending, so behaviour is byte-for-byte today's behaviour. Individual
-//      approval requirements remain applicable until a policy is enacted, which is the decision
-//      §5 reserves to the founder.
-//
-// ── THE INTEGRATION POINT IS OPT-IN, BY DESIGN ───────────────────────────────
-//
-// This module is not wired into `approval.prepare()`. Wiring it there would change the behaviour
-// of every existing caller — mailer, buyer-email-approval, supplier-email-approval,
-// inquiry-agent, decision-queue, budget — in one commit, and the directive is explicit: "Do not
-// independently modify shared approval infrastructure while another session is working on it."
-//
-// Instead an agent opts in, one call, after preparing:
-//
-//     const { approvalId } = await approval.prepare(ctx, { ... });
-//     await policy.considerForAutoApproval(ctx, { approvalId });   // pending unless covered
-//     const rel = await approval.release(ctx, { approvalId, releasedBy, ... });
-//
-// A caller that does not opt in is unaffected. A caller that does opt in is unaffected until a
-// policy covering its action kind is enacted.
-//
-// ── WHAT A POLICY CAN CONSTRAIN ──────────────────────────────────────────────
-//
-// Deliberately few bounds, each of which can be PROVEN against a frozen JSON payload. A bound
-// nobody can evaluate is worse than no bound, because it reads as protection:
-//
-//   action_kinds       (required) exact membership — never a prefix or pattern match
-//   max_amount_usd     a ceiling on the single unambiguous monetary value in the payload
-//   recipient_domains  every recipient in the payload must sit in this allowlist
-//   require_fields     these payload fields must be present and non-empty
-//   max_per_day        at most N policy-made decisions per UTC day, counted from the event log
-//
+// No policy exists. With none enacted, every entry point refuses and behaviour is byte-for-byte
+// today's behaviour. §2: "The previous individual approval requirement remains applicable until a
+// corresponding operating policy has been explicitly enacted by an authorized human."
 'use strict';
 
+const crypto = require('crypto');
 const scope = require('./scope');
 const { assertContext } = require('./context');
 const autonomy = require('../autonomy');
 
 // ── K8: THIS MODULE MUST BE STOPPABLE BY NAME ────────────────────────────────
 //
-// `matchStop` compares scope keys by exact string equality, so a stop naming a key no caller ever
+// matchStop compares scope keys by exact string equality, so a stop naming a key no caller ever
 // passes matches nothing — for ever — while looking like protection. K8's answer is that an owner
-// declares its own keys where they are DEFINED, and "an owner that forgets to register cannot be
-// stopped by name".
+// declares its own keys where they are DEFINED.
 //
 // For an AUTHORIZATION module that is not a nicety. If an operator cannot type
 // `agent=autonomy-policy` and have every policy-made decision halt, then the one component whose
 // job is to act without asking is also the one component that cannot be switched off by name.
-require('../autonomy').registerScopes({
+autonomy.registerScopes({
   agents: ['autonomy-policy'],
   workflows: ['policy-authorization'],
 });
 
-const STATUSES = ['pending', 'active', 'revoked'];
+const STATUSES = ['pending', 'active', 'revoked', 'superseded'];
 
 // A policy may only ever authorize capabilities the kill switch knows how to stop. A capability
-// that cannot be stopped by name must not become autonomous: K8's rule — "an owner that forgets
-// to register cannot be stopped by name" — applied to the authorization side.
+// that cannot be stopped by name must not become autonomous: K8's rule applied to authorization.
 const AUTHORIZABLE_CAPABILITIES = Object.freeze(['email.send', 'whatsapp.send', 'llm.call']);
+
+// Enacting a policy is itself an approved action, and it has its own action kind so that no
+// unrelated approval can be presented as authority for autonomy.
+const ENACT_ACTION_KIND = 'autonomy.policy.enact';
+
+const ENACTOR_ROLES = Object.freeze(['admin', 'ceo', 'owner']);
 
 // ── READING MONEY AND RECIPIENTS OUT OF A FROZEN PAYLOAD ─────────────────────
 //
 // Both lists are CLOSED. An unrecognised key that looks like it carries a recipient is treated as
 // a recipient this module cannot evaluate, and refuses — rather than being skipped, which is how
-// a `bcc` nobody listed would have left the allowlist meaningless.
+// a `bcc` nobody listed would have left an allowlist decorative.
 const AMOUNT_KEYS = Object.freeze(['amount_usd', 'total_usd', 'value_usd', 'amount', 'total']);
 const RECIPIENT_KEYS = Object.freeze(['to', 'cc', 'bcc', 'to_email', 'recipient', 'recipients', 'email', 'emails']);
 const RECIPIENT_SHAPED = /(^|_)(to|cc|bcc|recipient|recipients|email|emails)(_|$)/i;
 
+const KNOWN_BOUNDS = Object.freeze([
+  'max_amount_usd', 'recipient_domains', 'require_fields', 'max_per_day', 'max_total',
+  'release_cap_usd',
+]);
+
 const DDL = [
-  // NOT a kernel table, so not under K1 scope discipline — which is exactly why this module is its
-  // single accessor. The table name appears nowhere else in the repository, and every statement
-  // below carries `company_id = $1` from the resolved context, so a caller cannot forget the
-  // predicate for the same reason scope.js gives: callers never write it.
+  // NOT a kernel table, so not under K1 scope discipline — which is why this module is its single
+  // accessor. The table name appears nowhere else in the repository, and every statement below
+  // carries `company_id = $1` from the resolved context, so a caller cannot forget the predicate
+  // for the reason scope.js gives: callers never write it.
   `CREATE TABLE IF NOT EXISTS office_autonomy_policies (
      id             TEXT NOT NULL,
      company_id     TEXT NOT NULL REFERENCES companies(id),
+     version        INT  NOT NULL DEFAULT 1,
+     supersedes     TEXT,
      action_kinds   TEXT[] NOT NULL,
+     agents         TEXT[],
      bounds         JSONB NOT NULL DEFAULT '{}'::jsonb,
+     expires_at     TIMESTAMPTZ,
+     terms_digest   TEXT NOT NULL,
      reason         TEXT NOT NULL,
      status         TEXT NOT NULL DEFAULT 'pending',
      proposed_by    TEXT,
@@ -155,10 +134,11 @@ const DDL = [
      revoked_at     TIMESTAMPTZ,
      revoke_reason  TEXT,
      PRIMARY KEY (company_id, id),
-     CONSTRAINT office_autonomy_policies_status_check CHECK (status IN ('pending','active','revoked')),
-     -- An ACTIVE policy without a named enactor and an approval id is the state this module exists
-     -- to make unreachable. The check is here so it is unreachable even from a psql session, which
-     -- is outside the reach of any JavaScript guard.
+     CONSTRAINT office_autonomy_policies_status_check
+       CHECK (status IN ('pending','active','revoked','superseded')),
+     -- An ACTIVE policy without a named enactor and a bound approval is the state this module
+     -- exists to make unreachable. The check is here so it is unreachable from a psql session too,
+     -- which is outside the reach of any JavaScript guard.
      CONSTRAINT office_autonomy_policies_enacted_evidence CHECK (
        status <> 'active' OR (enacted_by IS NOT NULL AND approval_id IS NOT NULL AND enacted_at IS NOT NULL)
      ),
@@ -166,9 +146,55 @@ const DDL = [
    )`,
   `CREATE INDEX IF NOT EXISTS idx_office_autonomy_policies_live
      ON office_autonomy_policies (company_id, status)`,
+
+  // ── TERMS ARE IMMUTABLE ONCE ACTIVE ──────────────────────────────────────
+  //
+  // "versioned ... and its immutable terms". The enacting approval is bound to a digest of the
+  // terms, so terms that could still change after enactment would make that binding meaningless:
+  // the human approved digest X and the live policy would authorize Y. A trigger, not a
+  // convention, because a convention is a thing a later migration forgets.
+  `CREATE OR REPLACE FUNCTION office_autonomy_policies_freeze() RETURNS trigger AS $fn$
+   BEGIN
+     IF OLD.status = 'active' AND (
+          NEW.action_kinds IS DISTINCT FROM OLD.action_kinds
+       OR NEW.agents       IS DISTINCT FROM OLD.agents
+       OR NEW.bounds       IS DISTINCT FROM OLD.bounds
+       OR NEW.expires_at   IS DISTINCT FROM OLD.expires_at
+       OR NEW.version      IS DISTINCT FROM OLD.version
+       OR NEW.terms_digest IS DISTINCT FROM OLD.terms_digest
+     ) THEN
+       RAISE EXCEPTION 'the terms of an active autonomy policy are immutable: supersede it with a new version instead (policy %, company %)', OLD.id, OLD.company_id;
+     END IF;
+     RETURN NEW;
+   END;
+   $fn$ LANGUAGE plpgsql`,
+  `DROP TRIGGER IF EXISTS trg_office_autonomy_policies_freeze ON office_autonomy_policies`,
+  `CREATE TRIGGER trg_office_autonomy_policies_freeze
+     BEFORE UPDATE ON office_autonomy_policies
+     FOR EACH ROW EXECUTE FUNCTION office_autonomy_policies_freeze()`,
+
+  // ── ATOMIC USAGE ACCOUNTING ──────────────────────────────────────────────
+  //
+  // "Enforce atomic usage accounting so concurrent agents cannot exceed policy limits." A
+  // read-then-write cannot do that: two agents both read 4 of 5 and both proceed. So the limit
+  // lives in the WHERE clause of a single conditional UPSERT and the database decides.
+  //
+  // `bucket` is 'day:YYYY-MM-DD' (UTC) or 'total', so one atomic path serves both the daily and
+  // the cumulative limit §5 asks for.
+  `CREATE TABLE IF NOT EXISTS office_autonomy_policy_usage (
+     company_id  TEXT NOT NULL,
+     policy_id   TEXT NOT NULL,
+     bucket      TEXT NOT NULL,
+     used        INT  NOT NULL DEFAULT 0,
+     updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     PRIMARY KEY (company_id, policy_id, bucket),
+     CONSTRAINT office_autonomy_policy_usage_nonneg CHECK (used >= 0)
+   )`,
+
   // Append-only. A policy-made decision must be auditable independently of the approval row,
   // because `office_approvals.resolved_by` is a single text column and a revoked policy would
-  // otherwise leave no trace of what it authorized while it was live.
+  // otherwise leave no trace of what it authorized while it was live. It is also how
+  // revalidateForRelease discovers which policy authorized a given approval.
   `CREATE TABLE IF NOT EXISTS office_autonomy_policy_events (
      id           BIGSERIAL PRIMARY KEY,
      at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -183,6 +209,8 @@ const DDL = [
    )`,
   `CREATE INDEX IF NOT EXISTS idx_office_autonomy_policy_events_day
      ON office_autonomy_policy_events (company_id, policy_id, at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_office_autonomy_policy_events_approval
+     ON office_autonomy_policy_events (company_id, approval_id, at DESC)`,
 ];
 
 async function migrateAutonomyPolicy(deps = {}) {
@@ -192,10 +220,52 @@ async function migrateAutonomyPolicy(deps = {}) {
 }
 
 const q = (deps) => (deps && deps.query) || require('../db').query;
+const clock = (deps) => (deps && deps.now ? deps.now() : Date.now());
+
+// ── THE TERMS DIGEST ─────────────────────────────────────────────────────────
+//
+// Canonical, key-sorted JSON so the same terms always produce the same digest regardless of the
+// order a caller happened to build the object in. This digest is what the enacting human's
+// approval is bound to, so an unstable digest would mean a policy drifting out of its own
+// authorization without anybody editing anything.
+function canonical(v) {
+  if (v === null || typeof v !== 'object') return JSON.stringify(v === undefined ? null : v);
+  if (Array.isArray(v)) return `[${v.map(canonical).join(',')}]`;
+  return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonical(v[k])}`).join(',')}}`;
+}
+
+function termsOf({ actionKinds, agents = null, bounds = {}, expiresAt = null, version = 1 }) {
+  return {
+    version: Number(version) || 1,
+    action_kinds: [...(actionKinds || [])].map(String).sort(),
+    agents: agents && agents.length ? [...agents].map(String).sort() : null,
+    bounds: bounds && typeof bounds === 'object' ? bounds : {},
+    // An unreadable expiry must not throw here. `new Date('next tuesday').toISOString()` raises
+    // "Invalid time value", and this function is called on EVERY evaluation of EVERY policy — so
+    // one malformed row would have taken down authorization for every other policy in the company,
+    // turning a bad value into an outage. The raw value is carried into the digest instead, and
+    // withinBounds refuses it on its own terms (`expiry_unreadable`). Found by its own test.
+    expires_at: expiresAt
+      ? (Number.isFinite(Date.parse(expiresAt)) ? new Date(expiresAt).toISOString() : String(expiresAt))
+      : null,
+  };
+}
+
+function termsDigest(terms) {
+  return crypto.createHash('sha256').update(canonical(terms)).digest('hex');
+}
+
+// The digest of a stored row, recomputed from the row rather than trusted from the column — so a
+// hand-edited `terms_digest` cannot make altered terms look authorized.
+function digestOfRow(row) {
+  return termsDigest(termsOf({
+    actionKinds: row.action_kinds, agents: row.agents, bounds: row.bounds,
+    expiresAt: row.expires_at, version: row.version,
+  }));
+}
 
 async function logEvent(ctx, { policyId = null, approvalId = null, actionKind = null, outcome, reason, actor = null, detail = null }, deps = {}) {
-  // Never allowed to be the reason an authorization fails open OR closed: logging is evidence, not
-  // control flow. A failure to log is swallowed here and surfaced by the caller's own outcome.
+  // Evidence is best-effort; the verdict is not. A failure to log never changes an outcome.
   try {
     await q(deps)(
       `INSERT INTO office_autonomy_policy_events
@@ -204,22 +274,36 @@ async function logEvent(ctx, { policyId = null, approvalId = null, actionKind = 
       [ctx.companyId, policyId, approvalId, actionKind, outcome, reason, actor,
         detail ? JSON.stringify(detail) : null]
     );
-  } catch (_) { /* evidence is best-effort; the verdict is not */ }
+  } catch (_) { /* deliberate */ }
 }
 
 // ── BOUNDS: A PURE PREDICATE ─────────────────────────────────────────────────
 //
-// Pure and synchronous on purpose. The decision about whether an action is within policy must be
-// testable without a database, because the adversarial cases — a second recipient field, an
-// ambiguous amount, a bound that cannot be read — are precisely the ones nobody sets up in an
-// integration fixture.
+// Pure and synchronous on purpose, with the clock injected. The decision about whether an action
+// is within policy must be testable without a database, because the adversarial cases — a second
+// recipient field, an ambiguous amount, an expired policy, a bound that cannot be read — are
+// precisely the ones nobody sets up in an integration fixture.
 //
-// Returns { within: boolean, reason: string }. `within: true` means PROVEN inside the bounds.
-function withinBounds({ actionKind, payload, policy }) {
+// Returns { within: boolean, reason: string }. `within: true` means PROVEN inside the terms.
+function withinBounds({ actionKind, payload, policy, agent = null, now = Date.now() }) {
   if (!policy || policy.status !== 'active') return { within: false, reason: 'policy_not_active' };
+
+  // Time-bounded. An expired policy is not a policy; it is a historical record.
+  if (policy.expires_at) {
+    const exp = Date.parse(policy.expires_at instanceof Date ? policy.expires_at.toISOString() : policy.expires_at);
+    if (!Number.isFinite(exp)) return { within: false, reason: 'expiry_unreadable' };
+    if (now >= exp) return { within: false, reason: 'policy_expired' };
+  }
 
   const kinds = Array.isArray(policy.action_kinds) ? policy.action_kinds : [];
   if (!kinds.includes(actionKind)) return { within: false, reason: 'action_kind_not_declared' };
+
+  // Agent restriction. A policy naming agents and an action with no agent supplied cannot be shown
+  // to be inside the restriction, so it refuses rather than assuming.
+  if (Array.isArray(policy.agents) && policy.agents.length) {
+    if (!agent) return { within: false, reason: 'agent_not_supplied_so_restriction_unprovable' };
+    if (!policy.agents.includes(agent)) return { within: false, reason: `agent_not_authorized:${agent}` };
+  }
 
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return { within: false, reason: 'payload_not_an_object' };
@@ -229,8 +313,7 @@ function withinBounds({ actionKind, payload, policy }) {
 
   // An unknown bound key is a refusal, not an ignored field. A policy written against a future
   // version of this module would otherwise appear to constrain something it does not.
-  const KNOWN = ['max_amount_usd', 'recipient_domains', 'require_fields', 'max_per_day'];
-  const unknown = Object.keys(bounds).filter((k) => !KNOWN.includes(k));
+  const unknown = Object.keys(bounds).filter((k) => !KNOWN_BOUNDS.includes(k));
   if (unknown.length) {
     return { within: false, reason: `policy_declares_unknown_bound:${unknown.sort().join(',')}` };
   }
@@ -249,7 +332,7 @@ function withinBounds({ actionKind, payload, policy }) {
   // ── max_amount_usd ────────────────────────────────────────────────────────
   //
   // Refuses on NO readable amount and on AMBIGUITY. Two different monetary values in one payload
-  // means this module cannot say which one the ceiling governs, and picking the smaller is how a
+  // means this module cannot say which the ceiling governs, and picking the smaller is how a
   // $40,000 commitment passes a $500 ceiling because it also carried a $12 line item.
   if (bounds.max_amount_usd !== undefined) {
     const cap = Number(bounds.max_amount_usd);
@@ -281,7 +364,6 @@ function withinBounds({ actionKind, payload, policy }) {
     }
     const allow = bounds.recipient_domains.map((d) => String(d).trim().toLowerCase().replace(/^@/, ''));
     if (allow.some((d) => !d || d.includes('*'))) {
-      // No wildcards. `*.com` is not an allowlist.
       return { within: false, reason: 'recipient_domains_must_be_literal' };
     }
 
@@ -298,7 +380,6 @@ function withinBounds({ actionKind, payload, policy }) {
       for (const raw of list) {
         const s = String(raw).trim();
         if (!s) continue;
-        // A display-name form ("Name <a@b.com>") is extracted; anything else is unreadable.
         const m = s.match(/<([^>]+)>\s*$/);
         addrs.push((m ? m[1] : s).trim().toLowerCase());
       }
@@ -312,15 +393,46 @@ function withinBounds({ actionKind, payload, policy }) {
     }
   }
 
-  return { within: true, reason: 'within_declared_bounds' };
+  return { within: true, reason: 'within_declared_terms' };
+}
+
+// ── ENACTOR AUTHORITY, REVALIDATED AT USE TIME ───────────────────────────────
+//
+// §2: policy authorization "must not bypass any applicable stop or revoked authority". A policy
+// enacted by an admin who has since left must not keep authorizing work in their name — the same
+// failure release()'s signatory check exists for, arriving by a different route: there, a letter
+// going out over a departed person's name; here, autonomy running on a departed person's
+// authority. Revalidating at use time means a departure disables it without anyone remembering to
+// revoke the policy.
+async function enactorStillAuthorized(policy, deps = {}) {
+  if (!policy.enacted_by) return { ok: false, reason: 'no_enactor_recorded' };
+  let row;
+  try {
+    row = (await q(deps)(
+      `SELECT id, name, email, role, is_active FROM users
+        WHERE LOWER(email) = LOWER($1) OR id = $1
+        ORDER BY is_active DESC LIMIT 1`, [policy.enacted_by]
+    )).rows[0];
+  } catch (e) {
+    // Unknowable authority is not authority.
+    return { ok: false, reason: 'enactor_unverifiable', detail: e.message };
+  }
+  if (!row || Number(row.is_active) !== 1) return { ok: false, reason: 'enactor_no_longer_active' };
+  if (!ENACTOR_ROLES.includes(String(row.role || '').toLowerCase())) {
+    return { ok: false, reason: `enactor_role_revoked:${row.role}` };
+  }
+  return { ok: true, enactor: row.email || row.id };
 }
 
 // ── PROPOSE ──────────────────────────────────────────────────────────────────
 //
 // Open to anyone. Writes status='pending' with enacted_by, enacted_at and approval_id explicitly
-// NULL. Nothing downstream treats a pending policy as authorization — `withinBounds` refuses it on
-// its first line.
-async function proposePolicy(ctx, { id, actionKinds, bounds = {}, reason, proposedBy = null }, deps = {}) {
+// NULL. Nothing downstream treats a pending policy as authorization — withinBounds refuses it on
+// its first line. Returns the terms digest, which is what a human's enacting approval must carry.
+async function proposePolicy(ctx, {
+  id, actionKinds, agents = null, bounds = {}, expiresAt = null, version = 1,
+  supersedes = null, reason, proposedBy = null,
+}, deps = {}) {
   assertContext(ctx);
   if (!id) throw new Error('proposePolicy requires an id');
   if (!reason) throw new Error('proposePolicy requires a reason: it is what the enacting human reads');
@@ -329,45 +441,65 @@ async function proposePolicy(ctx, { id, actionKinds, bounds = {}, reason, propos
   }
   const bad = actionKinds.filter((k) => !AUTHORIZABLE_CAPABILITIES.includes(k));
   if (bad.length) {
-    // K8 applied to the authorization side: if the kill switch cannot stop it by name, it may not
-    // become autonomous.
     throw new Error(`proposePolicy refuses action kinds the kill switch cannot stop by name: ${bad.join(', ')}`
       + ` (stoppable: ${AUTHORIZABLE_CAPABILITIES.join(', ')})`);
   }
+  if (expiresAt && !Number.isFinite(Date.parse(expiresAt))) {
+    throw new Error('proposePolicy refuses an unreadable expiry');
+  }
   // Validate the bounds NOW, against a synthetic payload, so a malformed policy is rejected at
   // proposal rather than silently refusing every action once enacted — a policy that never fires
-  // looks the same as a policy nobody needed.
-  const probe = withinBounds({ actionKind: actionKinds[0], payload: {}, policy: { status: 'active', action_kinds: actionKinds, bounds } });
+  // looks identical to a policy nobody needed.
+  const probe = withinBounds({
+    actionKind: actionKinds[0], payload: {}, agent: (agents && agents[0]) || null,
+    policy: { status: 'active', action_kinds: actionKinds, agents, bounds },
+  });
   if (/malformed|unknown_bound|must_be_literal/.test(probe.reason)) {
     throw new Error(`proposePolicy refuses malformed bounds: ${probe.reason}`);
   }
 
+  const terms = termsOf({ actionKinds, agents, bounds, expiresAt, version });
+  const digest = termsDigest(terms);
+
   const res = await q(deps)(
-    `INSERT INTO office_autonomy_policies (id, company_id, action_kinds, bounds, reason, status, proposed_by)
-       VALUES ($1,$2,$3,$4::jsonb,$5,'pending',$6)
+    `INSERT INTO office_autonomy_policies
+       (id, company_id, version, supersedes, action_kinds, agents, bounds, expires_at,
+        terms_digest, reason, status, proposed_by)
+     VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,'pending',$11)
      ON CONFLICT (company_id, id) DO NOTHING
-     RETURNING id, status`,
-    [id, ctx.companyId, actionKinds, JSON.stringify(bounds), reason, proposedBy]
+     RETURNING id, status, terms_digest`,
+    [id, ctx.companyId, Number(version) || 1, supersedes, actionKinds,
+      agents && agents.length ? agents : null, JSON.stringify(bounds),
+      expiresAt ? new Date(expiresAt).toISOString() : null, digest, reason, proposedBy]
   );
   const row = res.rows[0];
-  await logEvent(ctx, { policyId: id, outcome: row ? 'proposed' : 'proposal_conflict', reason, actor: proposedBy }, deps);
-  if (!row) return { policyId: id, status: null, created: false };
-  return { policyId: row.id, status: row.status, created: true };
+  await logEvent(ctx, {
+    policyId: id, outcome: row ? 'proposed' : 'proposal_conflict', reason, actor: proposedBy,
+    detail: { terms, terms_digest: digest },
+  }, deps);
+  if (!row) return { policyId: id, status: null, created: false, termsDigest: digest };
+  return { policyId: row.id, status: row.status, created: true, termsDigest: row.terms_digest, terms };
 }
 
 // ── ENACT ────────────────────────────────────────────────────────────────────
 //
-// The only path from pending to active. Requires a named, ACTIVE, admin-tier person and an
-// approval id, both checked here and both required by the database constraint, so neither a code
-// change nor a psql session can produce an active policy with no human behind it.
+// The only path from pending to active, and the place §2's binding requirement is met:
+//
+//   "Validate that the approval used to enact a policy is explicitly bound to that exact policy
+//    and its immutable terms."
+//
+// So the approval must exist, be APPROVED (a human actually decided it), be of the dedicated kind
+// `autonomy.policy.enact`, and its FROZEN payload must carry this policy's id and the sha256 of
+// its terms as recomputed from the row. Reusing some other approval, or an approval naming
+// different terms, is refused. Enacting autonomy is therefore itself an approved action.
 async function enactPolicy(ctx, { policyId, approvalId, actorUserId }, deps = {}) {
   assertContext(ctx);
   if (!policyId) return { enacted: false, reason: 'no_policy_id' };
   if (!approvalId) return { enacted: false, reason: 'no_approval_id' };
   if (!actorUserId) return { enacted: false, reason: 'no_actor' };
 
-  // Checked AT WRITE TIME against users, so a role revoked yesterday cannot enact a policy today.
-  // This is capability-registry.js's rule, and the reason it is a query rather than a claim.
+  // The actor, checked AT WRITE TIME against users, so a role revoked yesterday cannot enact a
+  // policy today. capability-registry.js's rule, and the reason it is a query not a claim.
   let actor;
   try {
     actor = (await q(deps)(
@@ -377,12 +509,56 @@ async function enactPolicy(ctx, { policyId, approvalId, actorUserId }, deps = {}
     return { enacted: false, reason: 'actor_unverifiable', detail: e.message };
   }
   if (!actor || Number(actor.is_active) !== 1) {
-    await logEvent(ctx, { policyId, outcome: 'enactment_refused', reason: 'actor_not_active', actor: actorUserId }, deps);
+    await logEvent(ctx, { policyId, approvalId, outcome: 'enactment_refused', reason: 'actor_not_active', actor: actorUserId }, deps);
     return { enacted: false, reason: 'actor_not_active' };
   }
-  if (!['admin', 'ceo', 'owner'].includes(String(actor.role || '').toLowerCase())) {
-    await logEvent(ctx, { policyId, outcome: 'enactment_refused', reason: `actor_role_insufficient:${actor.role}`, actor: actorUserId }, deps);
+  if (!ENACTOR_ROLES.includes(String(actor.role || '').toLowerCase())) {
+    await logEvent(ctx, { policyId, approvalId, outcome: 'enactment_refused', reason: `actor_role_insufficient:${actor.role}`, actor: actorUserId }, deps);
     return { enacted: false, reason: 'actor_role_insufficient', role: actor.role };
+  }
+
+  // The policy, and its digest recomputed from the row rather than read from the column.
+  let policy;
+  try {
+    policy = (await q(deps)(
+      `SELECT id, version, action_kinds, agents, bounds, expires_at, terms_digest, status
+         FROM office_autonomy_policies WHERE company_id = $1 AND id = $2`,
+      [ctx.companyId, policyId]
+    )).rows[0];
+  } catch (e) {
+    return { enacted: false, reason: 'policy_unreadable', detail: e.message };
+  }
+  if (!policy) return { enacted: false, reason: 'no_such_policy_for_this_company' };
+  if (policy.status !== 'pending') return { enacted: false, reason: `not_pending:${policy.status}` };
+
+  const recomputed = digestOfRow(policy);
+  if (recomputed !== policy.terms_digest) {
+    // The stored digest and the stored terms disagree: somebody edited one of them directly.
+    await logEvent(ctx, { policyId, approvalId, outcome: 'enactment_refused', reason: 'terms_digest_mismatch_on_row', actor: actor.email || actor.id }, deps);
+    return { enacted: false, reason: 'policy_terms_digest_mismatch' };
+  }
+
+  // The enacting approval, read through the sanctioned accessor and company-scoped by it.
+  let ap;
+  try {
+    ap = await scope.approvalForReview(ctx, approvalId, deps);
+  } catch (e) {
+    return { enacted: false, reason: 'enacting_approval_unreadable', detail: e.message };
+  }
+  if (!ap) return { enacted: false, reason: 'no_such_approval_for_this_company' };
+  if (ap.status !== 'approved') return { enacted: false, reason: `enacting_approval_not_approved:${ap.status}` };
+  if (ap.action_kind !== ENACT_ACTION_KIND) {
+    return { enacted: false, reason: `enacting_approval_wrong_kind:${ap.action_kind}`,
+      detail: `an approval presented as authority for autonomy must be of kind ${ENACT_ACTION_KIND}` };
+  }
+  const ep = ap.action_payload || {};
+  if (ep.policy_id !== policyId) {
+    return { enacted: false, reason: 'enacting_approval_names_another_policy',
+      detail: `approval names ${ep.policy_id || '(nothing)'}, enactment is for ${policyId}` };
+  }
+  if (ep.terms_digest !== recomputed) {
+    return { enacted: false, reason: 'enacting_approval_terms_mismatch',
+      detail: 'the human approved different terms from the ones now stored; re-propose and re-approve' };
   }
 
   // Arbitrated on status='pending', for the same reason decideApproval is: a prior SELECT the
@@ -391,21 +567,21 @@ async function enactPolicy(ctx, { policyId, approvalId, actorUserId }, deps = {}
     `UPDATE office_autonomy_policies
         SET status='active', enacted_by=$3, enacted_at=NOW(), approval_id=$4
       WHERE company_id=$1 AND id=$2 AND status='pending'
-      RETURNING id, status, action_kinds, bounds`,
+      RETURNING id, status, version, action_kinds, bounds, expires_at`,
     [ctx.companyId, policyId, actor.email || actor.id, approvalId]
   );
   const row = res.rows[0];
   if (!row) {
-    await logEvent(ctx, { policyId, outcome: 'enactment_refused', reason: 'not_pending', actor: actorUserId }, deps);
+    await logEvent(ctx, { policyId, approvalId, outcome: 'enactment_refused', reason: 'not_pending_at_write', actor: actor.email || actor.id }, deps);
     return { enacted: false, reason: 'not_pending' };
   }
   await logEvent(ctx, {
-    policyId, outcome: 'enacted',
-    reason: `enacted by ${actor.email || actor.id} under approval ${approvalId}`,
+    policyId, approvalId, outcome: 'enacted',
+    reason: `enacted by ${actor.email || actor.id} under approval ${approvalId} (terms ${recomputed.slice(0, 12)}…)`,
     actor: actor.email || actor.id,
-    detail: { action_kinds: row.action_kinds, bounds: row.bounds, approval_id: approvalId },
+    detail: { version: row.version, terms_digest: recomputed, approval_id: approvalId },
   }, deps);
-  return { enacted: true, policyId: row.id, status: row.status };
+  return { enacted: true, policyId: row.id, status: row.status, version: row.version, termsDigest: recomputed };
 }
 
 async function revokePolicy(ctx, { policyId, actorUserId, reason }, deps = {}) {
@@ -429,8 +605,9 @@ async function revokePolicy(ctx, { policyId, actorUserId, reason }, deps = {}) {
 async function listPolicies(ctx, { status = null } = {}, deps = {}) {
   assertContext(ctx);
   const res = await q(deps)(
-    `SELECT id, action_kinds, bounds, reason, status, proposed_by, proposed_at,
-            enacted_by, enacted_at, approval_id, revoked_by, revoked_at, revoke_reason
+    `SELECT id, version, supersedes, action_kinds, agents, bounds, expires_at, terms_digest,
+            reason, status, proposed_by, proposed_at, enacted_by, enacted_at, approval_id,
+            revoked_by, revoked_at, revoke_reason
        FROM office_autonomy_policies
       WHERE company_id = $1 AND ($2::text IS NULL OR status = $2)
       ORDER BY proposed_at DESC`,
@@ -439,31 +616,60 @@ async function listPolicies(ctx, { status = null } = {}, deps = {}) {
   return res.rows;
 }
 
-async function decisionsToday(ctx, policyId, deps = {}) {
+// ── ATOMIC USAGE ────────────────────────────────────────────────────────────
+//
+// One conditional UPSERT per bucket. The limit is the WHERE clause, so the DATABASE decides
+// whether the unit was available — two concurrent agents cannot both claim the last one. A
+// read-then-write here would be the classic lost update, and "concurrent agents cannot exceed
+// policy limits" would be a comment rather than a property.
+const dayBucket = (now) => `day:${new Date(now).toISOString().slice(0, 10)}`;
+
+async function claimUsage(ctx, { policyId, bucket, cap }, deps = {}) {
+  if (!Number.isFinite(cap) || cap <= 0) return { claimed: false, reason: 'cap_not_positive', cap };
   const res = await q(deps)(
-    `SELECT COUNT(*)::int AS c FROM office_autonomy_policy_events
-      WHERE company_id = $1 AND policy_id = $2 AND outcome = 'auto_approved'
-        AND at >= date_trunc('day', NOW() AT TIME ZONE 'UTC')`,
-    [ctx.companyId, policyId]
+    `INSERT INTO office_autonomy_policy_usage (company_id, policy_id, bucket, used)
+     VALUES ($1,$2,$3,1)
+     ON CONFLICT (company_id, policy_id, bucket) DO UPDATE
+       SET used = office_autonomy_policy_usage.used + 1, updated_at = NOW()
+       WHERE office_autonomy_policy_usage.used < $4
+     RETURNING used`,
+    [ctx.companyId, policyId, bucket, cap]
   );
-  return Number(res.rows[0] && res.rows[0].c) || 0;
+  const row = res.rows[0];
+  return row ? { claimed: true, used: Number(row.used), cap } : { claimed: false, reason: 'limit_reached', cap };
+}
+
+// Releasing a claim is best-effort and never changes a verdict. If it fails, the unit stays
+// counted — which is the SAFE direction: counting an action that did not happen against a ceiling
+// costs one unit of autonomy, while failing to count one that did would let a limit be exceeded.
+async function releaseUsage(ctx, { policyId, bucket }, deps = {}) {
+  try {
+    await q(deps)(
+      `UPDATE office_autonomy_policy_usage SET used = used - 1, updated_at = NOW()
+        WHERE company_id=$1 AND policy_id=$2 AND bucket=$3 AND used > 0`,
+      [ctx.companyId, policyId, bucket]
+    );
+    return true;
+  } catch (_) { return false; }
 }
 
 // ── THE INTEGRATION POINT ────────────────────────────────────────────────────
 //
 // Given a PENDING approval, record an approved decision if — and only if — an active policy's
-// declared bounds provably contain the stored payload and no stop applies.
+// terms provably contain the stored payload, the enacting human still holds authority, no stop
+// applies, and a usage unit was atomically claimed.
 //
 // Returns { autoApproved: boolean, reason, policyId? }. NEVER THROWS. A refusal is the expected
 // outcome and a caller that treated an exception as the only failure mode would proceed to
-// `release()` believing it had an answer.
-async function considerForAutoApproval(ctx, { approvalId }, deps = {}) {
+// release() believing it had an answer.
+async function considerForAutoApproval(ctx, { approvalId, agent = null }, deps = {}) {
   try {
     assertContext(ctx);
-  } catch (e) {
+  } catch (_) {
     return { autoApproved: false, reason: 'no_company_context' };
   }
   if (!approvalId) return { autoApproved: false, reason: 'no_approval_id' };
+  const now = clock(deps);
 
   // 1. THE STORED ARTEFACT, NOT THE CALLER'S DESCRIPTION.
   let row;
@@ -477,12 +683,17 @@ async function considerForAutoApproval(ctx, { approvalId }, deps = {}) {
 
   const actionKind = row.action_kind;
 
+  // A policy may never authorize its own enactment. Otherwise a policy covering
+  // `autonomy.policy.enact` would let the office grant itself new authority.
+  if (actionKind === ENACT_ACTION_KIND) {
+    return { autoApproved: false, reason: 'policy_enactment_is_never_autonomous' };
+  }
+
   // 2. CANDIDATE POLICIES.
   let policies;
   try {
     policies = await listPolicies(ctx, { status: 'active' }, deps);
   } catch (e) {
-    // Unknown policy state is not permission.
     return { autoApproved: false, reason: 'policies_unreadable', detail: e.message };
   }
   if (!policies.length) return { autoApproved: false, reason: 'no_active_policy' };
@@ -490,117 +701,228 @@ async function considerForAutoApproval(ctx, { approvalId }, deps = {}) {
   const covering = [];
   const rejections = [];
   for (const p of policies) {
-    const v = withinBounds({ actionKind, payload: row.action_payload, policy: p });
+    // Terms that disagree with their own digest are not terms a human approved.
+    if (digestOfRow(p) !== p.terms_digest) { rejections.push(`${p.id}:terms_digest_mismatch`); continue; }
+    const v = withinBounds({ actionKind, payload: row.action_payload, policy: p, agent, now });
     if (v.within) covering.push(p); else rejections.push(`${p.id}:${v.reason}`);
   }
   if (!covering.length) {
     return { autoApproved: false, reason: 'no_policy_covers_this_action', detail: rejections.join(' | ') };
   }
-  // Narrowest first is not a concept here — any ONE covering policy suffices, and the first by
-  // proposal order is recorded so the audit names exactly one authority.
   const policy = covering[0];
 
-  // 3. A STOP ALWAYS WINS. Consulted AFTER bounds so the recorded reason is the useful one, and
-  //    before any decision is written so a stop can never be out-raced by a policy.
-  //
-  //    `checkStopped` RETURNS THE STOP OBJECT OR NULL — it is not a boolean and it does not throw
-  //    on a database failure. For a consequential lookup it manufactures a synthetic global stop
-  //    carrying `unknown: true` when kill-state cannot be determined, which is the fail-closed
-  //    path. Both cases are therefore the same code path here: truthy means refuse. (Written as
-  //    `stopped.stopped` first, which would have read as "never stopped" — the exact defect class
-  //    of asserting a shape instead of reading it.)
-  let stopped;
-  try {
-    stopped = await autonomy.checkStopped(
-      { company: ctx.companyId, capability: actionKind, agent: 'autonomy-policy', workflow: 'policy-authorization' },
-      { consequential: true, deps }
-    );
-  } catch (e) {
-    // Defensive only: the function is written not to throw. If it ever does, that is not permission.
-    return { autoApproved: false, reason: 'kill_state_unknown', detail: e.message };
+  // 3. REVOKED AUTHORITY. The enacting human must still hold it.
+  const auth = await enactorStillAuthorized(policy, deps);
+  if (!auth.ok) {
+    await logEvent(ctx, { policyId: policy.id, approvalId, actionKind, outcome: 'refused_authority', reason: auth.reason }, deps);
+    return { autoApproved: false, reason: auth.reason, detail: auth.detail || null, policyId: policy.id };
   }
+
+  // 4. A STOP ALWAYS WINS. Consulted after terms so the recorded reason is the useful one, and
+  //    before anything is written so a stop can never be out-raced.
+  //
+  //    checkStopped RETURNS THE STOP OBJECT OR NULL — not a boolean — and does not throw on a
+  //    database failure: for a consequential lookup it manufactures a synthetic global stop
+  //    carrying `unknown: true`, which is the fail-closed path. Both are the same branch here:
+  //    truthy means refuse. (Written as `stopped.stopped` first, which would have read "never
+  //    stopped" — the exact defect class of asserting a shape instead of reading it.)
+  const stopped = await stopFor(ctx, actionKind, deps);
   if (stopped) {
-    const unknown = !!stopped.unknown;
-    // Synchronous and self-logging; takes the stop object, not loose fields.
-    try {
-      autonomy.recordRefusal({
-        stop: stopped,
-        what: `policy-authorization of ${approvalId} (${actionKind}) under policy ${policy.id}`,
-        detail: { approval_id: approvalId, policy_id: policy.id, company_id: ctx.companyId },
-        deps,
-      });
-    } catch (_) { /* the refusal stands whether or not it could be recorded */ }
+    recordStopRefusal(ctx, stopped, { approvalId, actionKind, policyId: policy.id }, deps);
     await logEvent(ctx, {
       policyId: policy.id, approvalId, actionKind,
-      outcome: unknown ? 'refused_kill_state_unknown' : 'refused_by_stop',
+      outcome: stopped.unknown ? 'refused_kill_state_unknown' : 'refused_by_stop',
       reason: stopped.reason || 'stopped',
     }, deps);
     return {
-      autoApproved: false,
-      reason: unknown ? 'kill_state_unknown' : 'stopped',
+      autoApproved: false, reason: stopped.unknown ? 'kill_state_unknown' : 'stopped',
       detail: stopped.reason || null,
       stop: { scope_type: stopped.scope_type, scope_key: stopped.scope_key },
       policyId: policy.id,
     };
   }
 
-  // 4. RATE CEILING, counted from the append-only event log rather than held in memory, so a
-  //    restart cannot reset it.
-  if (policy.bounds && policy.bounds.max_per_day !== undefined) {
-    const cap = Number(policy.bounds.max_per_day);
+  // 5. ATOMIC USAGE, daily then cumulative. Claimed BEFORE the decision is written, and released
+  //    if the decision does not land — so the window in which a unit is held but unused is the
+  //    duration of one UPDATE, and the only possible error is counting one too many.
+  const claimed = [];
+  const b = policy.bounds || {};
+  for (const [key, bucket] of [['max_per_day', dayBucket(now)], ['max_total', 'total']]) {
+    if (b[key] === undefined) continue;
+    const cap = Number(b[key]);
     if (!Number.isFinite(cap) || cap < 0) {
-      return { autoApproved: false, reason: 'max_per_day_malformed', policyId: policy.id };
+      for (const c of claimed) await releaseUsage(ctx, { policyId: policy.id, bucket: c }, deps);
+      return { autoApproved: false, reason: `${key}_malformed`, policyId: policy.id };
     }
-    let used;
+    let r;
     try {
-      used = await decisionsToday(ctx, policy.id, deps);
+      r = await claimUsage(ctx, { policyId: policy.id, bucket, cap }, deps);
     } catch (e) {
-      return { autoApproved: false, reason: 'rate_state_unknown', detail: e.message, policyId: policy.id };
+      for (const c of claimed) await releaseUsage(ctx, { policyId: policy.id, bucket: c }, deps);
+      return { autoApproved: false, reason: 'usage_accounting_unavailable', detail: e.message, policyId: policy.id };
     }
-    if (used >= cap) {
-      await logEvent(ctx, { policyId: policy.id, approvalId, actionKind, outcome: 'refused_rate_ceiling',
-        reason: `${used} of ${cap} policy decisions already made today` }, deps);
-      return { autoApproved: false, reason: 'rate_ceiling_reached', used, cap, policyId: policy.id };
+    if (!r.claimed) {
+      for (const c of claimed) await releaseUsage(ctx, { policyId: policy.id, bucket: c }, deps);
+      await logEvent(ctx, { policyId: policy.id, approvalId, actionKind, outcome: 'refused_limit',
+        reason: `${key} reached (cap ${cap}, bucket ${bucket})` }, deps);
+      return { autoApproved: false, reason: 'limit_reached', limit: key, cap, policyId: policy.id };
     }
+    claimed.push(bucket);
   }
 
-  // 5. RECORD THE DECISION through the same arbitrated kernel path a human uses. `resolvedBy`
-  //    names BOTH the policy and the human who enacted it, because "approved by a policy" with no
-  //    human in the string is not an audit trail.
-  const resolvedBy = `policy:${policy.id} (enacted by ${policy.enacted_by || 'unknown'})`;
-  const resolution = `auto-approved under autonomy policy ${policy.id}: ${policy.reason}`;
+  // 6. RECORD THE DECISION through the same arbitrated kernel path a human uses. `resolvedBy`
+  //    names BOTH the policy and the human whose authority it runs on, because "approved by a
+  //    policy" with no human in the string is not an audit trail.
+  const resolvedBy = `policy:${policy.id}@v${policy.version} (authority ${auth.enactor})`;
+  const resolution = `auto-approved under autonomy policy ${policy.id} v${policy.version}`
+    + ` (terms ${policy.terms_digest.slice(0, 12)}…): ${policy.reason}`;
   let decided;
   try {
     decided = await scope.decideApproval(ctx, {
       id: approvalId, decision: 'approved', resolvedBy, resolution,
     }, deps);
   } catch (e) {
+    for (const c of claimed) await releaseUsage(ctx, { policyId: policy.id, bucket: c }, deps);
     await logEvent(ctx, { policyId: policy.id, approvalId, actionKind, outcome: 'decision_failed', reason: e.message }, deps);
     return { autoApproved: false, reason: 'decision_failed', detail: e.message, policyId: policy.id };
   }
   if (!decided) {
     // The row stopped being pending between the read and the write. Not an error: the arbitration
-    // worked.
+    // worked. Give the units back.
+    for (const c of claimed) await releaseUsage(ctx, { policyId: policy.id, bucket: c }, deps);
     return { autoApproved: false, reason: 'no_longer_pending', policyId: policy.id };
   }
 
   await logEvent(ctx, {
     policyId: policy.id, approvalId, actionKind, outcome: 'auto_approved',
     reason: resolution, actor: resolvedBy,
-    detail: { bounds: policy.bounds, approval_id_of_policy: policy.approval_id },
+    detail: { version: policy.version, terms_digest: policy.terms_digest, agent,
+      buckets_claimed: claimed, policy_approval_id: policy.approval_id },
   }, deps);
 
-  // NOTE WHAT HAS *NOT* HAPPENED. Nothing has been sent. `release()` remains the only route to the
-  // payload, and it will still apply the signatory check, the budget gate and single-use
-  // arbitration. A policy moved this item from "waiting for a human" to "approved"; it did not
-  // move it from "approved" to "done".
-  return { autoApproved: true, policyId: policy.id, approvalId, status: decided.status };
+  // NOTE WHAT HAS *NOT* HAPPENED. Nothing has been sent. release() remains the only route to the
+  // payload and will still apply the signatory check, the budget gate and single-use arbitration.
+  return {
+    autoApproved: true, policyId: policy.id, version: policy.version, approvalId,
+    status: decided.status,
+    releaseCapUsd: b.release_cap_usd === undefined ? null : Number(b.release_cap_usd),
+  };
+}
+
+async function stopFor(ctx, actionKind, deps) {
+  try {
+    return await autonomy.checkStopped(
+      { company: ctx.companyId, capability: actionKind, agent: 'autonomy-policy', workflow: 'policy-authorization' },
+      { consequential: true, deps }
+    );
+  } catch (e) {
+    // Defensive only: checkStopped is written not to throw. If it ever does, that is not permission.
+    return { scope_type: 'global', scope_key: '', reason: `kill-state unreadable (${e.message})`, unknown: true };
+  }
+}
+
+function recordStopRefusal(ctx, stopped, { approvalId, actionKind, policyId }, deps) {
+  // Synchronous and self-logging; takes the stop object, not loose fields.
+  try {
+    autonomy.recordRefusal({
+      stop: stopped,
+      what: `policy-authorization of ${approvalId} (${actionKind}) under policy ${policyId}`,
+      detail: { approval_id: approvalId, policy_id: policyId, company_id: ctx.companyId },
+      deps,
+    });
+  } catch (_) { /* the refusal stands whether or not it could be recorded */ }
+}
+
+// ── THE RECHECK IMMEDIATELY BEFORE EXECUTION ─────────────────────────────────
+//
+// §2: "Recheck policy validity and applicable limits immediately before consequential execution."
+//
+// Approval and execution are separated in time by design, and everything that made the
+// authorization valid can change in that gap: the policy revoked, expired or superseded, the
+// enacting admin gone, a stop placed. release()'s signatory check exists because exactly this
+// happened with a departed signatory; this is the same precaution for the authority rather than
+// the signature.
+//
+// The authorizing policy is discovered from the append-only event log, not parsed out of
+// `resolved_by`, because a format somebody later reformats is not a lookup key.
+//
+// Returns { valid: boolean, reason, policyId? }. A human-approved action returns
+// { valid: true, reason: 'not_policy_authorized' }: this gate speaks only about policy authority
+// and must never block an action a person decided.
+async function revalidateForRelease(ctx, { approvalId }, deps = {}) {
+  try {
+    assertContext(ctx);
+  } catch (_) {
+    return { valid: false, reason: 'no_company_context' };
+  }
+  if (!approvalId) return { valid: false, reason: 'no_approval_id' };
+  const now = clock(deps);
+
+  let ev;
+  try {
+    ev = (await q(deps)(
+      `SELECT policy_id, action_kind FROM office_autonomy_policy_events
+        WHERE company_id=$1 AND approval_id=$2 AND outcome='auto_approved'
+        ORDER BY at DESC LIMIT 1`,
+      [ctx.companyId, approvalId]
+    )).rows[0];
+  } catch (e) {
+    // If we cannot tell whether a policy authorized this, we must not assume a human did.
+    return { valid: false, reason: 'authorization_provenance_unreadable', detail: e.message };
+  }
+  if (!ev) return { valid: true, reason: 'not_policy_authorized' };
+
+  let policy;
+  try {
+    policy = (await q(deps)(
+      `SELECT id, version, action_kinds, agents, bounds, expires_at, terms_digest, status,
+              enacted_by, approval_id, reason
+         FROM office_autonomy_policies WHERE company_id=$1 AND id=$2`,
+      [ctx.companyId, ev.policy_id]
+    )).rows[0];
+  } catch (e) {
+    return { valid: false, reason: 'policy_unreadable', detail: e.message, policyId: ev.policy_id };
+  }
+  if (!policy) return { valid: false, reason: 'authorizing_policy_gone', policyId: ev.policy_id };
+  if (policy.status !== 'active') return { valid: false, reason: `policy_${policy.status}`, policyId: policy.id };
+  if (digestOfRow(policy) !== policy.terms_digest) {
+    return { valid: false, reason: 'policy_terms_digest_mismatch', policyId: policy.id };
+  }
+  if (policy.expires_at) {
+    const exp = Date.parse(policy.expires_at instanceof Date ? policy.expires_at.toISOString() : policy.expires_at);
+    if (!Number.isFinite(exp) || now >= exp) return { valid: false, reason: 'policy_expired', policyId: policy.id };
+  }
+
+  const auth = await enactorStillAuthorized(policy, deps);
+  if (!auth.ok) return { valid: false, reason: auth.reason, policyId: policy.id };
+
+  const stopped = await stopFor(ctx, ev.action_kind || 'email.send', deps);
+  if (stopped) {
+    recordStopRefusal(ctx, stopped, { approvalId, actionKind: ev.action_kind, policyId: policy.id }, deps);
+    await logEvent(ctx, {
+      policyId: policy.id, approvalId, actionKind: ev.action_kind,
+      outcome: stopped.unknown ? 'release_blocked_kill_state_unknown' : 'release_blocked_by_stop',
+      reason: stopped.reason || 'stopped',
+    }, deps);
+    return {
+      valid: false, reason: stopped.unknown ? 'kill_state_unknown' : 'stopped',
+      detail: stopped.reason || null, policyId: policy.id,
+    };
+  }
+
+  return {
+    valid: true, reason: 'policy_still_valid', policyId: policy.id, version: policy.version,
+    releaseCapUsd: (policy.bounds || {}).release_cap_usd === undefined
+      ? null : Number((policy.bounds || {}).release_cap_usd),
+  };
 }
 
 module.exports = {
-  STATUSES, AUTHORIZABLE_CAPABILITIES, AMOUNT_KEYS, RECIPIENT_KEYS, DDL,
+  STATUSES, AUTHORIZABLE_CAPABILITIES, AMOUNT_KEYS, RECIPIENT_KEYS, KNOWN_BOUNDS,
+  ENACT_ACTION_KIND, ENACTOR_ROLES, DDL,
   migrateAutonomyPolicy,
-  withinBounds,
+  termsOf, termsDigest, digestOfRow, withinBounds,
   proposePolicy, enactPolicy, revokePolicy, listPolicies,
-  considerForAutoApproval,
+  claimUsage, releaseUsage, dayBucket,
+  considerForAutoApproval, revalidateForRelease,
 };
