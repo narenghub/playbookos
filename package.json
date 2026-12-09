@@ -28,6 +28,7 @@
     "xlsx": "^0.18.5"
   },
   "devDependencies": {
-    "acorn": "8.14.0"
+    "acorn": "8.14.0",
+    "railway": "^3.21.0"
   }
 }
