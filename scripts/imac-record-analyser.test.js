@@ -370,3 +370,80 @@ test('it never claims the office ran a cycle', () => {
     assert.match(r.out, /ok {4}every sample succeeded/);
   });
 }
+
+// ═══ DEFECT 10: the sample assertion read the FILE while claiming the WINDOW ══
+//
+// The assertion added for defect 9 said, in its own comment, "every sample IN THE WINDOW must have
+// succeeded" — and then filtered every sample in the file. So one transient failure anywhere in the
+// record vetoed every window declared afterwards, permanently, and the instrument could never
+// accept a window again however clean that window was.
+//
+// Measured on the office iMac, 2026-12-08, from 11,562 real records: a single `gated fetch failed`
+// at 2026-12-04T01:18:26.648Z — 22h42m BEFORE the declared start — refused a window the SAME RUN
+// had just reported as covered by 4320 successful samples with no gap over 300s. Both lines were
+// printed three apart:
+//
+//     ok    the window is covered by successful samples — 4320 successful sample(s), no gap over 300s
+//     FAIL  every sample succeeded
+//             1 of 11562 sample(s) failed — first at 2026-12-04T01:18:26.648Z: gated fetch failed
+//
+// The pair below is the point: scoping must not become a way to HIDE a failure, so the out-of-window
+// failure is still named in the detail, and a failure INSIDE the window must still veto.
+{
+  const startAgo = 1800000;                       // window: 30 min ago → 6 min ago (0.4h)
+  const windowArgs = ['--window-start', iso(startAgo), '--window-hours', '0.4',
+    '--max-gap-seconds', '300', '--require-endpoint', 'sv', '--require-endpoint', 'gated'];
+
+  const failingReadings = [
+    { role: 'sv', ok: true, health: { status: 'ok', db: 'connected', production: false } },
+    { role: 'gated', ok: false, reason: 'fetch failed' },
+  ];
+
+  // A DIFFERENT pid on purpose. The clock check compares sinceLastMs against the wall-clock delta
+  // only for consecutive samples sharing a pid, so a same-pid failure ten minutes earlier would
+  // manufacture a clock anomaly and the test would pass for the wrong reason. It is also what the
+  // real records look like: the failure was pid 82683, the live process 95560.
+  const failedBefore = sample(startAgo + 600000, { pid: 4241, ok: false, readings: failingReadings });
+  const windowSamples = Array.from({ length: 16 },
+    (_, i) => sample(startAgo - i * 110000, { sinceLastMs: 110000 }));
+  const startedRec = { at: 'started', ts: iso(startAgo + 700000), pid: 4241 };
+
+  test('10. a failed sample BEFORE the declared window does not veto the window', () => {
+    const { code, out } = run([startedRec, failedBefore, ...windowSamples], windowArgs);
+    assert.equal(code, 0, `a failure outside the interval asked about is not an answer to it. `
+      + `Output was:\n${out}`);
+    assert.match(out, /ok {4}every sample in the window succeeded/);
+    // Named, never silently dropped — otherwise this fix is a way to bury a blip by declaring a
+    // window around it.
+    assert.match(out, /outside the declared window/);
+    assert.match(out, /2026|failed sample/);
+  });
+
+  test('10b. CONTROL: a failed sample INSIDE the declared window DOES veto it', () => {
+    // Same timestamps and same sinceLastMs as the clean run, so the only difference is the thing
+    // under test. Replacing a sample rather than inserting one keeps every wall-clock delta intact.
+    const withFailureInside = windowSamples.map((s, i) => (i === 3
+      ? { ...s, ok: false, readings: failingReadings } : s));
+    const { code, out } = run([startedRec, ...withFailureInside], windowArgs);
+    assert.equal(code, 1, `a failure inside the declared window must still refuse it. `
+      + `Output was:\n${out}`);
+    assert.match(out, /every sample in the window succeeded/);
+    assert.match(out, /fetch failed/);
+  });
+
+  test('10c. CONTROL: with NO window declared the scope is still the whole file', () => {
+    // Status-report mode. The fix must not make failures disappear in general — only stop one
+    // outside a declared interval from answering a question about that interval.
+    const { code, out } = run([startedRec, failedBefore, ...windowSamples],
+      ['--require-endpoint', 'sv', '--require-endpoint', 'gated']);
+    assert.equal(code, 1, `without a window the whole file IS the question. Output was:\n${out}`);
+    assert.match(out, /every sample succeeded/);
+    assert.doesNotMatch(out, /every sample in the window succeeded/);
+  });
+
+  test('10d. CONTROL: a clean window reports no out-of-window note at all', () => {
+    const { code, out } = run([startedRec, ...windowSamples], windowArgs);
+    assert.equal(code, 0, out);
+    assert.doesNotMatch(out, /outside the declared window/);
+  });
+}

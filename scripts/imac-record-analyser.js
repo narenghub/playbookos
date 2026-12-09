@@ -57,6 +57,17 @@ const MAX_AGE_S = Number(arg('max-sample-age-seconds', String(Math.max(180, INTE
 const CLOCK_TOLERANCE_S = Number(arg('clock-tolerance-seconds', '120'));
 const AS_JSON = has('json');
 
+// The declared window as bounds, or null when none was declared or the date is unusable.
+// Deliberately read-only and non-exiting: deciding whether a date is acceptable belongs to
+// section 6, which refuses with exit 2 and says why. This exists so that assertions ABOUT the
+// window can be scoped to it without each one re-deriving the arithmetic.
+const windowBounds = () => {
+  if (!WINDOW_START) return null;
+  const start = Date.parse(WINDOW_START);
+  if (!Number.isFinite(start)) return null;
+  return { start, end: start + WINDOW_HOURS * 3600 * 1000 };
+};
+
 if (!RECORDS) {
   process.stderr.write('REFUSED  --records <path> is required\n');
   process.exit(2);
@@ -159,14 +170,37 @@ if (REQUIRED.length) {
   // Every sample in the window must have succeeded, not merely one. A pin mismatch means the
   // deployment being sampled is not the one under test, and for an acceptance window that is a
   // failure rather than a blip — so the count is compared, and the first reason is named.
-  const bad = samples.filter((s) => !goodSample(s));
+  //
+  // ── SCOPE. THE COMMENT ABOVE SAID "IN THE WINDOW"; THE CODE READ THE WHOLE FILE ───────────
+  //
+  // This filtered every sample in the FILE while claiming to judge the window, so one transient
+  // failure anywhere in the record vetoed every window declared afterwards, permanently.
+  //
+  // Measured on the office iMac, 2026-12-08: a single `gated fetch failed` at
+  // 2026-12-04T01:18:26.648Z — 1 of 11,562 samples, 22h42m BEFORE the declared start — refused a
+  // window the analyser had, three lines earlier, reported as covered by 4320 successful samples
+  // with no gap over 300s. Both statements were printed in the same run.
+  //
+  // A window is a question about an interval. An event outside it is not an answer. With no
+  // window declared the scope stays the whole file, because then the whole file is the question.
+  // Failures outside a declared window are still NAMED in the detail — they must not veto the
+  // verdict and they must not vanish either, or this becomes a way to hide a blip by declaring a
+  // window around it.
+  const W = windowBounds();
+  const scoped = W ? samples.filter((s) => ts(s) >= W.start && ts(s) <= W.end) : samples;
+  const label = W ? 'every sample in the window succeeded' : 'every sample succeeded';
+  const bad = scoped.filter((s) => !goodSample(s));
+  const outside = W ? samples.filter((s) => !goodSample(s) && (ts(s) < W.start || ts(s) > W.end)) : [];
+  const alsoOutside = outside.length
+    ? ` (NOTE: ${outside.length} failed sample(s) outside the declared window, first at ${outside[0].ts})`
+    : '';
   if (bad.length) {
     const first = (bad[0].readings || []).find((d) => d && d.ok !== true);
-    fail('every sample succeeded',
-      `${bad.length} of ${samples.length} sample(s) failed — first at ${bad[0].ts}`
-      + `${first && first.reason ? `: ${first.role} ${first.reason}` : ''}`);
+    fail(label,
+      `${bad.length} of ${scoped.length} sample(s) failed — first at ${bad[0].ts}`
+      + `${first && first.reason ? `: ${first.role} ${first.reason}` : ''}${alsoOutside}`);
   } else {
-    pass('every sample succeeded', `${good.length} of ${samples.length}`);
+    pass(label, `${scoped.filter(goodSample).length} of ${scoped.length}${alsoOutside}`);
   }
 }
 

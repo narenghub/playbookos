@@ -367,14 +367,23 @@ if [ -z "\${PID:-}" ]; then
   exit 1
 fi
 
+# The wait must exceed the sampling interval with real headroom, and the message must state the
+# number the loop actually used. It was 30 tries at 3s with "after 90s" written into the text, so
+# a change to the loop would have left the message lying. Measured on the office iMac 2026-12-08:
+# a healthy install reported NO FRESH SUCCESSFUL SAMPLE at 90s, and the analyser confirmed two
+# successful samples from that exact pid moments later — a 60s interval plus two cold HTTPS
+# fetches on a slow network does not reliably fit in 90s. A false negative here reads exactly
+# like a broken install and invites someone to "fix" a monitor that was working.
+WAIT_TRIES=100
+WAIT_SLEEP=3
 OK=0
-for i in \$(seq 1 30); do
+for i in \$(seq 1 \$WAIT_TRIES); do
   if /usr/bin/env node "\$DEST/imac-record-analyser.js" --records "\$REC" \\
        --require-pid "\$PID" --fresh-after "\$T0" \\
 ${REQUIRE_ENDPOINT_FLAGS}       --max-sample-age-seconds 240 >/dev/null 2>&1; then
     OK=1; break
   fi
-  sleep 3
+  sleep \$WAIT_SLEEP
 done
 
 if [ "\$OK" = "1" ]; then
@@ -383,7 +392,7 @@ if [ "\$OK" = "1" ]; then
 ${REQUIRE_ENDPOINT_FLAGS}    --max-sample-age-seconds 240
   echo "INSTALLED. Now run ./verify.sh, and ./recover.sh to prove it comes back after being killed."
 else
-  echo "   NO FRESH SUCCESSFUL SAMPLE from pid \$PID after 90s." >&2
+  echo "   NO FRESH SUCCESSFUL SAMPLE from pid \$PID after \$((WAIT_TRIES * WAIT_SLEEP))s." >&2
   echo "   The LaunchAgent loaded, but the process it started has not recorded a successful" >&2
   echo "   reading of every required endpoint. That is a failure, not a slow start." >&2
   /usr/bin/env node "\$DEST/imac-record-analyser.js" --records "\$REC" \\
@@ -436,8 +445,20 @@ echo "   uptime  : \$(uptime | sed 's/^ *//')"
 
 echo
 echo "== the LaunchAgent =="
-if launchctl list | grep -q "\$LABEL"; then
-  launchctl list | grep "\$LABEL" | awk '{print "   pid="\$1"  last_exit="\$2"  label="\$3}'
+# This read \`launchctl list | grep -q "\$LABEL"\`, under \`set -o pipefail\`, and that combination
+# reports a MATCH as a failure: grep -q exits the instant it matches, launchctl gets SIGPIPE and
+# exits 141, and pipefail makes 141 the status of the whole pipeline. Measured 2026-12-08: the
+# agent was loaded, \`launchctl print\` said "state = running", \`launchctl list\` listed it against
+# pid 95560 with PPID 1 — and this line printed NOT LOADED. It is also a race, which is why the
+# same query at line ~362 was fine: awk consumes all of its input, so nothing is ever SIGPIPEd.
+# The project's own release discipline says it outright: never pipe a verification through grep
+# and treat what you see as the result.
+#
+# Exact field equality rather than a substring match, for the same reason as the pid check: a
+# different label that merely CONTAINS this one must not satisfy it.
+AGENT_LINE="\$(launchctl list | awk -v l="\$LABEL" '\$3==l {print}')"
+if [ -n "\${AGENT_LINE:-}" ]; then
+  echo "\$AGENT_LINE" | awk '{print "   pid="\$1"  last_exit="\$2"  label="\$3}'
 else
   echo "   NOT LOADED — the monitor is not registered with launchd"
 fi

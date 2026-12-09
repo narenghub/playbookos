@@ -146,6 +146,42 @@ test('verify.sh declares the acceptance window instead of inferring it', () => {
   assert.doesNotMatch(src, /grep -c '"at":"sample"'/);
 });
 
+// ── A MATCH REPORTED AS A FAILURE, BECAUSE OF pipefail ─────────────────────
+//
+// verify.sh decided the LaunchAgent's state with `launchctl list | grep -q "$LABEL"` under
+// `set -uo pipefail`. grep -q exits the instant it matches, launchctl is SIGPIPEd and exits 141,
+// and pipefail makes 141 the status of the pipeline — so a MATCH is reported as a failure.
+//
+// Measured on the office iMac, 2026-12-08: `launchctl print` said "state = running", `launchctl
+// list` listed the label against pid 95560, `ps` showed PPID 1 — and verify.sh printed
+// "NOT LOADED — the monitor is not registered with launchd". It is a race, which is why the pid
+// query a few lines earlier was fine: awk consumes all its input, so nothing is SIGPIPEd.
+//
+// The project's release discipline states the general rule: never pipe a verification through
+// head, tail or grep and treat what you see as the result. This pins it for the one script whose
+// whole job is to report whether the monitor is running.
+test('no generated script decides state with grep -q under pipefail', () => {
+  for (const name of ['verify.sh', 'install.sh', 'recover.sh']) {
+    const src = fs.readFileSync(path.join(pkg, name), 'utf8');
+    if (!/set -[a-z]*o pipefail/.test(src)) continue;
+    // Comment lines are stripped: these scripts carry the explanation of this very defect, which
+    // quotes the broken pipeline verbatim. A checker that cannot tell code from prose about code
+    // would refuse the documentation and pass the bug the moment someone deleted the comment.
+    const code = src.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
+    assert.doesNotMatch(code, /launchctl list \| grep/,
+      `${name} pipes launchctl into grep under pipefail: a match exits 141 and reads as "not loaded"`);
+    assert.doesNotMatch(code, /\| grep -q /,
+      `${name} uses grep -q inside a pipeline under pipefail, which reports a match as a failure`);
+  }
+});
+
+test('verify.sh identifies the agent by exact field equality, not substring', () => {
+  // The same reason the pid check uses numeric equality: a different label that merely CONTAINS
+  // this one must not satisfy a check for it.
+  const src = fs.readFileSync(path.join(pkg, 'verify.sh'), 'utf8');
+  assert.match(src, /launchctl list \| awk -v l="\$LABEL" '\$3==l/);
+});
+
 test('the manifest records all three synthetic-validation pins', () => {
   const m = JSON.parse(fs.readFileSync(path.join(pkg, 'MANIFEST.json'), 'utf8'));
   const sv = m.endpoints.find((e) => e.role === 'synthetic-validation');
