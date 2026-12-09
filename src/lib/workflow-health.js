@@ -62,6 +62,11 @@ const EXPECTED_INTERVAL_MINUTES = Object.freeze({
   'hourly-25-cphi-reply-sync': 60,                // 25 * * * *
   'hourly-45-inquiry-poll': 60,                   // 45 * * * *
   'hourly-send-reconciliation': 60,               // 41 * * * *
+  // The employee's shift fires every third hour, so 180 is the cadence and anything past it means
+  // the employee has stopped working. 180 and not 240: a stale window wider than the interval
+  // cannot distinguish "one shift was missed" from "the schedule is dead", and an employee that
+  // silently stopped is the failure this registry exists to surface.
+  'abiozen-commercial-manager-shift': 180,        // 13 1,4,7,10,13,16,19,22 * * *
   'hourly-50-workflow-watchdog': 60,              // 50 * * * * — it monitors itself too, and its
                                                   // own absence is the one thing it cannot report
   // Added when production's C13 work merged into this candidate, and this test is what caught it:

@@ -449,6 +449,13 @@ const CRON_SCOPES = {
   // belongs to no one business, and an operator halting Abiozen should not blind the channel that
   // says which supplier correspondence is in an unknown state.
   'hourly-send-reconciliation':              { company: null,      agent: null },
+  // The ABIOZEN AI Commercial Manager's shift. Scoped to the agent, not platform-level: halting the
+  // employee must not also halt the platform jobs, and halting the platform must still halt it —
+  // which is what an agent scope beneath the global one already gives. The module also declares
+  // this key through registerScopes at load, so the stop is nameable before the cron first fires;
+  // both are listed because an operator reaching for a halt should find it whether the process has
+  // loaded the module yet or not.
+  'abiozen-commercial-manager-shift':        { company: 'abiozen', agent: 'abiozen-commercial-manager' },
   // TWO watchdogs, both registered. They read different channels — the first `workflow_health`, the
   // second the C13 heartbeat ledger — so an unregistered one is not a tidier list, it is a cron the
   // kill switch cannot name and scopesForCron() cannot scope.

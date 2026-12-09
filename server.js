@@ -1467,6 +1467,95 @@ cron.schedule('41 * * * *', withAlerts('hourly-send-reconciliation', async (fire
   }
 }));
 
+// ── THE ABIOZEN AI COMMERCIAL MANAGER WORKS A SHIFT ─────────────────────────
+//
+// Owner directive §5: real execution that survives a worker restart and does not depend on an open
+// Claude Code session. This is that line satisfied — the employee runs here, in the server process,
+// on a schedule, whether or not anybody is connected to anything.
+//
+// RESTART SURVIVAL IS NOT THE CRON. A schedule only means it fires again. What makes a restart safe
+// is that the employee's identity is DERIVED (cm-<company>-<day>), so the process coming back up
+// re-registers the same session rather than appearing as a second worker competing for the same
+// claims — and that claims left held by the killed process become `unknown`, which only a named
+// human can resolve, rather than quietly reverting to available. src/lib/office/commercial-manager.js
+// carries both and the tests for both.
+//
+// THE HOURS ARE LISTED, NOT WRITTEN AS A STEP. The step form of an every-third-hour schedule
+// contains the two characters that CLOSE a block comment, and several source-reading tests in this
+// repository strip comments with a regex before scanning. One of those in a cron string blanks
+// every line between the previous stray comment opener and this one, which silently hid the intake
+// mount from intake-mount.test.js and failed three unrelated assertions.
+//
+// I then reintroduced that exact defect in the first version of THIS comment, by quoting the step
+// form in order to warn about it: five tests went red, including the three intake-mount assertions
+// the original note names. The characters cannot appear here at all — not in a schedule, and not in
+// prose describing one. The listed hours are the same schedule and carry none of them.
+//
+// Minute 13 so it does not land on the hour with every other scheduler, and an hour after each
+// SAM harvest (minute 20 of every third hour) so it finds what the harvest just brought in.
+cron.schedule('13 1,4,7,10,13,16,19,22 * * *', withAlerts('abiozen-commercial-manager-shift', async (firedAt) => {
+  const { instrumentedRun } = require('./src/lib/run-ledger');
+  const CM = require('./src/lib/office/commercial-manager');
+  const { query } = require('./src/lib/db');
+
+  const out = await instrumentedRun(
+    {
+      workflow: CM.WORKFLOW,
+      product: 'internal',
+      trigger: 'cron',
+      triggerDetail: '13 1,4,7,10,13,16,19,22 * * * (UTC)',
+      firedAt,
+    },
+    async () => {
+      const co = await CM.resolveSoleCompanyForAgent({ query });
+      if (co.refusal) {
+        // A refusal, not a throw: no active company is a configuration gap and two is genuinely
+        // ambiguous, and neither is the employee malfunctioning. withAlerts would page somebody for
+        // a condition nobody can fix at 04:13.
+        console.log(`[CRON] commercial manager — no shift: ${co.refusal} — ${co.detail || ''}`);
+        return { worked: false, refusal: co.refusal };
+      }
+
+      const r = await CM.runShift({
+        companyId: co.companyId,
+        // The employee is the author of its own assessments. Attributing them to the founder would
+        // put his name on work he did not do, and an audit reading "assessed by naren@" for 400
+        // rows at 04:13 would be reading a fabrication.
+        assessedBy: CM.AGENT,
+        deps: { query },
+      });
+
+      if (r.worked === false) {
+        console.log(`[CRON] commercial manager — no shift: ${r.refusal}`
+          + (r.scope ? ` (${r.scope})` : '') + (r.stop_unknown ? ' [kill state unreadable]' : ''));
+        return r;
+      }
+
+      const q = r.qualify || {};
+      const d = r.deadlines || {};
+      console.log(`[CRON] commercial manager ${r.session_id}: `
+        + `unassessed=${q.considered || 0} claimed=${q.claimed || 0} assessed=${q.assessed || 0} `
+        + `skipped=${(q.skipped || []).length} failed=${(q.failed || []).length} `
+        + `deadlines_inside_${CM.DEADLINE_WINDOW_DAYS}d=${(d.urgent || []).length} `
+        + `ai_invocations=${r.ai_invocations} outbound=${r.outbound_actions}`);
+      for (const f of (q.failed || [])) {
+        // A failed item left its claim HELD, so endSession marked it unknown and a human must
+        // resolve it. That is worth a line each rather than a count.
+        console.log(`[CRON] commercial manager: opportunity ${f.id} FAILED — ${f.error} `
+          + '(claim left unknown; needs a named resolution)');
+      }
+      if (r.fault) throw new Error(`shift faulted: ${r.fault}`);
+      return r;
+    },
+  );
+
+  if (out.ran === false && out.reason !== 'duplicate_intent' && out.reason !== 'stopped_by_policy') {
+    const { sendCronAlert } = require('./src/lib/cron-alerts');
+    await sendCronAlert('abiozen-commercial-manager-shift (did not run)',
+      new Error(`the employee did not execute: ${out.reason}${out.error ? ` — ${out.error}` : ''}`));
+  }
+}));
+
 // The port is bound only after the boot gate has resolved. assertReadyOrExit calls process.exit(1)
 // on a schema or release failure, so on that path this callback never runs and nothing ever listens
 // — which is the whole difference between refusing to start and exiting shortly after starting.
