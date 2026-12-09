@@ -189,6 +189,16 @@ const INTERNAL = [
   // is the product gate, and the point of having both is that they fail independently.
   'GET /api/decisions', 'GET /api/spend',
   'GET /api/approvals', 'GET /api/approvals/:id', 'POST /api/approvals/:id/decide',
+  // The operating-policy surface is 'internal' for exactly the reasons above, and one more. An
+  // autonomy policy authorizes a CLASS of action across every product — a supplier RFQ, a buyer
+  // quotation — so like office_approvals there is no single product to file it under. And the halt
+  // routes write the platform kill switch, which is not any tenant's to hold. Already adminOnly
+  // and company-scoped; this is the independent product gate, and the point of having both is
+  // that they fail separately.
+  'GET /api/autonomy/policies', 'GET /api/autonomy/policies/:id',
+  'POST /api/autonomy/policies/:id/enact', 'POST /api/autonomy/policies/:id/pause',
+  'POST /api/autonomy/policies/:id/resume', 'POST /api/autonomy/policies/:id/revoke',
+  'POST /api/autonomy/halt', 'POST /api/autonomy/release-halt',
   // agent plumbing and integrations
   'GET /api/agent/activity', 'GET /api/agent/approvals', 'PUT /api/agent/approvals/:id',
   'GET /api/agent/dependencies', 'GET /api/agent/mission-control', 'GET /api/agent/overview',

@@ -224,9 +224,26 @@ test('every onclick handler on this page is reachable from the global scope', ()
 });
 
 test('the page is admin-only in the nav, beside decisions and spend', () => {
-  assert.match(HTML, /\['decisions', 'spend', 'approvals'\]\.indexOf\(pageId\)/,
+  // ── ASSERTED AS MEMBERSHIP, NOT AS AN EXACT LITERAL ───────────────────────
+  //
+  // This matched the whole array text — `['decisions', 'spend', 'approvals']` — so adding a FOURTH
+  // admin-only page broke it while the property it exists to protect still held perfectly. A test
+  // that fails when a sibling page is correctly gated beside it is measuring the spelling of a
+  // line rather than the fact it asserts, and the next person's instinct on seeing it is to widen
+  // or delete the gate.
+  //
+  // The list is extracted the way src/lib/nav-product-coverage.test.js already extracts it — from
+  // the gate itself, so removing the gate removes the evidence in the same stroke — and membership
+  // is what gets asserted. This is strictly stronger: it still fails if `approvals` leaves the
+  // gate, and it survives any future page joining it.
+  const gateFn = HTML.slice(HTML.indexOf('function passesPageReads(pageId, role, tiers) {'));
+  const gateBody = gateFn.slice(0, gateFn.indexOf('\n}\n'));
+  const m = gateBody.match(/if \(\[([^\]]*)\]\.indexOf\(pageId\) !== -1\) return role === 'admin'/);
+  assert.ok(m, 'the admin-only gate inside passesPageReads was not found at all');
+  const adminOnly = [...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]);
+  assert.ok(adminOnly.includes('approvals'),
     'approvals is not in the admin-only gate inside passesPageReads, so it would fall through to '
-    + 'the tier rules and fail open to anyone holding the section');
+    + `the tier rules and fail open to anyone holding the section (gate names: ${adminOnly.join(', ')})`);
 });
 
 // Comments are stripped before asserting on markup. My first version of the sandbox test failed
