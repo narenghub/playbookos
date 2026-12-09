@@ -994,10 +994,16 @@ async function releaseUsage(ctx, { policyId, bucket }, deps = {}) {
 async function aiSpendGate(ctx, bounds, deps = {}) {
   const b = (bounds && typeof bounds === 'object') ? bounds : {};
   if (b.max_ai_spend_usd_per_day === undefined) return { ok: true, reason: 'no_spend_bound' };
-  const capUsd = Number(b.max_ai_spend_usd_per_day);
-  if (!Number.isFinite(capUsd) || capUsd < 0) {
+  const declared = Number(b.max_ai_spend_usd_per_day);
+  if (!Number.isFinite(declared) || declared < 0) {
     return { ok: false, reason: 'max_ai_spend_usd_per_day_malformed', capUsd: b.max_ai_spend_usd_per_day };
   }
+  // CLAMPED TO THE FOUNDER'S AGGREGATE. Owner directive 2026-12-09 §3: "$20 is an aggregate pilot
+  // budget, not $20 per employee or per policy." Each policy declares its own ceiling and all seven
+  // declare 20 today, so the effective aggregate was max(declared caps) — correct at $20 only by
+  // coincidence of them agreeing. Raising ONE policy to 50 would have raised the effective ceiling
+  // for that policy's actions with nothing saying so. A policy may still declare LESS.
+  const capUsd = require('./budget').aggregateCeilingUsd(declared);
 
   let a;
   try {

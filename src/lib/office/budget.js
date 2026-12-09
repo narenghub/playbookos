@@ -55,6 +55,50 @@ const { assertContext } = require('./context');
 
 const DAILY_CAP_USD = 100;
 
+// ── THE FOUNDER'S AGGREGATE PILOT BUDGET ────────────────────────────────────
+//
+// Owner directive 2026-12-09 §3, verbatim: "Total Cloud Office AI and tool expenditure of $20 per
+// day... The $20 budget is an aggregate pilot budget, not $20 per employee or per policy."
+//
+// DAILY_CAP_USD above is the MECHANISM's default and is $100. It is asserted at $100 by
+// check-office-governed-ai-db.js, so it is a deliberate platform figure rather than an oversight —
+// but it is not the founder's figure, and two live paths were inheriting it:
+//
+//   office/ai.js      called enforceHierarchy with no capUsd at all, so every governed AI call on
+//                     the platform was measured against $100 a day
+//   autonomy-policy   passed each policy's own declared cap, which is $20 on all seven today
+//
+// So the effective ceiling was $20 on the policy path and $100 on the governed-AI path, and the
+// aggregate across policies was max(caps) rather than a declared total — correct at $20 today only
+// because all seven policies happen to carry the same number. Raising any ONE of them would have
+// raised the effective aggregate without anything saying so.
+//
+// This is the declared total. aggregateCeilingUsd() CLAMPS rather than defaults, so a caller can
+// only ever ask for something MORE restrictive: omitting a cap yields $20, asking for $50 yields
+// $20, asking for $5 yields $5. There is no parameter through which a caller raises its own
+// ceiling — the same structural choice as the company never being caller-supplied.
+const PILOT_AGGREGATE_USD = 20;
+
+/**
+ * The operative daily ceiling for a caller that asked for `requested`.
+ *
+ * Clamped, never defaulted upward. An unreadable or negative request falls to the aggregate rather
+ * than to the mechanism default, because a malformed figure must not buy a larger allowance than a
+ * well-formed one.
+ */
+function aggregateCeilingUsd(requested) {
+  // null BEFORE Number(), because Number(null) is 0 — finite, non-negative, and therefore a clamp
+  // to $0 that permits no spend at all. That is fail-closed and so not dangerous, but it made
+  // `null` and `undefined` mean two different things while reading as one, and a caller passing a
+  // variable that happened to be null would have silently disabled its own autonomy. An ABSENT
+  // figure means "not stated" and takes the aggregate; a caller that wants zero states 0, which is
+  // finite and survives the clamp.
+  if (requested === null || requested === undefined) return PILOT_AGGREGATE_USD;
+  const n = Number(requested);
+  if (!Number.isFinite(n) || n < 0) return PILOT_AGGREGATE_USD;
+  return Math.min(n, PILOT_AGGREGATE_USD);
+}
+
 // Ordered, so "raise by one" is meaningful.
 const TIERS = Object.freeze(['ok', 'informational', 'warning', 'critical', 'exceeded']);
 const THRESHOLDS = Object.freeze([
@@ -231,4 +275,5 @@ async function consequentialReleaseGate(ctx, { runId, objectiveId = null,
 }
 
 module.exports = { assess, enforce, enforceHierarchy, consequentialReleaseGate,
-  DAILY_CAP_USD, THRESHOLDS, TIERS, NEVER_REFUSED, tierFor, raiseOne };
+  DAILY_CAP_USD, PILOT_AGGREGATE_USD, aggregateCeilingUsd,
+  THRESHOLDS, TIERS, NEVER_REFUSED, tierFor, raiseOne };

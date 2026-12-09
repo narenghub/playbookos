@@ -134,9 +134,14 @@ async function governedCall(ctx, spec, deps = {}) {
   // consequentialReleaseGate, because blocking the AI call would destroy the text and the cost row
   // a human is meant to review. Unmeasured calls still raise the tier by one, so they tighten the
   // assessment without inventing a dollar figure.
+  // THE CAP IS STATED, NOT INHERITED. This call omitted capUsd, so it took budget.js's mechanism
+  // default of $100 a day — five times the founder's $20 aggregate pilot budget, on the one path
+  // every governed AI call goes through. aggregateCeilingUsd() clamps rather than defaults, so this
+  // can only ever be the aggregate or less, and a future edit cannot raise it from here.
   const budgetDecision = await budget.enforceHierarchy(ctx, {
     objectiveId: ctx.objectiveId || null,
     criticality,
+    capUsd: budget.aggregateCeilingUsd(),
     objectiveBudgetUsd: ctx.budgetUsd === undefined ? null : ctx.budgetUsd,
   }, deps);
 
