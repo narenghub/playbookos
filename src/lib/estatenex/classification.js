@@ -13,7 +13,12 @@
 //                         the founder (an approval to make an offer — never the offer itself)
 //   rejected / deferred   with the reason. Rejected: no price can meet the policy, a title conflict, a failed
 //                         compliance review, or the listing has gone. Deferred: the asking price is above the
-//                         ceiling (watch for a reduction), the property is occupied, or it is only offered at auction.
+//                         ceiling (watch for a reduction), or the property is occupied.
+//
+// Sheriff-sale properties (founder approval, 9 Dec 2026) run in their own pipeline, `judicial_sale`, screened on
+// the cash basis with harsher assumptions (policy.judicialSaleScreen). They advance as far as `verified` and
+// stop there: past that is a bid, and bidding is disabled — every bid needs a verified opening bid, title
+// review, an occupancy risk assessment, confirmed auction terms and the founder's individual approval.
 //
 // The policy is never relaxed here: the ceilings come from policy.js. Owner circumstances are not inputs.
 
@@ -51,10 +56,7 @@ function classify(d) {
   if (verifiedFact(d, 'occupancy', 'occupied')) {
     return out('rejected_or_deferred', { outcome: 'deferred', reason: 'occupied — the first project is vacant only', evidence_to_advance: ['verified vacancy'] });
   }
-  if (auctionOnly) {
-    return out('rejected_or_deferred', { outcome: 'deferred', reason: 'offered only at a judicial sale: no inspection before purchase, cash at sale',
-      evidence_to_advance: ['a post-sale listing (bank-owned) that can be inspected'] });
-  }
+  if (auctionOnly) return judicial(d, out, hasValue);
   // ── progression ──
   if (!hasValue) return out('discovered', { evidence_to_advance: ['comparable sales sufficient for a conservative value'] });
   const verifiedNeeds = [];
@@ -73,6 +75,31 @@ function classify(d) {
   if (!d.offer_approval) approvalNeeds.push('founder approval to make an offer, at or below the ceiling');
   if (approvalNeeds.length) return out('inspection_ready', { evidence_to_advance: approvalNeeds });
   return out('acquisition_approved', { evidence_to_advance: [] });
+}
+
+function judicial(d, out, hasValue) {
+  const js = d.judicial_sale_screen;
+  const J = require('./policy').JUDICIAL_SALE_POLICY;
+  const a = d.ownership.auction;
+  const ceiling = js ? js.max_bid_cents : null;
+  const res = (stage, extra) => ({ ...out(stage, extra), pipeline: 'judicial_sale', ceiling_cents: ceiling, bidding_enabled: false,
+    opening_bid_cents: a.opening_bid_cents ?? null, bid_prerequisites: J.bid_prerequisites });
+  if (!hasValue || !js) return res('discovered', { evidence_to_advance: ['comparable sales sufficient for a conservative value'] });
+  if (ceiling === null) {
+    return res('rejected_or_deferred', { outcome: 'rejected', reason: 'no bid meets the investment policy under the sheriff-sale assumptions',
+      evidence_to_advance: ['a reviewed after-repair value that changes the economics'] });
+  }
+  if (a.opening_bid_cents != null && a.opening_bid_cents > ceiling) {
+    return res('rejected_or_deferred', { outcome: 'deferred', reason: `published opening bid ${usd(a.opening_bid_cents)} is above the preliminary maximum bid ${usd(ceiling)}`,
+      evidence_to_advance: ['a lower opening bid (a continued sale may re-publish one)', 'or a reviewed after-repair value that raises the maximum bid'] });
+  }
+  const needs = [];
+  if (d.identity_status !== 'verified') needs.push('parcel identity confirmed against the county record');
+  if (!(d.ownership && d.ownership.verified_owner)) needs.push('recorded owner verified from an uploaded deed or title commitment');
+  if (!(d.valuation && d.valuation.after_repair && d.valuation.after_repair.status === 'reviewed')) needs.push('comparable sales reviewed by a named person (reviewed ARV)');
+  if (needs.length) return res('screened', { evidence_to_advance: needs });
+  // The furthest a judicial-sale property goes. What remains is the bid, which EstateNex never places.
+  return res('verified', { evidence_to_advance: [...J.bid_prerequisites] });
 }
 
 module.exports = { STAGES, classify };

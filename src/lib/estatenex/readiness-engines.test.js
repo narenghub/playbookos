@@ -217,6 +217,6 @@ test('acquisition classification: one stage each, with the reason and the eviden
   assert.equal(classify({ ...base, access: { occupancy: fact('occupied') } }).outcome, 'deferred');
   assert.equal(classify({ ...base, gates: { ...pass, title: 'fail' } }).outcome, 'rejected');
   assert.equal(classify({ ...base, listing: { listing_status: 'sold', asking_price_cents: 1 } }).reason, 'the listing is sold');
-  // auction-only properties are deferred, not inspectable
-  assert.equal(classify({ ...base, listing: null, ownership: { verified_owner: {}, auction: { status: 'scheduled' } } }).outcome, 'deferred');
+  // auction-only properties leave the listing pipeline for the judicial-sale one (sheriff-sale-screening.test.js)
+  assert.equal(classify({ ...base, listing: null, ownership: { verified_owner: {}, auction: { status: 'scheduled' } } }).pipeline, 'judicial_sale');
 });
