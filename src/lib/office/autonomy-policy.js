@@ -112,10 +112,79 @@ const AMOUNT_KEYS = Object.freeze(['amount_usd', 'total_usd', 'value_usd', 'amou
 const RECIPIENT_KEYS = Object.freeze(['to', 'cc', 'bcc', 'to_email', 'recipient', 'recipients', 'email', 'emails']);
 const RECIPIENT_SHAPED = /(^|_)(to|cc|bcc|recipient|recipients|email|emails)(_|$)/i;
 
-const KNOWN_BOUNDS = Object.freeze([
-  'max_amount_usd', 'recipient_domains', 'require_fields', 'max_per_day', 'max_total',
-  'release_cap_usd',
+// ── THREE DIFFERENT KINDS OF LIMIT, COUNTED IN THREE DIFFERENT UNITS ─────────
+//
+// Directive 2026-12-09 Phase B: "Distinguish AI invocation counts, actual business action counts
+// and monetary expenditure. Do not report an AI invocation limit as a prospect, email or
+// commercial action limit."
+//
+// That instruction exists because this module's original limits counted only one thing. The
+// dimensions, and the bound that expresses each:
+//
+//   1. AUTHORIZATIONS — `max_per_day` / `max_total`. One unit per POLICY DECISION. Researching one
+//      prospect may take four `llm.call` authorizations, so "200 authorizations/day" is NOT "200
+//      prospects/day" and must never be reported as one.
+//
+//   2. BUSINESS ACTIONS — `max_business_actions_per_day`, with a declared
+//      `business_action_unit` (what is being counted) and `business_action_key_field` (where its
+//      IDENTITY is read from, in the frozen payload). Repeat authorizations carrying the same key
+//      on the same day consume ONE business-action unit, which is what makes "100 NEW prospects
+//      researched per day" a real ceiling rather than a renamed invocation count.
+//
+//   3. MONETARY EXPENDITURE — `max_ai_spend_usd_per_day`. Enforced by consulting K5's EXISTING
+//      budget mechanism (office/budget.js → scope.spendToday), not by a second budget system.
+//      It is a ceiling on the COMPANY'S MEASURED AI SPEND FOR THE DAY, checked before an
+//      autonomous authorization is granted and again immediately before release. It is NOT a
+//      ceiling on the cost of the individual action, and it is NOT the enterprise cap: `ai.js`
+//      governedCall still enforces budget.DAILY_CAP_USD on every AI call and takes no per-policy
+//      figure. See WHAT THE SPEND BOUND DOES NOT DO, below.
+//
+// ── WHAT THE SPEND BOUND DOES NOT DO ─────────────────────────────────────────
+//
+// Stated here rather than discovered later, because "an unenforceable limit must never be
+// presented as enforced" is the whole reason this section exists.
+//
+//   • It governs POLICY-AUTHORIZED work only. A human-approved action is not gated by it, and
+//     neither is an AI call made outside the policy path — those remain under governedCall's
+//     enterprise cap.
+//   • `office_cost_ledger` carries AI PROVIDER cost only; `scope.recordCost` is called from
+//     `office/ai.js` and from nowhere else. Apollo, Resend, Twilio and SAM spend NO rows, so a
+//     ceiling described as "AI and tool expenditure" is enforced over the AI half. The bound is
+//     named `max_ai_spend_usd_per_day` for that reason and not `max_spend_usd_per_day`.
+//   • Measured spend is a LOWER BOUND (budget.js's own finding: an unmeasured call is counted but
+//     not priced). So an assessment that is not `confident` REFUSES here, rather than treating an
+//     unprovable figure as being under the ceiling.
+//
+// ── ADVISORY BOUNDS, SAID OUT LOUD ──────────────────────────────────────────
+//
+// `release_cap_usd` is ACCEPTED and ENFORCED BY NOTHING IN THIS REPOSITORY. It is returned to the
+// caller as `releaseCapUsd` on the expectation that the caller forwards it to `release()` as
+// `capUsd` — and no caller does: `office/execute.js`, `agents/supplier-email-approval.js` and
+// `agents/buyer-email-approval.js` all omit it, so `consequentialReleaseGate` uses the $100
+// default. It therefore stays in KNOWN_BOUNDS (removing it would make existing proposals refuse)
+// and is listed as ADVISORY, and `scripts/autonomy-policies-config.test.js` fails if the shipped
+// configuration declares one — a configuration must not claim a limit nobody applies.
+const BUSINESS_ACTION_UNITS = Object.freeze(['prospect', 'outreach_email', 'supplier_inquiry']);
+
+// The trio is all-or-nothing: a cap with no unit counts something unnamed, and a unit with no key
+// field cannot tell a new business action from a repeat authorization for the same one.
+const BUSINESS_ACTION_BOUNDS = Object.freeze([
+  'max_business_actions_per_day', 'business_action_unit', 'business_action_key_field',
 ]);
+
+const ENFORCED_BOUNDS = Object.freeze([
+  'max_amount_usd', 'recipient_domains', 'require_fields', 'max_per_day', 'max_total',
+  'max_ai_spend_usd_per_day', ...BUSINESS_ACTION_BOUNDS,
+]);
+
+// Accepted, and enforced by nothing. Never usable in shipped configuration.
+const ADVISORY_BOUNDS = Object.freeze({
+  release_cap_usd: 'returned as releaseCapUsd for a caller to forward to release() as capUsd; no '
+    + 'caller in this repository forwards it, so it constrains nothing. Use '
+    + 'max_ai_spend_usd_per_day, which this module enforces itself.',
+});
+
+const KNOWN_BOUNDS = Object.freeze([...ENFORCED_BOUNDS, ...Object.keys(ADVISORY_BOUNDS)]);
 
 const DDL = [
   // NOT a kernel table, so not under K1 scope discipline — which is why this module is its single
@@ -295,6 +364,64 @@ async function logEvent(ctx, { policyId = null, approvalId = null, actionKind = 
   } catch (_) { /* deliberate */ }
 }
 
+// ── THE BUSINESS ACTION A PAYLOAD REPRESENTS ─────────────────────────────────
+//
+// Pure, synchronous, and it takes NO CALLER INPUT — the unit comes from the policy and the key
+// comes from the FROZEN PAYLOAD at a field the policy names. That is deliberate and it is the same
+// choice considerForAutoApproval already makes about the payload itself: a caller-supplied
+// "prospect id" would let the caller decide whether its own action counted as new.
+//
+// Returns { declared, ok, unit, keyField, key, cap, reason }. `declared: false` means this policy
+// does not limit business actions at all, which is not an error.
+function businessActionFor({ payload, bounds }) {
+  const b = (bounds && typeof bounds === 'object') ? bounds : {};
+  const present = BUSINESS_ACTION_BOUNDS.filter((k) => b[k] !== undefined);
+  if (!present.length) return { declared: false, ok: true, reason: 'no_business_action_bound' };
+
+  // All three or none. A cap without a unit counts something unnamed; a unit without a key field
+  // cannot distinguish a new business action from another authorization for the same one — and in
+  // that state the cap would silently degrade into `max_per_day` under a commercial-sounding name,
+  // which is the exact misreporting Phase B forbids.
+  if (present.length !== BUSINESS_ACTION_BOUNDS.length) {
+    const missing = BUSINESS_ACTION_BOUNDS.filter((k) => b[k] === undefined);
+    return { declared: true, ok: false, reason: `business_action_bounds_incomplete:${missing.sort().join(',')}` };
+  }
+
+  const unit = String(b.business_action_unit);
+  if (!BUSINESS_ACTION_UNITS.includes(unit)) {
+    return { declared: true, ok: false, reason: `business_action_unit_unknown:${unit}` };
+  }
+
+  const keyField = b.business_action_key_field;
+  if (typeof keyField !== 'string' || !keyField.trim()) {
+    return { declared: true, ok: false, unit, reason: 'business_action_key_field_malformed' };
+  }
+
+  const cap = Number(b.max_business_actions_per_day);
+  if (!Number.isFinite(cap) || cap < 0) {
+    return { declared: true, ok: false, unit, keyField, reason: 'max_business_actions_per_day_malformed' };
+  }
+
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return { declared: true, ok: false, unit, keyField, cap, reason: 'payload_not_an_object' };
+  }
+
+  const raw = payload[keyField];
+  if (raw === undefined || raw === null || (typeof raw === 'string' && !raw.trim())) {
+    // Unprovable is refused. Without an identity, every authorization would look like a new
+    // business action — or, worse, like the same one — and the ceiling would mean neither.
+    return { declared: true, ok: false, unit, keyField, cap, reason: `business_action_key_missing:${keyField}` };
+  }
+  if (typeof raw === 'object') {
+    return { declared: true, ok: false, unit, keyField, cap, reason: `business_action_key_unreadable:${keyField}` };
+  }
+
+  // Case- and space-insensitive, because `RFQ@Supplier.com` and `rfq@supplier.com ` are one
+  // prospect and counting them twice would understate the day against its own ceiling.
+  const key = String(raw).trim().toLowerCase();
+  return { declared: true, ok: true, unit, keyField, key, cap, reason: 'business_action_identified' };
+}
+
 // ── BOUNDS: A PURE PREDICATE ─────────────────────────────────────────────────
 //
 // Pure and synchronous on purpose, with the clock injected. The decision about whether an action
@@ -411,6 +538,27 @@ function withinBounds({ actionKind, payload, policy, agent = null, now = Date.no
     }
   }
 
+  // ── max_ai_spend_usd_per_day: SHAPE here, AMOUNT at authorization time ────
+  //
+  // withinBounds is pure and cannot read the ledger, so this validates the figure only. The
+  // ceiling itself is applied in considerForAutoApproval and again in revalidateForRelease,
+  // against K5's existing measurement. A malformed figure must refuse HERE so that proposePolicy
+  // rejects it, rather than leaving a policy that looks budgeted and is not.
+  if (bounds.max_ai_spend_usd_per_day !== undefined) {
+    const capUsd = Number(bounds.max_ai_spend_usd_per_day);
+    if (!Number.isFinite(capUsd) || capUsd < 0) {
+      return { within: false, reason: 'max_ai_spend_usd_per_day_malformed' };
+    }
+  }
+
+  // ── business actions ──────────────────────────────────────────────────────
+  //
+  // The COUNT is claimed atomically in considerForAutoApproval. What is decided here is whether
+  // this action's business identity can be read at all: if it cannot, the ceiling is unprovable
+  // and the action is refused rather than waved through uncounted.
+  const bact = businessActionFor({ payload, bounds });
+  if (!bact.ok) return { within: false, reason: bact.reason };
+
   return { within: true, reason: 'within_declared_terms' };
 }
 
@@ -472,7 +620,11 @@ async function proposePolicy(ctx, {
     actionKind: actionKinds[0], payload: {}, agent: (agents && agents[0]) || null,
     policy: { status: 'active', action_kinds: actionKinds, agents, bounds },
   });
-  if (/malformed|unknown_bound|must_be_literal/.test(probe.reason)) {
+  // `business_action_key_missing` is NOT in this list, deliberately: the probe payload is `{}`, so
+  // a correctly configured business-action policy always reports it. What IS caught is a
+  // configuration defect no payload could fix — an incomplete trio, an unknown unit, a malformed
+  // key field or a malformed cap.
+  if (/malformed|unknown_bound|must_be_literal|_incomplete:|_unit_unknown:/.test(probe.reason)) {
     throw new Error(`proposePolicy refuses malformed bounds: ${probe.reason}`);
   }
 
@@ -723,6 +875,148 @@ async function releaseUsage(ctx, { policyId, bucket }, deps = {}) {
   } catch (_) { return false; }
 }
 
+// ── THE MONETARY CEILING, THROUGH THE BUDGET MECHANISM THAT ALREADY EXISTS ───
+//
+// Required lazily, exactly as approval.js requires it, so the module graph stays acyclic and a
+// caller that never touches a spend-bounded policy never loads it.
+//
+// This builds NO second budget system: it asks `budget.assess` — which reads `scope.spendToday`,
+// the same ledger the AI-cost dashboard reports — what today has measurably cost, and compares it
+// with the policy's declared ceiling. Three refusals, in the order they matter:
+//
+//   • the measurement is unreadable          → `ai_spend_unreadable`   (unknowable is not under)
+//   • some of today's calls were unmeasured  → `ai_spend_unprovable`   (a LOWER bound is not a
+//                                               proof of being under a founder-set ceiling)
+//   • measured spend is at or over the cap    → `ai_spend_cap_reached`
+//
+// A policy with no spend bound is unchanged: no ledger read happens at all.
+async function aiSpendGate(ctx, bounds, deps = {}) {
+  const b = (bounds && typeof bounds === 'object') ? bounds : {};
+  if (b.max_ai_spend_usd_per_day === undefined) return { ok: true, reason: 'no_spend_bound' };
+  const capUsd = Number(b.max_ai_spend_usd_per_day);
+  if (!Number.isFinite(capUsd) || capUsd < 0) {
+    return { ok: false, reason: 'max_ai_spend_usd_per_day_malformed', capUsd: b.max_ai_spend_usd_per_day };
+  }
+
+  let a;
+  try {
+    a = await require('./budget').assess(ctx, { capUsd }, deps);
+  } catch (e) {
+    return { ok: false, reason: 'ai_spend_unreadable', detail: e.message, capUsd };
+  }
+
+  // A $0 ceiling permits no spend-bearing autonomy, and is a decision rather than an absence —
+  // the same reading budget.js gives an explicitly $0 objective budget.
+  const fraction = capUsd > 0 ? Number(a.spendKnownUsd) / capUsd : 1;
+  if (fraction >= 1) {
+    return { ok: false, reason: 'ai_spend_cap_reached', capUsd,
+      detail: `$${Number(a.spendKnownUsd).toFixed(6)} measured against a $${capUsd} daily ceiling`,
+      assessment: a };
+  }
+  if (a.confident !== true) {
+    return { ok: false, reason: 'ai_spend_unprovable', capUsd,
+      detail: a.reason || `${a.unknownCalls} unmeasured AI call(s) today, so spend cannot be proven `
+        + `under the $${capUsd} ceiling`,
+      assessment: a };
+  }
+  return { ok: true, reason: 'within_spend_ceiling', capUsd, assessment: a };
+}
+
+// ── CLAIMING A *BUSINESS ACTION*, NOT AN AUTHORIZATION ───────────────────────
+//
+// Two conditional UPSERTs through the same atomic path as every other claim:
+//
+//   counter  `bact:<unit>:day:YYYY-MM-DD`                 cap = max_business_actions_per_day
+//   marker   `bkey:<unit>:<sha12(key)>:day:YYYY-MM-DD`     cap = 1
+//
+// ── THE MARKER IS CLAIMED FIRST, AND THAT ORDER WAS CHOSEN THE HARD WAY ─────
+//
+// The first version claimed the COUNTER first, reasoning that a key marked with nothing counted
+// behind it would let a later authorization be classified "repeat" and proceed uncounted. Its own
+// runtime test refused it: with `max_business_actions_per_day: 1`, the SECOND `llm.call` for the
+// prospect already being researched was refused `business_action_limit_reached`, because the
+// counter was full before the marker was ever consulted. That is the ceiling eating its own
+// in-flight work — prospect number 100 could be started and then not finished — and "a boundary
+// that refuses everything, including valid work, is not a boundary, it is an outage".
+//
+// So: MARKER FIRST (cap 1). A failed claim means this key was already counted today, which is a
+// REPEAT — permitted, and consuming no unit, at any level of the counter. A successful claim means
+// this is new, and only then is a counter unit required.
+//
+// RELEASE ORDER, which is not symmetric: release the MARKER first, and release the counter ONLY if
+// the marker release SUCCEEDED. If the marker cannot be given back, the counter is deliberately
+// left counted, so a key that still looks "already counted today" has a unit standing behind it.
+// The error is then OVER-counting — one unit of autonomy lost — never a ceiling exceeded, the same
+// direction releaseUsage already chooses.
+//
+// ── THE ONE RESIDUAL, STATED RATHER THAN HIDDEN ─────────────────────────────
+//
+// There is no transaction spanning the two claims, deliberately: the decision they guard must go
+// through the same arbitrated kernel path a human's does, so these cannot be one statement. One
+// skew therefore survives. A NEW key arrives, its marker is claimed, the counter is already AT the
+// ceiling, and the compensating marker release then FAILS. The marker is left standing with
+// nothing counted behind it, and a later authorization for that one key is classified a repeat and
+// proceeds uncounted — the ceiling exceeded by ONE unit, per such event.
+//
+// It is bounded, it requires a database failure during the compensating write, it can only happen
+// on a day already at its ceiling, and it is LOGGED (`business_action_marker_orphaned`) so an
+// operator sees it rather than inferring it. The alternative ordering had no such skew and instead
+// refused in-flight work every time the ceiling was reached — a certain outage traded against a
+// rare one-unit overrun, which is the worse trade.
+function businessActionBuckets(now, unit, key) {
+  const day = dayBucket(now);
+  return {
+    counter: `bact:${unit}:${day}`,
+    marker: `bkey:${unit}:${crypto.createHash('sha256').update(key).digest('hex').slice(0, 12)}:${day}`,
+  };
+}
+
+async function claimBusinessAction(ctx, { policyId, bact, now }, deps = {}) {
+  const { counter, marker } = businessActionBuckets(now, bact.unit, bact.key);
+
+  let m;
+  try {
+    m = await claimUsage(ctx, { policyId, bucket: marker, cap: 1 }, deps);
+  } catch (e) {
+    return { claimed: false, reason: 'business_action_accounting_unavailable', detail: e.message };
+  }
+
+  if (!m.claimed) {
+    // A REPEAT authorization for a business action already counted today. Permitted at ANY level
+    // of the counter — several `llm.call` authorizations for one prospect is the normal case Phase
+    // B describes — and consuming no business-action unit.
+    return { claimed: true, repeat: true, unit: bact.unit, cap: bact.cap, buckets: [] };
+  }
+
+  let c;
+  try {
+    c = await claimUsage(ctx, { policyId, bucket: counter, cap: bact.cap }, deps);
+  } catch (e) {
+    const back = await releaseUsage(ctx, { policyId, bucket: marker }, deps);
+    return { claimed: false, reason: 'business_action_accounting_unavailable', detail: e.message,
+      markerOrphaned: !back, marker };
+  }
+  if (!c.claimed) {
+    // The ceiling is reached and this key is NEW. Give the marker back so the key is not left
+    // looking counted; if that fails, say so — see THE ONE RESIDUAL above.
+    const back = await releaseUsage(ctx, { policyId, bucket: marker }, deps);
+    return { claimed: false, reason: 'business_action_limit_reached', unit: bact.unit,
+      cap: bact.cap, markerOrphaned: !back, marker };
+  }
+
+  return { claimed: true, repeat: false, unit: bact.unit, cap: bact.cap,
+    buckets: [marker, counter], marker, counter };
+}
+
+// Marker first; counter only if the marker came back. See the ordering note above.
+async function releaseBusinessAction(ctx, { policyId, claim }, deps = {}) {
+  if (!claim || claim.repeat || !claim.marker) return true;
+  const markerBack = await releaseUsage(ctx, { policyId, bucket: claim.marker }, deps);
+  if (!markerBack) return false;
+  await releaseUsage(ctx, { policyId, bucket: claim.counter }, deps);
+  return true;
+}
+
 // ── THE INTEGRATION POINT ────────────────────────────────────────────────────
 //
 // Given a PENDING approval, record an approved decision if — and only if — an active policy's
@@ -812,32 +1106,89 @@ async function considerForAutoApproval(ctx, { approvalId, agent = null }, deps =
     };
   }
 
-  // 5. ATOMIC USAGE, daily then cumulative. Claimed BEFORE the decision is written, and released
+  const b = policy.bounds || {};
+
+  // 5. THE MONETARY CEILING. Before any unit is claimed, so a spend refusal costs no autonomy,
+  //    and after the stop so the broadest reason still wins. This is dimension 3 — dollars — and
+  //    it is deliberately NOT derived from any of the counts.
+  const spend = await aiSpendGate(ctx, b, deps);
+  if (!spend.ok) {
+    await logEvent(ctx, { policyId: policy.id, approvalId, actionKind, outcome: 'refused_spend',
+      reason: spend.detail || spend.reason, detail: { cap_usd: spend.capUsd } }, deps);
+    return { autoApproved: false, reason: spend.reason, detail: spend.detail || null,
+      capUsd: spend.capUsd, policyId: policy.id };
+  }
+
+  // 6. ATOMIC USAGE, daily then cumulative. Claimed BEFORE the decision is written, and released
   //    if the decision does not land — so the window in which a unit is held but unused is the
   //    duration of one UPDATE, and the only possible error is counting one too many.
   const claimed = [];
-  const b = policy.bounds || {};
+  let bactClaim = null;
+  // One closure, used on every failure path below. The business action is released FIRST because
+  // its own release order is asymmetric (see releaseBusinessAction) and must not be interleaved
+  // with the authorization buckets.
+  const giveBack = async () => {
+    await releaseBusinessAction(ctx, { policyId: policy.id, claim: bactClaim }, deps);
+    for (const c of claimed) await releaseUsage(ctx, { policyId: policy.id, bucket: c }, deps);
+  };
+
   for (const [key, bucket] of [['max_per_day', dayBucket(now)], ['max_total', 'total']]) {
     if (b[key] === undefined) continue;
     const cap = Number(b[key]);
     if (!Number.isFinite(cap) || cap < 0) {
-      for (const c of claimed) await releaseUsage(ctx, { policyId: policy.id, bucket: c }, deps);
+      await giveBack();
       return { autoApproved: false, reason: `${key}_malformed`, policyId: policy.id };
     }
     let r;
     try {
       r = await claimUsage(ctx, { policyId: policy.id, bucket, cap }, deps);
     } catch (e) {
-      for (const c of claimed) await releaseUsage(ctx, { policyId: policy.id, bucket: c }, deps);
+      await giveBack();
       return { autoApproved: false, reason: 'usage_accounting_unavailable', detail: e.message, policyId: policy.id };
     }
     if (!r.claimed) {
-      for (const c of claimed) await releaseUsage(ctx, { policyId: policy.id, bucket: c }, deps);
+      await giveBack();
       await logEvent(ctx, { policyId: policy.id, approvalId, actionKind, outcome: 'refused_limit',
         reason: `${key} reached (cap ${cap}, bucket ${bucket})` }, deps);
       return { autoApproved: false, reason: 'limit_reached', limit: key, cap, policyId: policy.id };
     }
     claimed.push(bucket);
+  }
+
+  // 6b. THE BUSINESS-ACTION CEILING — dimension 2. Claimed last, so an authorization-limit
+  //     refusal never has to unwind the asymmetric business-action release.
+  //
+  //     withinBounds has already established that this payload's business identity is READABLE;
+  //     if the policy declares no business-action bound, `declared` is false and nothing is
+  //     claimed, exactly as before.
+  const bact = businessActionFor({ payload: row.action_payload, bounds: b });
+  if (bact.declared) {
+    if (!bact.ok) {
+      await giveBack();
+      return { autoApproved: false, reason: bact.reason, policyId: policy.id };
+    }
+    const bc = await claimBusinessAction(ctx, { policyId: policy.id, bact, now }, deps);
+    if (!bc.claimed) {
+      await giveBack();
+      await logEvent(ctx, { policyId: policy.id, approvalId, actionKind, outcome: 'refused_business_action_limit',
+        reason: `${bact.unit} ceiling reached (cap ${bact.cap}/day)`,
+        detail: { unit: bact.unit, cap: bact.cap } }, deps);
+      if (bc.markerOrphaned) {
+        // THE ONE RESIDUAL, MADE VISIBLE. The compensating release failed, so this key is left
+        // looking already-counted with no unit behind it; a later authorization for it will be
+        // classified a repeat and proceed uncounted. An operator must be able to see that rather
+        // than infer it from a count that does not add up.
+        await logEvent(ctx, { policyId: policy.id, approvalId, actionKind,
+          outcome: 'business_action_marker_orphaned',
+          reason: `the ${bact.unit} marker for this action could not be released after the ceiling `
+            + 'refused it, so one later authorization for this same key may proceed uncounted',
+          detail: { unit: bact.unit, cap: bact.cap, bucket: bc.marker } }, deps);
+      }
+      return { autoApproved: false, reason: bc.reason, businessActionUnit: bact.unit,
+        cap: bact.cap, detail: bc.detail || null,
+        markerOrphaned: bc.markerOrphaned === true, policyId: policy.id };
+    }
+    bactClaim = bc;
   }
 
   // 6. RECORD THE DECISION through the same arbitrated kernel path a human uses. `resolvedBy`
@@ -852,22 +1203,42 @@ async function considerForAutoApproval(ctx, { approvalId, agent = null }, deps =
       id: approvalId, decision: 'approved', resolvedBy, resolution,
     }, deps);
   } catch (e) {
-    for (const c of claimed) await releaseUsage(ctx, { policyId: policy.id, bucket: c }, deps);
+    await giveBack();
     await logEvent(ctx, { policyId: policy.id, approvalId, actionKind, outcome: 'decision_failed', reason: e.message }, deps);
     return { autoApproved: false, reason: 'decision_failed', detail: e.message, policyId: policy.id };
   }
   if (!decided) {
     // The row stopped being pending between the read and the write. Not an error: the arbitration
     // worked. Give the units back.
-    for (const c of claimed) await releaseUsage(ctx, { policyId: policy.id, bucket: c }, deps);
+    await giveBack();
     return { autoApproved: false, reason: 'no_longer_pending', policyId: policy.id };
+  }
+
+  // THE DECISION WRITE HAS LANDED AND IS NOT REVERSIBLE FROM HERE. An unexpected shape is not a
+  // reason to report success: `decideApproval` returns the arbitrated row or null, and a row that
+  // is anything other than 'approved' means something other than this module decided it. Say so
+  // rather than asserting the shape, and keep the units claimed — over-counting, never under.
+  if (!decided.id || decided.status !== 'approved') {
+    await logEvent(ctx, { policyId: policy.id, approvalId, actionKind, outcome: 'decision_shape_unexpected',
+      reason: `the decision write returned an unexpected row (status ${JSON.stringify(decided.status)})` }, deps);
+    return { autoApproved: false, reason: 'decision_shape_unexpected',
+      detail: `the arbitrated write returned status ${JSON.stringify(decided.status)}; this module `
+        + 'will not report an approval it cannot read', policyId: policy.id };
   }
 
   await logEvent(ctx, {
     policyId: policy.id, approvalId, actionKind, outcome: 'auto_approved',
     reason: resolution, actor: resolvedBy,
     detail: { version: policy.version, terms_digest: policy.terms_digest, agent,
-      buckets_claimed: claimed, policy_approval_id: policy.approval_id },
+      buckets_claimed: claimed, policy_approval_id: policy.approval_id,
+      // The three dimensions are recorded SEPARATELY, so the audit can never be read as though an
+      // authorization count were a commercial count or a dollar figure.
+      authorizations_claimed: claimed.length,
+      business_action: bactClaim
+        ? { unit: bactClaim.unit, cap: bactClaim.cap, counted: !bactClaim.repeat, repeat: bactClaim.repeat === true }
+        : null,
+      ai_spend_cap_usd: spend.capUsd === undefined ? null : spend.capUsd,
+      ai_spend_measured_usd: spend.assessment ? spend.assessment.spendKnownUsd : null },
   }, deps);
 
   // NOTE WHAT HAS *NOT* HAPPENED. Nothing has been sent. release() remains the only route to the
@@ -875,6 +1246,12 @@ async function considerForAutoApproval(ctx, { approvalId, agent = null }, deps =
   return {
     autoApproved: true, policyId: policy.id, version: policy.version, approvalId,
     status: decided.status,
+    // Three dimensions, three fields, none derived from another.
+    authorizationsClaimed: claimed.length,
+    businessAction: bactClaim
+      ? { unit: bactClaim.unit, cap: bactClaim.cap, counted: !bactClaim.repeat } : null,
+    aiSpendCapUsd: b.max_ai_spend_usd_per_day === undefined ? null : Number(b.max_ai_spend_usd_per_day),
+    // ADVISORY. Nothing in this repository forwards it to release(); see ADVISORY_BOUNDS.
     releaseCapUsd: b.release_cap_usd === undefined ? null : Number(b.release_cap_usd),
   };
 }
@@ -980,19 +1357,44 @@ async function revalidateForRelease(ctx, { approvalId }, deps = {}) {
     };
   }
 
+  // ── "AND APPLICABLE LIMITS" INCLUDES THE MONEY ───────────────────────────
+  //
+  // §2 asks for policy validity AND applicable limits to be rechecked immediately before
+  // consequential execution. A daily spend ceiling is an applicable limit, and it is the one most
+  // likely to have changed in the gap: the day's spend only moves upward. So the ceiling is
+  // applied again here.
+  //
+  // THE COUNTS ARE NOT RE-CLAIMED. A unit was claimed at authorization; claiming another here
+  // would charge one action twice against its ceiling. The counts are a property of the
+  // authorization, the spend is a property of the moment, and they are rechecked accordingly.
+  const pbounds = policy.bounds || {};
+  const spend = await aiSpendGate(ctx, pbounds, deps);
+  if (!spend.ok) {
+    await logEvent(ctx, { policyId: policy.id, approvalId, actionKind: ev.action_kind,
+      outcome: 'release_blocked_spend', reason: spend.detail || spend.reason,
+      detail: { cap_usd: spend.capUsd } }, deps);
+    return { valid: false, reason: spend.reason, detail: spend.detail || null,
+      capUsd: spend.capUsd, policyId: policy.id };
+  }
+
   return {
     valid: true, reason: 'policy_still_valid', policyId: policy.id, version: policy.version,
-    releaseCapUsd: (policy.bounds || {}).release_cap_usd === undefined
-      ? null : Number((policy.bounds || {}).release_cap_usd),
+    aiSpendCapUsd: pbounds.max_ai_spend_usd_per_day === undefined
+      ? null : Number(pbounds.max_ai_spend_usd_per_day),
+    // ADVISORY. Nothing in this repository forwards it to release(); see ADVISORY_BOUNDS.
+    releaseCapUsd: pbounds.release_cap_usd === undefined
+      ? null : Number(pbounds.release_cap_usd),
   };
 }
 
 module.exports = {
   STATUSES, AUTHORIZABLE_CAPABILITIES, AMOUNT_KEYS, RECIPIENT_KEYS, KNOWN_BOUNDS,
+  ENFORCED_BOUNDS, ADVISORY_BOUNDS, BUSINESS_ACTION_BOUNDS, BUSINESS_ACTION_UNITS,
   ENACT_ACTION_KIND, ENACTOR_ROLES, DDL,
   migrateAutonomyPolicy,
-  termsOf, termsDigest, digestOfRow, withinBounds,
+  termsOf, termsDigest, digestOfRow, withinBounds, businessActionFor,
   proposePolicy, enactPolicy, revokePolicy, pausePolicy, resumePolicy, listPolicies, usageFor,
   claimUsage, releaseUsage, dayBucket,
+  aiSpendGate, businessActionBuckets, claimBusinessAction, releaseBusinessAction,
   considerForAutoApproval, revalidateForRelease,
 };

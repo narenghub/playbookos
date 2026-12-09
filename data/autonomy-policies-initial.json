@@ -1,11 +1,26 @@
 {
   "_about": {
-    "source": "Founder directive 2026-12-09 §5 — first autonomous operating policies, conservative initial configuration for founder enactment.",
+    "source": "Founder directive 2026-12-09 §5 — first autonomous operating policies, conservative initial configuration for founder enactment. Operating limits reconciled to the founder's Phase B figures on 2026-12-09.",
     "company": "ABIOZEN LLC — the first real-company pilot (§4).",
     "status": "PROPOSED ONLY. Nothing here is enacted. With no policy enacted the individual approval requirement remains applicable, which is §2's own instruction.",
     "enforced_vs_documented": "Fields under `terms` are ENFORCED by src/lib/office/autonomy-policy.js and are covered by the terms digest the enacting approval is bound to. Fields under `governance` are DOCUMENTATION: they record the founder's intent for review and audit, and the mechanism does not read them. That distinction is stated rather than blurred, because a limit nobody enforces reads as protection.",
     "capability_ceiling": "A policy may only name a capability the kill switch can stop by name: email.send, whatsapp.send, llm.call. Anything else is refused at proposal (K8 applied to authorization). So 'prepare a quotation' is llm.call; 'send it' is email.send; 'commit to it' is neither and stays human.",
-    "budgets": "`release_cap_usd` is passed to release()'s EXISTING budget gate (office/budget.js, K5). There is no second budget system here. AI spend continues to be governed by that gate and reported on the AI-cost dashboard."
+
+    "three_dimensions": "Phase B: 'Distinguish AI invocation counts, actual business action counts and monetary expenditure. Do not report an AI invocation limit as a prospect, email or commercial action limit.' Each policy's `terms.bounds` therefore carries up to three different kinds of limit, and each policy's `_limits` block says which founder figure it implements and which number was chosen here: (1) `max_per_day` / `max_total` count POLICY AUTHORIZATIONS — one unit per decision, and one prospect may take several; (2) `max_business_actions_per_day` with `business_action_unit` and `business_action_key_field` counts DISTINCT BUSINESS ACTIONS, identified from the frozen payload, so repeat authorizations for the same prospect or supplier on the same day consume one unit; (3) `max_ai_spend_usd_per_day` is DOLLARS, applied against the company's measured AI spend for the day.",
+
+    "budgets": "ENFORCED: `max_ai_spend_usd_per_day` is applied by autonomy-policy.js itself, by asking office/budget.js's existing assess() — which reads the same office_cost_ledger the AI-cost dashboard reports — before an autonomous authorization is granted and again immediately before release. There is no second budget system. THE LIMIT OF IT, said plainly: (a) it governs POLICY-AUTHORIZED work; a human-approved action and an AI call made outside the policy path remain under office/ai.js governedCall's enterprise cap of budget.DAILY_CAP_USD, which takes no per-policy figure; (b) office_cost_ledger carries AI PROVIDER cost only — scope.recordCost is called from office/ai.js and nowhere else — so Apollo, Resend, Twilio and SAM spend write no rows and the founder's 'AI and tool expenditure' ceiling is enforced over the AI half; (c) because measured spend is a LOWER BOUND whenever a call returned no provider usage, an unprovable day REFUSES rather than being treated as under the ceiling.",
+
+    "removed_release_cap_usd": "Earlier revisions of this file carried `release_cap_usd` on every policy and this block claimed it 'is passed to release()'s EXISTING budget gate'. THAT CLAIM WAS FALSE: autonomy-policy.js returns the figure as `releaseCapUsd` for a caller to forward to release() as `capUsd`, and no caller in this repository forwards it — office/execute.js, agents/supplier-email-approval.js and agents/buyer-email-approval.js all omit it, so consequentialReleaseGate used its $100 default. The bound is now listed in autonomy-policy.ADVISORY_BOUNDS, it has been removed from every policy here, and scripts/autonomy-policies-config.test.js fails if it ever returns."
+  },
+
+  "_founder_phase_b_limits": {
+    "source": "Founder directive, Phase B operating limits for ABIOZEN LLC.",
+    "daily_ai_and_tool_expenditure_usd": { "figure": 20, "state": "ENFORCED for AI spend", "enforced_by_bound": "max_ai_spend_usd_per_day", "where": "max_ai_spend_usd_per_day on every policy below; tool spend is not in the ledger — see _about.budgets" },
+    "new_prospects_researched_per_day": { "figure": 100, "state": "ENFORCED", "enforced_by_bound": "max_business_actions_per_day", "business_action_unit": "prospect", "where": "abz-A-lead-research, business_action_unit=prospect" },
+    "new_customer_outreach_emails_per_day": { "figure": 25, "state": "DOCUMENTED ONLY — NOT ENFORCED, because no policy authorizes customer outreach", "where": "blocked_pending_capability letter C; §6's suppression, unsubscribe, bounce and complaint controls do not exist in this repository, so no outreach policy is proposed and the figure constrains nothing today" },
+    "nonbinding_supplier_inquiries_per_day": { "figure": 10, "state": "ENFORCED once the qualified-supplier domains are supplied", "enforced_by_bound": "max_business_actions_per_day", "business_action_unit": "supplier_inquiry", "where": "abz-B-supplier-inquiry, business_action_unit=supplier_inquiry; the policy is held until recipient_domains is non-empty" },
+    "target_quotation_gross_margin_pct": { "figure": 30, "state": "DOCUMENTED ONLY — NOT ENFORCED", "where": "abz-F-rfq-quotation-prep governance.compliance_controls; the mechanism has no bound that can express a ratio, and max_amount_usd is an absolute ceiling on a payload amount, not a margin" },
+    "employee_and_schedule": { "figure": "employee 'AI Commercial Manager', continuous schedule", "state": "DOCUMENTED ONLY — NOT ENFORCED HERE", "where": "the mechanism restricts AGENT NAMES (terms.agents) and has no employee or schedule concept; an employee record and a schedule are owned elsewhere, and a policy is evaluated on every authorization regardless of time of day" }
   },
 
   "policies": [
@@ -17,8 +32,22 @@
       "terms": {
         "actionKinds": ["llm.call"],
         "agents": ["research-agent", "prospecting", "research-intelligence"],
-        "bounds": { "max_per_day": 200, "max_total": 4000, "release_cap_usd": 15 },
+        "bounds": {
+          "max_per_day": 600,
+          "max_total": 12000,
+          "max_business_actions_per_day": 100,
+          "business_action_unit": "prospect",
+          "business_action_key_field": "prospect_id",
+          "require_fields": ["prospect_id"],
+          "max_ai_spend_usd_per_day": 20
+        },
         "expiresAt": "2027-03-09T00:00:00Z"
+      },
+      "_limits": {
+        "founder_figure": "100 new prospects researched/day",
+        "business_actions": "max_business_actions_per_day 100 — THE FOUNDER'S FIGURE, enforced. Identity is read from the payload's `prospect_id`, so the four or five llm.call authorizations one prospect takes consume ONE unit of the 100, and a second look at a prospect already researched today consumes none.",
+        "authorizations": "max_per_day 600 / max_total 12000 — NOT a founder figure; chosen here. The founder set no invocation limit, and leaving the previous 200/day would have made the real prospect ceiling 200 ÷ (calls per prospect) ≈ 40–60, i.e. this file would have claimed 100 prospects and delivered fewer. 600 is 100 prospects × 6 authorizations of headroom; max_total keeps the previous ~20-day ratio. Needs founder confirmation.",
+        "spend": "max_ai_spend_usd_per_day 20 — THE FOUNDER'S FIGURE, enforced for AI spend only (see _about.budgets)."
       },
       "reason": "Reasoning-only lead research and CRM enrichment. Reads public and already-held records, writes to our own CRM. Transmits nothing to anybody.",
       "governance": {
@@ -41,11 +70,20 @@
         "bounds": {
           "recipient_domains": [],
           "require_fields": ["subject", "body", "signed_by_email"],
-          "max_per_day": 10,
+          "max_per_day": 30,
           "max_total": 200,
-          "release_cap_usd": 5
+          "max_business_actions_per_day": 10,
+          "business_action_unit": "supplier_inquiry",
+          "business_action_key_field": "to",
+          "max_ai_spend_usd_per_day": 20
         },
         "expiresAt": "2027-01-09T00:00:00Z"
+      },
+      "_limits": {
+        "founder_figure": "10 nonbinding supplier inquiries/day",
+        "business_actions": "max_business_actions_per_day 10 — THE FOUNDER'S FIGURE, enforced. Identity is the payload's `to` address, so a re-prepared or retried inquiry to the same supplier on the same day is not a second inquiry. NOTE the consequence of that choice: two inquiries to two different people at one supplier ARE two inquiries, because they are two addresses. That is the conservative reading and it is stated rather than assumed.",
+        "authorizations": "max_per_day 30 / max_total 200 — NOT a founder figure. The previous 10/day equalled the inquiry figure, so the FIRST retry of a failed send would have exhausted the day's authorizations while the inquiry ceiling still read 9 remaining. 30 allows three authorizations per inquiry. max_total unchanged.",
+        "spend": "max_ai_spend_usd_per_day 20 — THE FOUNDER'S FIGURE."
       },
       "reason": "Nonbinding price and availability inquiries to suppliers we have already qualified. Asks for information; commits to nothing.",
       "governance": {
@@ -70,9 +108,15 @@
           "require_fields": ["subject", "body", "signed_by_email", "in_reply_to"],
           "max_per_day": 10,
           "max_total": 150,
-          "release_cap_usd": 5
+          "max_ai_spend_usd_per_day": 20
         },
         "expiresAt": "2027-01-09T00:00:00Z"
+      },
+      "_limits": {
+        "founder_figure": "none — the founder set no follow-up limit",
+        "business_actions": "DELIBERATELY ABSENT. A follow-up is a second touch on a supplier inquiry already counted under policy B on the day it was sent; counting it again as a NEW business action would overstate the day's commercial activity. So this policy carries an AUTHORIZATION limit only, and it is labelled as one.",
+        "authorizations": "max_per_day 10 / max_total 150 — unchanged, and NOT a founder figure. This is the only limit on this policy.",
+        "spend": "max_ai_spend_usd_per_day 20 — THE FOUNDER'S FIGURE."
       },
       "reason": "A single polite follow-up on an inquiry we already sent and to which no reply has arrived. Same supplier domains as policy B.",
       "governance": {
@@ -93,8 +137,14 @@
       "terms": {
         "actionKinds": ["llm.call"],
         "agents": ["inquiry-agent", "customer-agent"],
-        "bounds": { "max_per_day": 150, "max_total": 3000, "release_cap_usd": 10 },
+        "bounds": { "max_per_day": 150, "max_total": 3000, "max_ai_spend_usd_per_day": 20 },
         "expiresAt": "2027-03-09T00:00:00Z"
+      },
+      "_limits": {
+        "founder_figure": "none for classification; the founder's 25 customer outreach emails/day concerns the SENDING half, which this policy does not authorize",
+        "business_actions": "DELIBERATELY ABSENT. The business action here is an inbound inquiry somebody else chose to send us; a ceiling on how many we are willing to CLASSIFY would mean declining to read our own post. Triage capacity is an authorization limit and is labelled as one.",
+        "authorizations": "max_per_day 150 / max_total 3000 — unchanged, NOT a founder figure.",
+        "spend": "max_ai_spend_usd_per_day 20 — THE FOUNDER'S FIGURE."
       },
       "reason": "Classify, triage and route an inbound inquiry, and draft a reply for a human to send. Classification only — the reply is not authorized to go out under this policy.",
       "governance": {
@@ -115,14 +165,21 @@
       "terms": {
         "actionKinds": ["llm.call"],
         "agents": ["procurement-agent", "sales-agent"],
-        "bounds": { "max_per_day": 60, "max_total": 1200, "release_cap_usd": 20 },
+        "bounds": { "max_per_day": 60, "max_total": 1200, "max_ai_spend_usd_per_day": 20 },
         "expiresAt": "2027-03-09T00:00:00Z"
+      },
+      "_limits": {
+        "founder_figure": "target quotation gross margin 30% — DOCUMENTED ONLY, NOT ENFORCED",
+        "business_actions": "DELIBERATELY ABSENT. A quotation becomes a commercial action when it is SENT, and sending is not authorized by this policy — every quotation still reaches a buyer through an individually approved release. Counting drafts as commercial actions would report preparation as outreach.",
+        "authorizations": "max_per_day 60 / max_total 1200 — unchanged, NOT a founder figure.",
+        "spend": "max_ai_spend_usd_per_day 20 — THE FOUNDER'S FIGURE.",
+        "margin_30_pct_is_not_enforced": "The mechanism has no bound that can express a RATIO. max_amount_usd is an absolute ceiling compared against an amount in the payload, and a 30% gross-margin target is a relationship between a price and a landed cost. So the target is recorded in governance.compliance_controls, where it is read by people and by nothing else. Enforcing it would need a new bound that reads BOTH figures from the frozen payload and refuses when either is absent — the same shape as max_amount_usd, and the correct next bound to build if the founder wants it enforced."
       },
       "reason": "Prepare RFQ text and draft customer quotations from real catalogue, supplier and landed-cost data. Preparation only: every quotation still reaches a buyer through the existing approval and release path.",
       "governance": {
         "permitted_action_types": ["draft RFQ text", "assemble a quotation from catalogue and landed cost", "compute margin", "prepare quotation evidence"],
         "recipient_restrictions": "None applicable: no sending is authorized. Transmission of a quotation remains an individually approved act.",
-        "compliance_controls": ["pricing must come from the authoritative catalogue bridge, not the Algolia index", "every quotation carries its evidence", "no certification or laboratory claim beyond what the certification record supports", "no country-of-origin or TAA representation without evidence"],
+        "compliance_controls": ["target gross margin 30% on a quotation — the founder's Phase B figure, DOCUMENTATION ONLY: see _limits.margin_30_pct_is_not_enforced, nothing in the mechanism reads it", "pricing must come from the authoritative catalogue bridge, not the Algolia index", "every quotation carries its evidence", "no certification or laboratory claim beyond what the certification record supports", "no country-of-origin or TAA representation without evidence"],
         "prohibited": ["sending a quotation", "binding pricing", "quoting a product with no verified availability or positive margin", "quoting from the 114-record search index as if it were the catalogue"],
         "escalation": ["negative or unverifiable margin", "a requested product we cannot source", "any federal solicitation requiring a representation we cannot make"]
       }
@@ -136,8 +193,14 @@
       "terms": {
         "actionKinds": ["llm.call"],
         "agents": ["research-agent", "reorder-agent", "procurement-agent"],
-        "bounds": { "max_per_day": 120, "max_total": 2500, "release_cap_usd": 15 },
+        "bounds": { "max_per_day": 120, "max_total": 2500, "max_ai_spend_usd_per_day": 20 },
         "expiresAt": "2027-03-09T00:00:00Z"
+      },
+      "_limits": {
+        "founder_figure": "none",
+        "business_actions": "DELIBERATELY ABSENT. This policy reads and writes our own records and transmits nothing; it has no outward-facing business action to count.",
+        "authorizations": "max_per_day 120 / max_total 2500 — unchanged, NOT a founder figure.",
+        "spend": "max_ai_spend_usd_per_day 20 — THE FOUNDER'S FIGURE."
       },
       "reason": "Maintain catalogue, inventory and pricing intelligence from our own records and supplier data already held. Reads and writes our own systems; transmits nothing.",
       "governance": {
@@ -157,8 +220,14 @@
       "terms": {
         "actionKinds": ["llm.call"],
         "agents": ["revenue-agent", "customer-agent"],
-        "bounds": { "max_per_day": 100, "max_total": 2000, "release_cap_usd": 10 },
+        "bounds": { "max_per_day": 100, "max_total": 2000, "max_ai_spend_usd_per_day": 20 },
         "expiresAt": "2027-03-09T00:00:00Z"
+      },
+      "_limits": {
+        "founder_figure": "none",
+        "business_actions": "DELIBERATELY ABSENT. Monitoring is not a commercial action, and no customer-facing message is authorized.",
+        "authorizations": "max_per_day 100 / max_total 2000 — unchanged, NOT a founder figure.",
+        "spend": "max_ai_spend_usd_per_day 20 — THE FOUNDER'S FIGURE."
       },
       "reason": "Monitor open orders and fulfilment against our own records, and raise internal tasks and exceptions. Monitoring only.",
       "governance": {
@@ -183,7 +252,12 @@
         "bounce and complaint thresholds that halt a campaign automatically",
         "a campaign object with objective, audience, authorized sender, content limits, follow-up rules and termination conditions"
       ],
-      "also_missing_in_the_mechanism": "A campaign's recipients are prospects, so `recipient_domains` cannot bound them. A new bound is needed — recipients drawn from a named, human-approved audience list — and it must be evaluated against the stored payload like every other bound."
+      "also_missing_in_the_mechanism": "A campaign's recipients are prospects, so `recipient_domains` cannot bound them. A new bound is needed — recipients drawn from a named, human-approved audience list — and it must be evaluated against the stored payload like every other bound.",
+      "founder_limit_recorded_but_not_enforced": {
+        "figure": "25 new customer outreach emails per day",
+        "state": "NOT ENFORCED, and must not be presented as enforced. No policy below authorizes customer outreach, so there is nothing for a ceiling to limit: the figure would sit on a policy that does not exist.",
+        "how_it_would_be_enforced": "As a business-action bound on a future outreach policy — max_business_actions_per_day 25, business_action_unit `outreach_email`, business_action_key_field naming the recipient on the frozen payload — so a retry to the same prospect on the same day would not consume a second unit. `outreach_email` is already a recognised unit in autonomy-policy.BUSINESS_ACTION_UNITS, so the mechanism is ready and the GOVERNANCE is not: the suppression, unsubscribe, bounce and complaint controls above have to exist first. §6: 'Do not treat access to a contact database or an existing Apollo sequence as authorization to send.'"
+      }
     },
     {
       "letter": "E (reply half) and H (update half), and D's customer follow-ups",
