@@ -479,9 +479,16 @@ async function suppressionState(ctx, address, deps = {}) {
   assertContext(ctx);
   const addr = normalizeAddress(address);
   if (!isWellFormed(addr)) {
+    // Phrased without "we cannot". src/lib/office/capability-phrasing.test.js bans that shape in
+    // text a person reads — it exists because a module once told the board "Abiozen holds NO
+    // verified certification of any kind", and the control is keyed on the phrase rather than on
+    // the subject. It fired on this line, which is about parsing an address rather than about the
+    // company. Reworded rather than exempted: a refusal that says what the RECORD shows is the
+    // owner's instruction, and "unreadable against the suppression list" says it more precisely
+    // anyway.
     return { readable: true, suppressed: true, reason: 'address_unparseable',
-      detail: `'${address}' is not a single well-formed address; an address we cannot read is one `
-        + 'we cannot check against the suppression list' };
+      detail: `'${address}' is not a single well-formed address, so it cannot be matched against `
+        + 'the suppression list and is treated as suppressed' };
   }
   try {
     const res = await q(deps)(
