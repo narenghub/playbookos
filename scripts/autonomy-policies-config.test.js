@@ -399,6 +399,72 @@ test('EVERY POLICY SAYS WHICH LIMITS ARE THE FOUNDER\'S AND WHICH WERE CHOSEN HE
   }
 });
 
+test('A HELD SENDING POLICY IS HELD ONLY BY ITS EMPTY ALLOWLIST, NOT BY A LATENT DEFECT', () => {
+  // B and D authorize email and are held because their qualified-supplier domains have not been
+  // supplied. The test above asserts they refuse — which they must — but "refuses" is the same
+  // answer whether the cause is the empty allowlist or something that would STILL refuse once the
+  // founder supplied a domain.
+  //
+  // That distinction was not academic. `recipient_domains` classified `signed_by_email` as an
+  // unreadable recipient field, and every sending policy here REQUIRES `signed_by_email` so that
+  // release() can revalidate the signatory. Supplying the domains would therefore have produced a
+  // policy that refused every payload — and the only test that could have noticed was this one, on
+  // the day somebody added the domains, long after enactment was expected to be a formality.
+  //
+  // So: supply a placeholder domain and assert the policy then AUTHORIZES its own action.
+  // A POLICY'S require_fields IS A SECOND SOURCE OF RECIPIENT-SHAPED KEYS, and the one that found
+  // `in_reply_to`. No builder produces that field yet — policy D DEMANDS it — so it appears
+  // nowhere in a frozen-payload fixture, and only this check could see it. Asserted first so the
+  // failure names the key rather than arriving as a generic "still refuses".
+  for (const p of POLICIES) {
+    for (const f of (p.terms.bounds || {}).require_fields || []) {
+      if (!policy.RECIPIENT_SHAPED.test(f)) continue;
+      const dest = policy.RECIPIENT_DESTINATION_KEYS.includes(f);
+      const non = Object.prototype.hasOwnProperty.call(policy.RECIPIENT_NON_DESTINATION_KEYS, f);
+      assert.ok(dest || non,
+        `${p.id} requires "${f}", which is recipient-shaped and classified as neither a destination `
+        + 'nor a recorded non-destination — so once this policy had a recipient allowlist it would '
+        + 'refuse every payload that satisfied its own require_fields');
+    }
+  }
+
+  const PLACEHOLDER = 'qualified-supplier.test';
+  let heldSendersSeen = 0;
+
+  for (const p of POLICIES) {
+    const sends = p.terms.actionKinds.some((k) => k === 'email.send' || k === 'whatsapp.send');
+    if (!sends) continue;
+    const dom = (p.terms.bounds || {}).recipient_domains;
+    if (Array.isArray(dom) && dom.length) continue;        // already configured; covered above
+    heldSendersSeen++;
+
+    const bounds = { ...p.terms.bounds, recipient_domains: [PLACEHOLDER] };
+    const payload = {};
+    for (const f of bounds.require_fields || []) payload[f] = 'present';
+    payload.to = `rfq@${PLACEHOLDER}`;
+    // The signatory is a real-looking address on OUR domain, deliberately: if it were read as a
+    // destination the allowlist would have to contain abiozen.com, and this would fail.
+    if ((bounds.require_fields || []).includes('signed_by_email')) payload.signed_by_email = 'naren@abiozen.com';
+    if (bounds.max_amount_usd !== undefined) payload.amount_usd = Number(bounds.max_amount_usd);
+    if (bounds.business_action_key_field && payload[bounds.business_action_key_field] === undefined) {
+      payload[bounds.business_action_key_field] = `rfq@${PLACEHOLDER}`;
+    }
+
+    const r = policy.withinBounds({
+      actionKind: p.terms.actionKinds[0], payload, agent: p.terms.agents[0], now: NOW,
+      policy: asStored(p, { bounds }),
+    });
+    assert.equal(r.within, true,
+      `${p.id} is held pending supplier domains, but with a domain supplied it STILL refuses: `
+      + `${r.reason}. Its hold would then be hiding a defect rather than awaiting configuration.`);
+
+    assert.ok(!policy.RECIPIENT_DESTINATION_KEYS.includes('signed_by_email'),
+      'the signatory field a sending policy requires must never be read as a destination');
+  }
+
+  assert.ok(heldSendersSeen >= 2, `expected the two held sending policies, found ${heldSendersSeen}`);
+});
+
 test('the digest of every configured policy is stable across reserialization', () => {
   for (const p of POLICIES) {
     const a = policy.termsDigest(policy.termsOf(p.terms));

@@ -1091,6 +1091,239 @@ test('THE AUDIT RECORDS THE THREE DIMENSIONS SEPARATELY', async () => {
   assert.notEqual(detail.authorizations_claimed, detail.business_action.cap);
 });
 
+// ═══ 8 — recipient_domains MUST AUTHORIZE A REAL PAYLOAD ═══════════════════
+//
+// The bound shipped unable to authorize anything. Every frozen payload this repository produces
+// carries recipient-SHAPED keys that are not destinations, an unrecognised shaped key refuses, and
+// so the allowlist refused all three live shapes — while reading, to anyone looking at a policy, as
+// though recipients were constrained. A boundary that refuses everything including valid work is an
+// outage wearing the shape of a boundary.
+//
+// ── THE FIXTURES ARE THE REAL KEY SETS, READ FROM THE BUILDERS ──────────────
+//
+// Not guessed, and not taken from the report: read out of `freezeBuyerEmail`
+// (agents/buyer-email-approval.js), the supplier freeze (agents/supplier-email-approval.js) and the
+// `send_rfq_email` payload (office/procurement-rfq.js). The third was not in the report and carries
+// two further defects' worth of shape: `cc_names`/`cc_user_ids`, and a STRUCTURED `recipients`
+// array.
+//
+// Anchoring the drift control on these shapes rather than on a key list in another module is
+// deliberate: a superset relation between two hand-maintained lists stays green exactly when the
+// PAYLOAD changes and neither list does, which is the case that matters.
+
+const SUPPLIER_DOMAIN = 'spectrumchemical.com';
+
+const FROZEN_PAYLOADS = {
+  // kind 'buyer_email', freezeBuyerEmail
+  buyer_email: {
+    kind: 'buyer_email', inquiry_id: 'inq-1',
+    buyer_email: `purchasing@${SUPPLIER_DOMAIN}`, buyer_company: 'Spectrum',
+    from: 'Abiozen Sales <sales@abiozen.com>', reply_to: 'sales@abiozen.com',
+    to: `purchasing@${SUPPLIER_DOMAIN}`, cc: null,
+    subject: 'Quotation: 2-propanol ACS', body_text: 'Please find our quotation.',
+    html: '<p>Please find our quotation.</p>', attachments: [],
+    commercial: {}, commercial_digest: 'abc', display_name: 'Abiozen Sales',
+    signed_by_user_id: 'u-naren', signed_by_email: 'naren@abiozen.com', signed_by_name: 'Naren B',
+    transport_digest: 'td-1', frozen_at: '2026-12-09T19:00:00Z',
+  },
+  // kind 'supplier_email', the supplier freeze
+  supplier_email: {
+    kind: 'supplier_email', supplier_id: 's-1', supplier_name: 'Spectrum',
+    supplier_company: 'Spectrum Chemical', supplier_cage: null,
+    from: 'Abiozen Procurement <procurement@abiozen.com>', reply_to: 'procurement@abiozen.com',
+    to: `rfq@${SUPPLIER_DOMAIN}`, cc: null,
+    subject: 'RFQ: 2-propanol ACS', body_text: 'Please quote.', html: '<p>Please quote.</p>',
+    attachments: [], display_name: 'Abiozen Procurement',
+    signed_by_user_id: 'u-naren', signed_by_email: 'naren@abiozen.com', signed_by_name: 'Naren B',
+    transport_digest: 'td-2', frozen_at: '2026-12-09T19:00:00Z',
+  },
+  // actionKind 'send_rfq_email', procurement-rfq. The structured-recipients shape.
+  send_rfq_email: {
+    rfq_id: 'rfq-1', supplier_id: 's-1', supplier_name: 'Spectrum',
+    to: `rfq@${SUPPLIER_DOMAIN}`, subject: 'RFQ: 2-propanol ACS', body: 'Please quote.',
+    approved_molecule_name: '2-propanol', approved_cas: '67-63-0', identity_decision_id: 'd-1',
+    signed_by_name: 'Naren B', signed_by_title: 'CEO', signed_by_email: 'naren@abiozen.com',
+    signed_by_user_id: 'u-naren', signed_by_role: 'admin',
+    from: 'Naren B · Abiozen <naren@abiozen.com>', from_email: 'naren@abiozen.com',
+    from_name: 'Naren B', from_user_id: 'u-naren',
+    sender_provenance: 'derived from the resolved active signatory',
+    intent_key: 'rfq-1:s-1', attempt: 1,
+    cc: [], cc_names: [], cc_user_ids: [], bcc: [],
+    recipients: [{ kind: 'to', email: `rfq@${SUPPLIER_DOMAIN}`, name: 'Spectrum',
+      relationship: 'external supplier', why: 'the supplier selected for RFQ rfq-1' }],
+  },
+};
+
+const sendingBounds = (over = {}) => ({
+  recipient_domains: [SUPPLIER_DOMAIN],
+  require_fields: ['subject', 'signed_by_email'],
+  max_per_day: 10, ...over,
+});
+
+for (const [shape, payload] of Object.entries(FROZEN_PAYLOADS)) {
+  test(`A REAL FROZEN ${shape.toUpperCase()} PAYLOAD IS AUTHORIZED, END TO END`, async () => {
+    // Not the pure predicate — the whole authorization path, so that a payload the allowlist
+    // accepts actually reaches an approved decision.
+    const db = fakeDb({
+      approvals: [approvalRow('ap-1', payload)],
+      policies: [makePolicy({ bounds: sendingBounds() })],
+    });
+    const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps);
+    assert.equal(r.autoApproved, true,
+      `the ${shape} payload must be authorizable — a recipient allowlist that refuses every real `
+      + `payload is an outage wearing the shape of a boundary: ${r.reason} ${r.detail || ''}`);
+    assert.equal(decisionsIn(db.calls).length, 1);
+  });
+}
+
+test('THE REPORTED DEFECT, AS A NAMED REGRESSION TEST', () => {
+  // The exact shape that was refused: buyer_email, reply_to and signed_by_email are all
+  // recipient-shaped and none was a known key, so the bound returned
+  // `unreadable_recipient_field:buyer_email,reply_to,signed_by_email` for every live buyer email.
+  const r = policy.withinBounds({
+    actionKind: 'email.send', now: NOW,
+    payload: { buyer_email: 'buyer@acme.com', reply_to: 'sales@abiozen.com',
+      signed_by_email: 'naren@abiozen.com', subject: 'Quotation', html: '<p>x</p>',
+      to: 'buyer@acme.com' },
+    policy: makePolicy({ bounds: { recipient_domains: ['acme.com'] } }),
+  });
+  assert.equal(r.within, true, r.reason);
+});
+
+test('A SENDER-SIDE KEY IS NEVER A DESTINATION, AND THE TWO LISTS ARE DISJOINT', () => {
+  // THE FIX THAT WOULD HAVE BEEN WRONG. Adding reply_to / from_email / signed_by_email to the
+  // destination list would make this bound require Abiozen's own domain in an allowlist about who
+  // may be WRITTEN TO — so "you may only write to spectrumchemical.com" would have to also permit
+  // abiozen.com, and a payload whose `to` was an Abiozen address would then pass a bound written
+  // to keep mail inside one supplier.
+  for (const k of ['reply_to', 'from_email', 'signed_by_email', 'cc_names', 'cc_user_ids', 'buyer_email']) {
+    assert.ok(!policy.RECIPIENT_DESTINATION_KEYS.includes(k), `"${k}" must not be a destination`);
+    assert.ok(Object.prototype.hasOwnProperty.call(policy.RECIPIENT_NON_DESTINATION_KEYS, k),
+      `"${k}" must be a RECORDED non-destination, not merely absent — absence is how it came to `
+      + 'refuse every real payload');
+  }
+  for (const k of policy.RECIPIENT_DESTINATION_KEYS) {
+    assert.ok(!Object.prototype.hasOwnProperty.call(policy.RECIPIENT_NON_DESTINATION_KEYS, k),
+      `"${k}" is in BOTH lists; the classification would depend on which was consulted first`);
+  }
+
+  // And the property that depends on it, measured rather than asserted structurally: the allowlist
+  // names ONLY the supplier domain, and a payload whose sender side is entirely abiozen.com is
+  // still authorized. This is what fails if somebody "fixes" the bound by widening it.
+  const r = policy.withinBounds({
+    actionKind: 'email.send', payload: FROZEN_PAYLOADS.send_rfq_email, now: NOW,
+    policy: makePolicy({ bounds: { recipient_domains: [SUPPLIER_DOMAIN] } }),
+  });
+  assert.equal(r.within, true,
+    `a policy restricted to ${SUPPLIER_DOMAIN} must not need abiozen.com in its allowlist: ${r.reason}`);
+});
+
+test('EVERY RECIPIENT-SHAPED KEY IN EVERY REAL PAYLOAD SHAPE IS CLASSIFIED', () => {
+  // THE DRIFT CONTROL. A new recipient-shaped field on a frozen payload must be classified
+  // deliberately — destination, or recorded non-destination — and until it is, this test fails
+  // rather than the bound silently refusing that whole payload shape in production.
+  let shapedSeen = 0;
+  for (const [shape, payload] of Object.entries(FROZEN_PAYLOADS)) {
+    for (const k of Object.keys(payload)) {
+      if (!policy.RECIPIENT_SHAPED.test(k)) continue;
+      shapedSeen++;
+      const dest = policy.RECIPIENT_DESTINATION_KEYS.includes(k);
+      const non = Object.prototype.hasOwnProperty.call(policy.RECIPIENT_NON_DESTINATION_KEYS, k);
+      assert.ok(dest || non,
+        `${shape}.${k} is recipient-shaped and classified as neither a destination nor a recorded `
+        + 'non-destination, so a recipient_domains policy would refuse every payload of this shape');
+    }
+  }
+  assert.ok(shapedSeen >= 12, `expected the real shapes to carry many shaped keys, saw ${shapedSeen}`);
+});
+
+test('EVERY RECORDED NON-DESTINATION IS SHAPED, AND CARRIES ITS REASON', () => {
+  // A key in this list that the regex cannot see would be dead weight reading as protection: a
+  // reviewer would believe `from` is being classified, when it is simply invisible to the pattern.
+  const entries = Object.entries(policy.RECIPIENT_NON_DESTINATION_KEYS);
+  assert.ok(entries.length >= 5, 'the list must be populated or this test passes vacuously');
+  for (const [k, why] of entries) {
+    assert.ok(policy.RECIPIENT_SHAPED.test(k),
+      `"${k}" is not recipient-shaped, so classifying it does nothing — the predicate never sees it`);
+    assert.ok(why && String(why).length > 30,
+      `"${k}" is excluded from the allowlist with no recorded reason; an unexplained exclusion is `
+      + 'how a bound quietly stops bounding');
+  }
+});
+
+test('AN UNRECOGNISED RECIPIENT-SHAPED KEY STILL REFUSES — the property worth keeping', () => {
+  // The whole reason the bound had a closed list. A `bcc_list` this module skipped would make the
+  // allowlist prove nothing about where the message actually goes.
+  for (const key of ['bcc_list', 'extra_recipient', 'deliver_to_address', 'alt_emails']) {
+    const payload = { ...FROZEN_PAYLOADS.supplier_email, [key]: ['leak@elsewhere.net'] };
+    const r = policy.withinBounds({
+      actionKind: 'email.send', payload, now: NOW,
+      policy: makePolicy({ bounds: { recipient_domains: [SUPPLIER_DOMAIN] } }),
+    });
+    assert.equal(r.within, false, `"${key}" must not be skipped`);
+    assert.equal(r.reason, `unreadable_recipient_field:${key}`);
+  }
+});
+
+test('A STRUCTURED RECIPIENT LIST IS READ, NOT STRINGIFIED', () => {
+  // THE SECOND DEFECT, found by reading the third builder rather than from the report. The
+  // `send_rfq_email` payload records recipients as objects on purpose — "recipient provenance is
+  // consequential provenance" — and `String(entry)` over them yielded `[object Object]`, so the
+  // most carefully built payload in the repository was refused twice over.
+  const bounds = { recipient_domains: [SUPPLIER_DOMAIN] };
+
+  const clean = policy.withinBounds({
+    actionKind: 'email.send', payload: FROZEN_PAYLOADS.send_rfq_email, now: NOW,
+    policy: makePolicy({ bounds }),
+  });
+  assert.equal(clean.within, true, clean.reason);
+  assert.doesNotMatch(String(clean.reason), /object/i);
+
+  // AND IT IS GENUINELY CHECKED, not merely tolerated: an out-of-allowlist address inside a
+  // structured entry must be caught. Without this the "fix" could have been to ignore objects,
+  // which would be the decorative-allowlist failure once more.
+  const leaky = policy.withinBounds({
+    actionKind: 'email.send', now: NOW, policy: makePolicy({ bounds }),
+    payload: { ...FROZEN_PAYLOADS.send_rfq_email,
+      recipients: [{ kind: 'to', email: `rfq@${SUPPLIER_DOMAIN}` },
+        { kind: 'cc', email: 'leak@elsewhere.net', why: 'copied in' }] },
+  });
+  assert.equal(leaky.within, false);
+  assert.equal(leaky.reason, 'recipient_domain_not_allowed:elsewhere.net');
+
+  // An entry that cannot be reduced to an address refuses — unprovable is refused, and `kind` is
+  // not read as an address even though its value is the literal string 'to'.
+  for (const entry of [{ kind: 'to', name: 'Spectrum', why: 'no address recorded' },
+    { kind: 'to', email: { nested: `rfq@${SUPPLIER_DOMAIN}` } },
+    { kind: 'to', email: '   ' }]) {
+    const r = policy.withinBounds({
+      actionKind: 'email.send', now: NOW, policy: makePolicy({ bounds }),
+      payload: { ...FROZEN_PAYLOADS.send_rfq_email, recipients: [entry] },
+    });
+    assert.equal(r.within, false, `entry ${JSON.stringify(entry)} must refuse`);
+    assert.equal(r.reason, 'recipient_object_without_readable_address:recipients');
+  }
+});
+
+test('THE ALLOWLIST BEHAVIOUR IS UNCHANGED FOR THE CASES IT ALREADY GOT RIGHT', () => {
+  // Regression guard on the half that worked: a bcc outside the allowlist, a wildcard, a
+  // display-name list, and no recipient at all.
+  const bounds = { recipient_domains: [SUPPLIER_DOMAIN] };
+  const w = (payload, b = bounds) => policy.withinBounds({
+    actionKind: 'email.send', payload, now: NOW, policy: makePolicy({ bounds: b }) }).reason;
+
+  assert.equal(w({ to: `a@${SUPPLIER_DOMAIN}`, bcc: 'leak@elsewhere.net' }),
+    'recipient_domain_not_allowed:elsewhere.net');
+  assert.equal(w({ to: `a@${SUPPLIER_DOMAIN}` }, { recipient_domains: ['*.com'] }),
+    'recipient_domains_must_be_literal');
+  assert.equal(w({ body: 'hello', reply_to: 'sales@abiozen.com' }),
+    'no_recipient_present_so_allowlist_unprovable');
+  assert.equal(w({ to: `A Buyer <a@${SUPPLIER_DOMAIN}>, b@elsewhere.net` }),
+    'recipient_domain_not_allowed:elsewhere.net');
+  assert.equal(w({ to: `A Buyer <a@${SUPPLIER_DOMAIN}>, b@${SUPPLIER_DOMAIN}` }),
+    'within_declared_terms');
+});
+
 test('A REPEAT AUTHORIZATION IS RECORDED AS A REPEAT, NOT AS A NEW BUSINESS ACTION', async () => {
   const bounds = {
     max_per_day: 20, max_business_actions_per_day: 10,

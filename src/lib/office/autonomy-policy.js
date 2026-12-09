@@ -109,8 +109,85 @@ const ENACTOR_ROLES = Object.freeze(['admin', 'ceo', 'owner']);
 // a recipient this module cannot evaluate, and refuses — rather than being skipped, which is how
 // a `bcc` nobody listed would have left an allowlist decorative.
 const AMOUNT_KEYS = Object.freeze(['amount_usd', 'total_usd', 'value_usd', 'amount', 'total']);
-const RECIPIENT_KEYS = Object.freeze(['to', 'cc', 'bcc', 'to_email', 'recipient', 'recipients', 'email', 'emails']);
+
+// ── A DESTINATION IS NOT THE SAME THING AS AN ADDRESS ────────────────────────
+//
+// `recipient_domains` originally had ONE closed list, and the result was a bound that could never
+// authorize a real payload. Every frozen payload this repository produces carries recipient-SHAPED
+// keys that are not destinations, and an unrecognised shaped key refuses — correctly, since a
+// `bcc_list` nobody read would make the allowlist decorative. So the bound failed closed on all
+// three live payload shapes, which is worse than it sounds: a reader seeing a `recipient_domains`
+// policy would believe recipients were constrained, when the bound simply always refused. The same
+// decorative-limit failure as `release_cap_usd`, one bound over.
+//
+// Measured against the real builders rather than guessed — `freezeBuyerEmail`
+// (agents/buyer-email-approval.js), the supplier freeze (agents/supplier-email-approval.js), and
+// the `send_rfq_email` payload (office/procurement-rfq.js), which is the richest of the three and
+// was not in the report:
+//
+//   buyer_email    shaped: buyer_email, reply_to, to, cc, signed_by_email
+//   supplier_email shaped: reply_to, to, cc, signed_by_email
+//   send_rfq_email shaped: to, cc, bcc, recipients, signed_by_email, from_email, cc_names, cc_user_ids
+//
+// ── WHY NOT SIMPLY ADD THEM ALL TO ONE LIST ─────────────────────────────────
+//
+// Because `reply_to`, `signed_by_email` and `from_email` are the SENDER. Allowlisting them would
+// require Abiozen's own domain in a policy about who may be WRITTEN TO, which silently widens the
+// bound: "you may only write to spectrumchemical.com" would have to also permit abiozen.com, and a
+// payload whose `to` was an Abiozen address would then pass a bound written to keep mail inside
+// one supplier.
+//
+// So: TWO closed lists. A destination is checked against the allowlist. A recipient-shaped
+// NON-destination is classified — recorded, with the reason it is not a destination — rather than
+// refused. A key in neither list still REFUSES, which is the one property of the old behaviour
+// worth keeping.
+const RECIPIENT_DESTINATION_KEYS = Object.freeze([
+  'to', 'cc', 'bcc', 'to_email', 'recipient', 'recipients', 'email', 'emails',
+]);
+
+// Recipient-shaped, and NOT a destination. The value is the REASON, so adding a key here is a
+// claim somebody has to write down rather than one more entry in a list.
+const RECIPIENT_NON_DESTINATION_KEYS = Object.freeze({
+  reply_to: 'the sender side: where a reply arrives, which is us. Checking it against an allowlist '
+    + 'about who may be written to would require our own domain in that allowlist.',
+  from_email: 'the sender side: the envelope address the message leaves from.',
+  signed_by_email: 'the sender side: the accountable signatory, whose authority release() '
+    + 'revalidates. Never a destination.',
+  buyer_email: 'the buyer recorded on the referenced inquiry. A REFERENCE, not a destination — the '
+    + 'message goes to `to`, which is what transport_digest is computed over and what the mailer '
+    + 'reads. An allowlist must constrain where the message GOES.',
+  in_reply_to: 'an RFC 5322 Message-ID reference identifying the thread a follow-up answers. Not '
+    + 'an address at all — policy D requires it so that a first-contact message cannot be sent as '
+    + 'a follow-up. FOUND BY THE CONFIG TEST, not by the report: no builder produces this field '
+    + 'yet, so it appears only in a policy\'s require_fields, which is a second source of '
+    + 'recipient-shaped keys and the reason that test exists.',
+  cc_names: 'the display names of the cc list, recorded beside it for provenance. Names, not '
+    + 'addresses — the addresses themselves are in `cc`, which IS checked.',
+  cc_user_ids: 'the internal user ids of the cc list, recorded beside it for provenance. Ids, not '
+    + 'addresses — the addresses themselves are in `cc`, which IS checked.',
+});
+
+// Backward compatibility: this was the single list, and it was the destination half of it.
+const RECIPIENT_KEYS = RECIPIENT_DESTINATION_KEYS;
+
+// A heuristic for "this key looks like it carries an address". NOTE ITS BLIND SPOT, pre-existing
+// and left alone deliberately: `from` and `from_name` do not match it at all, because neither
+// spells one of these tokens. That is harmless — `from` is never a destination, so a key the regex
+// cannot see is not a key that can smuggle one past the allowlist — and widening the regex would be
+// a behaviour change with its own blast radius. `deliver_to_address` DOES match.
 const RECIPIENT_SHAPED = /(^|_)(to|cc|bcc|recipient|recipients|email|emails)(_|$)/i;
+
+// An address carried inside a STRUCTURED recipient entry, read from a closed set of fields.
+//
+// THE SECOND DEFECT IN THIS BOUND, found while reading the third builder rather than reported. The
+// `send_rfq_email` payload records `recipients: [{ kind, email, name, relationship, why }]`
+// deliberately — "recipient provenance is consequential provenance" — and this bound ran
+// `String(entry)` over those objects, yielding `[object Object]` and refusing
+// `recipient_unparseable:[object object]`. So the richest and most carefully built payload in the
+// repository was refused twice over.
+//
+// `kind` is deliberately NOT read as an address: in that shape its value is the literal 'to'.
+const RECIPIENT_OBJECT_ADDRESS_FIELDS = Object.freeze(['email', 'address']);
 
 // ── THREE DIFFERENT KINDS OF LIMIT, COUNTED IN THREE DIFFERENT UNITS ─────────
 //
@@ -512,17 +589,41 @@ function withinBounds({ actionKind, payload, policy, agent = null, now = Date.no
       return { within: false, reason: 'recipient_domains_must_be_literal' };
     }
 
-    const stray = Object.keys(payload).filter((k) => RECIPIENT_SHAPED.test(k) && !RECIPIENT_KEYS.includes(k));
+    // EVERY recipient-shaped key must be CLASSIFIED: a destination to check, or a recorded
+    // non-destination to skip for a stated reason. Neither is still a refusal — an unrecognised
+    // `bcc_list` must not be skipped, which is the property that made this bound worth having.
+    const stray = Object.keys(payload).filter((k) => RECIPIENT_SHAPED.test(k)
+      && !RECIPIENT_DESTINATION_KEYS.includes(k)
+      && !Object.prototype.hasOwnProperty.call(RECIPIENT_NON_DESTINATION_KEYS, k));
     if (stray.length) {
       return { within: false, reason: `unreadable_recipient_field:${stray.sort().join(',')}` };
     }
 
     const addrs = [];
-    for (const k of RECIPIENT_KEYS) {
+    for (const k of RECIPIENT_DESTINATION_KEYS) {
       const v = payload[k];
       if (v === undefined || v === null) continue;
       const list = Array.isArray(v) ? v : String(v).split(/[,;]/);
       for (const raw of list) {
+        // A STRUCTURED RECIPIENT ENTRY. Read its address out of a closed set of fields; an entry
+        // this module cannot reduce to an address REFUSES, rather than stringifying into
+        // `[object Object]` and refusing for the wrong reason — or, worse, into something that
+        // happened to parse.
+        if (raw !== null && typeof raw === 'object') {
+          const field = RECIPIENT_OBJECT_ADDRESS_FIELDS.find((f) => {
+            const a = raw[f];
+            return a !== undefined && a !== null && typeof a !== 'object' && String(a).trim() !== '';
+          });
+          if (!field) {
+            return { within: false,
+              reason: `recipient_object_without_readable_address:${k}`,
+            };
+          }
+          const s = String(raw[field]).trim();
+          const m = s.match(/<([^>]+)>\s*$/);
+          addrs.push((m ? m[1] : s).trim().toLowerCase());
+          continue;
+        }
         const s = String(raw).trim();
         if (!s) continue;
         const m = s.match(/<([^>]+)>\s*$/);
@@ -1389,6 +1490,8 @@ async function revalidateForRelease(ctx, { approvalId }, deps = {}) {
 
 module.exports = {
   STATUSES, AUTHORIZABLE_CAPABILITIES, AMOUNT_KEYS, RECIPIENT_KEYS, KNOWN_BOUNDS,
+  RECIPIENT_DESTINATION_KEYS, RECIPIENT_NON_DESTINATION_KEYS, RECIPIENT_OBJECT_ADDRESS_FIELDS,
+  RECIPIENT_SHAPED,
   ENFORCED_BOUNDS, ADVISORY_BOUNDS, BUSINESS_ACTION_BOUNDS, BUSINESS_ACTION_UNITS,
   ENACT_ACTION_KIND, ENACTOR_ROLES, DDL,
   migrateAutonomyPolicy,
