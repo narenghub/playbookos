@@ -189,6 +189,12 @@ const INTERNAL = [
   // is the product gate, and the point of having both is that they fail independently.
   'GET /api/decisions', 'GET /api/spend',
   'GET /api/approvals', 'GET /api/approvals/:id', 'POST /api/approvals/:id/decide',
+  // Release belongs here and not to a product for the same reason as the approval it performs: the
+  // held action may be a federal RFQ letter, a supplier inquiry or a commercial quotation, and the
+  // executor loads whichever it is from the frozen payload. It is also the single most
+  // consequential route on the platform — it is the one that can put something in front of a real
+  // supplier — so filing it under one product would narrow who is understood to be answerable for it.
+  'POST /api/approvals/:id/release',
   // The operating-policy surface is 'internal' for exactly the reasons above, and one more. An
   // autonomy policy authorizes a CLASS of action across every product — a supplier RFQ, a buyer
   // quotation — so like office_approvals there is no single product to file it under. And the halt

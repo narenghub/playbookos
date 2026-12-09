@@ -349,6 +349,130 @@ router.post('/approvals/:id/decide', authMiddleware, adminOnly, async (req, res)
   }
 });
 
+// ── RELEASE, IN THE APPLICATION ─────────────────────────────────────────────
+//
+// Owner directive: "I should not need to use command-line scripts." Until now the only way to
+// release an approved action was `railway ssh 'node scripts/office-release-approved.js --approval=…
+// --i-authorize-release'`, which means the founder could approve a thing in the app and then had to
+// ask an engineer to perform it. A control center that cannot complete the step it exists for is a
+// screen, not a control.
+//
+// THIS ADDS NO AUTHORITY. It exposes src/lib/office/execute.js — the executor that already exists,
+// already holds the only reachable mailer, and already rechecks every stop, the budget, the frozen
+// payload, the signatory and the single-use release claim. Nothing here decides, approves, renders
+// or sends. The directive's line — "Do not create a separate email transport or approval system" —
+// is satisfied structurally: this handler's only argument to the executor is an id.
+//
+// NO DESTINATION CROSSES THIS BOUNDARY. There is deliberately no recipient, subject or body
+// parameter, so this cannot be used as a governed-looking mailer by anything that can reach the
+// API. The executor loads the frozen payload itself from the authoritative store; that is the whole
+// point of its `executeApprovedAction(approvalId)` shape and it is preserved here.
+//
+// THE TYPED CONFIRMATION. `confirm` must equal the approval id exactly. A send to a real supplier
+// should not be one stray click away from a list view, and the script's `--i-authorize-release` was
+// doing this job at the terminal. It is not a security control — adminOnly and the executor's own
+// gates are — it is a deliberate pause at the irreversible step.
+//
+// "UNKNOWN" IS NOT "FAILED", AND IT IS NOT "SENT". The executor returns sent:true, sent:false, or
+// sent:null with knownUnknown — the provider accepted nothing we can read, and acceptance cannot be
+// ruled out. That third case gets its own status and its own words here, because collapsing it into
+// either neighbour is how a person comes to believe a supplier was emailed when nobody knows, or
+// sends a second copy of something that already left.
+router.post('/approvals/:id/release', authMiddleware, adminOnly, async (req, res) => {
+  const ctx = await companyOr503(req, res);
+  if (!ctx) return undefined;
+
+  const id = req.params.id;
+  const confirm = String((req.body || {}).confirm || '').trim();
+  if (confirm !== id) {
+    return res.status(400).json({
+      error: 'release requires the approval id typed back as confirmation',
+      code: 'confirmation_required',
+      detail: 'This is the irreversible step: it performs the approved action. Send '
+        + `{"confirm":"${id}"} to proceed.`,
+    });
+  }
+
+  const releasedBy = (req.user && (req.user.email || req.user.id)) || null;
+  if (!releasedBy) {
+    // The executor refuses this itself; refusing here too means the record of WHO released never
+    // depends on a field that happened to be populated.
+    return res.status(403).json({ error: 'the releasing actor could not be identified',
+      code: 'no_releasing_actor' });
+  }
+
+  try {
+    // Company scope first, so an id from another company is a 404 and not an attempt.
+    const row = await SCOPE.approvalForReview(ctx, id, { query });
+    if (!row) return res.status(404).json({ error: 'no such approval for this company' });
+
+    // `validity().actionable` means DECIDABLE — it is `status === 'pending'`, because that is the
+    // question the decide route asks. Reusing it here as a release gate refuses every approved
+    // action, which is precisely what the first version of this handler did: a field whose name
+    // reads like "may proceed" answering a different question. Release has its own conditions.
+    const v = validity(row);
+    const blocking = v.reasons.filter((r) => ['stale', 'no_digest', 'no_signatory'].includes(r.code));
+    if (row.status !== 'approved' || row.released_at || blocking.length) {
+      return res.status(409).json({
+        error: 'this approval cannot be released',
+        code: 'not_releasable', status: row.status, validity: v, sent: false,
+        detail: row.status !== 'approved'
+          ? `status is "${row.status}" — only an approved action can be released`
+          : row.released_at
+            ? 'this action has already been claimed for execution; one decision authorises one release'
+            : blocking.map((r) => r.detail).join('; '),
+      });
+    }
+
+    const r = await require('../lib/office/execute').executeApprovedAction(id, {
+      releasedBy, requireExplicitRelease: true,
+    });
+
+    // ── the three outcomes, each said plainly ──────────────────────────────
+    if (r.ok === true && r.sent === true) {
+      return res.json({
+        ok: true, sent: true, approval_id: id, released_by: releasedBy,
+        provider: r.provider || null, provider_message_id: r.providerMessageId || null,
+        claim_id: r.claimId || null,
+        note: 'The provider accepted it. This action is now spent: one decision authorises one '
+          + 'release, and a second attempt will be refused.',
+      });
+    }
+
+    if (r.sent === null || r.knownUnknown === true) {
+      // 202: something was attempted and the result is undetermined. An expired lease does not mean
+      // the work did not happen — it means nobody knows whether it did, and the same is true here.
+      return res.status(202).json({
+        ok: false, sent: null, known_unknown: true, approval_id: id, released_by: releasedBy,
+        refusal: r.refusal || 'send_outcome_unknown', detail: r.detail || null,
+        claim_written: r.claimWritten === true, exception_id: r.exception_id || null,
+        note: 'ATTEMPTED, OUTCOME UNKNOWN. The provider returned nothing we can read, so delivery '
+          + 'can be neither confirmed nor ruled out. DO NOT RELEASE AGAIN — resolve the open '
+          + 'exception first. A second release could send a second copy of something already sent.',
+      });
+    }
+
+    const held = r.refusal === 'stopped_by_policy' || r.refusal === 'killswitch_unreadable';
+    return res.status(held ? 423 : 409).json({
+      ok: false, sent: r.sent === true ? true : false, approval_id: id,
+      refusal: r.refusal || 'refused', detail: r.detail || null,
+      claim_written: r.claimWritten === true, exception_id: r.exception_id || null,
+      note: held
+        ? 'HELD. A stop applies to this action, or the kill-switch state could not be read — which '
+          + 'is treated as stopped. Nothing was sent. Lift the stop to proceed.'
+        : 'Nothing was sent.',
+    });
+  } catch (e) {
+    // The executor does not throw for a refusal, so reaching here is a fault in the surface rather
+    // than a refused release — and it says so, because "release failed" would read as "not sent"
+    // when the throw could have come from after the attempt.
+    return res.status(500).json({ error: e.message, code: 'approval_release_failed',
+      sent: null, known_unknown: true,
+      note: 'The release surface itself faulted. Whether the action was attempted is NOT '
+        + 'established by this response — check the approval and any open exception before retrying.' });
+  }
+});
+
 module.exports = router;
 module.exports.validity = validity;
 module.exports.isSelfApproval = isSelfApproval;
