@@ -41,9 +41,55 @@ echo $?
 
 ## Deploys
 
-Push to `main` auto-deploys on Railway. `/health` returns the deployed commit
-(`RAILWAY_GIT_COMMIT_SHA`), so `scripts/wait-for-deploy.sh [sha]` is exact — do not use uptime as a
-readiness signal, because the container from the *previous* deploy also has a low uptime.
+⚠️ **`main` IS NOT THE PRODUCTION BRANCH, AND HAS NOT BEEN SINCE 2026-12-05.** This section used to
+say "Push to `main` auto-deploys on Railway." That is false, and it is dangerous in both directions:
+a push to `main` deploys **nothing**, and anyone reviewing `main` is reading code that is **172
+commits behind production**.
+
+Measured 2026-12-09:
+
+| | |
+|---|---|
+| Production branch | **`release/rc-2026-12-06-reconciled`** (`release/estatenex-on-rc-2026-12-06` shares the tip) |
+| Deployed commit | `bd84506c` — *refactor(estatenex): keep the scheduled cycle inside EstateNex*, 2026-12-08 20:21 CST |
+| `origin/main` tip | `89f7f0e`, 2026-12-05 20:33 CST |
+| Divergence | production **+172** commits ahead of `main`, **0** behind |
+
+**Do not merge those 172 commits into `main` without a coordinated reconciliation and release
+review** (founder directive, 2026-12-09). `main` being stale is a known state, not a bug to tidy up
+unilaterally.
+
+**Release ownership is centralized.** Several uncoordinated deploys landed on 2026-12-08 from
+different sessions. Confirm with the release owner before pushing anything that deploys, and note
+that a doc-only push to the release branch still triggers a production rebuild — branch off it and
+let the owner merge instead.
+
+### Verify your checkout against production BEFORE reporting a defect
+
+This is not optional, and it is cheap:
+
+```sh
+curl -s https://one.playnexa.ai/health        # the deployed commit, authoritative
+git fetch --all --quiet
+git log -1 --format=%H origin/release/rc-2026-12-06-reconciled
+git show <deployed-sha>:path/to/file          # read what is ACTUALLY running
+```
+
+On 2026-12-09 a session read `src/lib/connectors/sam-sgs.js` from a checkout 172 commits stale,
+found no PSC filtering, and reported it as a production gap. The deployed connector already had
+`DEFAULT_PSC = ['6810','6850','6640','6550']`, `FILTER_PARAMS = ['naics','psc']`, and a documented
+note that `psc` works while `pscCode` is silently ignored. The "finding" was an artifact of the
+checkout, and acting on it would have reimplemented shipped work. **A clone is not a measurement of
+production. `git show <deployed-sha>:<file>` is.**
+
+Note also that `git ls-remote`/`git log` on a **shallow** clone will report commits and files as
+absent when they exist — the same session concluded the monitor source "was never committed" for
+exactly that reason. Run `git fetch --all` and check `.git/shallow` before concluding anything is
+missing.
+
+`/health` returns the deployed commit (`RAILWAY_GIT_COMMIT_SHA`), so `scripts/wait-for-deploy.sh
+[sha]` is exact — do not use uptime as a readiness signal, because the container from the *previous*
+deploy also has a low uptime.
 
 ## public/index.html
 
