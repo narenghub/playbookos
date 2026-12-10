@@ -1537,11 +1537,57 @@ cron.schedule('13 1,4,7,10,13,16,19,22 * * *', withAlerts('abiozen-commercial-ma
 
       const q = r.qualify || {};
       const d = r.deadlines || {};
+
+      // A unit that could not read its store reports its STATE, never a zero. `x.count || 0` would
+      // print "0" for an absent table, which reads as "nothing to do" when the truth is "I could
+      // not look" — the same Number(null) collapse this codebase has now been bitten by twice.
+      const num = (unit, field) => {
+        if (!unit) return 'no_unit';
+        if (unit.state && unit.state !== 'counted') return unit.state;
+        const v = unit[field];
+        return (v === null || v === undefined) ? 'unreadable' : v;
+      };
+
+      // ── A REFUSED CLAIM IS NOT AN EMPTY RESULT ────
+      //
+      // The deadline report is claimed once per DAY. The second shift of the same day is REFUSED,
+      // and that refusal is the duplicate-work guard doing its job. But `(d.urgent||[]).length`
+      // renders it as 0, which reads as "no deadline is inside the window" — the opposite
+      // conclusion from the same characters. The two must not look alike in a log a founder reads.
+      const deadlines = d.claimed === false
+        ? `already_filed_today${d.reason ? `(${d.reason})` : ''}`
+        : (d.urgent || []).length;
+
+      // Same distinction for the board read: if listOpportunities itself failed, `considered` is 0
+      // for want of a list, not because the board is clear.
+      const listFailed = (q.failed || []).some((f) => f.stage === 'list');
+      const unassessed = listFailed ? 'unreadable' : (q.considered || 0);
+
       console.log(`[CRON] commercial manager ${r.session_id}: `
-        + `unassessed=${q.considered || 0} claimed=${q.claimed || 0} assessed=${q.assessed || 0} `
+        + `unassessed=${unassessed} claimed=${q.claimed || 0} assessed=${q.assessed || 0} `
         + `skipped=${(q.skipped || []).length} failed=${(q.failed || []).length} `
-        + `deadlines_inside_${CM.DEADLINE_WINDOW_DAYS}d=${(d.urgent || []).length} `
+        + `deadlines_inside_${CM.DEADLINE_WINDOW_DAYS}d=${deadlines} `
+        + `inq_waiting=${num(r.inquiries, 'waiting')} inq_triaged=${num(r.inquiries, 'triaged')} `
+        + `prospects_unworked=${num(r.prospects, 'unworked')} `
+        + `prospects_qualified=${num(r.prospects, 'qualified')} `
+        + `followups_due=${num(r.follow_ups, 'due')} followups_recorded=${num(r.follow_ups, 'recorded')} `
         + `ai_invocations=${r.ai_invocations} outbound=${r.outbound_actions}`);
+      if (r.stopped_midshift) {
+        // A halt that arrived after the shift began. Without this line the only trace is several
+        // units reporting `skipped_stopped`, which is easy to read as a fault.
+        console.log(`[CRON] commercial manager: STOPPED MID-SHIFT by ${r.stopped_midshift} — `
+          + 'the remaining units were refused, not run and found empty');
+      }
+      for (const u of (r.unit_faults || [])) {
+        console.log(`[CRON] commercial manager: unit ${u.unit} FAULTED — ${u.error} `
+          + '(other units still filed; anything it held is now unknown)');
+      }
+      for (const [name, unit] of [['inquiries', r.inquiries], ['prospects', r.prospects],
+        ['follow_ups', r.follow_ups]]) {
+        if (unit && unit.state && unit.state !== 'counted') {
+          console.log(`[CRON] commercial manager: ${name} NOT MEASURED (${unit.state}) — ${unit.detail || ''}`);
+        }
+      }
       for (const f of (q.failed || [])) {
         // A failed item left its claim HELD, so endSession marked it unknown and a human must
         // resolve it. That is worth a line each rather than a count.

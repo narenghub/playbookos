@@ -231,6 +231,31 @@ pf_step "the pre-release report can go red and writes nothing" node scripts/chec
 # harness asserts what must remain impossible, including claimed → superseded, which is the one
 # ordering that must never happen.
 pf_step "supersession is one transition and no wider" node scripts/check-office-supersede-db.js
+# ── THE CLOUD OFFICE EMPLOYEE ───────────────────────────────────────────────
+#
+# These four were written with the Commercial Manager and then left OUT of this file, which made
+# commercial-manager.js's own header untrue: it says "check-commercial-manager-isolation.js fails
+# the build if one appears", and a check nothing invokes fails nothing. They ran only when someone
+# remembered to run them by hand — the same shape as the `spa-check.js | tail -1` outage, where the
+# checker that would have caught it already existed.
+#
+# The isolation one is the load-bearing claim of the whole design: the employee's require graph
+# contains no transport, no model client and no fetch wrapper, so its consequential work CANNOT
+# terminate anywhere but a held approval. That is a property of the graph, and this walks it.
+pf_step "the Commercial Manager can reach no transport and no model client" node scripts/check-commercial-manager-isolation.js
+# Every enforcement call states its cap, and the aggregate clamp cannot be defaulted away. Written
+# because `aggregateCeilingUsd(null)` returned 0 — Number(null) is 0 — so a null cap read as "spend
+# nothing" while looking like a ceiling.
+pf_step "every AI spend path asks for the aggregate ceiling" node scripts/check-budget-ceiling-wiring.js
+# The eleven Cloud Office tables, applied against a POPULATED database, with every pre-existing
+# table's shape and row count compared before and after, then applied a second time for idempotency.
+# "Additive" is otherwise a claim about a migration nobody ran against data.
+pf_step "the Cloud Office migration is additive and idempotent" node scripts/check-cloud-office-migration-db.js
+# The employee's three commercial reads, run against real Postgres with the column types db.js
+# actually declares. The units classify 42703 as "absent", so a MISSPELLED COLUMN would not crash a
+# shift — it would report `inq_waiting=absent` and the briefing would read as a schema problem
+# rather than a typo. Here Postgres is made to emit 42703 and 42P01 for real.
+pf_step "the commercial units' SQL runs on real Postgres" node scripts/check-commercial-units-sql.js
 # The LEGACY weekly RFQ cron — the one that sends real supplier email with no approval boundary.
 # It resolved its sender with `... AND is_active=1` and a hardcoded fallback to a named human, so
 # DEACTIVATING a departed director SELECTED him. The mailer is a spy here, so "never called" is
