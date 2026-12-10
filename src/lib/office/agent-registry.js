@@ -75,6 +75,47 @@ const PURPOSES = Object.freeze([
   'classification',
 ]);
 
+// ── IS RUNNING IT TWICE HARMLESS? ───────────────────────────────────────────
+//
+// Ported from M7's worker/task-types.js (owner authorization 2026-12-09 §1: "Reuse the pure
+// re-executability mechanism within the existing agent registry"). The module itself was NOT
+// ported: its require closure reaches the whole worker credential authority, which the same
+// directive forbids. What is taken is the rule and a pure function over it.
+//
+// The rule, in M7's own words:
+//
+//   "Whether re-running is safe is a property of the WORK, not of the lease, and only the work can
+//   declare it. Default is FALSE for anything not stated. A type that forgets to declare it is
+//   treated as unsafe to repeat, which is the failure in the harmless direction."
+//
+// ── WHY THIS REGISTRY NEEDED IT ─────────────────────────────────────────────
+//
+// resolveUnknown already required a named human and a finding, which is the "somebody must own
+// accepting the uncertainty" half. But it accepted `outcome: 'released'` — meaning "it did not
+// happen, and may be redone" — for ANY purpose. So an `outreach` claim whose outcome nobody knows
+// could be released back to available and picked up by the next shift, which is one email becoming
+// two. The registry could not tell `research` from `outreach`, and they are not remotely the same
+// risk.
+//
+// Owner directive §3/§6: "Retries must not create duplicate emails or external transactions. An
+// ambiguous provider response requires reconciliation rather than automatic retransmission."
+//
+// TRUE means a second attempt produces the same effect, not merely that it is cheap. Anything that
+// transmits, or that writes a record somebody downstream treats as new, is FALSE — and `enrich` is
+// FALSE because whether it upserts or appends depends on the writer, and an unknown answer there
+// resolves to the cautious one.
+const REEXECUTABLE = Object.freeze({
+  research: true,          // reading and searching; the same research twice is the same research
+  sourcing: true,          // likewise: a survey of suppliers, not a message to one
+  classification: true,    // an assessment overwrites with the same verdict
+  status_update: true,     // a report run twice is the same report; there is no record to duplicate
+  outreach: false,         // transmits
+  follow_up: false,        // transmits
+  rfq: false,              // transmits a letter a supplier will read
+  quotation: false,        // produces a record a customer may be shown; a second is a second quote
+  enrich: false,           // may append rather than upsert; unknown resolves to the cautious answer
+});
+
 const CLAIM_STATES = Object.freeze(['held', 'done', 'unknown', 'released']);
 
 const DEFAULT_LEASE_MS = 15 * 60 * 1000;
@@ -425,6 +466,7 @@ async function settleWork(ctx, {
 // sweep that cleared `unknown` would reintroduce exactly the hazard the state exists to prevent.
 async function resolveUnknown(ctx, {
   subjectType, subjectId, purpose, window = ONCE, resolvedBy, finding, outcome,
+  overrideReason = null,
 }, deps = {}) {
   assertContext(ctx);
   if (!resolvedBy) return { resolved: false, reason: 'no_resolver' };
@@ -433,6 +475,14 @@ async function resolveUnknown(ctx, {
   }
   if (!['done', 'released'].includes(outcome)) {
     return { resolved: false, reason: 'outcome must be done (it did happen) or released (it did not, and may be redone)' };
+  }
+  // `released` means "it did not happen, and may be redone". For work that transmits, that
+  // sentence is the one that turns an unknown outcome into a second email. `done` is always
+  // available and needs no override: accepting that the work DID happen closes the claim without
+  // anybody repeating it.
+  if (outcome === 'released') {
+    const e = reattemptEligibility(purpose, { overrideReason });
+    if (!e.eligible) return { resolved: false, reason: e.code, detail: e.detail };
   }
   const now = clock(deps);
   const wk = windowKey(window, now);
@@ -450,6 +500,39 @@ async function resolveUnknown(ctx, {
   await logWork(ctx, { subject_type: subjectType, subject_id: subjectId, purpose, window_key: wk,
     outcome: `unknown_resolved_${outcome}`, detail: `${resolvedBy}: ${finding}` }, deps);
   return { resolved: true, state: res.rows[0].state };
+}
+
+/** Is a second attempt at this purpose safe? Unlisted purposes are NOT. */
+function isReexecutable(purpose) {
+  return REEXECUTABLE[purpose] === true;
+}
+
+/**
+ * May an unknown claim for this purpose be released so the work can be attempted again?
+ *
+ * Pure. Mirrors M7's reattemptEligibility: an unknown purpose refuses, a non-re-executable one
+ * refuses and says resolution is a human act, and a re-executable one still needs a recorded reason
+ * because the outcome of the first attempt is unknown and somebody must own accepting that.
+ */
+function reattemptEligibility(purpose, { overrideReason = null } = {}) {
+  if (!PURPOSES.includes(purpose)) {
+    return { eligible: false, code: 'unknown_purpose',
+      detail: `'${purpose}' is not in the allowlist, so nothing is known about whether repeating `
+        + 'it is safe' };
+  }
+  if (!isReexecutable(purpose)) {
+    return { eligible: false, code: 'not_reexecutable',
+      detail: `'${purpose}' does not declare itself re-executable, so a second attempt could `
+        + 'duplicate an effect that may already have happened. Resolution is a human act: '
+        + 'establish what the first attempt did, then settle it as done.' };
+  }
+  const reasonOk = Boolean(overrideReason && String(overrideReason).trim().length >= 10);
+  if (!reasonOk) {
+    return { eligible: false, code: 'override_reason_required',
+      detail: 'releasing an unknown claim needs a recorded reason of at least 10 characters — the '
+        + 'outcome of the first attempt is unknown and somebody must own accepting that' };
+  }
+  return { eligible: true, detail: `'${purpose}' is re-executable and the override is recorded` };
 }
 
 // ── SHARED BUSINESS CONTEXT ─────────────────────────────────────────────────
@@ -486,6 +569,7 @@ async function contextForSubject(ctx, { subjectType, subjectId, limit = 25 }, de
 
 module.exports = {
   SESSION_KINDS, SUBJECT_TYPES, PURPOSES, CLAIM_STATES, DDL,
+  REEXECUTABLE, isReexecutable, reattemptEligibility,
   DEFAULT_LEASE_MS, SESSION_STALE_MS, ONCE,
   migrateAgentRegistry, newSessionId, windowKey, dayWindow,
   registerSession, heartbeatSession, endSession, activeWork,

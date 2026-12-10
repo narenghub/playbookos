@@ -161,7 +161,9 @@ test('REAL SQL: ENDING A SESSION TURNS ITS HELD CLAIMS INTO unknown, and unknown
 test('REAL SQL: resolveUnknown CANNOT take a held claim', async () => {
   const { db, deps } = realDb();
   await reg.claimWork(CTX, { ...SUBJ, sessionId: 's-a' }, deps);
-  const r = await reg.resolveUnknown(CTX, { ...SUBJ, resolvedBy: 'naren', finding: 'assuming this is fine', outcome: 'released' }, deps);
+  // `done` for the same reason as the in-memory twin: the property under test is that a HELD claim
+  // is not unknown, and `released` on outreach is now refused earlier by the re-executability gate.
+  const r = await reg.resolveUnknown(CTX, { ...SUBJ, resolvedBy: 'naren', finding: 'assuming this is fine', outcome: 'done' }, deps);
   assert.equal(r.resolved, false);
   assert.equal(r.reason, 'not_unknown');
   assert.equal(rowsOf(db, 'SELECT state FROM office_work_claims')[0].state, 'held',
@@ -173,9 +175,18 @@ test('REAL SQL: resolveUnknown releases only from unknown, and then the subject 
   await reg.registerSession(CTX, { sessionId: 's-a', kind: 'worker' }, deps);
   await reg.claimWork(CTX, { ...SUBJ, sessionId: 's-a' }, deps);
   await reg.endSession(CTX, { sessionId: 's-a' }, deps);
-  const r = await reg.resolveUnknown(CTX, { ...SUBJ, resolvedBy: 'naren', finding: 'checked the sent folder; nothing went out', outcome: 'released' }, deps);
+  // Release-then-workable is a property of RE-EXECUTABLE work only. SUBJ is outreach, where a
+  // second attempt could duplicate a letter a supplier already read, so the gate refuses it.
+  // Research carries the same state transition without that risk.
+  // Its OWN session: s-a was already ended above, so claiming on it and ending it again leaves the
+  // claim held rather than unknown, and the test fails with not_unknown having proven nothing.
+  const RESEARCH = { subjectType: 'supplier', subjectId: 'sup-spectrum', purpose: 'research' };
+  await reg.registerSession(CTX, { sessionId: 's-r', kind: 'worker' }, deps);
+  await reg.claimWork(CTX, { ...RESEARCH, sessionId: 's-r' }, deps);
+  await reg.endSession(CTX, { sessionId: 's-r' }, deps);
+  const r = await reg.resolveUnknown(CTX, { ...RESEARCH, resolvedBy: 'naren', finding: 'checked the sent folder; nothing went out', outcome: 'released', overrideReason: 'nothing written, safe to repeat' }, deps);
   assert.equal(r.resolved, true, r.reason);
-  assert.equal((await reg.claimWork(CTX, { ...SUBJ, sessionId: 's-b' }, deps)).claimed, true);
+  assert.equal((await reg.claimWork(CTX, { ...RESEARCH, sessionId: 's-b' }, deps)).claimed, true);
 });
 
 test('REAL SQL: a lease can be renewed ONLY by the session holding it', async () => {

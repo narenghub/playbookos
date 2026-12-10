@@ -229,21 +229,37 @@ test('UNKNOWN is only escapable through an explicit, accounted resolution', asyn
   await reg.claimWork(CTX, { ...SUBJ, sessionId: 's-a' }, f.deps);
   await reg.endSession(CTX, { sessionId: 's-a' }, f.deps);
 
-  // No resolver, a token finding, and a nonsense outcome are each refused.
-  assert.equal((await reg.resolveUnknown(CTX, { ...SUBJ, finding: 'checked the mailbox, nothing sent', outcome: 'released' }, f.deps)).reason, 'no_resolver');
-  assert.match((await reg.resolveUnknown(CTX, { ...SUBJ, resolvedBy: 'naren', finding: 'ok', outcome: 'released' }, f.deps)).reason, /finding of at least 10/);
+  // No resolver, a token finding, and a nonsense outcome are each refused. These guards are about
+  // the RESOLUTION and not the work, so `done` is used: SUBJ is an outreach claim, and since the
+  // re-executability gate landed, `released` on outreach is refused by that gate instead — which
+  // would make these three assertions pass for the wrong reason.
+  assert.equal((await reg.resolveUnknown(CTX, { ...SUBJ, finding: 'checked the mailbox, nothing sent', outcome: 'done' }, f.deps)).reason, 'no_resolver');
+  assert.match((await reg.resolveUnknown(CTX, { ...SUBJ, resolvedBy: 'naren', finding: 'ok', outcome: 'done' }, f.deps)).reason, /finding of at least 10/);
   assert.match((await reg.resolveUnknown(CTX, { ...SUBJ, resolvedBy: 'naren', finding: 'checked the sent folder; nothing went out', outcome: 'maybe' }, f.deps)).reason, /outcome must be/);
 
-  const r = await reg.resolveUnknown(CTX, { ...SUBJ, resolvedBy: 'naren', finding: 'checked the sent folder; nothing went out', outcome: 'released' }, f.deps);
-  assert.equal(r.resolved, true);
-  assert.equal((await reg.claimWork(CTX, { ...SUBJ, sessionId: 's-b' }, f.deps)).claimed, true,
-    'once a human has established what happened, the subject is workable again');
+  // "Once a human has established what happened, the subject is workable again" holds only for
+  // work a second attempt cannot duplicate. SUBJ is outreach, so the same release is now refused
+  // (agent-registry-reattempt.test.js) — the original property is kept here on research, which is
+  // declared re-executable, with the recorded reason the gate requires.
+  const RESEARCH = { subjectType: 'supplier', subjectId: 'sup-spectrum', purpose: 'research' };
+  await reg.registerSession(CTX, { sessionId: 's-r', kind: 'worker' }, f.deps);
+  await reg.claimWork(CTX, { ...RESEARCH, sessionId: 's-r' }, f.deps);
+  await reg.endSession(CTX, { sessionId: 's-r' }, f.deps);
+  const r = await reg.resolveUnknown(CTX, { ...RESEARCH, resolvedBy: 'naren',
+    finding: 'checked the sent folder; nothing went out',
+    outcome: 'released', overrideReason: 'nothing was written, safe to research again' }, f.deps);
+  assert.equal(r.resolved, true, r.reason);
+  assert.equal((await reg.claimWork(CTX, { ...RESEARCH, sessionId: 's-b' }, f.deps)).claimed, true,
+    'once a human has established what happened, re-executable work is workable again');
 });
 
 test('resolveUnknown works ONLY from unknown — it is not a way to steal a held claim', async () => {
   const f = fakeDb({});
   await reg.claimWork(CTX, { ...SUBJ, sessionId: 's-a' }, f.deps);
-  const r = await reg.resolveUnknown(CTX, { ...SUBJ, resolvedBy: 'naren', finding: 'I think it is fine honestly', outcome: 'released' }, f.deps);
+  // `done`, not `released`: this test is about STATE — a held claim is not unknown — and on an
+  // outreach subject `released` is now refused by the re-executability gate first, so the
+  // assertion would pass without ever exercising the state guard it exists for.
+  const r = await reg.resolveUnknown(CTX, { ...SUBJ, resolvedBy: 'naren', finding: 'I think it is fine honestly', outcome: 'done' }, f.deps);
   assert.equal(r.resolved, false);
   assert.equal(r.reason, 'not_unknown');
 });
