@@ -247,6 +247,13 @@ pf_step "the Commercial Manager can reach no transport and no model client" node
 # because `aggregateCeilingUsd(null)` returned 0 — Number(null) is 0 — so a null cap read as "spend
 # nothing" while looking like a ceiling.
 pf_step "every AI spend path asks for the aggregate ceiling" node scripts/check-budget-ceiling-wiring.js
+# And that the aggregate is an AGGREGATE. capFor resolves a cap PER AGENT and "*" is a per-agent
+# DEFAULT, so '{"*": 20}' gives eleven agents twenty dollars each while reading exactly like the
+# founder's figure — the misreport the directive forbids. Eleven agents are raced against one pool
+# on a real server, because two stubbed callers do not contend for a row lock and a stub test would
+# pass whether the SQL arbitrates or not. The decisive assertion is the PAIR: the same eleven
+# against a large pool must all be granted, or the small-pool result proves nothing.
+pf_step "the \$20 is one allowance, not twenty dollars each" node scripts/check-llm-aggregate-budget-db.js
 # The eleven Cloud Office tables, applied against a POPULATED database, with every pre-existing
 # table's shape and row count compared before and after, then applied a second time for idempotency.
 # "Additive" is otherwise a claim about a migration nobody ran against data.

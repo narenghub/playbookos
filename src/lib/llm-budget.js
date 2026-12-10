@@ -56,6 +56,36 @@ function capFor(agent, caps) {
   return typeof c === 'number' && c >= 0 ? c : null;
 }
 
+// ── THE AGGREGATE POOL ──────────────────────────────────────────────────────
+//
+// capFor resolves a cap PER AGENT, and `"*"` is a per-agent DEFAULT rather than a shared pool. So
+// LLM_AGENT_DAILY_CAPS_USD = '{"*": 20}' gives each of eleven agents twenty dollars — up to $220.
+// That is precisely the reading the founder ruled out:
+//
+//   "The $20 budget is an AGGREGATE pilot budget, not $20 per employee or per policy."
+//
+// The pool is one extra row in the same table, under a key no agent can be called, reserved
+// against in the SAME atomic statement as the agent's own row. Both must have room or neither is
+// reserved — so eleven agents contend for one allowance instead of each holding their own.
+//
+// There is deliberately NO way to switch the pool off. A numeric override exists because the figure
+// will change when the pilot ends, but "unset" means the founder's figure rather than "unbounded":
+// an aggregate that disappears when a variable is missing is the failure this whole file is about.
+const POOL_AGENT = '*aggregate*';
+
+function poolCapUsd(env = process.env) {
+  const raw = env.LLM_AGGREGATE_DAILY_CAP_USD;
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return require('./pilot-budget').PILOT_AGGREGATE_USD;
+  }
+  const n = Number(raw);
+  // Number('') is 0 and Number(null) is 0 — both already excluded above, because a $0 pool read as
+  // "spend nothing" while looking like a configured ceiling. A junk value falls back to the
+  // founder's figure rather than to no limit.
+  if (!Number.isFinite(n) || n < 0) return require('./pilot-budget').PILOT_AGGREGATE_USD;
+  return n;
+}
+
 /**
  * Reserve `worstUsd` for `agent` today. Returns:
  *   { allowed: true, reservation }     — reserved (or mode off)
@@ -68,33 +98,126 @@ async function reserve(agent, worstUsd, deps = {}, env = process.env) {
   if (stopped.has(agent)) {
     if (mode === 'enforce') return { allowed: false, reason: `agent "${agent}" is stopped (LLM_AGENT_STOP)` };
   }
+  // An agent literally named POOL_AGENT would make the two-row upsert below conflict with itself
+  // ("ON CONFLICT DO UPDATE command cannot affect row a second time") and would spend the pool
+  // under its own cap. Refused rather than reconciled — the name is reserved.
+  if (agent === POOL_AGENT) {
+    return { allowed: false, reason: `"${POOL_AGENT}" is the reserved aggregate key and cannot be an agent` };
+  }
   const cap = capFor(agent, caps);
+  const pool = poolCapUsd(env);
   const day = (deps.now ? deps.now() : new Date()).toISOString().slice(0, 10);
   const w = Number(worstUsd) || 0;
+  const keys = [agent, POOL_AGENT];
+
+  // Both rows, so the statement below can lock and test both.
   await q(deps)(
-    `INSERT INTO llm_budget_day (day, agent, cap_usd) VALUES ($1, $2, $3)
-     ON CONFLICT (day, agent) DO UPDATE SET cap_usd = EXCLUDED.cap_usd`, [day, agent, cap]);
+    `INSERT INTO llm_budget_day (day, agent, cap_usd) VALUES ($1, $2, $3), ($1, $4, $5)
+     ON CONFLICT (day, agent) DO UPDATE SET cap_usd = EXCLUDED.cap_usd`,
+    [day, agent, cap, POOL_AGENT, pool]);
+
+  // ── ONE STATEMENT, BOTH ROWS, ALL OR NOTHING ────
+  //
+  // The agent's cap and the shared pool are tested together and incremented together. Two separate
+  // UPDATEs would need a compensating release when the second failed, and a crash between them
+  // would leave the pool holding a reservation for a call that was never sent.
+  //
+  // `ORDER BY agent` inside the locking CTE gives every caller the SAME lock order, so two agents
+  // reserving at once cannot deadlock by taking the rows in opposite orders.
+  //
+  // `bool_and` over zero rows is NULL, and `NULL AND ...` is NULL, so a missing row does not
+  // reserve.
+  //
+  // `n = $4` is NOT redundant with the JavaScript row-count check below, and the difference is the
+  // reason it is here. If one row were missing, this clause stops the UPDATE firing at all; without
+  // it the UPDATE would increment the row that DOES exist — a partial reservation, already written —
+  // and the JavaScript would then refuse a call whose allowance had been taken. One prevents the
+  // partial write; the other only notices the shortfall afterwards.
+  //
+  // It is deliberately NOT covered by a test, because it is unreachable through reserve(): the
+  // two-row upsert immediately above guarantees both rows on the same connection. Mutating it away
+  // is therefore survivable, which is recorded here rather than papered over with a test that
+  // reaches around reserve() to manufacture the case.
   const r = await q(deps)(
-    `UPDATE llm_budget_day SET reserved_usd = reserved_usd + $3
-      WHERE day = $1 AND agent = $2 AND (cap_usd IS NULL OR spent_usd + reserved_usd + $3 <= cap_usd)
-      RETURNING spent_usd, reserved_usd, cap_usd`, [day, agent, w]);
-  if (r.rows.length === 1) {
-    const row = r.rows[0];
-    return { allowed: true, reservation: { day, agent, worstUsd: w }, usedFraction: row.cap_usd ? (Number(row.spent_usd) + Number(row.reserved_usd)) / Number(row.cap_usd) : null };
+    `WITH locked AS (
+       SELECT agent, spent_usd, reserved_usd, cap_usd
+         FROM llm_budget_day
+        WHERE day = $1 AND agent = ANY($2::text[])
+        ORDER BY agent
+          FOR UPDATE
+     ), verdict AS (
+       SELECT bool_and(cap_usd IS NULL OR spent_usd + reserved_usd + $3 <= cap_usd) AS pass,
+              count(*)::int AS n
+         FROM locked
+     )
+     UPDATE llm_budget_day b
+        SET reserved_usd = b.reserved_usd + $3
+      WHERE b.day = $1 AND b.agent = ANY($2::text[])
+        AND (SELECT pass AND n = $4 FROM verdict)
+      RETURNING b.agent, b.spent_usd, b.reserved_usd, b.cap_usd`,
+    [day, keys, w, keys.length]);
+
+  if (r.rows.length === keys.length) {
+    const mine = r.rows.find((x) => x.agent === agent) || r.rows[0];
+    const poolRow = r.rows.find((x) => x.agent === POOL_AGENT);
+    const frac = (row) => (row && row.cap_usd
+      ? (Number(row.spent_usd) + Number(row.reserved_usd)) / Number(row.cap_usd) : null);
+    return {
+      allowed: true,
+      reservation: { day, agent, worstUsd: w, agents: keys },
+      usedFraction: frac(mine),
+      poolUsedFraction: frac(poolRow),
+    };
   }
+
+  // Which ceiling refused it? The caller is told, because "budget exceeded" without saying WHICH
+  // budget sends someone to raise the wrong number.
+  let which = 'a daily ceiling';
+  try {
+    const s = await q(deps)(
+      `SELECT agent, cap_usd, spent_usd, reserved_usd FROM llm_budget_day
+        WHERE day = $1 AND agent = ANY($2::text[])`, [day, keys]);
+    const over = s.rows.filter((x) => x.cap_usd !== null
+      && Number(x.spent_usd) + Number(x.reserved_usd) + w > Number(x.cap_usd));
+    if (over.length) {
+      which = over.map((x) => (x.agent === POOL_AGENT
+        ? `the AGGREGATE pool of $${Number(x.cap_usd)}`
+        : `agent "${x.agent}"'s cap of $${Number(x.cap_usd)}`)).join(' and ');
+    }
+  } catch (_) { /* the reason is a courtesy; the refusal already stands */ }
+
   const col = mode === 'enforce' ? 'refused' : 'would_refuse';
-  await q(deps)(`UPDATE llm_budget_day SET ${col} = ${col} + 1 WHERE day = $1 AND agent = $2`, [day, agent]);
-  if (mode === 'enforce') return { allowed: false, reason: `agent "${agent}" daily LLM budget of $${cap} would be exceeded (worst case $${w.toFixed(4)})` };
-  return { allowed: true, reservation: null, wouldRefuse: true };
+  // Counted on BOTH rows, so a pool exhausted by other agents is visible on the pool row rather
+  // than only as a tally against whichever agent happened to arrive last.
+  await q(deps)(
+    `UPDATE llm_budget_day SET ${col} = ${col} + 1 WHERE day = $1 AND agent = ANY($2::text[])`,
+    [day, keys]);
+
+  if (mode === 'enforce') {
+    return { allowed: false,
+      reason: `${which} would be exceeded (worst case $${w.toFixed(4)})` };
+  }
+  return { allowed: true, reservation: null, wouldRefuse: true, wouldRefuseBecause: which };
 }
 
-/** Release the reservation and record what was spent (actual, or the worst case when unknown). */
+/**
+ * Release the reservation and record what was spent (actual, or the worst case when unknown).
+ *
+ * Releases EVERY row the reservation drew on. A settle that released only the agent's row would
+ * leave the pool holding that worst case until the 30-minute expiry, so one agent's completed call
+ * would keep the whole office's allowance locked up.
+ */
 async function settle(reservation, spentUsd, deps = {}) {
   if (!reservation) return;
   const spent = Number.isFinite(spentUsd) ? spentUsd : reservation.worstUsd;
+  // `agents` is absent on a reservation made by an older process; fall back to its single agent so
+  // a rolling deploy settles rather than throws.
+  const keys = Array.isArray(reservation.agents) && reservation.agents.length
+    ? reservation.agents : [reservation.agent];
   await q(deps)(
     `UPDATE llm_budget_day SET reserved_usd = GREATEST(0, reserved_usd - $3), spent_usd = spent_usd + $4
-      WHERE day = $1 AND agent = $2`, [reservation.day, reservation.agent, reservation.worstUsd, spent]);
+      WHERE day = $1 AND agent = ANY($2::text[])`,
+    [reservation.day, keys, reservation.worstUsd, spent]);
 }
 
-module.exports = { reserve, settle, config, capFor, DDL };
+module.exports = { reserve, settle, config, capFor, poolCapUsd, POOL_AGENT, DDL };

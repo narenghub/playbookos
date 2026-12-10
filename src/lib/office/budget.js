@@ -77,7 +77,11 @@ const DAILY_CAP_USD = 100;
 // only ever ask for something MORE restrictive: omitting a cap yields $20, asking for $50 yields
 // $20, asking for $5 yields $5. There is no parameter through which a caller raises its own
 // ceiling — the same structural choice as the company never being caller-supplied.
-const PILOT_AGGREGATE_USD = 20;
+//
+// The figure itself now lives in src/lib/pilot-budget.js, because llm-budget.js needs the SAME
+// number over a DIFFERENT ledger (llm_budget_day, which is where real agent spend actually lands)
+// and two copies of "20" are two chances for the ceiling to drift from the ceiling.
+const { PILOT_AGGREGATE_USD } = require('../pilot-budget');
 
 /**
  * The operative daily ceiling for a caller that asked for `requested`.
