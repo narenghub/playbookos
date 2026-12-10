@@ -502,6 +502,63 @@ async function resolveUnknown(ctx, {
   return { resolved: true, state: res.rows[0].state };
 }
 
+// ── WHAT THE OFFICE DID, FOR THE FOUNDER'S BRIEFING ────────────────────────
+//
+// This module owns office_agent_sessions, office_work_claims and office_work_events, so the
+// aggregate reads belong here rather than in a briefing assembling its own SQL — the same
+// ownership rule campaign.test.js enforces for the campaign tables, and the reason briefing.js
+// reads through this instead of querying directly.
+//
+// Throws rather than returning zeros. The caller classifies a failed read as unknown, and an
+// unknown count is not the same fact as none.
+async function workSummary(ctx, { day = null, findingLimit = 25, sessionLimit = 20 } = {}, deps = {}) {
+  assertContext(ctx);
+  const query = q(deps);
+  const co = ctx.companyId;
+  const isoDay = day || new Date(clock(deps)).toISOString().slice(0, 10);
+
+  const byState = await query(
+    `SELECT state, COUNT(*)::int AS n FROM office_work_claims
+      WHERE company_id = $1 GROUP BY state`, [co]);
+  const counts = { held: 0, done: 0, unknown: 0, released: 0 };
+  for (const r of byState.rows) if (r.state in counts) counts[r.state] = r.n;
+
+  const today = await query(
+    `SELECT COUNT(*)::int AS n FROM office_work_claims
+      WHERE company_id = $1 AND state = 'done' AND settled_at::date = $2::date`, [co, isoDay]);
+
+  const sessions = await query(
+    `SELECT session_id, kind, agent, label, started_at, ended_at
+       FROM office_agent_sessions WHERE company_id = $1
+      ORDER BY started_at DESC LIMIT ${Number(sessionLimit) || 20}`, [co]);
+
+  const findings = await query(
+    `SELECT subject_type, subject_id, purpose, state, finding, settled_at
+       FROM office_work_claims WHERE company_id = $1 AND finding IS NOT NULL
+      ORDER BY settled_at DESC NULLS LAST LIMIT ${Number(findingLimit) || 25}`, [co]);
+
+  const subjects = await query(
+    `SELECT subject_type, COUNT(DISTINCT subject_id)::int AS n FROM office_work_claims
+      WHERE company_id = $1 GROUP BY subject_type`, [co]);
+
+  return {
+    counts,
+    done_today: today.rows[0].n,
+    sessions: sessions.rows.map((r) => ({
+      session_id: r.session_id, kind: r.kind, agent: r.agent, label: r.label,
+      started_at: r.started_at, ended_at: r.ended_at,
+      status: r.ended_at ? 'finished' : 'open',
+    })),
+    findings: findings.rows.map((r) => ({
+      subject: `${r.subject_type}:${r.subject_id}`, purpose: r.purpose, state: r.state,
+      finding: r.finding, at: r.settled_at,
+    })),
+    // Distinct subjects TOUCHED, by type. The honest name for this is "worked", not "discovered":
+    // a claim records that somebody acted on a subject, not that the subject is new.
+    subjects_worked: Object.fromEntries(subjects.rows.map((r) => [r.subject_type, r.n])),
+  };
+}
+
 /** Is a second attempt at this purpose safe? Unlisted purposes are NOT. */
 function isReexecutable(purpose) {
   return REEXECUTABLE[purpose] === true;
@@ -573,5 +630,5 @@ module.exports = {
   DEFAULT_LEASE_MS, SESSION_STALE_MS, ONCE,
   migrateAgentRegistry, newSessionId, windowKey, dayWindow,
   registerSession, heartbeatSession, endSession, activeWork,
-  claimWork, renewClaim, settleWork, resolveUnknown, contextForSubject,
+  claimWork, renewClaim, settleWork, resolveUnknown, contextForSubject, workSummary,
 };

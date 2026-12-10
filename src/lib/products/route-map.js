@@ -195,6 +195,12 @@ const INTERNAL = [
   // consequential route on the platform — it is the one that can put something in front of a real
   // supplier — so filing it under one product would narrow who is understood to be answerable for it.
   'POST /api/approvals/:id/release',
+  // Operating the office. 'internal' for the same reason as the approval surface: the employee
+  // works whatever is on the board — federal opportunities today, private-sector prospects next —
+  // so filing its trigger under one product would narrow who is understood to be answerable. The
+  // briefing aggregates the whole company's commercial position and belongs to no single product
+  // by construction.
+  'POST /api/office/commercial-manager/run', 'GET /api/office/briefing',
   // The operating-policy surface is 'internal' for exactly the reasons above, and one more. An
   // autonomy policy authorizes a CLASS of action across every product — a supplier RFQ, a buyer
   // quotation — so like office_approvals there is no single product to file it under. And the halt

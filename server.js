@@ -338,6 +338,10 @@ app.use('/api', require('./src/api/approvals.routes'));
 // frozen payload must carry the policy's id and the sha256 of its exact terms. So this spends the
 // one approval authority rather than adding a second, and `halt` writes the existing kill switch.
 app.use('/api', require('./src/api/autonomy-policies.routes'));
+// Operating the office from the application: trigger a shift, and read what the office actually
+// did. Both adminOnly. The trigger calls the SAME runShift the cron calls, so it adds no authority
+// — the employee's module graph still reaches no transport and no model client.
+app.use('/api', require('./src/api/office-operations.routes'));
 // The workflow half of the federal surface: capability registration, assignments and their
 // acknowledgment/completion/escalation, verification-task settlement, proposal assembly, owner
 // approval, and submission/outcome RECORDING. Mounted after prpa.routes so a collision would be

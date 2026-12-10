@@ -870,9 +870,44 @@ async function recordSend(ctx, { campaignId, address, claimedBy, approvalId = nu
   }
 }
 
+// ── COUNTS, FOR THE FOUNDER'S BRIEFING ──────────────────────────────────────
+//
+// This module is the SINGLE accessor of its four tables, and campaign.test.js enforces that by
+// sweeping src, scripts and public for any other file naming them in SQL. office/briefing.js needed
+// campaign totals and queried `office_campaigns` and `office_campaign_sends` directly, which that
+// sweep caught immediately.
+//
+// The accessor is the fix rather than dropping the metrics: a briefing with no campaign numbers
+// would be answering §7 with a gap, and a second module reading these tables is how the ownership
+// this test protects decays. Read-only, company-scoped by equality, and it throws rather than
+// returning zeros — the caller classifies an unreadable count as unknown, which is not the same
+// thing as none.
+async function campaignCounts(ctx, deps = {}) {
+  assertContext(ctx);
+  const query = q(deps);
+  const prepared = await query(
+    `SELECT COUNT(*)::int AS n FROM office_campaigns WHERE company_id = $1`, [ctx.companyId]);
+  const active = await query(
+    `SELECT COUNT(*)::int AS n FROM office_campaigns WHERE company_id = $1 AND status = 'active'`,
+    [ctx.companyId]);
+  const sends = await query(
+    `SELECT COUNT(*)::int AS n FROM office_campaign_sends WHERE company_id = $1`, [ctx.companyId]);
+  const suppressed = await query(
+    `SELECT COUNT(*)::int AS n FROM office_campaign_suppressions WHERE company_id = $1`,
+    [ctx.companyId]);
+  return {
+    prepared: prepared.rows[0].n,
+    active: active.rows[0].n,
+    // A send row is a TRANSMISSION, which is the number the founder asked for by name.
+    sends: sends.rows[0].n,
+    suppressed: suppressed.rows[0].n,
+  };
+}
+
 module.exports = {
   STATUSES, SUPPRESSION_REASONS, EVENT_TYPES, TERMS_FIELDS, DDL,
   DEFAULT_BOUNCE_RATE, DEFAULT_COMPLAINT_RATE, DEFAULT_MIN_SAMPLE,
+  campaignCounts,
   migrateCampaigns, digestOf, termsOf, canonical,
   createCampaign, activateCampaign, getCampaign, terminateCampaign,
   suppress, unsubscribe, suppressionState,
