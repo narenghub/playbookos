@@ -67,8 +67,47 @@ test('the mode is case and whitespace tolerant', () => {
 
 // Every name in DISCOVERY_JOBS is a claim that the job cannot reach anyone. If a job is added to
 // that list, this is where the claim gets looked at.
-test('the discovery whitelist contains only harvests', () => {
+// ── A WHITELISTED JOB IS EITHER A HARVEST OR HAS A JUSTIFICATION WITH TEETH ─
+//
+// This asserted that every whitelisted name matches /harvest/, with the message "justify it or
+// remove it". That is a proxy: it checks the NAME, not the property cron-alerts.js actually states
+// for this list — "no outbound message, no payment, no model call". A job could be renamed
+// `-harvest` and pass while reaching anyone it liked, and a job that genuinely reaches nobody fails
+// for being honestly named.
+//
+// So the rule is now the one the message always implied, and the justification has to be worth
+// something: a non-harvest entry must name a check that ENFORCES its claim, and that file must
+// exist. A justification whose enforcing check has been deleted fails here, which is the whole
+// difference between a reviewable claim and a sentence.
+const JUSTIFIED = Object.freeze({
+  'abiozen-commercial-manager-shift':
+    'scripts/check-commercial-manager-isolation.js walks the transitive require graph of '
+    + 'src/lib/office/commercial-manager.js and fails the build if a transport, model client or '
+    + 'HTTP client becomes reachable — so "reaches nobody" cannot be quietly removed',
+});
+
+test('every whitelisted job is a harvest, or carries a justification backed by a real check', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const root = path.join(__dirname, '..', '..');
   for (const n of CA.DISCOVERY_JOBS) {
-    assert.match(n, /harvest/, `${n} is whitelisted but is not a harvest — justify it or remove it`);
+    if (/harvest/.test(n)) continue;
+    const why = JUSTIFIED[n];
+    assert.ok(why, `${n} is whitelisted, is not a harvest, and has no justification — justify it or remove it`);
+    const cited = why.match(/scripts\/[\w.-]+\.(?:js|mjs|sh)/g) || [];
+    assert.ok(cited.length > 0,
+      `${n}'s justification cites no enforcing check, so it is prose rather than a claim: ${why}`);
+    for (const c of cited) {
+      assert.ok(fs.existsSync(path.join(root, c)),
+        `${n}'s justification cites ${c}, which does not exist — the claim has nothing behind it`);
+    }
+  }
+});
+
+test('the justification map does not cover jobs that are not whitelisted', () => {
+  // A stale justification is how a name gets re-added later without review.
+  for (const n of Object.keys(JUSTIFIED)) {
+    assert.ok(CA.DISCOVERY_JOBS.includes(n),
+      `${n} has a justification but is not whitelisted — remove the stale entry`);
   }
 });

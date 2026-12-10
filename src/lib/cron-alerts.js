@@ -31,6 +31,22 @@ const CRON_MODES = Object.freeze(['all', 'discovery_only', 'off']);
 const DISCOVERY_JOBS = Object.freeze([
   'sam-gov-harvest-3h',
   'grants-gov-harvest-6h',
+  // The ABIOZEN AI Commercial Manager's shift. It reads the opportunity board, assesses what nobody
+  // has assessed through the existing tracker, and writes office_work_claims and office_work_events
+  // — our own tables. It sends nothing, pays nothing and calls no model.
+  //
+  // THE CLAIM ABOVE IS ENFORCED, NOT ASSERTED, WHICH IS WHY IT BELONGS HERE. The two names above it
+  // are reviewed by reading them. This one is checked by
+  // scripts/check-commercial-manager-isolation.js, which walks the TRANSITIVE require graph of
+  // src/lib/office/commercial-manager.js — 15 files — and fails the build if a transport, a model
+  // client or an HTTP client becomes reachable from any of them. Planting the mailer, the Anthropic
+  // SDK two hops away, and a bare global fetch each fail it. So "cannot reach anyone" is a property
+  // a commit cannot quietly remove.
+  //
+  // Added because staging runs CRON_MODE=discovery_only, and without this line the shift was
+  // SKIPPED_BY_ENVIRONMENT — the employee would never have run there, and a scheduled job that
+  // never fires produces no error, which is the failure this file's own header warns about.
+  'abiozen-commercial-manager-shift',
 ]);
 
 function cronMode(env = process.env) {
