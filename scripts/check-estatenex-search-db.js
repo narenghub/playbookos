@@ -32,6 +32,8 @@ function lift() {
     grab(/const HOME_TYPES = \{[\s\S]*?\n\};/, 'HOME_TYPES'),
     grab(/function inventoryFilters\(qs\) \{[\s\S]*?\n\}/, 'inventoryFilters'),
     'globalThis.SQL = INVENTORY_SQL; globalThis.filters = inventoryFilters;',
+    // The route's sort map, verbatim, so the table's sort order is the one production runs.
+    'globalThis.SORTS = ' + grab(/const sort = (\{[\s\S]*?\})\[req\.query\.sort\]/, 'the sort map').replace(/^const sort = /, '').replace(/\[req\.query\.sort\]$/, '') + ';',
   ].join('\n'), ctx);
   return ctx;
 }
@@ -48,7 +50,7 @@ async function main() {
   const { Pool } = require('pg');
   const pool = new Pool({ connectionString: db.url, ssl: { ca: fs.readFileSync(db.ca, 'utf8'), rejectUnauthorized: true } });
   const one = async (sql, p = []) => (await pool.query(sql, p)).rows[0];
-  const { SQL, filters } = lift();
+  const { SQL, filters, SORTS } = lift();
 
   const src = (await one(`INSERT INTO estatenex_sources (key,name,kind,state,county,access_method,access_status)
     VALUES ('fx_search','FX Search','government','IL','Cook','manual','manual_only') RETURNING id`)).id;
@@ -61,9 +63,16 @@ async function main() {
   const C = Number(await mk('3 FX CT, CHICAGO, IL 60628', '60628', 'CHICAGO'));
   const rec = async (pid, ext, seen) => (await one(`INSERT INTO estatenex_source_records (source_id,property_id,external_id,record_kind,content_sha256,current_payload,first_seen_at)
     VALUES ($1,$2,$3,'auction',repeat('e',64),'{}',$4) RETURNING id`, [src, pid, ext, seen])).id;
+  // D: early stage — a recorded foreclosure case, no sheriff sale yet.  E: a sheriff sale already past.
+  const D = Number(await mk('4 FX PL, EVANSTON, IL 60201', '60201', 'EVANSTON'));
+  const E = Number(await mk('5 FX WAY, EVANSTON, IL 60202', '60202', 'EVANSTON'));
   const rA = await rec(A, 'FX-A', '2026-12-01'); await rec(B, 'FX-B', '2026-12-09'); const rC = await rec(C, 'FX-C', '2026-12-05');
+  await rec(D, 'FX-D', '2026-12-07'); const rE = await rec(E, 'FX-E', '2026-11-20');
+  await pool.query(`INSERT INTO estatenex_auctions (property_id,source_id,source_record_id,sale_authority,auction_status,scheduled_for)
+    VALUES ($1,$2,$3,'sheriff','scheduled','2026-11-01')`, [E, src, rE]);
   await pool.query(`INSERT INTO estatenex_auctions (property_id,source_id,source_record_id,sale_authority,auction_status,scheduled_for,opening_bid,opening_bid_observed_at)
     VALUES ($1,$2,$3,'sheriff','scheduled','2027-01-12',90000,NOW())`, [A, src, rA]);
+  await pool.query(`UPDATE estatenex_auctions SET plaintiff='FX MORTGAGE BANK' WHERE property_id=$1`, [A]);
   await pool.query(`INSERT INTO estatenex_auctions (property_id,source_id,source_record_id,sale_authority,auction_status,scheduled_for)
     VALUES ($1,$2,$3,'sheriff','scheduled','2027-02-02')`, [C, src, rC]);
   const fact = (pid, field, num, text) => pool.query(`INSERT INTO estatenex_property_facts (property_id,fact_class,field,value_numeric,value_text,source_id)
@@ -81,6 +90,8 @@ async function main() {
   // C has a recorded lis pendens (a foreclosure case), A has been screened; B has neither.
   await pool.query(`INSERT INTO estatenex_foreclosure_cases (property_id,state,county,case_number,filed_on,lis_pendens_recorded_on,source_id)
     VALUES ($1,'IL','Cook','2026CH99999','2026-11-17','2026-11-30',$2)`, [C, src]);
+  await pool.query(`INSERT INTO estatenex_foreclosure_cases (property_id,state,county,case_number,filed_on,source_id)
+    VALUES ($1,'IL','Cook','2026CH99998','2026-12-02',$2)`, [D, src]);
   await pool.query(`INSERT INTO estatenex_opportunities (property_id,strategy,score,recommendation,created_by) VALUES ($1,'fix_and_flip',42,'research_further','fx')`, [A]);
 
   const search = async (qs, sort = 'COALESCE(asking_price, opening_bid) ASC NULLS LAST') => {
@@ -108,10 +119,14 @@ async function main() {
   same(ids(await search({ min_baths: '2' })), [B], '2+ baths');
   same(ids(await search({ home_type: 'house' })), [A], 'home type house = Cook class 203');
   same(ids(await search({ home_type: 'multi_unit' })), [B], 'home type 2–6 units = Cook class 211');
-  same(ids(await search({ home_type: 'invented' })), [A, B, C], 'an unknown home type is ignored, not a filter that empties the page');
+  same(ids(await search({ home_type: 'invented' })), [A, B, C, D, E], 'an unknown home type is ignored, not a filter that empties the page');
   same(ids(await search({ q: 'homewood' })), [A], 'search by city');
   same(ids(await search({ q: '60632' })), [B], 'search by ZIP');
-  same(ids(await search({}, 'first_seen DESC NULLS LAST')), [B, C, A], 'newest first, by first seen');
+  same(ids(await search({}, SORTS.newest)), [B, D, C, A, E], 'newest discovery first (the route\'s own sort)');
+  same(ids(await search({ acquisition: 'early' })), [D], 'early stage: a filing with no sheriff sale listed yet (C has a sale, so it is an auction)');
+  same(ids(await search({ acquisition: 'auction' }, SORTS.auction)), [A, C, E], 'auctions: upcoming soonest first, a past sale last');
+  same(ids(await search({}, SORTS.auction)), [A, C, B, D, E], 'upcoming, then undated, then past');
+  same([byId[A].plaintiff, byId[B].plaintiff], ['FX MORTGAGE BANK', null], 'plaintiff reaches the table; none stays blank');
   await pool.end();
 }
 

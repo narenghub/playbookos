@@ -137,7 +137,7 @@ router.get('/estatenex/stats', ...gate, async (req, res) => {
 const INVENTORY_SQL = `
   SELECT p.id, p.state, p.county, p.municipality, p.zip, p.normalized_address, p.parcel_id_display, p.identity_status,
          p.latitude, p.longitude,
-         a.id AS auction_id, a.sale_authority, a.auction_status, a.scheduled_for, a.opening_bid, a.opening_bid_observed_at, a.judgment_amount,
+         a.id AS auction_id, a.sale_authority, a.auction_status, a.scheduled_for, a.opening_bid, a.opening_bid_observed_at, a.judgment_amount, a.plaintiff,
          l.id AS listing_id, l.listing_type, l.listing_status, l.asking_price,
          m.outcome AS match_outcome,
          src.keys AS source_keys, src.last_seen, COALESCE(src.removed, FALSE) AS removed, src.urls,
@@ -191,6 +191,8 @@ function inventoryFilters(qs) {
   if (qs.match) where.push(`match_outcome = ${p(String(qs.match))}`);
   if (qs.acquisition === 'auction') where.push('auction_id IS NOT NULL');
   if (qs.acquisition === 'listing') where.push('listing_id IS NOT NULL');
+  // Early stage: a foreclosure filing or lis pendens is known and no sheriff sale is listed yet.
+  if (qs.acquisition === 'early') where.push('auction_id IS NULL AND (fc_case_number IS NOT NULL OR fc_filed_on IS NOT NULL OR fc_lis_pendens_on IS NOT NULL OR lis_pendens_signal_on IS NOT NULL)');
   if (qs.auction_status) where.push(`auction_status = ${p(String(qs.auction_status))}`);
   if (qs.price_type === 'opening_bid') where.push('opening_bid IS NOT NULL');
   if (qs.price_type === 'asking_price') where.push('asking_price IS NOT NULL');
@@ -219,7 +221,8 @@ function inventoryFilters(qs) {
 router.get('/estatenex/properties', ...gate, async (req, res) => {
   try {
     const { where, params } = inventoryFilters(req.query);
-    const sort = { auction: 'scheduled_for ASC NULLS LAST', opening_bid: 'opening_bid ASC NULLS LAST', recent: 'last_seen DESC NULLS LAST',
+    // 'auction': upcoming sales first (soonest first), then undated, then past sales (most recent first).
+    const sort = { auction: 'CASE WHEN scheduled_for >= NOW() THEN 0 WHEN scheduled_for IS NULL THEN 1 ELSE 2 END, CASE WHEN scheduled_for >= NOW() THEN scheduled_for END ASC, scheduled_for DESC', opening_bid: 'opening_bid ASC NULLS LAST', recent: 'last_seen DESC NULLS LAST',
       address: 'normalized_address ASC', newest: 'first_seen DESC NULLS LAST', price: 'COALESCE(asking_price, opening_bid) ASC NULLS LAST' }[req.query.sort] || 'scheduled_for ASC NULLS LAST';
     const pageSize = Math.min(200, Math.max(10, Number(req.query.page_size) || 50));
     const page = Math.max(1, Number(req.query.page) || 1);

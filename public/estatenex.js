@@ -49,28 +49,62 @@ const enContent = () => document.getElementById('content');
 /* ── ADMIN: the data plumbing, one screen, for administrators only ─────── */
 async function enCommandPage() {
   const c = enContent();
-  c.innerHTML = '<p style="color:#888;padding:20px">Loading…</p>';
-  const st = await apGet('/estatenex/stats');
-  const s = st.ok ? (st.data || {}) : null;
-  const cnt = (k) => s && s[k] != null ? Number(s[k]).toLocaleString() : '—';
-  const link = (page, title, sub) => '<a class="en-admin-link" href="javascript:void(0)" onclick="navigate(\'' + page + '\')">'
-    + '<strong>' + enEsc(title) + '</strong><span>' + enEsc(sub) + '</span></a>';
-  c.innerHTML = '<div class="sn en-simple">' + EN_SIMPLE_CSS
-    + '<div class="en-admin-head"><span class="en-sub">Data sources and collection. Your team works in Find Properties.</span><button class="btn-primary sn-btn-sm" onclick="navigate(\'estatenex-find\')">Find properties</button></div>'
-    + '<div class="en-admin-stats">'
-    + '<div><b>' + cnt('properties') + '</b><span>properties</span></div>'
-    + '<div><b>' + cnt('verified_parcels') + '</b><span>parcel verified</span></div>'
-    + '<div><b>' + cnt('upcoming_auctions') + '</b><span>upcoming auctions</span></div>'
-    + '<div><b>' + cnt('collection_errors') + '</b><span>collection errors</span></div></div>'
-    + '<div class="en-admin-links">'
-    + link('estatenex-sources', 'Sources and approvals', 'Data sources, county letters and founder decisions')
-    + link('estatenex-early', 'Early acquisition', 'Foreclosure timelines and research queue')
-    + link('estatenex-runs', 'Collection history', 'Every collection run and its errors')
-    + link('estatenex-import', 'Imports', 'Load a CSV from an authorised source')
-    + '</div></div>';
+  c.innerHTML = '<p style="color:#888;padding:20px">Loading EstateNex…</p>';
+  const [got, st] = await Promise.all([apGet('/estatenex/overview'), apGet('/estatenex/stats')]);
+  if (!got.ok) { c.innerHTML = apErrorCard('EstateNex', got, "pages['estatenex-command']()"); return; }
+  const d = got.data || {}; const s = st.ok ? st.data : null;
+
+  const header = '<div class="sn-head"><div><h2>EstateNex</h2>'
+    + '<p class="sn-sub">Real Estate Intelligence, Acquisition &amp; Investment Operating System · <strong>internal use only</strong>. ' + enEsc(d.tagline || '') + '</p></div>'
+    + '<div class="sn-head-right"><button class="btn-primary sn-btn-sm" onclick="navigate(\'estatenex-find\')">Find Properties →</button></div></div>';
+
+  const mo = (s && s.match_outcomes) || {};
+  const measured = s ? '<div class="sn-stats">'
+    + enStat('Properties', s.properties, null, 'unique, after dedup')
+    + enStat('Source records', s.source_records, null, 'auction/listing records')
+    + enStat('Parcel verified', s.verified_parcels, 'is-good', 'PIN confirmed by county')
+    + enStat('Address candidates', mo.candidate, 'is-quiet', 'PIN not yet confirmed')
+    + enStat('Unresolved', (mo.unresolved || 0) + (s.never_matched || 0), 'is-quiet', 'no parcel match yet')
+    + enStat('Conflicts', mo.conflict, mo.conflict ? 'is-warn' : null, 'several parcels')
+    + enStat('Upcoming auctions', s.upcoming_auctions, null, 'still listed at source')
+    + enStat('With opening bid', s.with_opening_bid, null, 'published bids only')
+    + enStat('Changed / removed', s.changed_or_cancelled, null, 'status history')
+    + enStat('Duplicates prevented', s.duplicate_properties_prevented, 'is-quiet', 'records joined to an existing property')
+    + enStat('Collection errors', s.collection_errors, s.collection_errors ? 'is-bad' : null)
+    + '</div><p class="sn-fine">' + enEsc(s.basis) + '.</p>'
+    : '<p class="sn-fine">Measured counts are unavailable right now.</p>';
+
+  const workflow = '<div class="sn-stats">' + (d.workflow || []).map((w, i) =>
+    '<div class="sn-stat"><div class="sn-stat-v">' + (i + 1) + '</div><div class="sn-stat-l">' + enEsc(w.label) + '</div></div>').join('') + '</div>';
+  const lifecycle = '<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">'
+    + (d.lifecycle || []).map(x => pill(x.approval ? 's-proposal_sent' : 's-new', x.label + (x.approval ? ' · human approval' : ''))).join('<span class="sn-fine">→</span>')
+    + '</div><p class="sn-fine" style="margin-top:8px">Off-path: ' + enEsc((d.terminal_states || []).join(', ')) + '. Every move is checked against the permitted lifecycle graph; approvals are bound to the deal, the action and the transaction version.</p>';
+  const screening = '<table class="sn-table"><tbody>' + (d.screening || []).map(r =>
+    '<tr><td>' + enEsc(r.label) + '</td><td class="num nowrap"><span class="sn-strong">' + enEsc(r.value) + '</span></td></tr>').join('') + '</tbody></table>';
+  const roadmap = '<table class="sn-table"><thead><tr><th>Phase</th><th>Scope</th><th>Target</th><th>Status</th></tr></thead><tbody>'
+    + (d.roadmap || []).map(r => '<tr><td class="num">' + r.phase + '</td><td>' + enEsc(r.label) + '</td><td class="nowrap">' + enEsc(r.target) + '</td><td>'
+      + pill(EN_PHASE_PILL[r.status] || 's-new', EN_PHASE_LABEL[r.status] || r.status) + '</td></tr>').join('') + '</tbody></table>';
+  const humanOnly = '<ul class="sn-list">' + (d.human_only || []).map(h => '<li>' + enEsc(h) + '</li>').join('') + '</ul>'
+    + '<p class="sn-fine">Agents may research, draft and recommend. These actions always need an authorised person.</p>';
+  const team = d.team || [];
+  const teamBody = team.length
+    ? '<table class="sn-table"><tbody>' + team.map(t => '<tr><td><span class="sn-strong">' + enEsc(t.name) + '</span></td><td>' + enEsc(String(t.role || '').replace(/_/g, ' ')) + '</td></tr>').join('') + '</tbody></table>'
+    : '<p class="sn-empty">Nobody holds EstateNex yet. A super admin grants it from Team Management.</p>';
+
+  c.innerHTML = '<div class="sn">' + header
+    + enPanel('Property intelligence — measured', measured, 'counts of stored records')
+    + enPanel('Operating workflow', workflow)
+    + enPanel('Acquisition lifecycle', lifecycle, 'binding steps are gated')
+    + '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px">'
+    +   enPanel('Initial screening criteria', screening, 'planning targets — not results')
+    +   '<div>' + enPanel('Never automated', humanOnly) + '</div>'
+    + '</div>'
+    + enPanel('Roadmap', roadmap, 'timelines are estimates')
+    + enPanel('Team', teamBody, team.length + ' with access')
+    + '</div>';
 }
 
-/* ── FIND PROPERTIES: the simple search, the way popular property sites do it ── */
+/* ── FIND PROPERTIES: search, filters and a sortable table ─────────────── */
 const EN_SIMPLE_CSS = '<style>'
   + '.en-simple{max-width:1180px}'
   + '.en-bar{display:flex;gap:8px;align-items:center;margin:4px 0 10px}'
@@ -81,12 +115,14 @@ const EN_SIMPLE_CSS = '<style>'
   + '.en-chip>div{position:absolute;z-index:20;top:40px;left:0;min-width:220px;background:#fff;border:1px solid #eaecf0;border-radius:10px;padding:12px;box-shadow:0 8px 24px rgba(16,24,40,.12)}'
   + '.en-chip label{display:block;font-size:12px;color:#667085;margin:6px 0 4px}.en-chip select{width:100%}'
   + '.en-count{margin-left:auto;font-size:13px;color:#667085}'
-  + '.en-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px}'
-  + '.en-card{border:1px solid #eaecf0;border-radius:12px;padding:14px;cursor:pointer;background:#fff}.en-card:hover{border-color:#98a2b3}'
   + '.en-badge{display:inline-block;font-size:12px;padding:2px 8px;border-radius:6px;background:#f2f4f7;color:#344054}'
   + '.en-badge.auction{background:#fef3f2;color:#b42318}.en-badge.filed{background:#fffaeb;color:#b54708}.en-badge.sale{background:#ecfdf3;color:#027a48}'
-  + '.en-price{font-size:20px;font-weight:600;margin:8px 0 2px}.en-price.none{font-size:14px;font-weight:400;color:#667085}'
-  + '.en-specs{font-size:13px;color:#344054}.en-addr{font-size:13px;color:#667085;margin-top:6px}'
+  + '.en-table th.sortable{cursor:pointer;user-select:none;white-space:nowrap}.en-table th.sortable:hover{color:#1570ef}.en-table th.on{color:#1570ef}'
+  + '.en-table td{vertical-align:top}.en-table tr.en-row{cursor:pointer}.en-table tr.en-row:hover td{background:#f9fafb}'
+  + '.en-days.soon{color:#b42318;font-weight:600}.en-days.past{color:#98a2b3}'
+  + '.en-tabs{display:flex;gap:4px;margin:0 0 10px;border-bottom:1px solid #eaecf0}'
+  + '.en-tabs a{padding:8px 14px;font-size:13px;color:#475467;text-decoration:none;border-bottom:2px solid transparent;margin-bottom:-1px}'
+  + '.en-tabs a.on{color:#1570ef;border-bottom-color:#1570ef;font-weight:600}'
   + '.en-pager{display:flex;gap:10px;align-items:center;justify-content:center;margin:16px 0}'
   + '.en-prop h2{margin:6px 0 2px}.en-sub{color:#667085;font-size:13px}'
   + '.en-keys{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin:14px 0}'
@@ -94,20 +130,13 @@ const EN_SIMPLE_CSS = '<style>'
   + '.en-facts{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,360px));gap:4px 32px;margin:6px 0 14px}'
   + '.en-facts div{display:flex;justify-content:space-between;gap:12px;border-bottom:1px solid #f2f4f7;padding:7px 0;font-size:14px}.en-facts span{color:#667085}'
   + '.en-sec{font-size:15px;font-weight:600;margin:18px 0 6px}.en-todo{font-size:13px;color:#667085}'
-  + '.en-lines{margin-top:8px;font-size:12px;color:#344054}.en-lines div{display:flex;gap:6px}.en-lines span{color:#667085;min-width:84px}'
   + '.en-status{display:flex;gap:18px;flex-wrap:wrap;margin:12px 0 4px}.en-status span{display:block;font-size:12px;color:#667085;margin-bottom:3px}.en-status b{font-weight:500}'
   + '.en-keys div>span:last-child:not(:first-child){display:block;font-size:11px;color:#98a2b3;margin-top:2px}'
   + '.en-badge.none{background:#f2f4f7;color:#475467}'
-  + '.en-admin-head{display:flex;justify-content:space-between;align-items:center}'
-  + '.en-admin-stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:12px 0}.en-admin-stats div{background:#f9fafb;border-radius:10px;padding:12px}'
-  + '.en-admin-stats b{display:block;font-size:20px}.en-admin-stats span{font-size:12px;color:#667085}'
-  + '.en-admin-links{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px}'
-  + '.en-admin-link{display:block;border:1px solid #eaecf0;border-radius:12px;padding:14px;text-decoration:none;color:inherit}'
-  + '.en-admin-link span{display:block;font-size:13px;color:#667085;margin-top:4px}'
   + '</style>';
 
 window._enF = { q: '', max_price: '', min_beds: '', min_baths: '', home_type: '', acquisition: '', county: '', sort: 'newest', listed: 'current', page: 1 };
-window.enSet = function enSet(k, v) { window._enF[k] = v; window._enF.page = 1; pages['estatenex-find'](); };
+window.enSet = function enSet(k, v) { if (k === 'acquisition') return window.enStage(v); window._enF[k] = v; window._enF.page = 1; pages['estatenex-find'](); };
 window.enPage = function enPage(d) { window._enF.page = Math.max(1, window._enF.page + d); pages['estatenex-find'](); };
 window.enReset = function enReset() { window._enF = { q: '', max_price: '', min_beds: '', min_baths: '', home_type: '', acquisition: '', county: '', sort: 'newest', listed: 'current', page: 1 }; pages['estatenex-find'](); };
 
@@ -157,23 +186,12 @@ function enQualification(p) {
   if (p.opp_status) return 'Screening ' + enWords(p.opp_status).toLowerCase();
   return 'Not screened';
 }
-function enPriceLine(p) {
-  if (p.asking_price != null) return '<div class="en-price">' + enMoney(p.asking_price) + ' <span class="en-sub">asking</span></div>';
-  if (p.opening_bid != null) return '<div class="en-price">' + enMoney(p.opening_bid) + ' <span class="en-sub">opening bid</span></div>';
-  if (p.est_value != null) return '<div class="en-price">' + enMoney(p.est_value) + ' <span class="en-sub">est. value</span></div>';
-  return '<div class="en-price none">Price not published</div>';
-}
-function enSpecs(p) {
-  const b = enPos(p.beds); const ba = enBaths(p.full_baths, p.half_baths); const sf = enPos(p.living_sqft);
-  const parts = [b != null ? b + ' bd' : null, ba != null ? ba + ' ba' : null, sf != null ? sf.toLocaleString() + ' sq ft' : null].filter(Boolean);
-  return parts.length ? parts.join(' · ') : 'Beds, baths and size not collected yet';
-}
 
 async function enFindPage() {
   const c = enContent(); const f = window._enF;
   c.innerHTML = '<p style="color:#888;padding:20px">Loading properties…</p>';
   const qs = new URLSearchParams(); Object.entries(f).forEach(([k, v]) => { if (v !== '' && v != null) qs.set(k, v); });
-  qs.set('page_size', '24');
+  qs.set('page_size', '50');
   const [got, fac] = await Promise.all([apGet('/estatenex/properties?' + qs.toString()), apGet('/estatenex/filters')]);
   if (!got.ok) { c.innerHTML = apErrorCard('Find properties', got, "pages['estatenex-find']()"); return; }
   const res = got.data || {}; const fa = fac.ok ? fac.data : {};
@@ -189,31 +207,59 @@ async function enFindPage() {
     + chip(bedsLabel, !!(f.min_beds || f.min_baths), '<label>Bedrooms</label>' + sel('min_beds', [['', 'Any'], ['1', '1+'], ['2', '2+'], ['3', '3+'], ['4', '4+']])
       + '<label>Bathrooms</label>' + sel('min_baths', [['', 'Any'], ['1', '1+'], ['1.5', '1.5+'], ['2', '2+'], ['3', '3+']]))
     + chip(typeLabel, !!f.home_type, '<label>Home type</label>' + sel('home_type', [['', 'Any']].concat(Object.entries(EN_HOME_TYPE))))
-    + chip('More', moreOn, '<label>Stage</label>' + sel('acquisition', [['', 'Any'], ['auction', 'Foreclosure auction'], ['listing', 'For sale / bank-owned']])
+    + chip('More', moreOn, '<label>Stage</label>' + sel('acquisition', [['', 'Any'], ['early', 'Early stage (filings)'], ['auction', 'Sheriff auction'], ['listing', 'For sale / bank-owned']])
       + '<label>County</label>' + sel('county', [['', 'Any']].concat((fa.counties || []).map(x => [x.v, x.v + ' (' + x.n + ')']))))
     + (f.q || f.max_price || f.min_beds || f.min_baths || f.home_type || moreOn ? '<a href="javascript:void(0)" onclick="enReset()" class="en-sub">Clear filters</a>' : '')
-    + '<span class="en-count">' + Number(res.total || 0).toLocaleString() + ' home' + (res.total === 1 ? '' : 's') + '</span>'
-    + sel('sort', [['newest', 'Newest'], ['auction', 'Soonest auction'], ['price', 'Lowest price']])
+    + '<span class="en-count">' + Number(res.total || 0).toLocaleString() + ' propert' + (res.total === 1 ? 'y' : 'ies') + '</span>'
+    + sel('sort', [['newest', 'Newest discovery'], ['auction', 'Upcoming auction'], ['opening_bid', 'Lowest opening bid'], ['address', 'Address']])
     + '</div>';
-  const cards = (res.items || []).map(p => {
+  const now = Date.now();
+  const days = (p) => {
+    if (!p.scheduled_for) return enDash;
+    const d = Math.ceil((new Date(p.scheduled_for).getTime() - now) / 86400000);
+    if (d < 0) return '<span class="en-days past">passed</span>';
+    return '<span class="en-days' + (d <= 14 ? ' soon' : '') + '">' + (d === 0 ? 'today' : d + ' day' + (d === 1 ? '' : 's')) + '</span>';
+  };
+  const th = (label, key) => key
+    ? '<th class="sortable' + (f.sort === key ? ' on' : '') + '" onclick="enSet(\'sort\', \'' + key + '\')" title="Sort">' + enEsc(label) + (f.sort === key ? ' ▾' : '') + '</th>'
+    : '<th>' + enEsc(label) + '</th>';
+  const rows = (res.items || []).map(p => {
     const [cls, label] = enForeclosure(p);
-    return '<div class="en-card" onclick="enShowProperty(' + Number(p.id) + ')">'
-      + '<span class="en-badge ' + cls + '">' + enEsc(label) + '</span>'
-      + enPriceLine(p)
-      + '<div class="en-lines"><div><span>Market</span>' + enEsc(enMarket(p)) + '</div><div><span>Qualification</span>' + enEsc(enQualification(p)) + '</div></div>'
-      + '<div class="en-specs">' + enEsc(enSpecs(p)) + '</div>'
-      + '<div class="en-addr">' + enEsc(p.normalized_address || p.parcel_id_display || ('Property #' + p.id)) + '</div></div>';
+    const city = [p.municipality, p.county ? p.county + ' County' : null].filter(Boolean).join(', ');
+    return '<tr class="en-row" onclick="enShowProperty(' + Number(p.id) + ')">'
+      + '<td><span class="sn-strong">' + enEsc(p.normalized_address || p.parcel_id_display || ('Property #' + p.id)) + '</span><span class="sn-sub2">' + enEsc(city) + '</span></td>'
+      + '<td><span class="en-badge ' + cls + '">' + enEsc(label) + '</span></td>'
+      + '<td class="nowrap">' + (p.first_seen ? enShortDate(p.first_seen) : enDash) + '</td>'
+      + '<td class="nowrap">' + (p.scheduled_for ? enShortDate(p.scheduled_for) : enDash) + '</td>'
+      + '<td class="nowrap">' + days(p) + '</td>'
+      + '<td>' + (p.plaintiff ? enEsc(p.plaintiff) : enDash) + '</td>'
+      + '<td class="num nowrap">' + (p.opening_bid != null ? enMoney(p.opening_bid) : '<span class="sn-fine">not published</span>') + '</td>'
+      + '<td class="num nowrap">' + (p.est_value != null ? enMoney(p.est_value) : '<span class="sn-fine">not valued</span>') + '</td>'
+      + '<td>' + enEsc(enMarket(p)) + '</td>'
+      + '<td>' + enEsc(enQualification(p)) + '</td></tr>';
   }).join('');
-  const pagesN = Math.max(1, Math.ceil((res.total || 0) / (res.page_size || 24)));
+  const tab = (v, label) => '<a href="javascript:void(0)" class="' + ((f.acquisition || '') === v ? 'on' : '') + '" onclick="enStage(\'' + v + '\')">' + enEsc(label) + '</a>';
+  const pagesN = Math.max(1, Math.ceil((res.total || 0) / (res.page_size || 50)));
   c.innerHTML = '<div class="sn en-simple">' + EN_SIMPLE_CSS
     + '<div class="en-bar"><input type="search" placeholder="Address, city, ZIP or PIN" value="' + enEsc(f.q) + '" onkeydown="if(event.key===\'Enter\'){enSet(\'q\', this.value)}">'
     + '<button class="btn-primary" onclick="enSet(\'q\', this.previousElementSibling.value)">Search</button></div>'
     + chips
-    + (cards ? '<div class="en-grid">' + cards + '</div>'
+    + '<div class="en-tabs">' + tab('', 'All') + tab('early', 'Early stage (filings)') + tab('auction', 'Sheriff auctions') + tab('listing', 'Listings') + '</div>'
+    + (rows ? '<div class="sn-table-wrap"><table class="sn-table en-table"><thead><tr>'
+        + th('Property', 'address') + th('Foreclosure stage') + th('Discovered', 'newest') + th('Auction date', 'auction') + th('Days left', 'auction')
+        + th('Plaintiff') + th('Opening bid', 'opening_bid') + th('Est. value') + th('Market') + th('Qualification')
+        + '</tr></thead><tbody>' + rows + '</tbody></table></div>'
       + (pagesN > 1 ? '<div class="en-pager"><button class="btn-secondary sn-btn-sm" onclick="enPage(-1)"' + (f.page <= 1 ? ' disabled' : '') + '>‹ Prev</button><span class="en-sub">Page ' + f.page + ' of ' + pagesN + '</span><button class="btn-secondary sn-btn-sm" onclick="enPage(1)"' + (f.page >= pagesN ? ' disabled' : '') + '>Next ›</button></div>' : '')
-      : '<p class="sn-empty">No homes match these filters. <a href="javascript:void(0)" onclick="enReset()">Clear filters</a></p>')
+      : '<p class="sn-empty">No properties match these filters. <a href="javascript:void(0)" onclick="enReset()">Clear filters</a></p>')
+    + '<p class="sn-fine">Figures are what a source published: an opening bid is where bidding starts, not a price; an estimated value appears only once a valuation is prepared. Blank means unknown, never zero.</p>'
     + '</div>';
 }
+// Early-stage filings are newest-first; sheriff auctions are soonest-sale-first.
+window.enStage = function enStage(v) {
+  window._enF.acquisition = v; window._enF.page = 1;
+  window._enF.sort = v === 'auction' ? 'auction' : 'newest';
+  pages['estatenex-find']();
+};
 
 /* ── ONE PROPERTY: what you need to decide, nothing more ──────────────── */
 window.enShowProperty = async function enShowProperty(id) {

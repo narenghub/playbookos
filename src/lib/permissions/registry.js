@@ -2916,7 +2916,7 @@ module.exports = {
   // Every later EstateNex write (offers, contracts, bids, payments) is defaultDeny:true AND approval-gated.
   {
     key: 'estatenex.page_estatenex_command.view',
-    label: "EstateNex Admin (page)",
+    label: "EstateNex Command Center (page)",
     domain: 'estatenex',
     surface: 'nav_page',
     ref: "estatenex-command",
@@ -2940,7 +2940,7 @@ module.exports = {
   },
   {
     key: 'estatenex.page_estatenex_sources.view',
-    label: "Source Registry (page)",
+    label: "Sources and Approvals (page)",
     domain: 'estatenex',
     surface: 'nav_page',
     ref: "estatenex-sources",

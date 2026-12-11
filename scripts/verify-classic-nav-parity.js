@@ -186,14 +186,13 @@ console.log(`${roles.length} roles\n`);
 // `approvals` IS NO LONGER LISTED — it landed, so it is the baseline.
 // 2026-12-07, EstateNex Property Intelligence (PR #3): the same TWO roles gain the four EstateNex
 // workspace pages, all on [["estatenex"]]. `estatenex-command` landed in the previous PR and is baseline.
-// 2026-12-10, EstateNex simplified: the section shows Find Properties and Admin only. Administrators lose
-// the four plumbing pages from the menu (still reachable from EstateNex Admin); the associate keeps
-// Find Properties alone. Nobody GAINS anything, and no role outside these three changes.
-// (The 'estatenex-early' entries that stood here are baseline since 18ab30c.)
+// 2026-12-11, EstateNex menu restored (founder, option 2): every EstateNex page is back in the section,
+// on the tiers it had at 18ab30c. Against d4cf89d the administrators regain the four plumbing pages and
+// the associate regains those four plus the Command Center. Nobody LOSES anything, and no other role changes.
 const EXPECTED = {
-  super_admin:          { gained: [], lost: ['estatenex-early', 'estatenex-sources', 'estatenex-runs', 'estatenex-import'] },
-  admin:                { gained: [], lost: ['estatenex-early', 'estatenex-sources', 'estatenex-runs', 'estatenex-import'] },
-  estatenex_team:       { gained: [], lost: ['estatenex-command', 'estatenex-early', 'estatenex-sources', 'estatenex-runs', 'estatenex-import'] },
+  super_admin:          { gained: ['estatenex-early', 'estatenex-sources', 'estatenex-runs', 'estatenex-import'], lost: [] },
+  admin:                { gained: ['estatenex-early', 'estatenex-sources', 'estatenex-runs', 'estatenex-import'], lost: [] },
+  estatenex_team:       { gained: ['estatenex-command', 'estatenex-early', 'estatenex-sources', 'estatenex-runs', 'estatenex-import'], lost: [] },
 };
 // Retired to empty, because 'outreach' is now in the BASELINE. Left as-is it expected every unchanged
 // role to gain a page it already has — which is harmless only while no role's nav differs at all, and
