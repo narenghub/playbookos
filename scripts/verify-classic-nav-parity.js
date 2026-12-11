@@ -186,10 +186,14 @@ console.log(`${roles.length} roles\n`);
 // `approvals` IS NO LONGER LISTED — it landed, so it is the baseline.
 // 2026-12-07, EstateNex Property Intelligence (PR #3): the same TWO roles gain the four EstateNex
 // workspace pages, all on [["estatenex"]]. `estatenex-command` landed in the previous PR and is baseline.
+// 2026-12-10, EstateNex simplified: the section shows Find Properties and Admin only. Administrators lose
+// the four plumbing pages from the menu (still reachable from EstateNex Admin); the associate keeps
+// Find Properties alone. Nobody GAINS anything, and no role outside these three changes.
+// (The 'estatenex-early' entries that stood here are baseline since 18ab30c.)
 const EXPECTED = {
-  super_admin:          { gained: ['estatenex-early'], lost: [] },
-  admin:                { gained: ['estatenex-early'], lost: [] },
-  estatenex_team:       { gained: ['estatenex-early'], lost: [] },
+  super_admin:          { gained: [], lost: ['estatenex-early', 'estatenex-sources', 'estatenex-runs', 'estatenex-import'] },
+  admin:                { gained: [], lost: ['estatenex-early', 'estatenex-sources', 'estatenex-runs', 'estatenex-import'] },
+  estatenex_team:       { gained: [], lost: ['estatenex-command', 'estatenex-early', 'estatenex-sources', 'estatenex-runs', 'estatenex-import'] },
 };
 // Retired to empty, because 'outreach' is now in the BASELINE. Left as-is it expected every unchanged
 // role to gain a page it already has — which is harmless only while no role's nav differs at all, and

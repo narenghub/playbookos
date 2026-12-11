@@ -46,129 +46,271 @@ function enStat(label, v, cls, hint) {
 }
 const enContent = () => document.getElementById('content');
 
-/* ── COMMAND CENTER: measured counts first, the plan below ───────────────── */
+/* ── ADMIN: the data plumbing, one screen, for administrators only ─────── */
 async function enCommandPage() {
   const c = enContent();
-  c.innerHTML = '<p style="color:#888;padding:20px">Loading EstateNex…</p>';
-  const [got, st] = await Promise.all([apGet('/estatenex/overview'), apGet('/estatenex/stats')]);
-  if (!got.ok) { c.innerHTML = apErrorCard('EstateNex', got, "pages['estatenex-command']()"); return; }
-  const d = got.data || {}; const s = st.ok ? st.data : null;
-
-  const header = '<div class="sn-head"><div><h2>EstateNex</h2>'
-    + '<p class="sn-sub">Real Estate Intelligence, Acquisition &amp; Investment Operating System · <strong>internal use only</strong>. ' + enEsc(d.tagline || '') + '</p></div>'
-    + '<div class="sn-head-right"><button class="btn-primary sn-btn-sm" onclick="navigate(\'estatenex-find\')">Find Deals →</button></div></div>';
-
-  const mo = (s && s.match_outcomes) || {};
-  const measured = s ? '<div class="sn-stats">'
-    + enStat('Properties', s.properties, null, 'unique, after dedup')
-    + enStat('Source records', s.source_records, null, 'auction/listing records')
-    + enStat('Parcel verified', s.verified_parcels, 'is-good', 'PIN confirmed by county')
-    + enStat('Address candidates', mo.candidate, 'is-quiet', 'PIN not yet confirmed')
-    + enStat('Unresolved', (mo.unresolved || 0) + (s.never_matched || 0), 'is-quiet', 'no parcel match yet')
-    + enStat('Conflicts', mo.conflict, mo.conflict ? 'is-warn' : null, 'several parcels')
-    + enStat('Upcoming auctions', s.upcoming_auctions, null, 'still listed at source')
-    + enStat('With opening bid', s.with_opening_bid, null, 'published bids only')
-    + enStat('Changed / removed', s.changed_or_cancelled, null, 'status history')
-    + enStat('Duplicates prevented', s.duplicate_properties_prevented, 'is-quiet', 'records joined to an existing property')
-    + enStat('Collection errors', s.collection_errors, s.collection_errors ? 'is-bad' : null)
-    + '</div><p class="sn-fine">' + enEsc(s.basis) + '.</p>'
-    : '<p class="sn-fine">Measured counts are unavailable right now.</p>';
-
-  const workflow = '<div class="sn-stats">' + (d.workflow || []).map((w, i) =>
-    '<div class="sn-stat"><div class="sn-stat-v">' + (i + 1) + '</div><div class="sn-stat-l">' + enEsc(w.label) + '</div></div>').join('') + '</div>';
-  const lifecycle = '<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">'
-    + (d.lifecycle || []).map(x => pill(x.approval ? 's-proposal_sent' : 's-new', x.label + (x.approval ? ' · human approval' : ''))).join('<span class="sn-fine">→</span>')
-    + '</div><p class="sn-fine" style="margin-top:8px">Off-path: ' + enEsc((d.terminal_states || []).join(', ')) + '. Every move is checked against the permitted lifecycle graph; approvals are bound to the deal, the action and the transaction version.</p>';
-  const screening = '<table class="sn-table"><tbody>' + (d.screening || []).map(r =>
-    '<tr><td>' + enEsc(r.label) + '</td><td class="num nowrap"><span class="sn-strong">' + enEsc(r.value) + '</span></td></tr>').join('') + '</tbody></table>';
-  const roadmap = '<table class="sn-table"><thead><tr><th>Phase</th><th>Scope</th><th>Target</th><th>Status</th></tr></thead><tbody>'
-    + (d.roadmap || []).map(r => '<tr><td class="num">' + r.phase + '</td><td>' + enEsc(r.label) + '</td><td class="nowrap">' + enEsc(r.target) + '</td><td>'
-      + pill(EN_PHASE_PILL[r.status] || 's-new', EN_PHASE_LABEL[r.status] || r.status) + '</td></tr>').join('') + '</tbody></table>';
-  const humanOnly = '<ul class="sn-list">' + (d.human_only || []).map(h => '<li>' + enEsc(h) + '</li>').join('') + '</ul>'
-    + '<p class="sn-fine">Agents may research, draft and recommend. These actions always need an authorised person.</p>';
-  const team = d.team || [];
-  const teamBody = team.length
-    ? '<table class="sn-table"><tbody>' + team.map(t => '<tr><td><span class="sn-strong">' + enEsc(t.name) + '</span></td><td>' + enEsc(String(t.role || '').replace(/_/g, ' ')) + '</td></tr>').join('') + '</tbody></table>'
-    : '<p class="sn-empty">Nobody holds EstateNex yet. A super admin grants it from Team Management.</p>';
-
-  c.innerHTML = '<div class="sn">' + header
-    + enPanel('Property intelligence — measured', measured, 'counts of stored records')
-    + enPanel('Operating workflow', workflow)
-    + enPanel('Acquisition lifecycle', lifecycle, 'binding steps are gated')
-    + '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px">'
-    +   enPanel('Initial screening criteria', screening, 'planning targets — not results')
-    +   '<div>' + enPanel('Never automated', humanOnly) + '</div>'
-    + '</div>'
-    + enPanel('Roadmap', roadmap, 'timelines are estimates')
-    + enPanel('Team', teamBody, team.length + ' with access')
-    + '</div>';
+  c.innerHTML = '<p style="color:#888;padding:20px">Loading…</p>';
+  const st = await apGet('/estatenex/stats');
+  const s = st.ok ? (st.data || {}) : null;
+  const cnt = (k) => s && s[k] != null ? Number(s[k]).toLocaleString() : '—';
+  const link = (page, title, sub) => '<a class="en-admin-link" href="javascript:void(0)" onclick="navigate(\'' + page + '\')">'
+    + '<strong>' + enEsc(title) + '</strong><span>' + enEsc(sub) + '</span></a>';
+  c.innerHTML = '<div class="sn en-simple">' + EN_SIMPLE_CSS
+    + '<div class="en-admin-head"><span class="en-sub">Data sources and collection. Your team works in Find Properties.</span><button class="btn-primary sn-btn-sm" onclick="navigate(\'estatenex-find\')">Find properties</button></div>'
+    + '<div class="en-admin-stats">'
+    + '<div><b>' + cnt('properties') + '</b><span>properties</span></div>'
+    + '<div><b>' + cnt('verified_parcels') + '</b><span>parcel verified</span></div>'
+    + '<div><b>' + cnt('upcoming_auctions') + '</b><span>upcoming auctions</span></div>'
+    + '<div><b>' + cnt('collection_errors') + '</b><span>collection errors</span></div></div>'
+    + '<div class="en-admin-links">'
+    + link('estatenex-sources', 'Sources and approvals', 'Data sources, county letters and founder decisions')
+    + link('estatenex-early', 'Early acquisition', 'Foreclosure timelines and research queue')
+    + link('estatenex-runs', 'Collection history', 'Every collection run and its errors')
+    + link('estatenex-import', 'Imports', 'Load a CSV from an authorised source')
+    + '</div></div>';
 }
 
-/* ── FIND DEALS: the inventory ─────────────────────────────────────────── */
-window._enF = { q: '', county: '', municipality: '', zip: '', identity: '', match: '', acquisition: '', auction_status: '', price_type: '',
-  min_opening_bid: '', max_opening_bid: '', auction_from: '', auction_to: '', source: '', listed: 'current', sort: 'auction', page: 1 };
+/* ── FIND PROPERTIES: the simple search, the way popular property sites do it ── */
+const EN_SIMPLE_CSS = '<style>'
+  + '.en-simple{max-width:1180px}'
+  + '.en-bar{display:flex;gap:8px;align-items:center;margin:4px 0 10px}'
+  + '.en-bar input[type=search]{flex:1;min-width:220px;height:40px;padding:0 14px;border:1px solid #d0d5dd;border-radius:8px;font-size:15px}'
+  + '.en-chips{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:14px}'
+  + '.en-chip{position:relative}.en-chip>summary{list-style:none;cursor:pointer;padding:7px 14px;border:1px solid #d0d5dd;border-radius:999px;font-size:13px;background:#fff;user-select:none}'
+  + '.en-chip>summary::-webkit-details-marker{display:none}.en-chip.on>summary{border-color:#1570ef;color:#1570ef;background:#eff8ff}'
+  + '.en-chip>div{position:absolute;z-index:20;top:40px;left:0;min-width:220px;background:#fff;border:1px solid #eaecf0;border-radius:10px;padding:12px;box-shadow:0 8px 24px rgba(16,24,40,.12)}'
+  + '.en-chip label{display:block;font-size:12px;color:#667085;margin:6px 0 4px}.en-chip select{width:100%}'
+  + '.en-count{margin-left:auto;font-size:13px;color:#667085}'
+  + '.en-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px}'
+  + '.en-card{border:1px solid #eaecf0;border-radius:12px;padding:14px;cursor:pointer;background:#fff}.en-card:hover{border-color:#98a2b3}'
+  + '.en-badge{display:inline-block;font-size:12px;padding:2px 8px;border-radius:6px;background:#f2f4f7;color:#344054}'
+  + '.en-badge.auction{background:#fef3f2;color:#b42318}.en-badge.filed{background:#fffaeb;color:#b54708}.en-badge.sale{background:#ecfdf3;color:#027a48}'
+  + '.en-price{font-size:20px;font-weight:600;margin:8px 0 2px}.en-price.none{font-size:14px;font-weight:400;color:#667085}'
+  + '.en-specs{font-size:13px;color:#344054}.en-addr{font-size:13px;color:#667085;margin-top:6px}'
+  + '.en-pager{display:flex;gap:10px;align-items:center;justify-content:center;margin:16px 0}'
+  + '.en-prop h2{margin:6px 0 2px}.en-sub{color:#667085;font-size:13px}'
+  + '.en-keys{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin:14px 0}'
+  + '.en-keys div{background:#f9fafb;border-radius:10px;padding:10px 12px}.en-keys span{display:block;font-size:12px;color:#667085}.en-keys b{font-size:17px}'
+  + '.en-facts{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,360px));gap:4px 32px;margin:6px 0 14px}'
+  + '.en-facts div{display:flex;justify-content:space-between;gap:12px;border-bottom:1px solid #f2f4f7;padding:7px 0;font-size:14px}.en-facts span{color:#667085}'
+  + '.en-sec{font-size:15px;font-weight:600;margin:18px 0 6px}.en-todo{font-size:13px;color:#667085}'
+  + '.en-lines{margin-top:8px;font-size:12px;color:#344054}.en-lines div{display:flex;gap:6px}.en-lines span{color:#667085;min-width:84px}'
+  + '.en-status{display:flex;gap:18px;flex-wrap:wrap;margin:12px 0 4px}.en-status span{display:block;font-size:12px;color:#667085;margin-bottom:3px}.en-status b{font-weight:500}'
+  + '.en-keys div>span:last-child:not(:first-child){display:block;font-size:11px;color:#98a2b3;margin-top:2px}'
+  + '.en-badge.none{background:#f2f4f7;color:#475467}'
+  + '.en-admin-head{display:flex;justify-content:space-between;align-items:center}'
+  + '.en-admin-stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:12px 0}.en-admin-stats div{background:#f9fafb;border-radius:10px;padding:12px}'
+  + '.en-admin-stats b{display:block;font-size:20px}.en-admin-stats span{font-size:12px;color:#667085}'
+  + '.en-admin-links{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px}'
+  + '.en-admin-link{display:block;border:1px solid #eaecf0;border-radius:12px;padding:14px;text-decoration:none;color:inherit}'
+  + '.en-admin-link span{display:block;font-size:13px;color:#667085;margin-top:4px}'
+  + '</style>';
+
+window._enF = { q: '', max_price: '', min_beds: '', min_baths: '', home_type: '', acquisition: '', county: '', sort: 'newest', listed: 'current', page: 1 };
 window.enSet = function enSet(k, v) { window._enF[k] = v; window._enF.page = 1; pages['estatenex-find'](); };
 window.enPage = function enPage(d) { window._enF.page = Math.max(1, window._enF.page + d); pages['estatenex-find'](); };
-window.enReset = function enReset() { Object.keys(window._enF).forEach(k => { window._enF[k] = ''; }); window._enF.listed = 'current'; window._enF.sort = 'auction'; window._enF.page = 1; pages['estatenex-find'](); };
+window.enReset = function enReset() { window._enF = { q: '', max_price: '', min_beds: '', min_baths: '', home_type: '', acquisition: '', county: '', sort: 'newest', listed: 'current', page: 1 }; pages['estatenex-find'](); };
+
+const EN_HOME_TYPE = { house: 'House', multi_unit: '2–6 units', townhouse: 'Townhouse', condo: 'Condo' };
+// County class code → home type, the same mapping the search filter uses (HOME_TYPES in estatenex.routes.js).
+const EN_CLASS_TYPE = { 202: 'house', 203: 'house', 204: 'house', 205: 'house', 206: 'house', 207: 'house', 208: 'house', 209: 'house',
+  210: 'house', 234: 'house', 278: 'house', 211: 'multi_unit', 212: 'multi_unit', 295: 'townhouse', 299: 'condo' };
+// Cook gives a class code; Lake gives a class description, which is shown as the county wrote it.
+const enHomeType = (cls) => { if (cls == null || cls === '') return null; const s = String(cls).trim();
+  if (/^\d+$/.test(s)) return EN_HOME_TYPE[EN_CLASS_TYPE[s]] || ('County class ' + s);
+  return s.charAt(0).toUpperCase() + s.slice(1).toLowerCase(); };
+// A county record of 0 for a count, an area or a year means "not recorded" (Lake County stores 0 where a value
+// was never captured). Shown as unknown, never as zero.
+const enPos = (v) => { if (v == null || v === '') return null; const n = Number(v); return Number.isFinite(n) && n > 0 ? n : null; };
+const enBaths = (fb, hb) => { const f = enPos(fb); const h = enPos(hb); return f == null && h == null ? null : (f || 0) + 0.5 * (h || 0); };
+const enShortDate = (v) => new Date(v).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'America/Chicago' });
+const EN_AUCTION_WORD = { scheduled: 'Auction', postponed: 'Auction postponed', cancelled: 'Auction cancelled', sold: 'Sold at auction', sold_to_plaintiff: 'Sold to lender at auction' };
+const EN_MARKET_WORD = { active: 'Listed for sale', pending: 'Sale pending', sold: 'Sold', withdrawn: 'Listing withdrawn', expired: 'Listing expired' };
+const EN_REC_WORD = { research_further: 'Research further', contact_seller: 'Contact seller', negotiate_assignment: 'Negotiate assignment',
+  acquire_resale: 'Acquire for resale', acquire_renovation: 'Acquire for renovation', acquire_rental: 'Acquire for rental',
+  refer_partner: 'Refer to partner', reject: 'Rejected' };
+const enWords = (s) => String(s).replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase());
+
+// Three separate statuses, never merged into one label. Each says "unknown"/"not screened" when nothing is known.
+function enForeclosure(p) {
+  if (p.auction_id) {
+    const w = EN_AUCTION_WORD[p.auction_status];
+    if (p.auction_status === 'scheduled' && p.scheduled_for) return ['auction', 'Auction ' + enShortDate(p.scheduled_for)];
+    return ['auction', w || 'Sheriff sale listed'];
+  }
+  const lp = p.fc_lis_pendens_on || p.lis_pendens_signal_on;
+  if (lp) return ['filed', 'Lis pendens recorded ' + enShortDate(lp)];
+  if (p.fc_filed_on) return ['filed', 'Foreclosure filed ' + enShortDate(p.fc_filed_on)];
+  if (p.fc_case_number) return ['filed', 'Foreclosure case ' + p.fc_case_number];
+  return ['none', 'No foreclosure record'];
+}
+function enMarket(p) {
+  if (p.listing_id) {
+    const w = EN_MARKET_WORD[p.listing_status] || 'Listing status unknown';
+    return p.listing_type === 'reo' && p.listing_status === 'active' ? 'Bank-owned, listed' : w;
+  }
+  return 'Market status unknown';
+}
+function enQualification(p) {
+  if (p.deal_stage) return 'In acquisition: ' + enWords(p.deal_stage);
+  if (p.opp_recommendation) return 'Screened: ' + (EN_REC_WORD[p.opp_recommendation] || enWords(p.opp_recommendation)) + (p.opp_score != null ? ' (' + Math.round(Number(p.opp_score)) + '/100)' : '');
+  if (p.opp_status) return 'Screening ' + enWords(p.opp_status).toLowerCase();
+  return 'Not screened';
+}
+function enPriceLine(p) {
+  if (p.asking_price != null) return '<div class="en-price">' + enMoney(p.asking_price) + ' <span class="en-sub">asking</span></div>';
+  if (p.opening_bid != null) return '<div class="en-price">' + enMoney(p.opening_bid) + ' <span class="en-sub">opening bid</span></div>';
+  if (p.est_value != null) return '<div class="en-price">' + enMoney(p.est_value) + ' <span class="en-sub">est. value</span></div>';
+  return '<div class="en-price none">Price not published</div>';
+}
+function enSpecs(p) {
+  const b = enPos(p.beds); const ba = enBaths(p.full_baths, p.half_baths); const sf = enPos(p.living_sqft);
+  const parts = [b != null ? b + ' bd' : null, ba != null ? ba + ' ba' : null, sf != null ? sf.toLocaleString() + ' sq ft' : null].filter(Boolean);
+  return parts.length ? parts.join(' · ') : 'Beds, baths and size not collected yet';
+}
 
 async function enFindPage() {
   const c = enContent(); const f = window._enF;
-  c.innerHTML = '<p style="color:#888;padding:20px">Loading the property inventory…</p>';
+  c.innerHTML = '<p style="color:#888;padding:20px">Loading properties…</p>';
   const qs = new URLSearchParams(); Object.entries(f).forEach(([k, v]) => { if (v !== '' && v != null) qs.set(k, v); });
+  qs.set('page_size', '24');
   const [got, fac] = await Promise.all([apGet('/estatenex/properties?' + qs.toString()), apGet('/estatenex/filters')]);
-  if (!got.ok) { c.innerHTML = apErrorCard('Find Deals', got, "pages['estatenex-find']()"); return; }
+  if (!got.ok) { c.innerHTML = apErrorCard('Find properties', got, "pages['estatenex-find']()"); return; }
   const res = got.data || {}; const fa = fac.ok ? fac.data : {};
-  const sel = (k, blank, opts) => '<select class="sn-select" onchange="enSet(\'' + k + '\', this.value)"><option value="">' + enEsc(blank) + '</option>'
-    + opts.map(o => '<option value="' + enEsc(o.v) + '"' + (String(f[k]) === String(o.v) ? ' selected' : '') + '>' + enEsc(o.l) + '</option>').join('') + '</select>';
-  const facet = (arr, fmt) => (arr || []).map(x => ({ v: x.v, l: (fmt ? fmt(x) : x.v) + ' · ' + x.n }));
-  const inp = (k, ph, type, w) => '<input class="sn-input" style="width:' + (w || 120) + 'px" type="' + (type || 'text') + '" placeholder="' + enEsc(ph) + '" value="' + enEsc(f[k]) + '" onchange="enSet(\'' + k + '\', this.value)">';
-  const toolbar = '<div class="sn-toolbar">'
-    + '<input class="sn-input sn-grow" type="search" placeholder="Address or PIN…" value="' + enEsc(f.q) + '" onkeydown="if(event.key===\'Enter\'){enSet(\'q\', this.value)}">'
-    + sel('county', 'county: any', facet(fa.counties)) + sel('municipality', 'municipality: any', facet(fa.municipalities)) + sel('zip', 'ZIP: any', facet(fa.zips))
-    + sel('acquisition', 'acquisition: any', [{ v: 'auction', l: 'foreclosure auction' }, { v: 'listing', l: 'listing' }])
-    + sel('auction_status', 'auction status: any', facet(fa.auction_statuses))
-    + sel('identity', 'identity: any', facet(fa.identity))
-    + sel('match', 'parcel match: any', [{ v: 'verified', l: 'PIN verified' }, { v: 'candidate', l: 'address candidate' }, { v: 'unresolved', l: 'unresolved' }, { v: 'conflict', l: 'conflict' }])
-    + sel('price_type', 'price published: any', [{ v: 'opening_bid', l: 'has opening bid' }, { v: 'asking_price', l: 'has asking price' }, { v: 'none', l: 'no price published' }])
-    + inp('min_opening_bid', 'min opening bid', 'number', 130) + inp('max_opening_bid', 'max opening bid', 'number', 130)
-    + '<label class="sn-fine">auction from</label>' + inp('auction_from', '', 'date', 140) + '<label class="sn-fine">to</label>' + inp('auction_to', '', 'date', 140)
-    + sel('source', 'source: any', facet(fa.sources, x => x.name))
-    + sel('listed', 'listing: any', [{ v: 'current', l: 'still listed at source' }, { v: 'removed', l: 'no longer listed' }])
-    + sel('sort', 'sort', [{ v: 'auction', l: 'soonest auction' }, { v: 'opening_bid', l: 'lowest opening bid' }, { v: 'recent', l: 'recently seen' }, { v: 'address', l: 'address' }])
-    + '<button onclick="enReset()" class="btn-secondary sn-btn-sm">Reset</button></div>';
-  const unavailable = (fa.unavailable || []).length
-    ? '<p class="sn-fine">Not yet filterable (no source provides it): ' + fa.unavailable.map(u => '<span title="' + enEsc(u.reason) + '">' + enEsc(u.filter) + '</span>').join(' · ') + '</p>' : '';
-  const rows = (res.items || []).map(p => {
-    const id = EN_IDENTITY[p.identity_status] || ['s-new', p.identity_status];
-    const mt = p.match_outcome ? EN_MATCH[p.match_outcome] : null;
-    return '<tr style="cursor:pointer" onclick="enShowProperty(' + Number(p.id) + ')">'
-      + '<td><span class="sn-strong">' + enEsc(p.normalized_address || p.parcel_id_display || ('#' + p.id)) + '</span>'
-      +   '<span class="sn-sub2">' + enEsc([p.county + ' County', p.state].join(', ')) + (p.parcel_id_display ? ' · PIN ' + enEsc(p.parcel_id_display) : '') + '</span></td>'
-      + '<td>' + pill(id[0], id[1]) + (mt ? '<span class="sn-sub2">' + enEsc(mt[1]) + '</span>' : '<span class="sn-sub2">not matched yet</span>') + '</td>'
-      + '<td>' + (p.auction_status ? pill(EN_AUCTION[p.auction_status] || 's-new', p.auction_status.replace(/_/g, ' ')) + '<span class="sn-sub2">' + enEsc((p.sale_authority || '').replace(/_/g, ' ')) + '</span>' : enDash) + '</td>'
-      + '<td class="nowrap">' + enWhen(p.scheduled_for) + '</td>'
-      + '<td class="num nowrap">' + (p.opening_bid != null ? enMoney(p.opening_bid) + '<span class="sn-sub2">opening bid</span>' : '<span class="sn-fine">not published</span>') + '</td>'
-      + '<td class="num nowrap">' + (p.judgment_amount != null ? enMoney(p.judgment_amount) + '<span class="sn-sub2">judgment</span>' : enDash) + '</td>'
-      + '<td>' + enEsc((p.source_keys || []).join(', ')) + '<span class="sn-sub2">' + (p.removed ? 'no longer listed' : 'seen ' + enWhen(p.last_seen)) + '</span></td>'
-      + '</tr>';
+  const sel = (k, opts) => '<select class="sn-select" onchange="enSet(\'' + k + '\', this.value)">'
+    + opts.map(([v, l]) => '<option value="' + enEsc(v) + '"' + (String(f[k]) === String(v) ? ' selected' : '') + '>' + enEsc(l) + '</option>').join('') + '</select>';
+  const chip = (label, on, body) => '<details class="en-chip' + (on ? ' on' : '') + '"><summary>' + enEsc(label) + ' ▾</summary><div>' + body + '</div></details>';
+  const priceLabel = f.max_price ? 'Under ' + enMoney(f.max_price) : 'Price';
+  const bedsLabel = (f.min_beds || f.min_baths) ? [f.min_beds ? f.min_beds + '+ bd' : '', f.min_baths ? f.min_baths + '+ ba' : ''].filter(Boolean).join(', ') : 'Beds & baths';
+  const typeLabel = f.home_type ? EN_HOME_TYPE[f.home_type] : 'Home type';
+  const moreOn = !!(f.acquisition || f.county);
+  const chips = '<div class="en-chips">'
+    + chip(priceLabel, !!f.max_price, '<label>Max price</label>' + sel('max_price', [['', 'Any'], ['60000', '$60K'], ['80000', '$80K'], ['100000', '$100K'], ['120000', '$120K'], ['150000', '$150K'], ['200000', '$200K'], ['300000', '$300K']]))
+    + chip(bedsLabel, !!(f.min_beds || f.min_baths), '<label>Bedrooms</label>' + sel('min_beds', [['', 'Any'], ['1', '1+'], ['2', '2+'], ['3', '3+'], ['4', '4+']])
+      + '<label>Bathrooms</label>' + sel('min_baths', [['', 'Any'], ['1', '1+'], ['1.5', '1.5+'], ['2', '2+'], ['3', '3+']]))
+    + chip(typeLabel, !!f.home_type, '<label>Home type</label>' + sel('home_type', [['', 'Any']].concat(Object.entries(EN_HOME_TYPE))))
+    + chip('More', moreOn, '<label>Stage</label>' + sel('acquisition', [['', 'Any'], ['auction', 'Foreclosure auction'], ['listing', 'For sale / bank-owned']])
+      + '<label>County</label>' + sel('county', [['', 'Any']].concat((fa.counties || []).map(x => [x.v, x.v + ' (' + x.n + ')']))))
+    + (f.q || f.max_price || f.min_beds || f.min_baths || f.home_type || moreOn ? '<a href="javascript:void(0)" onclick="enReset()" class="en-sub">Clear filters</a>' : '')
+    + '<span class="en-count">' + Number(res.total || 0).toLocaleString() + ' home' + (res.total === 1 ? '' : 's') + '</span>'
+    + sel('sort', [['newest', 'Newest'], ['auction', 'Soonest auction'], ['price', 'Lowest price']])
+    + '</div>';
+  const cards = (res.items || []).map(p => {
+    const [cls, label] = enForeclosure(p);
+    return '<div class="en-card" onclick="enShowProperty(' + Number(p.id) + ')">'
+      + '<span class="en-badge ' + cls + '">' + enEsc(label) + '</span>'
+      + enPriceLine(p)
+      + '<div class="en-lines"><div><span>Market</span>' + enEsc(enMarket(p)) + '</div><div><span>Qualification</span>' + enEsc(enQualification(p)) + '</div></div>'
+      + '<div class="en-specs">' + enEsc(enSpecs(p)) + '</div>'
+      + '<div class="en-addr">' + enEsc(p.normalized_address || p.parcel_id_display || ('Property #' + p.id)) + '</div></div>';
   }).join('');
-  const max = Math.max(1, Math.ceil((res.total || 0) / (res.page_size || 50)));
-  c.innerHTML = '<div class="sn"><div class="sn-head"><div><h2>Find Deals</h2>'
-    + '<p class="sn-sub">Properties from authorised sources and controlled imports. <strong>Every figure is what a source published</strong> — an opening bid is where bidding starts, not a price anyone agreed; a judgment is the debt the court found, not a value. Nothing here is an investment recommendation.</p></div>'
-    + '<div class="sn-head-right"><span class="sn-count">' + Number(res.total || 0).toLocaleString() + ' propert' + (res.total === 1 ? 'y' : 'ies') + '</span></div></div>'
-    + toolbar + unavailable
-    + (rows ? '<div class="sn-table-wrap"><table class="sn-table"><thead><tr><th>Property</th><th>Identity</th><th>Auction</th><th>Sale date (Chicago)</th><th>Opening bid</th><th>Judgment</th><th>Source</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
-      + '<div class="sn-toolbar"><button class="btn-secondary sn-btn-sm" onclick="enPage(-1)"' + (f.page <= 1 ? ' disabled' : '') + '>‹ Prev</button><span class="sn-fine">page ' + f.page + ' of ' + max + '</span><button class="btn-secondary sn-btn-sm" onclick="enPage(1)"' + (f.page >= max ? ' disabled' : '') + '>Next ›</button></div>'
-      : '<p class="sn-empty">No properties match. Properties arrive from authorised collection and from Imports.</p>')
-    + '<div id="en-detail"></div></div>';
+  const pagesN = Math.max(1, Math.ceil((res.total || 0) / (res.page_size || 24)));
+  c.innerHTML = '<div class="sn en-simple">' + EN_SIMPLE_CSS
+    + '<div class="en-bar"><input type="search" placeholder="Address, city, ZIP or PIN" value="' + enEsc(f.q) + '" onkeydown="if(event.key===\'Enter\'){enSet(\'q\', this.value)}">'
+    + '<button class="btn-primary" onclick="enSet(\'q\', this.previousElementSibling.value)">Search</button></div>'
+    + chips
+    + (cards ? '<div class="en-grid">' + cards + '</div>'
+      + (pagesN > 1 ? '<div class="en-pager"><button class="btn-secondary sn-btn-sm" onclick="enPage(-1)"' + (f.page <= 1 ? ' disabled' : '') + '>‹ Prev</button><span class="en-sub">Page ' + f.page + ' of ' + pagesN + '</span><button class="btn-secondary sn-btn-sm" onclick="enPage(1)"' + (f.page >= pagesN ? ' disabled' : '') + '>Next ›</button></div>' : '')
+      : '<p class="sn-empty">No homes match these filters. <a href="javascript:void(0)" onclick="enReset()">Clear filters</a></p>')
+    + '</div>';
 }
 
-/* ── PROPERTY DETAILS ─────────────────────────────────────────────────── */
+/* ── ONE PROPERTY: what you need to decide, nothing more ──────────────── */
+window.enShowProperty = async function enShowProperty(id) {
+  const c = enContent();
+  c.innerHTML = '<p style="color:#888;padding:20px">Loading property…</p>';
+  window.scrollTo(0, 0);
+  const pid = Number(id);
+  const [got, rd] = await Promise.all([apGet('/estatenex/properties/' + pid), apGet('/estatenex/properties/' + pid + '/readiness')]);
+  if (!got.ok) { c.innerHTML = apErrorCard('Property', got, 'enShowProperty(' + pid + ')'); return; }
+  const d = got.data; const p = d.property; const r = rd.ok ? rd.data : null;
+  const fact = (field) => { const x = (d.facts || []).find(f => f.field === field); return x ? (x.value_numeric != null ? Number(x.value_numeric) : x.value_text) : null; };
+  const a = (d.auctions || [])[0] || null; const l = (d.listings || [])[0] || null;
+  const row = { auction_id: a && a.id, auction_status: a && a.auction_status, scheduled_for: a && a.scheduled_for, listing_id: l && l.id,
+    listing_status: l && l.listing_status, listing_type: l && l.listing_type };
+  const fcase = r && r.ownership && r.ownership.auction ? r.ownership.auction : null;
+  const [stCls, stLabel] = enForeclosure(row);
+  const beds = enPos(fact('bedrooms')); const baths = enBaths(fact('full_baths'), fact('half_baths'));
+  const sqft = enPos(fact('living_sqft')); const built = enPos(fact('year_built')); const lot = enPos(fact('lot_sqft'));
+  const unknown = '<span class="en-sub">Unknown</span>';
+  const key = (label, v, note) => '<div><span>' + enEsc(label) + '</span><b>' + v + '</b>' + (note ? '<span>' + enEsc(note) + '</span>' : '') + '</div>';
+  const kv = (label, v) => '<div><span>' + enEsc(label) + '</span><b>' + (v == null || v === '' ? unknown : v) + '</b></div>';
+
+  // Price, value and max offer: what the sources published, then what the existing engines computed (labelled preliminary).
+  const price = l && l.asking_price != null ? [enMoney(l.asking_price), 'Asking price'] : a && a.opening_bid != null ? [enMoney(a.opening_bid), 'Opening bid'] : [unknown, 'Price'];
+  const val = (d.valuations || [])[0] || null;
+  const arv = r && r.valuation && r.valuation.after_repair && r.valuation.after_repair.scenarios;
+  const value = val ? [enMoney(val.amount), (val.verified ? 'Verified ' : 'Preliminary ') + enWords(val.valuation_type || 'valuation').toLowerCase()]
+    : arv && arv.conservative != null ? [enMoney(arv.conservative) + '–' + enMoney(arv.optimistic), 'Preliminary, from comparable sales'] : [unknown, 'Not valued yet'];
+  const A = r && r.strategies && r.strategies.A;
+  const mao = A && A.max_offer_cents != null && A.viable !== false ? [enMoney(Math.round(A.max_offer_cents / 100)), 'Preliminary, policy rules'] : [unknown, A && A.viable === false ? 'No viable price at policy rules' : 'Needs a valuation'];
+
+  // Discovery and sources.
+  const recs = d.records || [];
+  const firstSeen = recs.map(x => x.first_seen_at).filter(Boolean).sort()[0] || null;
+  const sources = recs.map(x => '<div><span>' + enEsc(x.source_name) + '</span><b>' + (x.first_seen_at ? 'found ' + enShortDate(x.first_seen_at) : '') + (x.last_seen_at ? ' · seen ' + enShortDate(x.last_seen_at) : '')
+    + (x.removed_at_source_at ? ' · <span class="en-sub">no longer listed</span>' : '') + (x.source_url ? ' · ' + enLink(x.source_url, 'original ↗') : '') + '</b></div>').join('');
+
+  // Ownership, mortgages and liens: as recorded or as filed, never as verified unless a person verified them.
+  const owners = (d.ownership || []).map(o => kv(o.role === 'recorded_owner' ? 'Recorded owner' : enWords(o.role || 'owner'),
+    enEsc(o.owner_name) + (o.verification_status === 'verified' ? '' : ' <span class="en-sub">(' + enEsc(enWords(o.verification_status || 'unverified')).toLowerCase() + ')</span>'))).join('');
+  const liens = (d.liens || []).map(x => kv(enWords(x.lien_type || 'lien') + (x.recorded_on ? ' · ' + enShortDate(x.recorded_on) : ''),
+    (x.recorded_amount != null ? enMoney(x.recorded_amount) + ' <span class="en-sub">recorded amount, not a balance</span>' : unknown)
+    + (x.holder_name ? ' <span class="en-sub">· ' + enEsc(x.holder_name) + '</span>' : ''))).join('');
+  const sales = (d.sales_history || []).map(x => kv(x.sale_date ? enShortDate(x.sale_date) : 'Date unknown', enMoney(x.price) + ' <span class="en-sub">' + enEsc(x.source_name) + '</span>')).join('');
+
+  // Research status: the readiness decision and the open blockers, plus the to-do list.
+  const READY = { research_required: 'Research required', defer: 'Deferred', research_further: 'Research further', contact_seller: 'Ready for review' };
+  const blockers = r && Array.isArray(r.blockers) ? r.blockers : [];
+  const open = (d.research_tasks || []).filter(t => t.status !== 'done' && t.status !== 'cancelled');
+  const tasks = open.map(t => '<div style="display:flex;justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px solid #f2f4f7"><span>' + enEsc(t.title) + (t.assigned_name ? ' <span class="en-sub">· ' + enEsc(t.assigned_name) + '</span>' : '') + '</span>'
+    + '<button class="btn-secondary sn-btn-xs" onclick="enTask(' + Number(t.id) + ',\'done\',' + pid + ')">Done</button></div>').join('');
+
+  const comps = (d.comparable_sales || []).filter(x => x.included !== false).slice(0, 6);
+  const compTable = comps.length ? '<table class="sn-table"><thead><tr><th>Sold</th><th>Address</th><th>Price</th><th>Sq ft</th><th>Distance</th></tr></thead><tbody>'
+    + comps.map(x => '<tr><td>' + enDate(x.sale_date) + '</td><td>' + enEsc(x.comp_address || '—') + '</td><td class="num">' + enMoney(x.transaction_price) + '</td><td class="num">' + (enPos(x.living_sqft) ? Number(x.living_sqft).toLocaleString() : enDash) + '</td><td class="num">' + (x.distance_miles != null ? Number(x.distance_miles).toFixed(2) + ' mi' : enDash) + '</td></tr>').join('')
+    + '</tbody></table>' : '<p class="en-todo">No comparable sales selected yet.</p>';
+
+  c.innerHTML = '<div class="sn en-simple en-prop">' + EN_SIMPLE_CSS
+    + '<a href="javascript:void(0)" onclick="pages[\'estatenex-find\']()" class="en-sub">← Back to results</a>'
+    + '<h2>' + enEsc(p.normalized_address || ('Property #' + p.id)) + '</h2>'
+    + '<div class="en-sub">' + enEsc([p.municipality, p.county ? p.county + ' County' : null, p.state, p.zip].filter(Boolean).join(', ')) + '</div>'
+    + '<div class="en-status">'
+    + '<div><span>Foreclosure</span><b class="en-badge ' + stCls + '">' + enEsc(stLabel) + '</b></div>'
+    + '<div><span>Market</span><b class="en-badge">' + enEsc(enMarket(row)) + '</b></div>'
+    + '<div><span>Qualification</span><b class="en-badge">' + enEsc(r && r.decision ? (READY[r.decision] || enWords(r.decision)) : 'Not screened') + '</b></div></div>'
+    + '<div class="en-keys">' + key(price[1], price[0]) + key('Est. value', value[0], value[1]) + key('Max offer', mao[0], mao[1])
+    + key('Beds', beds != null ? beds : unknown) + key('Baths', baths != null ? baths : unknown) + key('Sq ft', sqft != null ? sqft.toLocaleString() : unknown) + key('Built', built != null ? built : unknown) + '</div>'
+    + '<div class="en-sec">Facts</div><div class="en-facts">'
+    + kv('Home type', fact('property_class') != null ? enEsc(enHomeType(fact('property_class'))) : null)
+    + kv('Lot size', lot != null ? lot.toLocaleString() + ' sq ft' : null)
+    + kv('Parcel (PIN)', p.parcel_id_display ? enEsc(p.parcel_id_display) + (p.identity_status === 'verified' ? '' : ' <span class="en-sub">(unconfirmed)</span>') : null)
+    + kv('Lender / plaintiff', a && a.plaintiff ? enEsc(a.plaintiff) : null)
+    + kv('Court case', fcase && fcase.case_number ? enEsc(fcase.case_number) : a && a.case_number ? enEsc(a.case_number) : null)
+    + kv('Auction date', a && a.scheduled_for ? enWhen(a.scheduled_for) : null)
+    + kv('Judgment', a && a.judgment_amount != null ? enMoney(a.judgment_amount) + ' <span class="en-sub">owed at judgment, not a payoff</span>' : null)
+    + kv('First discovered', firstSeen ? enShortDate(firstSeen) : null)
+    + '</div>'
+    + '<div class="en-sec">Ownership, mortgages and liens</div>'
+    + (owners || liens ? '<div class="en-facts">' + owners + liens + '</div>' : '<p class="en-todo">No ownership or lien records collected yet.</p>')
+    + '<div class="en-sec">Sales history</div>' + (sales ? '<div class="en-facts">' + sales + '</div>' : '<p class="en-todo">No recorded sales collected yet.</p>')
+    + '<div class="en-sec">Comparable sales</div>' + compTable
+    + '<div class="en-sec">Research status</div>'
+    + (blockers.length ? '<p class="en-todo">' + blockers.length + ' item' + (blockers.length === 1 ? '' : 's') + ' to verify before any offer review. See the full research record.</p>' : '')
+    + (tasks || '<p class="en-todo">No open to-dos.</p>')
+    + '<div style="display:flex;gap:8px;margin-top:8px"><input id="en-task-title" class="sn-input sn-grow" placeholder="Add a to-do, for example: pull the recorded deed">'
+    + '<input id="en-task-type" type="hidden" value="confirm_with_source"><button class="btn-secondary sn-btn-sm" onclick="enAddTask(' + pid + ')">Add</button></div>'
+    + '<div class="en-sec">Sources</div>' + (sources ? '<div class="en-facts">' + sources + '</div>' : '<p class="en-todo">No source records.</p>')
+    + '<p style="margin-top:22px"><a href="javascript:void(0)" class="en-sub" onclick="enShowPropertyFull(' + pid + ')">Full research record: parcel matching, ownership verification, underwriting, compliance and history ›</a></p>'
+    + '</div>';
+};
+
+/* ── FULL RESEARCH RECORD (administrators): every source, fact and gate ── */
 const EN_FIELD_LABEL = { opening_bid: 'Opening auction bid', judgment_amount: 'Foreclosure judgment amount', asking_price: 'Asking price',
   assessed_value: 'Assessed value', estimated_market_value: 'Estimated market value', transaction_price: 'Actual transaction price',
   parcel_id: 'Parcel ID (verified)', parcel_id_candidate: 'Parcel ID (candidate — not verified)', situs_address: 'Situs address (county)', latitude: 'Latitude', longitude: 'Longitude' };
-window.enShowProperty = async function enShowProperty(id) {
-  const host = document.getElementById('en-detail') || enContent();
+window.enShowPropertyFull = async function enShowPropertyFull(id) {
+  const host = enContent();
   host.innerHTML = '<p style="color:#888;padding:20px">Loading property…</p>';
   host.scrollIntoView({ behavior: 'smooth' });
   const got = await apGet('/estatenex/properties/' + Number(id));
@@ -215,7 +357,8 @@ window.enShowProperty = async function enShowProperty(id) {
   const tasks = (d.research_tasks || []).map(t => '<tr><td>' + enEsc(t.title) + '<span class="sn-sub2">' + enEsc(t.task_type.replace(/_/g, ' ')) + '</span></td><td>' + pill(t.status === 'done' ? 's-signed' : 's-new', t.status) + '</td>'
     + '<td>' + (t.status !== 'done' ? '<button class="btn-secondary sn-btn-xs" onclick="enTask(' + Number(t.id) + ',\'done\',' + Number(p.id) + ')">Mark done</button>' : enEsc(t.outcome_note || '')) + '</td></tr>').join('');
   const missing = (d.missing || []).map(m => '<li><strong>' + enEsc(m.item) + '</strong> — <span class="sn-fine">' + enEsc(m.why) + '</span></li>').join('');
-  host.innerHTML = '<div class="sn-head" style="margin-top:18px"><div><h2>' + enEsc(p.normalized_address || ('Property #' + p.id)) + '</h2><p class="sn-sub">Property #' + p.id + ' · updated ' + enWhen(p.updated_at) + '</p></div>'
+  host.innerHTML = '<div class="sn"><a href="javascript:void(0)" onclick="enShowProperty(' + Number(p.id) + ')">← Back to property</a>'
+    + '<div class="sn-head" style="margin-top:18px"><div><h2>' + enEsc(p.normalized_address || ('Property #' + p.id)) + '</h2><p class="sn-sub">Property #' + p.id + ' · updated ' + enWhen(p.updated_at) + '</p></div>'
     + '<div class="sn-head-right"><button class="btn-secondary sn-btn-sm" onclick="enMatchOne(' + Number(p.id) + ')">Match parcel</button></div></div>'
     + '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:14px">'
     + enPanel('Property identity', identity) + enPanel('Auction', auctions, 'as published')
@@ -231,7 +374,7 @@ window.enShowProperty = async function enShowProperty(id) {
       + ['title_search', 'lien_search', 'site_visit', 'confirm_with_source', 'comparable_sales', 'occupancy_check'].map(t => '<option value="' + t + '">' + t.replace(/_/g, ' ') + '</option>').join('')
       + '</select><button class="btn-primary sn-btn-sm" onclick="enAddTask(' + Number(p.id) + ')">Add task</button></div>')
     + enPanel('History', events ? '<table class="sn-table"><tbody>' + events + '</tbody></table>' : '<p class="sn-fine">No events.</p>', 'append-only')
-    + '<div id="en-acq-' + Number(p.id) + '"></div>' + '<div id="en-360-' + Number(p.id) + '"></div>' + '<div id="en-ready-' + Number(p.id) + '"></div>';
+    + '<div id="en-acq-' + Number(p.id) + '"></div>' + '<div id="en-360-' + Number(p.id) + '"></div>' + '<div id="en-ready-' + Number(p.id) + '"></div></div>';
   enLoadAcquisition(Number(p.id));
   enLoad360(Number(p.id));
   enLoadReadiness(Number(p.id));

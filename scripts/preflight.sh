@@ -837,6 +837,7 @@ pf_step "EstateNex early acquisition rules hold in the database" node scripts/ch
 pf_step "EstateNex delegated contact access is scoped, approved, revocable and logged" node scripts/check-estatenex-pilot-db.js
 pf_step "EstateNex ownership is verified only from reviewed documents; reviews and weights hold" node scripts/check-estatenex-readiness-db.js
 pf_step "EstateNex associate: six scoped writes, no admin, no other company, revocable, audited" node scripts/check-estatenex-associate-db.js
+pf_step "EstateNex search: price, beds, baths and home type filters return exactly what they should" node scripts/check-estatenex-search-db.js
 
 # ── FOUR GATES THAT PASSED BY HAND AND RAN IN NOTHING ────────────────────────
 #

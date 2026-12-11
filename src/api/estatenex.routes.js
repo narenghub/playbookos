@@ -35,6 +35,7 @@ const compliance = require('../lib/estatenex/compliance');
 const acq = require('../lib/estatenex/acquisition-schema');
 const pilot = require('../lib/estatenex/pilot');
 
+const { missingCharacteristics } = require('../lib/estatenex/missing-info');
 const router = express.Router();
 
 // ── THE GRANT IS CHECKED HERE TOO, WHATEVER PRODUCT_BOUNDARY_MODE SAYS ─────────
@@ -140,17 +141,44 @@ const INVENTORY_SQL = `
          l.id AS listing_id, l.listing_type, l.listing_status, l.asking_price,
          m.outcome AS match_outcome,
          src.keys AS source_keys, src.last_seen, COALESCE(src.removed, FALSE) AS removed, src.urls,
-         (SELECT COUNT(*)::int FROM estatenex_research_tasks t WHERE t.property_id=p.id AND t.status IN ('open','in_progress','blocked')) AS open_tasks
+         (SELECT COUNT(*)::int FROM estatenex_research_tasks t WHERE t.property_id=p.id AND t.status IN ('open','in_progress','blocked')) AS open_tasks,
+         fx.beds, fx.full_baths, fx.half_baths, fx.living_sqft, fx.year_built, fx.property_class, src.first_seen,
+         (SELECT v.amount FROM estatenex_valuations v WHERE v.property_id=p.id ORDER BY v.as_of DESC LIMIT 1) AS est_value,
+         -- Three separate statuses for the card (never merged): foreclosure stage, market status, qualification.
+         fc.case_number AS fc_case_number, fc.filed_on AS fc_filed_on, fc.lis_pendens_recorded_on AS fc_lis_pendens_on, fc.status AS fc_status,
+         (SELECT MAX(ds.signal_date) FROM estatenex_distress_signals ds WHERE ds.property_id=p.id AND ds.signal='lis_pendens') AS lis_pendens_signal_on,
+         op.recommendation AS opp_recommendation, op.score AS opp_score, op.status AS opp_status, dl.stage AS deal_stage
     FROM estatenex_properties p
+    LEFT JOIN LATERAL (SELECT x.case_number, x.filed_on, x.lis_pendens_recorded_on, x.status FROM estatenex_foreclosure_cases x
+                        WHERE x.property_id=p.id ORDER BY x.filed_on DESC NULLS LAST, x.id DESC LIMIT 1) fc ON TRUE
+    LEFT JOIN LATERAL (SELECT x.recommendation, x.score, x.status FROM estatenex_opportunities x
+                        WHERE x.property_id=p.id ORDER BY x.updated_at DESC, x.id DESC LIMIT 1) op ON TRUE
+    LEFT JOIN LATERAL (SELECT x.stage FROM estatenex_deals x WHERE x.property_id=p.id ORDER BY x.stage_changed_at DESC, x.id DESC LIMIT 1) dl ON TRUE
     LEFT JOIN LATERAL (SELECT * FROM estatenex_auctions x WHERE x.property_id=p.id ORDER BY x.scheduled_for DESC NULLS LAST, x.id DESC LIMIT 1) a ON TRUE
     LEFT JOIN LATERAL (SELECT * FROM estatenex_listings x WHERE x.property_id=p.id ORDER BY x.updated_at DESC LIMIT 1) l ON TRUE
     LEFT JOIN LATERAL (SELECT outcome FROM estatenex_parcel_matches x WHERE x.property_id=p.id ORDER BY matched_at DESC, id DESC LIMIT 1) m ON TRUE
-    LEFT JOIN LATERAL (SELECT array_agg(DISTINCT s.key) keys, MAX(r.last_seen_at) last_seen,
+    LEFT JOIN LATERAL (SELECT MAX(f.value_numeric) FILTER (WHERE f.field='bedrooms') beds,
+                              MAX(f.value_numeric) FILTER (WHERE f.field='full_baths') full_baths,
+                              MAX(f.value_numeric) FILTER (WHERE f.field='half_baths') half_baths,
+                              MAX(f.value_numeric) FILTER (WHERE f.field='living_sqft') living_sqft,
+                              MAX(f.value_numeric) FILTER (WHERE f.field='year_built') year_built,
+                              MAX(COALESCE(f.value_text, f.value_numeric::text)) FILTER (WHERE f.field='property_class') property_class
+                         FROM estatenex_property_current_facts f WHERE f.property_id=p.id) fx ON TRUE
+    LEFT JOIN LATERAL (SELECT array_agg(DISTINCT s.key) keys, MAX(r.last_seen_at) last_seen, MIN(r.first_seen_at) first_seen,
                               bool_and(r.removed_at_source_at IS NOT NULL) removed,
                               array_agg(DISTINCT r.source_url) FILTER (WHERE r.source_url IS NOT NULL) urls
                          FROM estatenex_source_records r JOIN estatenex_sources s ON s.id=r.source_id
                         WHERE r.property_id=p.id AND r.record_kind NOT IN ('parcel','external_report')) src ON TRUE
    WHERE p.identity_status IN ('provisional','verified')`;
+
+// Home type from the county property class. Cook County Assessor classes; a county whose class codes are not
+// mapped here simply does not match a home-type filter (it is never guessed).
+const HOME_TYPES = {
+  house: ['202', '203', '204', '205', '206', '207', '208', '209', '210', '234', '278'],
+  multi_unit: ['211', '212'],
+  townhouse: ['295'],
+  condo: ['299'],
+};
 
 function inventoryFilters(qs) {
   const where = []; const params = [];
@@ -176,9 +204,14 @@ function inventoryFilters(qs) {
   if (qs.source) where.push(`${p(String(qs.source))} = ANY(source_keys)`);
   if (qs.listed === 'current') where.push('NOT removed');
   if (qs.listed === 'removed') where.push('removed');
+  // Search-page filters (the simple, Redfin-style flow): price, beds, baths, home type.
+  numf('max_price', 'COALESCE(asking_price, opening_bid) <= ?');
+  numf('min_beds', 'beds >= ?');
+  numf('min_baths', '(COALESCE(full_baths,0) + 0.5 * COALESCE(half_baths,0)) >= ?');
+  if (HOME_TYPES[qs.home_type]) where.push(`property_class = ANY(${p(HOME_TYPES[qs.home_type])})`);
   if (qs.q) {
     const t = p(String(qs.q).slice(0, 100));
-    where.push(`(normalized_address ILIKE '%' || ${t} || '%' OR parcel_id_display ILIKE '%' || ${t} || '%')`);
+    where.push(`(normalized_address ILIKE '%' || ${t} || '%' OR parcel_id_display ILIKE '%' || ${t} || '%' OR municipality ILIKE ${t} || '%' OR zip = ${t})`);
   }
   return { where, params };
 }
@@ -187,7 +220,7 @@ router.get('/estatenex/properties', ...gate, async (req, res) => {
   try {
     const { where, params } = inventoryFilters(req.query);
     const sort = { auction: 'scheduled_for ASC NULLS LAST', opening_bid: 'opening_bid ASC NULLS LAST', recent: 'last_seen DESC NULLS LAST',
-      address: 'normalized_address ASC' }[req.query.sort] || 'scheduled_for ASC NULLS LAST';
+      address: 'normalized_address ASC', newest: 'first_seen DESC NULLS LAST', price: 'COALESCE(asking_price, opening_bid) ASC NULLS LAST' }[req.query.sort] || 'scheduled_for ASC NULLS LAST';
     const pageSize = Math.min(200, Math.max(10, Number(req.query.page_size) || 50));
     const page = Math.max(1, Number(req.query.page) || 1);
     const filtered = `SELECT * FROM (${INVENTORY_SQL}) i${where.length ? ` WHERE ${where.join(' AND ')}` : ''}`;
@@ -257,22 +290,25 @@ router.get('/estatenex/properties/:id', ...gate, async (req, res) => {
                                 FROM estatenex_research_tasks t LEFT JOIN users u ON u.id=t.assigned_to WHERE t.property_id=$1 ORDER BY t.created_at DESC`);
     const comps = await rows(`SELECT * FROM estatenex_comparable_sales WHERE subject_property_id=$1`);
     const valuations = await rows(`SELECT valuation_type, amount, as_of, method, confidence, verified, prepared_by FROM estatenex_valuations WHERE property_id=$1 ORDER BY as_of DESC`);
-    const has = (field) => facts.some((f) => f.field === field);
+    // Every recorded sale price the sources gave, newest first. The current-facts view keeps one value per
+    // field and source, so a parcel's second recorded sale is only in the fact history.
+    const salesHistory = await rows(`SELECT f.value_numeric AS price, f.as_of AS sale_date, f.note, f.observed_at, s.name source_name
+                                       FROM estatenex_property_facts f JOIN estatenex_sources s ON s.id=f.source_id
+                                      WHERE f.property_id=$1 AND f.field='transaction_price' AND f.verification_status <> 'superseded'
+                                      ORDER BY f.as_of DESC NULLS LAST, f.id DESC`);
     const missing = [];
     if (p.identity_status !== 'verified') missing.push({ item: 'verified parcel identity', why: matches.length ? `latest parcel match: ${matches[0].outcome}` : 'not yet matched against the county parcel registry' });
     if (!auctions.some((a) => a.opening_bid != null) && !listings.some((l) => l.asking_price != null)) missing.push({ item: 'opening bid or asking price', why: 'not published by any collected source yet' });
     if (!ownership.length) missing.push({ item: 'ownership', why: 'no ownership record collected' });
     else if (!ownership.some((o) => o.role === 'recorded_owner')) missing.push({ item: 'recorded owner (deed)', why: 'only the taxpayer of record is known — that is not proof of ownership' });
     if (!liens.length) missing.push({ item: 'recorded liens', why: 'no recorder source is integrated' });
-    for (const [field, label] of [['building_sqft', 'building size'], ['bedrooms', 'bedrooms'], ['year_built', 'year built'], ['assessed_value', 'assessed value']]) {
-      if (!has(field)) missing.push({ item: label, why: 'not available from the collected sources' });
-    }
+    missing.push(...missingCharacteristics(facts));
     if (!comps.length) missing.push({ item: 'comparable sales', why: 'none selected' });
     if (!valuations.length) missing.push({ item: 'valuation', why: 'none prepared — an assessed value, an opening bid or an automated estimate is not a valuation' });
     res.json({
       property: p, records, auctions, listings, facts,
       conflicts: Object.entries(byField).filter(([, v]) => v.size > 1).map(([field, v]) => ({ field, values: [...v] })),
-      ownership, liens, events, parcel_matches: matches, research_tasks: tasks, comparable_sales: comps, valuations,
+      ownership, liens, events, parcel_matches: matches, research_tasks: tasks, comparable_sales: comps, valuations, sales_history: salesHistory,
       acquisition_authority: auctions.map((a) => ({ type: a.sale_authority, agency: a.agency, contact: a.official_contact,
         note: 'Sold at public auction by the sheriff under a court judgment; confirm sale terms and title independently before any action.' })),
       missing,
