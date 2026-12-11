@@ -613,7 +613,7 @@ async function bidContext(ctx, opportunityId) {
     openVerificationTasks: tasks.rows[0].n,
     // Measured against the clock, not against a stored flag. The Propylene Glycol notice on
     // 2026-12-02 looked workable and had shut seven hours earlier.
-    deadlinePassed: !!(deadline && deadline.getTime() < Date.now()),
+    deadlinePassed: BID.deadlinePassed(deadline, Date.now()),
     proposals: proposals.rows,
     submissions: submissions.rows,
   };

@@ -121,6 +121,15 @@ async function main() {
   process.env.NODE_ENV = 'test';
   process.env.PORT = String(APPPORT);
 
+  // THE INSTANT THE SNAPSHOT IS JUDGED AT. The fixture is SAM.gov as harvested on 2026-11-06; the
+  // actionable board drops notices whose deadline has passed, so on the wall clock this script
+  // decayed one notice at a time and went red on 2026-12-11. The server runs in this process, so
+  // the injected clock (scripts/lib/test-clock.js) moves the application's "now" with it. Section 6
+  // still proves expiry: it moves the clock across a real deadline and watches the notice leave.
+  const clock = require('./lib/test-clock');
+  const SNAPSHOT_CLOCK_AT = '2026-11-07T15:00:00.000Z';
+  clock.install(SNAPSHOT_CLOCK_AT);
+
   const owner = new Client({ connectionString: ownerUrl });
   await owner.connect();
   const oq = (sql, p) => owner.query(sql, p);
@@ -300,8 +309,13 @@ async function main() {
 
     // ── 5. CONFIRM A DEADLINE ─────────────────────────────────────────────────
     h('5. CONFIRM A DEADLINE — nothing is biddable until a human does');
-    const target = rows.find((r) => r.response_deadline && !r.deadline_confirmed && !r.ranking.bars.length)
-      || rows.find((r) => r.response_deadline && !r.deadline_confirmed);
+    // The target is taken from the ACTIONABLE board, because section 6 asserts the decision comes back
+    // on that board. Picking from scope=all could choose a notice outside the 90-day horizon (one in
+    // the snapshot is due in 2028), which is correctly never on the actionable board.
+    const actionableIds = new Set(((await request('GET', '/api/prpa/tracker/opportunities', { token }))
+      .json.opportunities || []).map((r) => r.id));
+    const target = rows.find((r) => actionableIds.has(r.id) && r.response_deadline && !r.deadline_confirmed && !r.ranking.bars.length)
+      || rows.find((r) => actionableIds.has(r.id) && r.response_deadline && !r.deadline_confirmed);
     if (!target) {
       bad('no row has an unconfirmed deadline to confirm');
     } else {
@@ -348,6 +362,49 @@ async function main() {
     const again = (board2.json.opportunities || []).find((r) => r.id === subject.id);
     if (again && again.review && again.review.decision === 'no_bid') ok('…and the decision is on the board with its author');
     else bad('the recorded decision does not appear on the board');
+
+    // EXPIRED, VALID AND THE BOUNDARY, on the actionable board, against the snapshot's own dates.
+    {
+      const all = (await request('GET', '/api/prpa/tracker/opportunities?scope=all', { token })).json.opportunities || [];
+      const onBoard = new Set(((await request('GET', '/api/prpa/tracker/opportunities', { token })).json.opportunities || []).map((r) => r.id));
+      // Deadlines as STORED (timestamptz), which is what the board filter compares. The API renders
+      // them as dates, so 140RR027Q0021's 23:00 UTC deadline reads '2026-12-02' — midnight is wrong.
+      const stored = new Map((await oq('SELECT id, response_deadline FROM federal_opportunities WHERE id = ANY($1)',
+        [all.map((r) => r.id)])).rows.map((x) => [x.id, x.response_deadline ? new Date(x.response_deadline) : null]));
+      const dueOf = (r) => stored.get(r.id) || null;
+      const nowMs = Date.now();
+      const expired = all.filter((r) => dueOf(r) && dueOf(r).getTime() < nowMs);
+      if (!expired.length) bad('the snapshot has no notice already past its deadline at the clock — expiry is untested');
+      else if (expired.some((r) => onBoard.has(r.id))) bad('an EXPIRED notice is on the actionable board', expired.filter((r) => onBoard.has(r.id)).map((r) => r.solicitation_number).join(', '));
+      else ok(`EXPIRED: ${expired.length} notice(s) past their deadline, none on the actionable board`);
+      const live = all.filter((r) => onBoard.has(r.id) && dueOf(r) && dueOf(r).getTime() >= nowMs);
+      if (!live.length) bad('no notice with a future deadline is on the actionable board — VALID is untested');
+      else {
+        ok(`VALID: ${live.length} notice(s) with a future deadline are on the actionable board`);
+        const pick = live[0];
+        const due = dueOf(pick);
+        // A token signed at the snapshot instant has expired by the deadline, and a 401 returns an
+        // empty board — which would make "it left the board" pass for the wrong reason. So: a fresh
+        // token at each instant, and anything but a 200 is a failure, not an absence.
+        const onAt = async (iso) => {
+          clock.set(iso);
+          const r = await request('GET', '/api/prpa/tracker/opportunities', { token: signToken(admin) });
+          if (r.status !== 200 || !Array.isArray(r.json && r.json.opportunities)) {
+            throw new Error(`board at ${iso} returned ${r.status}`);
+          }
+          return r.json.opportunities.some((o) => o.id === pick.id);
+        };
+        // One second either side: the clock keeps running while the request is served, so the exact
+        // instant is pinned in bid-workflow.test.js instead, where time can be held still.
+        const before = await onAt(new Date(due.getTime() - 1000).toISOString());
+        const after = await onAt(new Date(due.getTime() + 1000).toISOString());
+        clock.set(SNAPSHOT_CLOCK_AT);
+        if (before) ok(`BOUNDARY: ${pick.solicitation_number} is on the board one second before its deadline`);
+        else bad(`BOUNDARY: ${pick.solicitation_number} left the board before its deadline`);
+        if (!after) ok(`…and leaves the board once the clock passes ${due.toISOString()}`);
+        else bad(`${pick.solicitation_number} is still on the board after its deadline`);
+      }
+    }
 
     const hist = await request('GET', `/api/prpa/tracker/opportunities/${encodeURIComponent(subject.id)}`, { token });
     const actions = (hist.json.audit_events || []).map((e) => e.action);

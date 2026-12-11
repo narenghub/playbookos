@@ -109,6 +109,18 @@ function stage({
 }
 
 /**
+ * Has a response deadline passed at `nowMs`?
+ *
+ * Extracted verbatim from the proposal route so the boundary can be tested without a calendar.
+ * The deadline is OPEN at its own instant and closed one millisecond later. An unknown deadline is
+ * not a passed one. A date-only deadline ('2026-12-11') parses as 00:00 UTC on that date — that is
+ * the existing behaviour and is pinned by the tests, not endorsed by them.
+ */
+function deadlinePassed(deadline, nowMs) {
+  return !!(deadline && deadline.getTime() < nowMs);
+}
+
+/**
  * May a proposal be assembled?
  *
  * An open verification task blocks it. This is the rule that makes the rest of the pipeline mean
@@ -303,6 +315,7 @@ module.exports = {
   REAL,
   FIXTURE,
   stage,
+  deadlinePassed,
   canAssemble,
   canApprove,
   canSubmit,
