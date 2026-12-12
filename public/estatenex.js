@@ -94,7 +94,10 @@ async function enCommandPage() {
   c.innerHTML = '<div class="sn">' + header
     + enPanel('Property intelligence — measured', measured, 'counts of stored records')
     + enPanel('Operating workflow', workflow)
-    + enPanel('Acquisition lifecycle', lifecycle, 'binding steps are gated')
+    // Collapsed by default: hover (or click, on touch screens) shows the full lifecycle.
+    + '<style>.en-reveal{margin:0 0 14px}.en-reveal>.sn-panel{display:none;margin-top:8px}.en-reveal:hover>.sn-panel,.en-reveal.open>.sn-panel{display:block}</style>'
+    + '<div class="en-reveal" onclick="this.classList.toggle(\'open\')"><button class="btn-secondary sn-btn-sm" type="button">Acquisition lifecycle ▸</button>'
+    + enPanel('Acquisition lifecycle', lifecycle, 'binding steps are gated') + '</div>'
     + '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px">'
     +   enPanel('Initial screening criteria', screening, 'planning targets — not results')
     +   '<div>' + enPanel('Never automated', humanOnly) + '</div>'
@@ -135,10 +138,10 @@ const EN_SIMPLE_CSS = '<style>'
   + '.en-badge.none{background:#f2f4f7;color:#475467}'
   + '</style>';
 
-window._enF = { q: '', max_price: '', min_beds: '', min_baths: '', home_type: '', acquisition: '', county: '', sort: 'newest', listed: 'current', page: 1 };
+window._enF = { q: '', max_price: '', min_beds: '', min_baths: '', home_type: '', acquisition: '', county: '', municipality: '', zip: '', sort: 'newest', listed: 'current', page: 1 };
 window.enSet = function enSet(k, v) { if (k === 'acquisition') return window.enStage(v); window._enF[k] = v; window._enF.page = 1; pages['estatenex-find'](); };
 window.enPage = function enPage(d) { window._enF.page = Math.max(1, window._enF.page + d); pages['estatenex-find'](); };
-window.enReset = function enReset() { window._enF = { q: '', max_price: '', min_beds: '', min_baths: '', home_type: '', acquisition: '', county: '', sort: 'newest', listed: 'current', page: 1 }; pages['estatenex-find'](); };
+window.enReset = function enReset() { window._enF = { q: '', max_price: '', min_beds: '', min_baths: '', home_type: '', acquisition: '', county: '', municipality: '', zip: '', sort: 'newest', listed: 'current', page: 1 }; pages['estatenex-find'](); };
 
 const EN_HOME_TYPE = { house: 'House', multi_unit: '2–6 units', townhouse: 'Townhouse', condo: 'Condo' };
 // County class code → home type, the same mapping the search filter uses (HOME_TYPES in estatenex.routes.js).
@@ -158,6 +161,7 @@ const EN_MARKET_WORD = { active: 'Listed for sale', pending: 'Sale pending', sol
 const EN_REC_WORD = { research_further: 'Research further', contact_seller: 'Contact seller', negotiate_assignment: 'Negotiate assignment',
   acquire_resale: 'Acquire for resale', acquire_renovation: 'Acquire for renovation', acquire_rental: 'Acquire for rental',
   refer_partner: 'Refer to partner', reject: 'Rejected' };
+const enTitle = (s) => String(s).toLowerCase().replace(/\b[a-z]/g, (c) => c.toUpperCase());
 const enWords = (s) => String(s).replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase());
 
 // Three separate statuses, never merged into one label. Each says "unknown"/"not screened" when nothing is known.
@@ -201,15 +205,20 @@ async function enFindPage() {
   const priceLabel = f.max_price ? 'Under ' + enMoney(f.max_price) : 'Price';
   const bedsLabel = (f.min_beds || f.min_baths) ? [f.min_beds ? f.min_beds + '+ bd' : '', f.min_baths ? f.min_baths + '+ ba' : ''].filter(Boolean).join(', ') : 'Beds & baths';
   const typeLabel = f.home_type ? EN_HOME_TYPE[f.home_type] : 'Home type';
-  const moreOn = !!(f.acquisition || f.county);
+  const moreOn = !!f.acquisition;
+  const placeOn = !!(f.county || f.municipality || f.zip);
+  const placeLabel = f.zip ? 'ZIP ' + f.zip : f.municipality ? enTitle(f.municipality) : f.county ? f.county + ' County' : 'Location';
+  const opt = (list, fmt) => (list || []).map(x => [x.v, fmt(x.v) + ' (' + x.n + ')']);
   const chips = '<div class="en-chips">'
+    + chip(placeLabel, placeOn, '<label>County</label>' + sel('county', [['', 'Any county']].concat(opt(fa.counties, v => v + ' County')))
+      + '<label>City</label>' + sel('municipality', [['', 'Any city']].concat(opt(fa.municipalities, enTitle)))
+      + '<label>ZIP code</label>' + sel('zip', [['', 'Any ZIP']].concat(opt(fa.zips, v => v))))
     + chip(priceLabel, !!f.max_price, '<label>Max price</label>' + sel('max_price', [['', 'Any'], ['60000', '$60K'], ['80000', '$80K'], ['100000', '$100K'], ['120000', '$120K'], ['150000', '$150K'], ['200000', '$200K'], ['300000', '$300K']]))
     + chip(bedsLabel, !!(f.min_beds || f.min_baths), '<label>Bedrooms</label>' + sel('min_beds', [['', 'Any'], ['1', '1+'], ['2', '2+'], ['3', '3+'], ['4', '4+']])
       + '<label>Bathrooms</label>' + sel('min_baths', [['', 'Any'], ['1', '1+'], ['1.5', '1.5+'], ['2', '2+'], ['3', '3+']]))
     + chip(typeLabel, !!f.home_type, '<label>Home type</label>' + sel('home_type', [['', 'Any']].concat(Object.entries(EN_HOME_TYPE))))
-    + chip('More', moreOn, '<label>Stage</label>' + sel('acquisition', [['', 'Any'], ['early', 'Early stage (filings)'], ['auction', 'Sheriff auction'], ['listing', 'For sale / bank-owned']])
-      + '<label>County</label>' + sel('county', [['', 'Any']].concat((fa.counties || []).map(x => [x.v, x.v + ' (' + x.n + ')']))))
-    + (f.q || f.max_price || f.min_beds || f.min_baths || f.home_type || moreOn ? '<a href="javascript:void(0)" onclick="enReset()" class="en-sub">Clear filters</a>' : '')
+    + chip('More', moreOn, '<label>Stage</label>' + sel('acquisition', [['', 'Any'], ['early', 'Early stage (filings)'], ['auction', 'Sheriff auction'], ['listing', 'For sale / bank-owned']]))
+    + (f.q || f.max_price || f.min_beds || f.min_baths || f.home_type || moreOn || placeOn ? '<a href="javascript:void(0)" onclick="enReset()" class="en-sub">Clear filters</a>' : '')
     + '<span class="en-count">' + Number(res.total || 0).toLocaleString() + ' propert' + (res.total === 1 ? 'y' : 'ies') + '</span>'
     + sel('sort', [['newest', 'Newest discovery'], ['auction', 'Upcoming auction'], ['opening_bid', 'Lowest opening bid'], ['address', 'Address']])
     + '</div>';

@@ -127,6 +127,14 @@ async function main() {
   same(ids(await search({ acquisition: 'auction' }, SORTS.auction)), [A, C, E], 'auctions: upcoming soonest first, a past sale last');
   same(ids(await search({}, SORTS.auction)), [A, C, B, D, E], 'upcoming, then undated, then past');
   same([byId[A].plaintiff, byId[B].plaintiff], ['FX MORTGAGE BANK', null], 'plaintiff reaches the table; none stays blank');
+  // Location: E is moved to Lake County so a county search has something to tell apart.
+  await pool.query(`UPDATE estatenex_properties SET county='Lake' WHERE id=$1`, [E]);
+  same(ids(await search({ q: 'lake county' })), [E], 'search "lake county" finds the Lake County property');
+  same(ids(await search({ q: 'Cook County, IL' })), [A, B, C, D], 'search "Cook County, IL" finds every Cook property');
+  same(ids(await search({ q: 'lake' })), [E], 'a bare county name works too');
+  same(ids(await search({ county: 'Lake' })), [E], 'county filter');
+  same(ids(await search({ zip: '60632' })), [B], 'ZIP filter');
+  same(ids(await search({ municipality: 'evanston' })), [D, E], 'city filter');
   await pool.end();
 }
 

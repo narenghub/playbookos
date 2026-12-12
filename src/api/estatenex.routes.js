@@ -212,8 +212,11 @@ function inventoryFilters(qs) {
   numf('min_baths', '(COALESCE(full_baths,0) + 0.5 * COALESCE(half_baths,0)) >= ?');
   if (HOME_TYPES[qs.home_type]) where.push(`property_class = ANY(${p(HOME_TYPES[qs.home_type])})`);
   if (qs.q) {
-    const t = p(String(qs.q).slice(0, 100));
-    where.push(`(normalized_address ILIKE '%' || ${t} || '%' OR parcel_id_display ILIKE '%' || ${t} || '%' OR municipality ILIKE ${t} || '%' OR zip = ${t})`);
+    const raw = String(qs.q).trim().slice(0, 100);
+    const t = p(raw);
+    // "Lake County", "lake county, il" or just "Cook" match the county as well as the address.
+    const county = p(raw.replace(/,?\s*(il|illinois)$/i, '').replace(/\s+county$/i, '').trim());
+    where.push(`(normalized_address ILIKE '%' || ${t} || '%' OR parcel_id_display ILIKE '%' || ${t} || '%' OR municipality ILIKE ${t} || '%' OR zip = ${t} OR county ILIKE ${county})`);
   }
   return { where, params };
 }
