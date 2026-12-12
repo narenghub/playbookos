@@ -65,6 +65,7 @@ function stage({
   openVerificationTasks = 0,
   proposals = [],
   submissions = [],
+  review = null,
 } = {}) {
   const live = proposals.filter((p) => ['draft', 'ready_for_approval', 'approved'].includes(p.state));
   const approved = live.find((p) => p.state === 'approved');
@@ -90,6 +91,21 @@ function stage({
   }
   if (pendingApproval) {
     return { stage: 'awaiting_approval', because: 'Assembled and waiting on the owner.', next_action: 'approve' };
+  }
+  // A RECORDED NO-BID IS A DECISION, NOT A GAP. Without this a dropped notice sat on the board as
+  // "Discovered — assess" until it closed, and the next person re-assessed it. It applies only to
+  // the version row it was recorded on: an amendment is a new row and comes back for assessment.
+  // It does not outrank anything above it — a proposal somebody is actively carrying wins.
+  if (review && review.decision === 'no_bid' && !live.length) {
+    const on = review.assessed_on || review.decided_at;
+    const day = on ? new Date(on).toISOString().slice(0, 10) : '';
+    return {
+      stage: 'no_bid',
+      because: `No-bid recorded${day ? ` ${day}` : ''}`
+        + (review.eligibility_restriction ? ` — ${review.eligibility_restriction}` : '')
+        + `: ${review.rationale}`,
+      next_action: null,
+    };
   }
   if (!assessed) {
     return { stage: 'discovered', because: 'Not yet assessed.', next_action: 'assess' };

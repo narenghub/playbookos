@@ -4216,12 +4216,12 @@ pages['prpa-tracker'] = window.prpaTrackerPage;
 // so in its response, and there is no code path from here to a contracting officer.
 
 var FW_STAGES = ['discovered', 'verifying', 'assemblable', 'assembling', 'awaiting_approval',
-  'approved', 'submitted', 'decided'];
+  'approved', 'submitted', 'decided', 'no_bid'];
 
 var FW_STAGE_LABEL = {
   discovered: 'Discovered', verifying: 'Verifying', assemblable: 'Ready to assemble',
   assembling: 'Assembling', awaiting_approval: 'Awaiting approval', approved: 'Approved',
-  submitted: 'Submitted', decided: 'Decided',
+  submitted: 'Submitted', decided: 'Decided', no_bid: 'No-bid',
 };
 
 // Amber for anything waiting on a person, navy for anything moving, grey for done. A stage colour
@@ -4229,7 +4229,7 @@ var FW_STAGE_LABEL = {
 var FW_STAGE_COLOUR = {
   discovered: 'var(--gray)', verifying: 'var(--warn)', assemblable: 'var(--navy)',
   assembling: 'var(--navy)', awaiting_approval: 'var(--warn)', approved: 'var(--teal)',
-  submitted: 'var(--teal)', decided: 'var(--gray)',
+  submitted: 'var(--teal)', decided: 'var(--gray)', no_bid: 'var(--gray)',
 };
 
 window._fwState = { tab: 'pipeline', open: null, data: {} };
@@ -4595,6 +4595,7 @@ function fwDetail(p) {
     + fwEsc(o.solicitation_number || '—') + ' · ' + fwEsc(o.agency || '—')
     + ' · ' + fwDeadline(o) + ' · stage <b>' + fwEsc((p.stage || {}).stage || '') + '</b></div>'
     + '<div style="margin-bottom:12px">' + gate + '</div>'
+    + fwNoBidBlock(o, p.review)
 
     + '<h4 style="margin:12px 0 4px">Assign work</h4>'
     + '<div style="font-size:12px;color:var(--gray)">An assignment names a person and a date. '
@@ -4648,6 +4649,45 @@ function fwDetail(p) {
     + subs
     + '</div>';
 }
+
+// ── NO-BID, WITH ITS EVIDENCE ───────────────────────────────────────────────
+//
+// A no-bid is recorded once, with the notice it was read against and the day it was read, so the
+// board stops offering the notice for assessment. It is a record only: nothing is sent. An
+// amendment arrives as a new opportunity row, so it comes back for a fresh look by design.
+function fwNoBidBlock(o, review) {
+  var cur = (review && review.decision === 'no_bid')
+    ? '<div style="font-size:12px;margin:4px 0"><b>No-bid recorded</b> '
+      + fwEsc(String(review.assessed_on || review.decided_at || '').slice(0, 10))
+      + ' by ' + fwEsc(review.decided_by || '')
+      + (review.eligibility_restriction ? ' · restriction: ' + fwEsc(review.eligibility_restriction) : '')
+      + '<div style="color:var(--gray)">' + fwEsc(review.rationale || '') + '</div>'
+      + (review.source_url ? '<a href="' + fwEsc(review.source_url) + '" target="_blank" '
+        + 'rel="noopener" style="color:var(--teal)">source</a>' : '') + '</div>'
+    : '';
+  return '<h4 style="margin:12px 0 4px">Bid decision</h4>' + cur
+    + '<div style="font-size:12px;color:var(--gray)">Record a no-bid with its reason and the notice '
+    + 'it was read against. A record only; nothing is sent to anyone.</div>'
+    + '<div style="margin:8px 0">'
+    + '<input id="fw-nb-why" placeholder="reason (at least 10 characters)" style="width:100%;margin-bottom:6px">'
+    + '<input id="fw-nb-src" placeholder="source URL (the notice or document)" '
+    + 'value="' + fwEsc(o.source_url || '') + '" style="width:100%;margin-bottom:6px">'
+    + '<input id="fw-nb-bar" placeholder="eligibility restriction, if any (e.g. 8(a) sole source)" '
+    + 'style="width:60%;margin-right:6px">'
+    + '<input id="fw-nb-on" type="date" style="margin-right:6px">'
+    + '<button onclick="fwNoBid(\'' + fwEsc(o.id) + '\')">Record no-bid</button></div>';
+}
+
+window.fwNoBid = async function fwNoBid(oppId) {
+  var res = await API('/federal/opportunities/' + encodeURIComponent(oppId) + '/no-bid', {
+    method: 'POST',
+    body: JSON.stringify({
+      rationale: fwVal('fw-nb-why'), source_url: fwVal('fw-nb-src'),
+      eligibility_restriction: fwVal('fw-nb-bar') || null, assessed_on: fwVal('fw-nb-on') || null,
+    }),
+  }).catch(function (e) { return { error: e.message }; });
+  if (fwToast(res, 'No-bid recorded.')) await window.fwOpen(oppId);
+};
 
 // ── SUPPLIER QUOTATIONS (stage 8) ───────────────────────────────────────────
 //
