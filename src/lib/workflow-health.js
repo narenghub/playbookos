@@ -67,6 +67,7 @@ const EXPECTED_INTERVAL_MINUTES = Object.freeze({
   // cannot distinguish "one shift was missed" from "the schedule is dead", and an employee that
   // silently stopped is the failure this registry exists to surface.
   'abiozen-commercial-manager-shift': 180,        // 13 1,4,7,10,13,16,19,22 * * *
+  'abiozen-demand-pipeline': 360,                 // 37 3,9,15,21 * * * (CST)
   'hourly-50-workflow-watchdog': 60,              // 50 * * * * — it monitors itself too, and its
                                                   // own absence is the one thing it cannot report
   // Added when production's C13 work merged into this candidate, and this test is what caught it:

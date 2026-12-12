@@ -73,17 +73,29 @@ function capFor(agent, caps) {
 // an aggregate that disappears when a variable is missing is the failure this whole file is about.
 const POOL_AGENT = '*aggregate*';
 
+// ── THE FIGURE AND ITS ENVIRONMENT READ BOTH LIVE IN pilot-budget.js ────────
+//
+// This used to read LLM_AGGREGATE_DAILY_CAP_USD itself and fall back to the pilot total. Two
+// consequences, both measured on 2026-12-12:
+//
+//   • production had no variable set, so it enforced the whole $20 pilot total from ONE
+//     deployment, above its authorized $18 share, while staging correctly enforced $2. The
+//     effective combined ceiling was $22 against an authorized $20 — nothing was broken, and no
+//     surface reported a problem, because the number simply came from a default.
+//   • office/budget.js and office/briefing.js read the CONSTANT and never the variable, so on
+//     staging the enforced pool was $2 while the ceiling reported to the founder was $20. A
+//     reported ceiling that is not the enforced ceiling is the same defect as a drifted one.
+//
+// So the read moved next to the figure, where every surface can share it, and a DEPLOYED
+// environment with no figure now spends nothing rather than the pilot total. See the long comment
+// in pilot-budget.js for why the direction matters and why it is spend that stops, not the server.
 function poolCapUsd(env = process.env) {
-  const raw = env.LLM_AGGREGATE_DAILY_CAP_USD;
-  if (raw === undefined || raw === null || String(raw).trim() === '') {
-    return require('./pilot-budget').PILOT_AGGREGATE_USD;
-  }
-  const n = Number(raw);
-  // Number('') is 0 and Number(null) is 0 — both already excluded above, because a $0 pool read as
-  // "spend nothing" while looking like a configured ceiling. A junk value falls back to the
-  // founder's figure rather than to no limit.
-  if (!Number.isFinite(n) || n < 0) return require('./pilot-budget').PILOT_AGGREGATE_USD;
-  return n;
+  return require('./pilot-budget').poolCapUsd(env);
+}
+
+/** The ceiling plus WHERE it came from, for the surfaces that report it. */
+function poolCapState(env = process.env) {
+  return require('./pilot-budget').poolCapState(env);
 }
 
 /**
@@ -110,11 +122,37 @@ async function reserve(agent, worstUsd, deps = {}, env = process.env) {
   const w = Number(worstUsd) || 0;
   const keys = [agent, POOL_AGENT];
 
-  // Both rows, so the statement below can lock and test both.
+  // ── BOTH ROWS, IN THE SAME ORDER THE STATEMENT BELOW TAKES THEM ──────────
+  //
+  // THIS ORDERING IS THE FIX FOR A REAL DEADLOCK, measured rather than reasoned about. As
+  // originally written the VALUES list was `(agent, POOL_AGENT)`, and an `INSERT ... ON CONFLICT
+  // DO UPDATE` takes its row locks as it processes that list. The statement below takes the same
+  // two rows with `ORDER BY agent FOR UPDATE`, and POOL_AGENT is `*aggregate*` — '*' is 0x2A and
+  // sorts before every letter and digit — so it takes them as (POOL_AGENT, agent).
+  //
+  // OPPOSITE ORDERS, between two statements of this same function. One caller held the agent row
+  // and wanted the pool row while another held the pool row and wanted the agent row, and Postgres
+  // broke the cycle with 40P01. Measured at 20-ways concurrent: 112 of 300 reservations failed,
+  // and with the list sorted, 0 of 160. Neither statement deadlocks against itself, which is why
+  // isolating either one found nothing.
+  //
+  // The comment below used to claim `ORDER BY agent` meant callers "cannot deadlock by taking the
+  // rows in opposite orders". That was true of that statement against ITSELF and false against
+  // this upsert two lines above it — a guard reasoning about one statement while the cycle ran
+  // between two.
+  //
+  // Sorted here rather than hard-coded as (POOL_AGENT, agent) because the ordering that matters is
+  // "the same order as the locking statement", and that statement orders by agent. An agent whose
+  // name sorted before '*aggregate*' would otherwise silently reintroduce the cycle.
+  //
+  // NOT a retry. A retry on 40P01 would have hidden the cycle and kept paying for it: every
+  // deadlock costs a refused AI call, so under load the office would simply do less work for no
+  // visible reason.
+  const upsertRows = [[agent, cap], [POOL_AGENT, pool]].sort((a, b) => (a[0] < b[0] ? -1 : 1));
   await q(deps)(
     `INSERT INTO llm_budget_day (day, agent, cap_usd) VALUES ($1, $2, $3), ($1, $4, $5)
      ON CONFLICT (day, agent) DO UPDATE SET cap_usd = EXCLUDED.cap_usd`,
-    [day, agent, cap, POOL_AGENT, pool]);
+    [day, upsertRows[0][0], upsertRows[0][1], upsertRows[1][0], upsertRows[1][1]]);
 
   // ── ONE STATEMENT, BOTH ROWS, ALL OR NOTHING ────
   //
@@ -122,8 +160,10 @@ async function reserve(agent, worstUsd, deps = {}, env = process.env) {
   // UPDATEs would need a compensating release when the second failed, and a crash between them
   // would leave the pool holding a reservation for a call that was never sent.
   //
-  // `ORDER BY agent` inside the locking CTE gives every caller the SAME lock order, so two agents
-  // reserving at once cannot deadlock by taking the rows in opposite orders.
+  // `ORDER BY agent` inside the locking CTE gives every caller the SAME lock order. That is
+  // necessary and it was not sufficient: it says nothing about the upsert above, which took the
+  // same two rows in the opposite order until it was sorted to agree with this. See the block
+  // above — the deadlock it describes ran between the two statements, not within either.
   //
   // `bool_and` over zero rows is NULL, and `NULL AND ...` is NULL, so a missing row does not
   // reserve.
@@ -189,8 +229,30 @@ async function reserve(agent, worstUsd, deps = {}, env = process.env) {
   const col = mode === 'enforce' ? 'refused' : 'would_refuse';
   // Counted on BOTH rows, so a pool exhausted by other agents is visible on the pool row rather
   // than only as a tally against whichever agent happened to arrive last.
+  //
+  // ── LOCKED IN THE SAME ORDER AS EVERY OTHER WRITE TO THIS TABLE ──────────
+  //
+  // This was a bare `UPDATE ... WHERE agent = ANY($2)`, and an UPDATE takes its row locks in
+  // whatever order its scan returns rows — Postgres guarantees no order, and the order can differ
+  // between two concurrent executions of the same statement. The reserving UPDATE above takes the
+  // same two rows in `ORDER BY agent` order, so this one could take them the other way round and
+  // cycle with it. That is the SECOND deadlock in this function, and it only surfaced once the
+  // first was fixed: with 112 of 300 reservations already failing at the upsert, almost nothing
+  // reached the refusal path.
+  //
+  // The locking CTE is the pattern the reserving statement already uses, reused here rather than
+  // invented: there is no ORDER BY on UPDATE, so a deterministic order has to come from a CTE that
+  // takes the locks first.
   await q(deps)(
-    `UPDATE llm_budget_day SET ${col} = ${col} + 1 WHERE day = $1 AND agent = ANY($2::text[])`,
+    `WITH locked AS (
+       SELECT agent FROM llm_budget_day
+        WHERE day = $1 AND agent = ANY($2::text[])
+        ORDER BY agent
+          FOR UPDATE
+     )
+     UPDATE llm_budget_day d SET ${col} = d.${col} + 1
+       FROM locked l
+      WHERE d.day = $1 AND d.agent = l.agent`,
     [day, keys]);
 
   if (mode === 'enforce') {
@@ -214,10 +276,23 @@ async function settle(reservation, spentUsd, deps = {}) {
   // a rolling deploy settles rather than throws.
   const keys = Array.isArray(reservation.agents) && reservation.agents.length
     ? reservation.agents : [reservation.agent];
+  // Locked in `ORDER BY agent` order for the same reason as the two writes in reserve(): a bare
+  // multi-row UPDATE takes its row locks in scan order, and a settle running against a concurrent
+  // reservation could take the agent row and the pool row the opposite way round. Every write to
+  // this table now takes these two rows in one order, which is the only thing that makes the order
+  // a guarantee rather than a coincidence of the current plan.
   await q(deps)(
-    `UPDATE llm_budget_day SET reserved_usd = GREATEST(0, reserved_usd - $3), spent_usd = spent_usd + $4
-      WHERE day = $1 AND agent = ANY($2::text[])`,
+    `WITH locked AS (
+       SELECT agent FROM llm_budget_day
+        WHERE day = $1 AND agent = ANY($2::text[])
+        ORDER BY agent
+          FOR UPDATE
+     )
+     UPDATE llm_budget_day d
+        SET reserved_usd = GREATEST(0, d.reserved_usd - $3), spent_usd = d.spent_usd + $4
+       FROM locked l
+      WHERE d.day = $1 AND d.agent = l.agent`,
     [reservation.day, keys, reservation.worstUsd, spent]);
 }
 
-module.exports = { reserve, settle, config, capFor, poolCapUsd, POOL_AGENT, DDL };
+module.exports = { reserve, settle, config, capFor, poolCapUsd, poolCapState, POOL_AGENT, DDL };

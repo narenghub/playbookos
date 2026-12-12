@@ -53,9 +53,63 @@ const bad = (m, d) => {
 };
 const note = (m) => console.log(`  --    ${m}`);
 
+// ── THE AUTHORIZED company_id SCOPE (ruling 5 item 10) ─────────────────────
+//
+// This list is the control, not a convenience: it exists so that company_id cannot be sprayed
+// across the schema quietly. A new table carrying it must be NAMED here, which is the point — the
+// addition has to be a deliberate, reviewed act rather than something a migration slips in.
+//
+// ADDED 2026-12-11, and flagged to the founder rather than slipped in: office_assignments and
+// office_appointments, created for the human commercial worklist (directive §3 / Track C).
+//   · office_assignments — who owns a piece of commercial work. company_id is what scopes an owner
+//     to a tenant; without it one company's admin could assign another company's customer.
+//   · office_appointments — customer appointments, the store the worklist previously reported as
+//     absent. Same reasoning: a meeting belongs to a company.
+// Both are listed in schema.js's KERNEL_TABLES, so their predicates live in scope.js under
+// check-office-scope-discipline.js, which is the other half of the same boundary.
+//
+// Those two were authorized by the founder on 2026-12-11 ("I authorize the narrowly scoped addition
+// of the following two company-scoped kernel tables to the K1 governance artifact"), with the
+// explicit rider that it "does not permit unrestricted widening of the K1 governance list".
+//
+// AUTHORIZED 2026-12-12 by the founder, in the same narrow form as the two above: "I authorize the
+// exact addition of these three tables to the K1 governance artifact: research_prospects,
+// research_outreach, office_workforce" — with the rider that it "does not authorize unrestricted
+// expansion of the K1 governance list". research_prospects and research_outreach.company_id exist
+// for multi-company research isolation (directive §2).
+// The same directive authorized "the necessary additive schema development to establish explicit
+// company ownership" for the research tables and asked that any resulting K1 amendments be
+// "prepared for consolidated approval" — this is that amendment, stated exactly:
+//   · research_prospects — WHICH COMPANY OWNS WHICH DISCOVERED CONTACT. It is the ownership record
+//     itself, so company_id is not an attribute of it, it IS it. Listed in KERNEL_TABLES, so its
+//     predicates live in scope.js under check-office-scope-discipline.js.
+//   · research_outreach — the author company of a generated pitch, recorded on the row because a
+//     commercial act that already happened must not change owner when a prospect is released.
+//     NOT in KERNEL_TABLES, because its DDL lives in src/lib/db.js and that check never exempts
+//     product code; the limit is recorded in schema.js beside the list.
+// The directory itself (research_organizations, research_contacts, clinical_studies) is deliberately
+// NOT company-scoped and carries no company_id, so it does not appear here and does not need to.
+//
+// office_workforce, the third authorized name, created for the persistent workforce directory
+// ("I authorize implementation of a persistent workforce directory and automatic assignment rules"). It records which of OUR people
+// may be given a given company's commercial work, so company_id is what stops one company's admin
+// making another company's customer somebody's responsibility. Listed in KERNEL_TABLES, so its
+// predicates live in scope.js under check-office-scope-discipline.js.
+//
+// THIS CHECK CAUGHT IT. The table was added to the schema without the list, and the gate went red on
+// "the K1 production validator can go red and writes nothing" — which is the control doing exactly
+// what it is for: company_id cannot be sprayed across the schema quietly, not even by whoever is
+// adding the feature that needs it.
+//
+// This widens a K1 ruling artifact by named tables only; it is not a rewording of the assertion and
+// it does not relax its shape. The approval is for these three names, and nothing about it makes the
+// next addition routine.
 const AUTHORIZED_COMPANY_ID_TABLES = new Set([
   'objectives', 'agent_runs',
   'office_cost_ledger', 'office_approvals', 'office_exceptions', 'office_outcomes',
+  'office_assignments', 'office_appointments',
+  'research_prospects', 'research_outreach',
+  'office_workforce',
 ]);
 const REAL_CONSTRAINT_CODES = new Set(['23503', '23502', '23514', '23505']);
 const SENTINEL = '__k1_validation_rollback__';

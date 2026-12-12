@@ -187,7 +187,30 @@ const INTERNAL = [
   // single product to classify it under, and the detail route serves THE RENDERED MESSAGE, which
   // is the most disclosing payload in this platform. Already adminOnly and company-scoped; this
   // is the product gate, and the point of having both is that they fail independently.
-  'GET /api/decisions', 'GET /api/spend',
+  // GET /api/worklist is 'internal' for exactly the reason /api/decisions is, and more plainly: it
+  // aggregates named customers, their email addresses, enquiry values, quotation totals and order
+  // amounts across every commercial store the office reads. It crosses products by construction,
+  // and it is the single most disclosing READ surface on the platform — a product holder seeing it
+  // would be reading another product's customer list. Already adminOnly and company-scoped; this
+  // is the product gate, and the two fail independently by design.
+  // The two worklist WRITES are internal for the same reason the view is: assigning a customer
+  // to a colleague, and recording a meeting with one, are acts on another product's book of
+  // business as much as reading it. Already adminOnly and company-scoped; this is the product
+  // gate, and the two fail independently.
+  'GET /api/decisions', 'GET /api/worklist', 'POST /api/worklist/assign',
+  'POST /api/worklist/appointments',
+  // The workforce directory — internal: it records which of our own people may be given a
+  // company's commercial work, and is never reachable by a customer.
+  'GET /api/workforce', 'POST /api/workforce', 'GET /api/workforce/report',
+  // The assignment lifecycle. Internal: our own staff ticking our own work.
+  'POST /api/worklist/acknowledge', 'POST /api/worklist/complete',
+  // The employee surface (§2). Internal for the same reason as the rest of the lifecycle: these
+  // are our own people reading and progressing work we gave them. Internal does NOT mean
+  // unguarded — each one is narrowed to the caller's own assignments at the database, and the
+  // product gate and the authorization gate fail independently.
+  'GET /api/my-worklist', 'POST /api/worklist/progress',
+  'GET /api/my-appointments', 'POST /api/my-appointments',
+  'GET /api/spend',
   'GET /api/approvals', 'GET /api/approvals/:id', 'POST /api/approvals/:id/decide',
   // Release belongs here and not to a product for the same reason as the approval it performs: the
   // held action may be a federal RFQ letter, a supplier inquiry or a commercial quotation, and the
@@ -201,6 +224,15 @@ const INTERNAL = [
   // briefing aggregates the whole company's commercial position and belongs to no single product
   // by construction.
   'POST /api/office/commercial-manager/run', 'GET /api/office/briefing',
+  // The founder's operating mandate: objectives, campaign policies, communication identities,
+  // volume and duration. Internal — it authorizes the workforce, it is not a product surface.
+  'POST /api/office/mandate/objectives', 'POST /api/office/mandate/objectives/:id/activate',
+  // The status change belongs with them: pausing an objective is a founder control over the
+  // workforce, not a product feature. It was added because nothing exposed any CEO status except
+  // 'active', so autonomous work could be started through the application and not stopped.
+  'POST /api/office/mandate/objectives/:id/status',
+  'POST /api/office/mandate/campaigns', 'POST /api/office/mandate/campaigns/:id/activate',
+  'GET /api/office/mandate',
   // The operating-policy surface is 'internal' for exactly the reasons above, and one more. An
   // autonomy policy authorizes a CLASS of action across every product — a supplier RFQ, a buyer
   // quotation — so like office_approvals there is no single product to file it under. And the halt

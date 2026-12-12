@@ -254,6 +254,19 @@ pf_step "every AI spend path asks for the aggregate ceiling" node scripts/check-
 # pass whether the SQL arbitrates or not. The decisive assertion is the PAIR: the same eleven
 # against a large pool must all be granted, or the small-pool result proves nothing.
 pf_step "the \$20 is one allowance, not twenty dollars each" node scripts/check-llm-aggregate-budget-db.js
+# ── AND THE ONE GUARD THAT WAS NEVER WIRED IN ───────────────────────────────
+#
+# This check exists for directive 2026-12-09 §2 — "recheck policy validity and applicable limits
+# immediately before consequential execution" — and its own header makes the argument: "a function
+# that exists and is not called satisfies nothing." It was itself never called. It passes, and has
+# negative controls of its own (a COMMENTED-OUT recheck does not satisfy the pairing; naming the
+# authorization without calling it is not a caller), so there was no reason for it to sit outside
+# the gate other than nobody adding the line.
+#
+# NOT added alongside it: check-skipped-inline-constraints.js. That one is informational without
+# `--against <db-url>` and its real use is scripts/verify-prod-dump.sh against a production dump;
+# the meta-check that its sweep can go red IS already here. Its absence is deliberate, not a gap.
+pf_step "policy authorization travels with its pre-release recheck" node scripts/check-autonomy-policy-pairing.js
 # The eleven Cloud Office tables, applied against a POPULATED database, with every pre-existing
 # table's shape and row count compared before and after, then applied a second time for idempotency.
 # "Additive" is otherwise a claim about a migration nobody ran against data.
@@ -263,6 +276,25 @@ pf_step "the Cloud Office migration is additive and idempotent" node scripts/che
 # shift — it would report `inq_waiting=absent` and the briefing would read as a schema problem
 # rather than a typo. Here Postgres is made to emit 42703 and 42P01 for real.
 pf_step "the commercial units' SQL runs on real Postgres" node scripts/check-commercial-units-sql.js
+pf_step "the demand pipeline's SQL runs on real Postgres" node scripts/check-demand-pipeline-sql.js
+# The founder's worklist reads six stores and reports a STATE per category, which is right for a
+# database problem and exactly wrong for a typo: a mistyped column returns 42703, the category
+# reads `absent`, and the worklist says "quotations: unreadable" indefinitely while the table sits
+# there healthy. Three such mistakes went in at once (total_usd for total_price_usd, an updated_at
+# that does not exist, `payment_confirmed IS NOT TRUE` against an INTEGER), plus a timestamp
+# normalisation that made every age null so nothing could ever be flagged late, plus a reuse call
+# made with the wrong signature. All five ran green in unit tests and failed here.
+pf_step "the worklist's SQL runs on real Postgres" node scripts/check-worklist-sql.js
+pf_step "research prospect ownership isolates, preserves and rolls back" \
+  node scripts/check-research-ownership-db.js
+# The aggregate expenditure pool, raced. src/lib/llm-budget.test.js has always held the right
+# test — "20 concurrent reservations against a $1 cap never exceed it" — gated on
+# TRIAGE_TEST_DATABASE_URL, which nothing sets, so it SKIPPED on every run. Run for the first time
+# on 2026-12-12 it failed: 112 of 300 reservations deadlocked. The cap itself never broke, so this
+# was an availability defect in a safety control, but a skipped test is indistinguishable from a
+# passing one and that is why the gate could not see it. This step can.
+pf_step "the aggregate expenditure pool holds under concurrency" \
+  node scripts/check-budget-pool-concurrency.js
 # The LEGACY weekly RFQ cron — the one that sends real supplier email with no approval boundary.
 # It resolved its sender with `... AND is_active=1` and a hardcoded fallback to a named human, so
 # DEACTIVATING a departed director SELECTED him. The mailer is a spy here, so "never called" is
@@ -990,6 +1022,21 @@ pf_step "every essential capability has a real application caller, not a demo on
 # sole-source notice that must be refused, so the chain is proven to stop as well as to run.
 pf_step "the federal chain connects end to end through the real application" \
   node scripts/acceptance-federal-chain.js
+
+# ── CLOUD OFFICE OPERATIONAL ACCEPTANCE ──────────────────────────────────────
+#
+# Founder directive 2026-12-12 §6: "Do not report written acceptance tests as executed acceptance
+# tests." Registering it here is what keeps it EXECUTED rather than merely present — and on its
+# first run it found a defect nothing else could: the mandate route sent a NUMBER as an objective
+# priority while the column accepts 'P0'-'P3', so creating an objective through the application was
+# impossible. Every unit test passed, because scope.createObjective is stubbed in them.
+#
+# The provider is scripts/lib/capture-transport.js, preloaded with -r into the spawned server, and
+# every prohibited step is paired with a reading of that capture log: the count must be unchanged
+# across the refusal. A route returning 409 proves the route refused; the log is what proves
+# nothing was sent.
+pf_step "the Cloud Office refuses every prohibited send at the real boundary" \
+  node scripts/acceptance-cloud-office.js
 
 # One approved signature across the renderer, the authorization row and the one-pager. The
 # one-pager's title was changed to "Director" on 12 Oct 2026 and the renderer went on signing

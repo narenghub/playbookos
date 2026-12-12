@@ -226,9 +226,9 @@ INSERT INTO leads (id, contact_name, company, classification, status, estimated_
 
     // ── 3. PROSPECTS ────
     const pros = await CM.qualifyNewProspects(ctx, opts);
-    if (pros.state === 'counted' && pros.unworked === 2) {
+    if (pros.state === 'counted' && pros.considered === 2) {
       ok('prospects SQL executes and selects only status=new (2 of 3)');
-    } else bad('prospect selection wrong', `${pros.state}, unworked=${pros.unworked}`);
+    } else bad('prospect selection wrong', `${pros.state}, considered=${pros.considered}`);
 
     if (pros.by_class.HOT === 1 && pros.by_class.WARM === 1) ok('prospects are counted by class');
     else bad('class tally wrong', JSON.stringify(pros.by_class));
@@ -264,11 +264,11 @@ INSERT INTO leads (id, contact_name, company, classification, status, estimated_
 
     await client.query('DROP TABLE leads');
     const p2 = await CM.qualifyNewProspects(ctx, opts);
-    if (p2.state === 'absent' && p2.unworked === null) {
+    if (p2.state === 'absent' && p2.considered === null) {
       ok('a genuinely dropped table yields 42P01 -> absent with a NULL count, never 0');
     } else {
       bad('a dropped table was not classified as absent',
-        `state=${p2.state} unworked=${p2.unworked}`);
+        `state=${p2.state} considered=${p2.considered}`);
     }
 
     // ── 6. CAN THIS CHECK FAIL? ────

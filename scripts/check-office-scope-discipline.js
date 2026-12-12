@@ -72,12 +72,40 @@ const EXEMPT = new Set([
   // and reads nothing through a scoped query it could have used instead. Same category as the
   // validators below: a measurement harness, not product code.
   path.join('scripts', 'acceptance-e2e.js'),
+  // The Cloud Office operational acceptance (directive 2026-12-12 §6). Same category and the same
+  // reason: it seeds office_approvals BY HAND into a disposable cluster — an unrelated approval, an
+  // approval bound to another campaign, one bound to an older version — because the binding gate
+  // added on 2026-12-12 exists precisely to refuse those, and an approval built through the
+  // accessor could not express an approval that should be refused. The kernel rows are the fixture;
+  // the subject is what the application does with them. It reads campaigns through
+  // office/campaign.js rather than past it, and never runs against production: a hosted-looking
+  // DATABASE_URL is refused by name before it migrates anything.
+  path.join('scripts', 'acceptance-cloud-office.js'),
   // Same category. It builds a minimal office_approvals in a DISPOSABLE cluster — by hand, with
   // no foreign keys, exactly as it already builds email_log — so that the approval gate added on
   // 2026-11-11 can be SATISFIED and therefore stop masking what that file actually measures:
   // whether a workflow-scoped stop refuses the legacy buyer path. Fixture, not subject; it
   // asserts nothing about approvals and never runs against production.
   path.join('scripts', 'check-legacy-email-containment-db.js'),
+  // Same category again. It builds office_exceptions BY HAND in a DISPOSABLE cluster, mirroring
+  // src/lib/office/schema.js, so that the worklist's six readers can be run against the real
+  // column types. The kernel rows are the fixture, not the subject: the file asserts nothing about
+  // company scoping and in fact depends on it — one of its assertions is that another company's
+  // exception does NOT appear, which it reaches by calling scope.listOpenExceptions rather than by
+  // writing a predicate. It never runs against production.
+  path.join('scripts', 'check-worklist-sql.js'),
+  // Same category. It inserts ONE office_approvals row into a DISPOSABLE cluster as a fixture, to
+  // prove the draft sweep skips a draft that has already been prepared — the defect where a
+  // backlog past the cap could never be reached. The kernel row is the fixture, not the subject:
+  // the file asserts nothing about company scoping, and it never runs against production.
+  path.join('scripts', 'check-demand-pipeline-sql.js'),
+  // Same category. It builds the research directory BY HAND in a DISPOSABLE cluster — the Apollo
+  // unique keys included, because those keys are the reason the directory stays global — and then
+  // attacks research_prospects directly to prove an invented ownership_basis is refused by the
+  // database (23514) and that the legacy UNIQUE still enforces after a rollback. Neither is
+  // expressible through the accessor: the accessor exists to make an invented basis unrepresentable,
+  // so routing the attack through it would prove nothing. It never runs against production.
+  path.join('scripts', 'check-research-ownership-db.js'),
   path.join('src', 'lib', 'office', 'scope.js'),
   path.join('src', 'lib', 'office', 'schema.js'),
   path.join('scripts', 'check-office-scope-discipline.js'),

@@ -84,6 +84,31 @@ const JUSTIFIED = Object.freeze({
     'scripts/check-commercial-manager-isolation.js walks the transitive require graph of '
     + 'src/lib/office/commercial-manager.js and fails the build if a transport, model client or '
     + 'HTTP client becomes reachable — so "reaches nobody" cannot be quietly removed',
+  // This one is the exception to the pattern above: it DOES spend. It is whitelisted not because it
+  // reaches nobody but because its spend is bounded before it can run, and the bound is proven
+  // rather than configured. scripts/check-llm-aggregate-budget-db.js races eleven agents against
+  // one shared pool on a real server and shows that exactly the pool's worth is granted — and that
+  // the same eleven against a large pool all pass, so the limit is attributable to the pool and not
+  // to a per-agent cap. The orchestrator's own per-run fuse is a second, tighter inner limit.
+  'daily-2cst-research-intel':
+    'it reads the public ClinicalTrials.gov registry and writes our own tables, sending nothing — '
+    + 'but unlike the others it calls a model, so the justification is the BOUND: '
+    + 'scripts/check-llm-aggregate-budget-db.js proves the aggregate pool in src/lib/llm-budget.js '
+    + 'binds across agents atomically under real contention, and '
+    + 'scripts/check-budget-ceiling-wiring.js proves every enforcement call states its cap — so '
+    + 'this job cannot outspend the founder\'s aggregate figure however often it runs',
+  // Spends in TWO currencies, so it needs a bound on each. The dollar side is the same
+  // proven aggregate pool as the job above. The Apollo-credit side has no pool to join —
+  // credits are the vendor's currency and llm_budget_day knows nothing about them — so its
+  // bound is the per-run fuse, and the fuse is only worth citing because a mutant that moves
+  // it off by one study is caught rather than reviewed.
+  'abiozen-demand-pipeline':
+    'it reads discovered studies plus a data vendor and writes our own tables, sending nothing — '
+    + 'no module in its graph holds a transport and no sender reads research_outreach. It spends '
+    + 'model tokens AND Apollo credits, so the justification is the BOUNDS: '
+    + 'scripts/check-llm-aggregate-budget-db.js proves the aggregate pool binds across agents '
+    + 'atomically under real contention, and scripts/check-demand-pipeline-sql.js runs its '
+    + 'queries against the real DDL so a fuse cannot be reading a column that does not exist',
 });
 
 test('every whitelisted job is a harvest, or carries a justification backed by a real check', () => {

@@ -342,6 +342,7 @@ app.use('/api', require('./src/api/autonomy-policies.routes'));
 // did. Both adminOnly. The trigger calls the SAME runShift the cron calls, so it adds no authority
 // — the employee's module graph still reaches no transport and no model client.
 app.use('/api', require('./src/api/office-operations.routes'));
+app.use('/api', require('./src/api/office-mandate.routes'));
 // The workflow half of the federal surface: capability registration, assignments and their
 // acknowledgment/completion/escalation, verification-task settlement, proposal assembly, owner
 // approval, and submission/outcome RECORDING. Mounted after prpa.routes so a collision would be
@@ -871,6 +872,113 @@ cron.schedule('0 2 * * *', withAlerts('daily-2cst-research-intel', async () => {
   const r = await runResearchIntelIngest({ maxStudies: 50, dryRun: false });
   console.log(`[CRON] Clinical Demand Intelligence done — ${r.studies_new} new studies, ${r.molecules_persisted} molecules, ${r.sourcing_opportunities} opps, $${r.cost_usd}, watermark=${r.watermark_after}, ${r.errors.length} errors`);
   if (r.errors.length) console.warn('[CRON] RI errors:', r.errors.slice(0, 5));
+}), CST);
+
+// ── THE WORKFORCE CHAIN, ON A SCHEDULE ──────────────────────────────────────
+//
+// 3:37, 9:37, 15:37 and 21:37 CST — the demand pipeline works the studies Clinical
+// Demand Intelligence discovered at 2am into the commercial chain: sponsor name →
+// Apollo organization → enriched procurement/R&D contacts → a drafted, HELD email.
+//
+// EVERY STEP IS AN EXISTING FUNCTION. resolve.js and outreach.js already did exactly
+// this behind POST /research-intelligence/studies/:id/resolve-org — one study, one
+// human click. This schedule is the missing part, not the capability: without it the
+// discovered opportunities sit on the dashboard and nobody works them.
+//
+// Minute 37 so it lands on neither the hour nor minute 13 (the Commercial Manager's
+// shift), and an hour and a half after discovery so it finds what discovery brought in.
+// Four times a day rather than once because a single pass works at most five studies
+// and the backlog would never clear.
+//
+// Gated on RESEARCH_INTEL_ENABLED — the same switch as discovery and the same switch
+// the /research-intelligence routes check. One flag for the whole area, so turning the
+// area off does not leave half of it running.
+//
+// THIS JOB SPENDS, in two currencies. Its whitelist entry in src/lib/cron-alerts.js
+// says so in terms and names the three bounds (the shared dollar pool, its own
+// per-run dollar fuse, its own Apollo credit fuse). The orchestrator never throws, so
+// withAlerts pages a human only for a genuine fault.
+cron.schedule('37 3,9,15,21 * * *', withAlerts('abiozen-demand-pipeline', async (firedAt) => {
+  if (String(process.env.RESEARCH_INTEL_ENABLED).toLowerCase() !== 'true') {
+    console.log('[CRON] demand pipeline skipped (RESEARCH_INTEL_ENABLED != true)');
+    return;
+  }
+  const { instrumentedRun } = require('./src/lib/run-ledger');
+  const DP = require('./src/lib/agents/demand-pipeline');
+  const CM = require('./src/lib/office/commercial-manager');
+  const { query } = require('./src/lib/db');
+
+  return instrumentedRun(
+    { workflow: DP.WORKFLOW, product: 'internal', trigger: 'cron',
+      triggerDetail: '37 3,9,15,21 * * * (CST)', firedAt },
+    async () => {
+      // Same company resolution the Commercial Manager uses, and the same refusal
+      // semantics: no active company is a configuration gap, two is genuinely
+      // ambiguous, and neither is this agent malfunctioning.
+      const co = await CM.resolveSoleCompanyForAgent({ query });
+      if (co.refusal) {
+        console.log(`[CRON] demand pipeline — no run: ${co.refusal} — ${co.detail || ''}`);
+        return { worked: false, refusal: co.refusal };
+      }
+
+      const r = await DP.runDemandPipeline({ companyId: co.companyId, deps: { query } });
+      if (r.worked === false) {
+        console.log(`[CRON] demand pipeline — no run: ${r.refusal}`
+          + (r.scope ? ` (${r.scope})` : '') + (r.stop_unknown ? ' [kill state unreadable]' : ''));
+        return r;
+      }
+
+      // `candidates` is printed as its STATE when the table could not be read. A bare
+      // 0 there would read as "there is nothing to work" when the truth is "I could
+      // not look" — the Number(null) collapse this codebase has been bitten by twice.
+      const candidates = r.candidates_state === 'counted' ? r.candidates : r.candidates_state;
+      console.log(`[CRON] demand pipeline ${r.session_id}: `
+        + `candidates=${candidates} considered=${r.considered} `
+        + `orgs_resolved=${r.organizations_resolved} contacts=${r.contacts_found} `
+        + `drafts_held=${r.drafts_prepared} queued_for_pick=${r.queued.length} `
+        + `skipped=${r.skipped.length} failed=${r.failed.length} `
+        + `credits=${r.credits_used} est=$${r.est_cost_usd} outbound=${r.outbound_actions}`);
+
+      if (r.fuse) {
+        console.log(`[CRON] demand pipeline: stopped early on the ${r.fuse} fuse — `
+          + `${r.credits_used}/${r.max_credits} credits, $${r.est_cost_usd}/$${r.max_usd}. `
+          + 'Remaining studies are untouched and will be worked on the next run.');
+      }
+      if (r.stopped_midrun) {
+        console.log('[CRON] demand pipeline: STOPPED MID-RUN by a kill switch — the remaining '
+          + 'studies were refused, not worked and found empty');
+      }
+      // The queue is the founder's one-click work, so it is named rather than counted.
+      // A number alone would not say which sponsors need a human eye or why.
+      for (const qd of r.queued.slice(0, 10)) {
+        console.log(`[CRON] demand pipeline: NEEDS A PICK — ${qd.nct_id} "${qd.sponsor}" `
+          + `(${qd.reason}, ${qd.candidates} candidate(s))`);
+      }
+      for (const f of r.failed.slice(0, 5)) {
+        console.log(`[CRON] demand pipeline: ${f.stage} failed${f.nct_id ? ' on ' + f.nct_id : ''} — ${f.error}`);
+      }
+
+      // Expenditure reconciliation, every run, against the ledger meteredCall writes.
+      // The estimate above prices at standard rates on purpose so the fuse trips
+      // early, so estimate ≥ ledger is the healthy direction. The reverse — the ledger
+      // ABOVE the estimate — means tokens were spent this run did not attribute to
+      // itself, and that is the finding worth waking up to.
+      const rec = await DP.reconcile({ queryFn: query });
+      if (rec.state !== 'counted') {
+        console.log(`[CRON] demand pipeline: ledger NOT RECONCILED (${rec.state}) — ${rec.error || ''}`);
+      } else {
+        const total = rec.rows.reduce((a, x) => a + Number(x.ledger_usd || 0), 0);
+        const unknown = rec.rows.reduce((a, x) => a + Number(x.unknown_cost || 0), 0);
+        console.log(`[CRON] demand pipeline: ledger today $${total.toFixed(4)} across `
+          + `${rec.rows.map((x) => `${x.workflow}=${x.calls}`).join(' ')}`
+          // An unknown-cost call writes a NULL that SUM() skips, so the total
+          // UNDERSTATES real spend whenever this is above zero. Saying so beats a
+          // reader treating the total as complete.
+          + (unknown ? ` | ${unknown} call(s) with no provider usage — the total is a FLOOR` : ''));
+      }
+      return r;
+    }
+  );
 }), CST);
 
 // Monday 11am CST — Meet Agent: process weekend/Monday-morning standup recordings.
@@ -1568,10 +1676,43 @@ cron.schedule('13 1,4,7,10,13,16,19,22 * * *', withAlerts('abiozen-commercial-ma
         + `skipped=${(q.skipped || []).length} failed=${(q.failed || []).length} `
         + `deadlines_inside_${CM.DEADLINE_WINDOW_DAYS}d=${deadlines} `
         + `inq_waiting=${num(r.inquiries, 'waiting')} inq_triaged=${num(r.inquiries, 'triaged')} `
-        + `prospects_unworked=${num(r.prospects, 'unworked')} `
+        // `prospects_new` is how many status='new' rows exist, NOT how many need work.
+        // `already_worked` is how many of those the claim ledger refused as done. The pair read
+        // together is unambiguous; the single old `unworked` field was not — it reported the same
+        // four qualified prospects as untouched on every shift for 38 hours.
+        + `prospects_new=${num(r.prospects, 'considered')} `
+        + `prospects_already_worked=${num(r.prospects, 'already_worked')} `
         + `prospects_qualified=${num(r.prospects, 'qualified')} `
         + `followups_due=${num(r.follow_ups, 'due')} followups_recorded=${num(r.follow_ups, 'recorded')} `
         + `ai_invocations=${r.ai_invocations} outbound=${r.outbound_actions}`);
+      // ── THE SHIFT ASKS; IT DOES NOT PAY ────
+      //
+      // replenishPipeline records a governed request when the commercial queue is thin. This
+      // wrapper deliberately does NOT run discovery in response, even though it could: the
+      // CRON_MODE whitelist entry for this job is justified by
+      // scripts/check-commercial-manager-isolation.js and says in terms that the job "sends
+      // nothing, pays nothing and calls no model". Spending here would make that justification
+      // false while leaving it on the page, which is the failure mode this codebase keeps paying
+      // for. Discovery runs under 'daily-2cst-research-intel', which carries its own justification
+      // naming the expenditure bound.
+      // ── THE CHAIN'S LAST LINK, SAID OUT LOUD ────
+      //
+      // A held draft nobody is told about is a row, not prepared work. This line is
+      // how the pipeline's output reaches a person without anyone opening a study
+      // page. `num()` prints the STATE for a unit that could not read its store, so
+      // an absent research-intelligence schema does not render as "0 drafts".
+      if (r.demand_pipeline) {
+        const dp = r.demand_pipeline;
+        console.log('[CRON] commercial manager: demand pipeline — '
+          + `drafts_held=${num(dp, 'drafts_held')} awaiting_pick=${num(dp, 'awaiting_pick')} `
+          + `orgs=${num(dp, 'organizations')} filed=${dp.claimed ? 'yes' : 'no'}`
+          + (dp.reason ? ` (${dp.reason})` : ''));
+      }
+      if (r.replenish) {
+        const rp = r.replenish;
+        console.log(`[CRON] commercial manager: queue depth ${rp.state === 'counted' ? rp.actionable : rp.state}`
+          + ` (floor ${rp.floor}) — discovery ${rp.requested ? 'REQUESTED' : 'not requested'}: ${rp.reason}`);
+      }
       if (r.stopped_midshift) {
         // A halt that arrived after the shift began. Without this line the only trace is several
         // units reporting `skipped_stopped`, which is easy to read as a fault.

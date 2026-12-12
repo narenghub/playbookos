@@ -170,7 +170,12 @@ test('every item is claimed before it is assessed', async () => {
   reset();
   state.board = [opp('o1')];
   await CM.runShift({ ...BASE, now: DAY });
-  assert.equal(state.claims.length, 2, 'one claim per opportunity, plus the daily report claim');
+  // Counts the OPPORTUNITY claims rather than every claim the shift makes. The exact total was 2,
+  // then 3 when the shift gained a replenishment request — a global count encodes how many units
+  // exist, which is not what this test is about and breaks whenever one is added. What must hold is
+  // that each opportunity on the board is claimed exactly once before it is assessed.
+  const oppClaims = state.claims.filter((x) => x.subjectType === 'opportunity');
+  assert.equal(oppClaims.length, 1, 'exactly one claim for the one opportunity on the board');
   const c = state.claims.find((x) => x.subjectId === 'o1');
   assert.equal(c.subjectType, 'opportunity');
   assert.equal(c.purpose, 'classification');

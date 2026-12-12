@@ -105,7 +105,17 @@ const DEADLINE_WINDOW_DAYS = 30;
 // week: shorter chases a buyer who is still deciding, longer lets a live conversation go cold.
 // Note what this does and does not do — it marks a follow-up as due. It does not send one, and
 // cannot: see the isolation note in the header.
-const FOLLOW_UP_SILENCE_DAYS = 7;
+// Single-sourced in commercial-thresholds.js: the human worklist uses the same figures, and two
+// copies of "seven days" are two chances to drift.
+const { FOLLOW_UP_SILENCE_DAYS, PROSPECT_FLOOR } = require('./commercial-thresholds');
+
+// How thin the commercial queue may get before the employee asks for more work rather than idling.
+//
+// Five is chosen so the request arrives while there is still something to do: a floor of zero means
+// discovery is requested only once the office has already run dry, and the shift interval plus a
+// discovery run is hours of idleness. 38 hours of live shifts showed exactly that shape — the
+// federal board went 214 → 0 and the employee then reported zeros for three consecutive shifts
+// with no mechanism to ask for anything else.
 
 const isoDay = (ms) => new Date(ms).toISOString().slice(0, 10);
 
@@ -388,8 +398,24 @@ async function triageWaitingInquiries(ctx, { sessionId, maxItems, now, deps }) {
  */
 async function qualifyNewProspects(ctx, { sessionId, maxItems, now, deps }) {
   const q = deps.query;
-  const out = { state: 'counted', unworked: 0, claimed: 0, qualified: 0, overflow: null,
-    by_class: {}, skipped: [], failed: [] };
+  // ── WHY THERE IS NO `unworked` FIELD ────
+  //
+  // This reported `unworked` as the count of rows with status='new', and 38 hours of live shifts
+  // showed why that was wrong: the same four prospects were qualified once and then reported as
+  // "4 unworked" on every shift afterwards. The behaviour was right — the claim ledger refused the
+  // repeat work each time — but the NUMBER said the office had four untouched prospects when it had
+  // none.
+  //
+  // It is not fixed by writing to leads.status. That column is another system's state machine
+  // (src/lib/outreach/registry.js: "leads.status ALREADY IS an outreach lifecycle — new → contacted
+  // → qualified → closed"), and sales-agent.js groups the sales pipeline by it. Advancing it here
+  // would silently move someone else's funnel.
+  //
+  // So the fields now say exactly what they measure, and the loop already knew all of it:
+  // `considered` is how many status='new' rows were read, `already_worked` is how many of those the
+  // claim ledger refused because this employee had done them, and `qualified` is new work.
+  const out = { state: 'counted', considered: 0, already_worked: 0, claimed: 0, qualified: 0,
+    overflow: null, by_class: {}, skipped: [], failed: [] };
 
   const cap = safeLimit(maxItems);
   let rows;
@@ -405,13 +431,13 @@ async function qualifyNewProspects(ctx, { sessionId, maxItems, now, deps }) {
         LIMIT ${cap + 1}`);
     rows = r.rows || [];
   } catch (e) {
-    return Object.assign(out, tableState(e), { unworked: null });
+    return Object.assign(out, tableState(e), { considered: null });
   }
   if (rows.length > cap) {
     out.overflow = `more than ${cap} unworked prospects exist — this shift's count is a floor`;
     rows = rows.slice(0, cap);
   }
-  out.unworked = rows.length;
+  out.considered = rows.length;
 
   for (const row of rows) {
     const cls = row.classification || 'UNCLASSIFIED';
@@ -421,7 +447,13 @@ async function qualifyNewProspects(ctx, { sessionId, maxItems, now, deps }) {
       subjectType: 'prospect', subjectId: String(row.id), purpose: 'classification',
       window: 'once', sessionId, agent: AGENT,
     }, deps);
-    if (!claim.claimed) { out.skipped.push({ id: row.id, reason: claim.reason }); continue; }
+    if (!claim.claimed) {
+      out.skipped.push({ id: row.id, reason: claim.reason });
+      // `already_done` is the duplicate-work guard refusing a repeat, which is the whole reason
+      // this count exists. Any other refusal (held elsewhere, unreadable) is NOT "already worked".
+      if (claim.reason === 'already_done') out.already_worked += 1;
+      continue;
+    }
     out.claimed += 1;
 
     try {
@@ -525,6 +557,228 @@ async function followUpsDue(ctx, { sessionId, maxItems, now, deps }) {
 }
 
 /**
+ * Work unit 6 — when the queue runs thin, ask for more work.
+ *
+ * ── WHY THIS ONLY REQUESTS, AND NEVER RUNS DISCOVERY ITSELF ─────────────────
+ *
+ * Discovery costs money: Clinical Demand Intelligence calls a model to classify studies and infer
+ * molecules. This module's whole guarantee is that no model client and no transport is REACHABLE
+ * from it — scripts/check-commercial-manager-isolation.js walks the require graph and fails the
+ * build if one appears. Calling the discovery orchestrator from here would break that, and the
+ * guarantee is worth more than the convenience: it is what makes "this employee cannot spend" a
+ * property of the code rather than a promise.
+ *
+ * So the division is deliberate. This unit MEASURES the queue and RECORDS a request. The cron
+ * wrapper in server.js — which is outside the isolation boundary and already governed by the
+ * aggregate expenditure pool — is what actually spends. The employee asks; a governed path pays.
+ *
+ * ── IT MEASURES NOTHING TWICE ───────────────────────────────────────────────
+ *
+ * The three commercial units have already counted the queue this shift, so this reads their results
+ * rather than issuing its own queries. A second count would be a second definition of "the queue",
+ * and the two would drift.
+ *
+ * ── AN UNMEASURABLE QUEUE DOES NOT REQUEST ──────────────────────────────────
+ *
+ * If any contributing unit reported `absent` or `unreadable`, the depth is UNKNOWN and no request
+ * is made. The alternative fails the wrong way: spending money because a table could not be read
+ * is worse than staying idle for one shift and saying so.
+ */
+async function replenishPipeline(ctx, { sessionId, now, report, floor = PROSPECT_FLOOR, deps }) {
+  const out = { state: 'counted', floor, actionable: 0, requested: false, reason: null,
+    contributions: {} };
+
+  // Only `counted` units contribute. A unit that could not read its store makes the total unknown.
+  // ── WHAT COUNTS AS WORK ALREADY IN HAND ──────────────────────────────────
+  //
+  // `demand_pipeline` is the fourth part, and leaving it out was a real incoherence rather than an
+  // omission of detail: the discovery pipeline writes held drafts into research_outreach, and this
+  // unit decides whether to ask for MORE discovery. Counting only the sales tables meant twenty-five
+  // prepared pitches could be sitting unworked while this looked at a floor of five, saw nothing,
+  // and requested another paid run — spending the founder's budget to find prospects it already had.
+  //
+  // It runs after `demand_pipeline` in the shift (checked, not assumed), so that unit's report is
+  // populated by the time this reads it.
+  const parts = [
+    ['prospects', report.prospects, (u) => Math.max(0, (u.considered || 0) - (u.already_worked || 0))],
+    ['inquiries', report.inquiries, (u) => u.waiting || 0],
+    ['follow_ups', report.follow_ups, (u) => u.due || 0],
+    // `absentIsZero`: the research-intelligence area is not installed in every environment, and
+    // demandPipelineReport says `absent` when it has never been migrated. That is a KNOWN zero —
+    // an area that does not exist holds no drafts — and treating it as unknown would make this unit
+    // refuse to request discovery for ever in exactly the environments that most need it. An
+    // UNREADABLE pipeline is still unknown and still blocks, which is the distinction that matters.
+    ['demand_pipeline', report.demand_pipeline, (u) => u.drafts_held || 0, { absentIsZero: true }],
+  ];
+  const unknown = [];
+  let actionable = 0;
+  for (const [name, unit, measure, opts] of parts) {
+    const st = (unit && unit.state) || 'missing';
+    if (st !== 'counted') {
+      if (opts && opts.absentIsZero && st === 'absent') {
+        out.contributions[name] = 0;
+        continue;
+      }
+      unknown.push(`${name}:${st}`);
+      continue;
+    }
+    const n = measure(unit);
+    out.contributions[name] = n;
+    actionable += n;
+  }
+  out.actionable = actionable;
+
+  if (unknown.length) {
+    return Object.assign(out, { state: 'unreadable', requested: false,
+      reason: `queue depth unknown (${unknown.join(', ')}) — refusing to request paid discovery on `
+        + 'a number nobody could measure' });
+  }
+
+  if (actionable >= floor) {
+    out.reason = `${actionable} actionable item(s) at or above the floor of ${floor}`;
+    return out;
+  }
+
+  // ONE REQUEST PER DAY. The `day` window is the duplicate guard: a thin queue on three shifts in
+  // one day is one request, not three discovery runs. `research` is a re-executable purpose, so
+  // tomorrow's shift may ask again.
+  const claim = await registry.claimWork(ctx, {
+    subjectType: 'company', subjectId: ctx.companyId, purpose: 'research',
+    window: 'day', sessionId, agent: AGENT,
+  }, deps);
+  if (!claim.claimed) {
+    out.reason = claim.reason === 'already_done'
+      ? 'discovery already requested today — not requesting a second run'
+      : `replenishment claim refused: ${claim.reason}`;
+    return out;
+  }
+
+  try {
+    await registry.settleWork(ctx, {
+      subjectType: 'company', subjectId: ctx.companyId, purpose: 'research',
+      window: 'day', sessionId, state: 'done',
+      finding: `commercial queue is thin — ${actionable} actionable item(s) against a floor of `
+        + `${floor}; governed pharmaceutical discovery requested. This employee does not run it: `
+        + 'it cannot reach a model client, so a governed path spends and this is the request.',
+      evidence: { actionable, floor, contributions: out.contributions,
+        requested_capability: 'clinical-demand-intelligence' },
+    }, deps);
+    out.requested = true;
+    out.reason = `queue below floor — discovery requested (${actionable} < ${floor})`;
+  } catch (e) {
+    // The claim stays held and endSession turns it into `unknown`, so nobody reads this as a clean
+    // "no request needed".
+    out.reason = `request could not be recorded: ${e.message}`;
+  }
+  return out;
+}
+
+/**
+ * Work unit 7 — the last link in the chain: notice what the demand pipeline produced.
+ *
+ * WHY THIS IS NOT REDUNDANT WITH THE PIPELINE ITSELF. The pipeline resolves a sponsor,
+ * enriches its contacts and drafts a HELD email into research_outreach. If nothing then
+ * surfaces those drafts, they sit in a table that only someone opening that one study's
+ * page would ever see — the same "it stays on a dashboard" problem the pipeline was
+ * built to solve, moved one step later. A draft nobody is told about is not prepared
+ * work; it is a row.
+ *
+ * READ-ONLY, AND STRUCTURALLY SO. This counts rows. It does not require the pipeline
+ * module, and it must never start doing so: the pipeline reaches Apollo over HTTPS and
+ * spends model tokens, and scripts/check-commercial-manager-isolation.js walks this
+ * employee's transitive require graph and fails the build if an HTTP client or a model
+ * client becomes reachable from it. The employee reports on work that a module it
+ * cannot reach performed.
+ *
+ * Claimed once per DAY under `company`/`enrich` — a free triple (deadlineWatch holds
+ * company/status_update, replenishPipeline holds company/research), so three shifts in
+ * one day file one report rather than three identical ones.
+ */
+async function demandPipelineReport(ctx, { sessionId, now, deps }) {
+  const out = { state: 'counted', drafts_held: null, awaiting_pick: null,
+    organizations: null, claimed: false, reason: null };
+
+  // Two counts in one statement so they cannot disagree about the moment they describe.
+  // `awaiting_pick` is the pipeline's remaining work: a study with something pitchable
+  // and no resolved organization — which is either queued for the founder's pick or
+  // simply not reached yet. The two are indistinguishable from here BY DESIGN, because
+  // a read-only unit cannot tell "the rule declined to guess" from "the run hit its
+  // fuse", and inventing a distinction it cannot measure would be worse than naming
+  // the total honestly.
+  // `drafts_held` IS COMPANY-SCOPED AND THE OTHER TWO ARE NOT, DELIBERATELY.
+  //
+  // A draft is a commercial act with an author company, and this number feeds the decision to spend
+  // money on more discovery — counting another company's pitches as work in hand would suppress a
+  // run this company needs, or justify one it does not. `organizations` and `awaiting_pick` count
+  // the GLOBAL directory and the public study registry, which are shared by design: there is no
+  // per-company number to report for them, and pretending otherwise would be the fabrication.
+  const SQL = `
+    SELECT (SELECT COUNT(*)::int FROM research_outreach WHERE company_id = $1) AS drafts_held,
+           (SELECT COUNT(*)::int FROM research_organizations)             AS organizations,
+           (SELECT COUNT(DISTINCT cs.id)::int
+              FROM clinical_studies cs
+              JOIN study_molecules sm ON sm.study_id = cs.id
+             WHERE cs.resolved_organization_id IS NULL
+               AND cs.lead_sponsor_name IS NOT NULL AND cs.lead_sponsor_name <> ''
+               AND sm.catalog_match_status IN ('catalog_match','sourcing_opportunity')) AS awaiting_pick`;
+
+  let row;
+  try {
+    const r = await deps.query(SQL, [ctx.companyId]);
+    row = (r.rows && r.rows[0]) || {};
+  } catch (e) {
+    // absent means the research-intelligence area has never been migrated here, which
+    // is a legitimate state for an environment that does not run it. unreadable means
+    // the question could not be asked. Neither is zero.
+    // Spread, not `state: tableState(e)` — tableState returns { state, detail }, and
+    // assigning the whole object to `state` would make this the one unit whose state
+    // is not a string. The cron log prints unit.state, so that reads as
+    // `demand_pipeline=[object Object]` in the line a founder actually sees.
+    return Object.assign(out, tableState(e),
+      { drafts_held: null, awaiting_pick: null, organizations: null });
+  }
+
+  out.drafts_held = row.drafts_held;
+  out.organizations = row.organizations;
+  out.awaiting_pick = row.awaiting_pick;
+
+  // Nothing to file when the pipeline has produced nothing yet. A claim and a finding
+  // for "there is nothing" would fill the work log with daily non-events.
+  if (!row.drafts_held && !row.awaiting_pick) {
+    out.reason = 'the demand pipeline has produced nothing to report yet';
+    return out;
+  }
+
+  const claim = await registry.claimWork(ctx, {
+    subjectType: 'company', subjectId: ctx.companyId, purpose: 'enrich',
+    window: 'day', sessionId, agent: AGENT,
+  }, deps);
+  if (!claim.claimed) {
+    out.reason = claim.reason === 'already_done'
+      ? 'demand-pipeline report already filed today'
+      : `report claim refused: ${claim.reason}`;
+    return out;
+  }
+  out.claimed = true;
+
+  try {
+    await registry.settleWork(ctx, {
+      subjectType: 'company', subjectId: ctx.companyId, purpose: 'enrich',
+      window: 'day', sessionId, state: 'done',
+      finding: `${row.drafts_held} outreach draft(s) are prepared and HELD against `
+        + `${row.organizations} resolved organization(s); ${row.awaiting_pick} discovered study(ies) `
+        + 'still have no organization and are waiting to be worked or picked. Nothing has been sent: '
+        + 'releasing a draft is a human act.',
+      evidence: { drafts_held: row.drafts_held, organizations: row.organizations,
+        awaiting_pick: row.awaiting_pick, produced_by: 'abiozen-demand-pipeline' },
+    }, deps);
+  } catch (e) {
+    out.reason = `report could not be filed: ${e.message}`;
+  }
+  return out;
+}
+
+/**
  * Which company does an unattended shift work for?
  *
  * context.js's resolveCompanyForReadSession REFUSES without a userId — "a read session requires a
@@ -564,6 +818,123 @@ async function resolveSoleCompanyForAgent(deps = {}) {
  * Returns a report. `worked: false` with a `refusal` is a legitimate outcome and the common one
  * while a stop is in force.
  */
+/**
+ * Work unit 8 — give the work to a person.
+ *
+ * "The AI COO must automatically assign qualified opportunities to eligible human employees based on
+ *  configured responsibilities and workload. Where no eligible employee exists, create an explicit
+ *  unassigned-work exception and escalate it."
+ *
+ * The decision itself is in assignment-rule.js (pure) and the orchestration in auto-assign.js; this
+ * is the shift's hook into them. It builds the worklist first because the worklist IS the list of
+ * commercial work a person could be given — reconstructing that list here would mean two
+ * definitions of "what needs doing" that drift.
+ *
+ * REQUIRED LAZILY, and that is not an accident. check-commercial-manager-isolation.js walks this
+ * module's transitive require graph and fails the build if an HTTP or model client becomes reachable
+ * from it; the worklist reads the database and nothing else, but keeping the require inside the
+ * function means a future import there cannot quietly widen this employee's reach at module load.
+ */
+async function assignWork(ctx, { now, deps }) {
+  const { buildWorklist } = require('./worklist');
+  const { autoAssign } = require('./auto-assign');
+  const at = now instanceof Date ? now : new Date(now);
+
+  const worklist = await buildWorklist(ctx, { now: at, deps });
+  // An unreadable worklist is not an empty one: assigning from a partial list would leave real work
+  // unassigned while reporting success.
+  if (!worklist || !Array.isArray(worklist.items)) {
+    return { state: 'unreadable', detail: 'the worklist could not be built, so nothing was assigned' };
+  }
+  // ── ESCALATION NEEDS A RUN, AND ONE IS OPENED ONLY IF THERE IS SOMETHING TO ESCALATE ──
+  //
+  // office_exceptions.run_id is NOT NULL, so an unassigned-work exception has to be attributable to
+  // a run. This employee does not otherwise open agent runs, so the run is opened LAZILY — on the
+  // happy path (everything assigned) no run is created at all, which keeps the ledger free of a row
+  // per shift saying nothing happened.
+  //
+  // The intent key carries the MINUTE. beginObjectiveRun's default key is day-scoped and
+  // uq_agent_runs_one_active declines a second run of the same workflow against the same objective
+  // on the same day — three shifts a day would mean the second and third could never escalate.
+  const escalate = async ({ id, reason, source, severity, slaHours }) => {
+    const { beginObjectiveRun } = (deps && deps.run) || require('./run');
+    // `../run-ledger`, and it is a FACTORY. The first version said `require('./run-ledger')` and
+    // called `.finish` on the module — two bugs that would each have thrown MODULE_NOT_FOUND or
+    // "finish is not a function" the first time an escalation fired. The isolation check caught it
+    // by failing closed on a specifier it could not resolve, which is the whole point of that rule.
+    // This mirrors demand-pipeline/index.js and execute.js, the callers that already do it.
+    const L = (deps && deps.ledger)
+      || require('../run-ledger').ledger({ query: (deps && deps.query) || undefined });
+    const SCOPE = (deps && deps.scope) || require('./scope');
+    // listObjectives is (ctx, deps) — TWO arguments. The first version passed an options object as
+    // the second, so `deps` was that object, `deps.query` was undefined, and the read fell through
+    // to the real pool instead of the injected one. Against a test cluster that is an
+    // ECONNREFUSED; in production it would have been a silent cross-wire. Status is filtered here
+    // because the accessor returns them all.
+    // ALREADY ON THE QUEUE? THEN OPEN NO RUN AT ALL.
+    //
+    // Checked BEFORE the run, not after the insert fails. Relying on the 23505 means a run is
+    // opened and immediately wasted on every pass for as long as the gap persists — three rows a
+    // day in the ledger, each saying nothing, in the table the recovery sweep reads.
+    const open = await SCOPE.listOpenExceptions(ctx, deps);
+    if ((open || []).some((x) => x.id === id)) return { already_open: true };
+
+    const objectives = await SCOPE.listObjectives(ctx, deps);
+    const objective = (objectives || []).find((o) => o.status === 'active');
+    if (!objective) {
+      throw new Error('no active objective, so an exception cannot be attributed to a run — '
+        + 'create and activate an objective for this company');
+    }
+    const slot = `${at.toISOString().slice(0, 16)}`;
+    const begun = await beginObjectiveRun({
+      objectiveId: objective.id, trigger: 'schedule', workflow: 'assign-work', agent: AGENT,
+      intentKey: `assign-escalation-${objective.id}-${slot}`,
+    }, deps);
+    const runId = begun && (begun.runId || begun.run_id);
+    if (!runId) throw new Error(`a run could not be opened: ${(begun && begun.refusal) || 'unknown'}`);
+    try {
+      // CREATED → RUNNING → SUCCEEDED. beginObjectiveRun leaves the run CREATED, and the state
+      // machine refuses CREATED straight to SUCCEEDED — the ledger logs the refusal without
+      // throwing, so the first version left every escalation run sitting in CREATED, which is
+      // exactly what the recovery sweep treats as hung.
+      await L.startRun(runId);
+      await SCOPE.openException(Object.freeze({ ...ctx, objectiveId: objective.id, runId }),
+        { id, runId, source, reason, severity, slaHours }, deps);
+      await L.finish(runId, {});
+    } catch (e) {
+      // The run is finished on BOTH paths: a non-terminal run is what the recovery sweep treats as
+      // hung, and leaving one behind would block the next escalation through the active-run index.
+      try { await L.finish(runId, { error: e.message }); } catch (_) { /* best effort */ }
+      throw e;
+    }
+  };
+
+  const res = await autoAssign(ctx, { worklist, actor: AGENT, now: at, escalate, deps });
+  // A FAILED ESCALATION IS REPORTED, NOT COUNTED AS ZERO.
+  //
+  // The first version returned only `exceptions_opened`, so an escalation that threw looked
+  // identical to a shift with nothing to escalate — and that is precisely how the two require bugs
+  // above survived their first real run: the number said 0 and the reason was discarded. The
+  // failures are now named in the report a person reads.
+  const failedEscalations = res.exceptions.filter((e) => e.state === 'failed');
+  return {
+    state: failedEscalations.length ? 'partial' : res.state,
+    assigned: res.assigned.length,
+    unassignable: res.unassignable.length,
+    exceptions_opened: res.exceptions.filter((e) => e.state === 'opened').length,
+    exceptions_already_open: res.exceptions.filter((e) => e.state === 'already_open').length,
+    escalation_failures: failedEscalations.map((e) => ({ category: e.category, error: e.error })),
+    directory_size: res.directory_size,
+    considered: res.considered_items,
+    detail: res.error
+      || (failedEscalations.length
+        ? `${failedEscalations.length} unassigned-work gap(s) could NOT be escalated: `
+          + failedEscalations.map((e) => `${e.category}: ${e.error}`).join('; ')
+        : null),
+    owners: res.assigned.map((a) => ({ item: a.id, owner: a.owner })),
+  };
+}
+
 async function runShift({ companyId, assessedBy, capabilities = [], now = Date.now(),
   maxItems = DEFAULT_MAX_ITEMS, deps = {} } = {}) {
   if (!companyId) return { worked: false, refusal: 'no_company_id' };
@@ -595,7 +966,8 @@ async function runShift({ companyId, assessedBy, capabilities = [], now = Date.n
   const report = {
     worked: true, agent: AGENT, session_id: sessionId, company_id: companyId,
     day: isoDay(now), max_items: maxItems,
-    qualify: null, deadlines: null, inquiries: null, prospects: null, follow_ups: null, ended: null,
+    qualify: null, deadlines: null, inquiries: null, prospects: null, follow_ups: null,
+    replenish: null, demand_pipeline: null, ended: null,
     // Said on every report, because this is the number a reader is most likely to mistake for
     // something it is not.
     ai_invocations: 0,
@@ -647,6 +1019,16 @@ async function runShift({ companyId, assessedBy, capabilities = [], now = Date.n
     await unit('inquiries', () => triageWaitingInquiries(ctx, { sessionId, maxItems, now, deps }));
     await unit('prospects', () => qualifyNewProspects(ctx, { sessionId, maxItems, now, deps }));
     await unit('follow_ups', () => followUpsDue(ctx, { sessionId, maxItems, now, deps }));
+    // The chain's last link: report what the demand pipeline produced. Read-only, and
+    // placed before replenish because replenish must stay last — it reads the other
+    // units' results rather than counting anything itself.
+    await unit('demand_pipeline', () => demandPipelineReport(ctx, { sessionId, now, deps }));
+    // LAST, because it reads the three units above rather than counting the queue again.
+    await unit('replenish', () => replenishPipeline(ctx, { sessionId, now, report, deps }));
+    // AFTER replenish, and after everything that creates work: assignment is the step that gives a
+    // piece of commercial work to a named person, so it must run once the shift has finished
+    // producing work rather than part-way through and miss what the later units made.
+    await unit('assign', () => assignWork(ctx, { now, deps }));
   } catch (e) {
     report.worked = false;
     report.fault = e.message;
@@ -667,6 +1049,7 @@ module.exports = {
   sessionIdFor, stopAffecting, runShift, resolveSoleCompanyForAgent, safeLimit,
   // Exported for the tests, which drive the units directly rather than only through runShift: a
   // unit tested only through the orchestrator is a unit whose refusals are hard to reach.
-  qualifyUnassessed, deadlineWatch, summariseAssessment,
+  qualifyUnassessed, deadlineWatch, summariseAssessment, replenishPipeline, PROSPECT_FLOOR, assignWork,
   triageWaitingInquiries, qualifyNewProspects, followUpsDue, tableState, daysSince,
+  demandPipelineReport,
 };

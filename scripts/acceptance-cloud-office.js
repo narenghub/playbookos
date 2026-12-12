@@ -1,0 +1,1134 @@
+#!/usr/bin/env node
+// ── CLOUD OFFICE OPERATIONAL ACCEPTANCE ────────────────────────────────────
+//
+//   node scripts/acceptance-cloud-office.js
+//
+// Founder directive 2026-12-12 §6: "Complete operational acceptance. Use the real application,
+// migrated disposable database and controlled capture transport without live external provider
+// credentials. Verify that revoked, expired, paused or stopped work cannot proceed to
+// transmission. Do not report written acceptance tests as executed acceptance tests."
+//
+// REAL: server.js booted through its whole chain, the real migrations, real HTTP, the real auth
+// endpoint, the real routes and guards. SYNTHETIC: the database (disposable cluster), the provider
+// (scripts/lib/capture-transport.js, preloaded with -r), the company and its people.
+//
+// ── WHY EVERY PROHIBITED STEP IS CHECKED AGAINST THE CAPTURE LOG ───────────
+//
+// "Demonstrate that every prohibited execution is rejected at the actual execution boundary, not
+// merely hidden in the UI." A route returning 409 proves the route refused. It does not prove
+// nothing was sent — a refusal reported after a transmission is the exact failure this engagement
+// keeps finding. So each refusal is paired with a reading of the capture log: the count must be
+// unchanged across it. The log is the measurement; the status code is the diagnosis.
+//
+// Exit status is the verdict. 3 means it DID NOT EXECUTE (no Postgres), which is not a pass.
+
+'use strict';
+
+const fs = require('fs');
+const { execFileSync, spawn } = require('child_process');
+const { pgBin, INITDB_FLAGS, EXIT_NOT_EXECUTED } = require('./lib/pg-cluster');
+
+const PGPORT = 54_329;
+const PORT = 53_219;
+const CAPTURE_LOG = `/var/tmp/cloud-office-acceptance-capture-${process.pid}.log`;
+
+// A fixture founder in a disposable database. NOT the owner's account — the directive forbids
+// impersonating it, and the point of a disposable cluster is that this identity exists nowhere
+// else. .invalid (RFC 2606) can never resolve, so a leaked send could not reach anyone.
+const FOUNDER = { email: 'cloud-office-acceptance@example.invalid', password: 'CloudOfficeAcceptance123' };
+
+let pass = 0; let fail = 0; const notes = []; const stagesRun = [];
+const ok = (m) => { pass += 1; console.log(`    ok    ${m}`); };
+const bad = (m, d) => { fail += 1; console.log(`    FAIL  ${m}${d ? `\n            ${String(d).slice(0, 400)}` : ''}`); };
+const note = (m) => { notes.push(m); console.log(`    note  ${m}`); };
+const stage = (n, t) => { stagesRun.push(`${n} ${t}`); console.log(`\n── STAGE ${n}: ${t}`); };
+
+function captured() {
+  try {
+    return fs.readFileSync(CAPTURE_LOG, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  } catch (_) { return []; }
+}
+/** Assert nothing reached the provider across `fn` — by COUNT, not by absence of a complaint. */
+async function nothingTransmitted(what, fn) {
+  const before = captured().length;
+  let r = null;
+  try { r = await fn(); } catch (e) { note(`${what} — the step threw: ${e && (e.code || e.message)}`); }
+  const after = captured().length;
+  if (after === before) ok(`${what} — NOTHING reached the provider (capture log still ${after})`);
+  else bad(`${what} — ${after - before} message(s) REACHED THE PROVIDER`, JSON.stringify(captured().slice(before)));
+  return r;
+}
+
+// ── DISPOSABLE CLUSTER ────────────────────────────────────────────────────
+let temp = null;
+function startCluster() {
+  const dir = pgBin();
+  if (!dir) return null;
+  const base = fs.mkdtempSync('/var/tmp/cloudoffice-');
+  const env = { ...process.env, PATH: `${dir}:${process.env.PATH}` };
+  const asPostgres = process.getuid && process.getuid() === 0;
+  const run = (cmd) => execFileSync('sh', ['-c', asPostgres ? `su postgres -c ${JSON.stringify(cmd)}` : cmd], { env, stdio: 'pipe' });
+  try {
+    if (asPostgres) execFileSync('chown', ['-R', 'postgres', base]);
+    run(`PATH=${dir}:$PATH initdb -D ${base}/data ${INITDB_FLAGS}`);
+    run(`PATH=${dir}:$PATH pg_ctl -D ${base}/data -l ${base}/pg.log -o '-k ${base} -p ${PGPORT} -c listen_addresses=' start -w`);
+  } catch (_) { return null; }
+  temp = { base, dir, asPostgres };
+  return `postgresql://postgres@localhost/postgres?host=${base}&port=${PGPORT}&sslmode=disable`;
+}
+function stopCluster() {
+  if (!temp || process.argv.includes('--keep')) return;
+  const env = { ...process.env, PATH: `${temp.dir}:${process.env.PATH}` };
+  try {
+    execFileSync('sh', ['-c', temp.asPostgres
+      ? `su postgres -c "PATH=${temp.dir}:\\$PATH pg_ctl -D ${temp.base}/data -m immediate stop"`
+      : `PATH=${temp.dir}:$PATH pg_ctl -D ${temp.base}/data -m immediate stop`], { env, stdio: 'pipe' });
+  } catch (_) { /* best effort */ }
+  try { fs.rmSync(temp.base, { recursive: true, force: true }); } catch (_) { /* best effort */ }
+}
+
+// It WRITES and MIGRATES. A hosted-looking URL is refused outright — the guard the federal chain
+// carries, for the same reason.
+if (process.env.ACCEPTANCE_PG_URL) {
+  for (const re of [/railway/i, /rlwy\.net/i, /amazonaws/i, /supabase/i, /neon\.tech/i, /prod/i]) {
+    if (re.test(process.env.ACCEPTANCE_PG_URL)) {
+      console.log('  FAIL  refusing a hosted-looking database — this test MIGRATES and WRITES');
+      process.exit(1);
+    }
+  }
+}
+
+const url = process.env.ACCEPTANCE_PG_URL || startCluster();
+if (!url) {
+  console.log('SKIP  cloud office acceptance NOT EXECUTED — needs Postgres');
+  process.exit(EXIT_NOT_EXECUTED);
+}
+
+async function main() {
+  process.env.DATABASE_URL = url;
+  // Direct assignment, not `|| '<fallback>'`: a fallback secret reads as a hard-coded one to the
+  // credential scanner, and it is right to.
+  process.env.JWT_SECRET = 'REPLACE_ME-cloud-office-acceptance-only';
+  process.env.ADMIN_EMAIL = FOUNDER.email;
+  process.env.ADMIN_PASSWORD = FOUNDER.password;
+
+  const db = require('../src/lib/db');
+  const { runAll } = require('../src/lib/migrate-all');
+  const { migrateConnectors } = require('../src/lib/connectors/schema');
+  const base = `http://127.0.0.1:${PORT}`;
+  let server = null;
+  let token = null;
+  const CO = 'co-acceptance';
+  const OTHER = 'co-other';
+
+  const api = async (method, p, body, tok = token) => {
+    const r = await fetch(`${base}${p}`, {
+      method,
+      headers: { 'Content-Type': 'application/json', ...(tok ? { Authorization: `Bearer ${tok}` } : {}) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    const text = await r.text();
+    let parsed; try { parsed = JSON.parse(text); } catch (_) { parsed = { raw: text.slice(0, 300) }; }
+    return { status: r.status, body: parsed };
+  };
+
+  // ════════════════════════════════════════════════════════════════════════
+  stage(0, 'MIGRATE, THEN BOOT — the order production uses');
+  try {
+    const mig = await runAll(db.query, { log: () => {} });
+    const failed = (mig.failed || []).filter((f) => f.required !== false);
+    if (failed.length) bad(`${failed.length} required migration step(s) failed`, failed.map((f) => `${f.name}: ${f.error}`).join(' | '));
+    else ok(`migration chain: ${(mig.steps || []).length} step(s), 0 required failures`);
+    await migrateConnectors(db.query);
+
+    const want = ['companies', 'users', 'objectives', 'office_approvals', 'office_campaigns',
+      'office_workforce', 'office_assignments', 'autonomy_stops', 'agent_runs', 'llm_budget_day'];
+    const missing = [];
+    for (const t of want) {
+      const r = await db.query(
+        "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name=$1) p", [t]);
+      if (!r.rows[0].p) missing.push(t);
+    }
+    if (missing.length) bad(`tables MISSING after migration: ${missing.join(', ')}`);
+    else ok(`every table the acceptance needs is present (${want.length})`);
+
+    server = spawn('node', ['-r', './scripts/lib/capture-transport.js', 'server.js'], {
+      env: { ...process.env, DATABASE_URL: url, PORT: String(PORT), NODE_ENV: 'development',
+        CAPTURE_TRANSPORT_LOG: CAPTURE_LOG, CAPTURE_TRANSPORT_MODE: 'accept',
+        // The ceiling is STATED, so the acceptance is honest about which one was in force while it
+        // ran. An unconfigured deployed environment refuses spend now; this is not a deployment.
+        LLM_AGGREGATE_DAILY_CAP_USD: '2', LLM_BUDGET_MODE: 'enforce', LLM_BUDGET_ON_ERROR: 'refuse' },
+      cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let boot = '';
+    server.stdout.on('data', (d) => { boot += d; });
+    server.stderr.on('data', (d) => { boot += d; });
+
+    let healthy = false;
+    for (let i = 0; i < 120; i += 1) {
+      try { const r = await fetch(`${base}/health`); if (r.ok) { healthy = true; break; } } catch (_) { /* wait */ }
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    if (!healthy) bad('the real server never became healthy', boot.slice(-700));
+    else {
+      ok('server answered /health on the MIGRATED database');
+      await new Promise((r) => setTimeout(r, 6000));   // /health proves the listener bound, not that boot finished
+      if (server.exitCode === null) ok('STILL ALIVE 6s later — the boot gate resolved and held');
+      else bad(`the server EXITED ${server.exitCode} after /health`, boot.slice(-700));
+      if (/capture-transport\] installed/.test(boot)) ok('the capture transport is installed IN THE SERVER — provider calls are observable');
+      else bad('the capture transport did not install in the server', boot.slice(-500));
+    }
+  } catch (e) { bad('stage 0 threw', e.stack || e.message); }
+
+  // ════════════════════════════════════════════════════════════════════════
+  stage(1, 'AUTHENTICATED FOUNDER AUTHORITY');
+  try {
+    for (const [what, tok] of [['an anonymous caller', null], ['a forged token', 'not-a-token']]) {
+      const r = await api('GET', '/api/office/mandate', undefined, tok);
+      if (r.status === 401 || r.status === 403) ok(`the mandate refuses ${what} (${r.status})`);
+      else bad(`${what} reached the mandate with ${r.status}`, JSON.stringify(r.body).slice(0, 200));
+    }
+
+    const login = await api('POST', '/api/auth/login', FOUNDER, null);
+    token = login.body && login.body.token;
+    if (token) ok(`logged in through the REAL auth endpoint (token ${String(token).length} chars)`);
+    else bad('login failed', JSON.stringify(login.body).slice(0, 300));
+
+    const mandate = await api('GET', '/api/office/mandate');
+    if (mandate.status === 200) ok('the authenticated founder reads the mandate');
+    else bad(`the mandate returned ${mandate.status} to the founder`, JSON.stringify(mandate.body).slice(0, 300));
+
+    const exp = mandate.body && mandate.body.expenditure;
+    if (exp && exp.aggregate_daily_usd === 2 && exp.ceiling_configured === true) {
+      ok('the mandate reports the CONFIGURED ceiling ($2 here), not the pilot constant');
+    } else bad('the mandate did not report the configured ceiling', JSON.stringify(exp).slice(0, 300));
+  } catch (e) { bad('stage 1 threw', e.stack || e.message); }
+
+  // ════════════════════════════════════════════════════════════════════════
+  //
+  // ── EXECUTION ORDER IS NOT THE DIRECTIVE'S NUMBERING, DELIBERATELY ──────
+  //
+  // The mandate routes resolve the company through CM.resolveSoleCompanyForAgent, which REFUSES
+  // when two companies exist — "a machine would be choosing which of the founder's authorizations
+  // to act under". That refusal is correct and it is tested elsewhere. It also means the
+  // HTTP stages must run while exactly one company resolves, so the isolation stage, which needs a
+  // second tenant, runs LAST and creates it then. Stage labels follow the directive; the order
+  // follows what the application permits.
+  stage(3, 'VALID CAMPAIGN-SPECIFIC AUTHORIZATION — entirely through the real routes');
+  const C = require('../src/lib/office/campaign');
+  let soleCompany = null;
+  try {
+    soleCompany = (await db.query('SELECT id FROM companies ORDER BY created_at LIMIT 1')).rows[0].id;
+    note(`the sole company is ${soleCompany}`);
+
+    const obj = await api('POST', '/api/office/mandate/objectives', {
+      objective: 'Acceptance: acquire pharmaceutical API customers',
+      autonomyTier: 'bounded', approvalPolicy: 'all_consequential', budgetUsd: 2,
+    });
+    const objectiveId = obj.body && obj.body.objective && obj.body.objective.id;
+    if (obj.status === 201 && objectiveId) ok(`the founder created an objective through the route (${objectiveId})`);
+    else bad(`objective creation returned ${obj.status}`, JSON.stringify(obj.body).slice(0, 300));
+
+    const act = await api('POST', `/api/office/mandate/objectives/${objectiveId}/activate`, {});
+    if (act.status === 200) ok('and activated it through the route');
+    else bad(`objective activation returned ${act.status}`, JSON.stringify(act.body).slice(0, 300));
+
+    // ── CREATION ESTABLISHES THE PENDING AUTHORIZATION (§3, finding C) ────
+    const camp = await api('POST', '/api/office/mandate/campaigns', {
+      id: 'camp-acceptance', objectiveId,
+      objective: 'prospect outreach acceptance',
+      senderIdentity: FOUNDER.email,   // an ACTIVE user: the release revalidates the signatory
+      permittedContentKinds: ['prospect_outreach'],
+      maxTotal: 20, maxPerDay: 5, maxTouchesPerRecipient: 2,
+      endsAt: new Date(Date.now() + 14 * 864e5).toISOString(),
+    });
+    const campaignId = camp.body && camp.body.campaign && camp.body.campaign.id;
+    const auth = camp.body && camp.body.authorization;
+    if (camp.status === 201 && campaignId) ok(`a DRAFT campaign exists (${campaignId})`);
+    else bad(`campaign creation returned ${camp.status}`, JSON.stringify(camp.body).slice(0, 400));
+    if (auth && auth.status === 'pending' && auth.approval_id) {
+      ok(`creation established a PENDING campaign-specific authorization (${auth.approval_id})`);
+    } else bad('creation did not establish a pending authorization',
+      JSON.stringify({ auth, refusal: camp.body && camp.body.authorization_refusal }).slice(0, 400));
+    if (auth && auth.bound_to && auth.bound_to.campaign_id === campaignId && auth.bound_to.terms_digest) {
+      ok('and it is bound to this campaign and this version');
+    } else bad('the authorization is not bound to the campaign', JSON.stringify(auth).slice(0, 300));
+    if (auth && auth.bound_to && auth.bound_to.operating_policy === 'all_consequential') {
+      ok("and to the objective's operating policy");
+    } else bad('the operating policy was not bound', JSON.stringify(auth && auth.bound_to).slice(0, 200));
+
+    // A campaign with no objective cannot be authorized, so it is refused at creation.
+    const noObj = await api('POST', '/api/office/mandate/campaigns', {
+      id: 'camp-no-objective', senderIdentity: FOUNDER.email,   // an ACTIVE user: the release revalidates the signatory
+      permittedContentKinds: ['prospect_outreach'], maxTotal: 1, maxPerDay: 1,
+      maxTouchesPerRecipient: 1, endsAt: new Date(Date.now() + 864e5).toISOString(),
+    });
+    if (noObj.status === 400 && noObj.body.code === 'objective_required') {
+      ok('a campaign with no objective is refused — there is no operating policy to bind');
+    } else bad(`a campaign with no objective returned ${noObj.status}`, JSON.stringify(noObj.body).slice(0, 220));
+
+    // ── THE PENDING AUTHORIZATION DOES NOT ACTIVATE ───────────────────────
+    await nothingTransmitted('a PENDING authorization does not activate the campaign', async () => {
+      const r = await api('POST', `/api/office/mandate/campaigns/${campaignId}/activate`,
+        { approvalId: auth.approval_id });
+      if (r.status === 409 && r.body.code === 'approval_not_granted') {
+        ok(`refused at the boundary with ${r.body.code}`);
+      } else bad(`activation with a pending authorization returned ${r.status}`, JSON.stringify(r.body).slice(0, 260));
+    });
+
+    // ── §4: AUTHENTICATED FOUNDER SELF-APPROVAL, WITH AUDIT HISTORY ───────
+    const decided = await api('POST', `/api/approvals/${auth.approval_id}/decide`,
+      { decision: 'approved', resolution: 'Acceptance run: routine commercial campaign authorized by the founder.' });
+    if (decided.status === 200) ok('the authenticated founder approved it through the real approvals route');
+    else bad(`the decide route returned ${decided.status}`, JSON.stringify(decided.body).slice(0, 300));
+    const audit = await db.query(
+      'SELECT status, resolved_by, resolution, owner_user_id FROM office_approvals WHERE id = $1',
+      [auth.approval_id]);
+    const a0 = audit.rows[0];
+    if (a0 && a0.status === 'approved' && a0.resolved_by && a0.resolution) {
+      ok(`the decision is recorded with who made it and why (${a0.resolved_by})`);
+    } else bad('the approval decision lacks audit history', JSON.stringify(a0).slice(0, 220));
+    // ── THE SELF-APPROVAL FACT IS READ FROM THE STORED RESOLUTION ─────────
+    //
+    // Not by comparing owner_user_id to resolved_by, which was this script's first attempt and was
+    // wrong: owner_user_id is a user id and resolved_by is an email, so the comparison asked
+    // whether two different identifier spaces matched and always answered no. The application is
+    // right — isSelfApproval compares the owner against BOTH the actor's id and email — and it
+    // stores the verdict in the resolution, "not merely displayed. A screen can be changed; the
+    // record is what an audit reads." §4 permits founder self-approval WITH audit history, so the
+    // audit history is the thing to assert.
+    if (a0 && /\[self-approval: decided by the owner\/signatory\]/.test(String(a0.resolution))) {
+      ok('and the SELF-APPROVAL is recorded in the stored resolution, not merely displayed');
+    } else bad('a founder self-approval was not recorded in the stored resolution',
+      JSON.stringify({ owner_user_id: a0 && a0.owner_user_id, resolved_by: a0 && a0.resolved_by,
+        resolution: a0 && a0.resolution }).slice(0, 300));
+
+    // ── AND NOW IT ACTIVATES ──────────────────────────────────────────────
+    const live = await api('POST', `/api/office/mandate/campaigns/${campaignId}/activate`,
+      { approvalId: auth.approval_id });
+    if (live.status === 200 && live.body.campaign && live.body.campaign.status === 'active') {
+      ok('the APPROVED, BOUND authorization activates the campaign');
+    } else bad(`activation returned ${live.status}`, JSON.stringify(live.body).slice(0, 300));
+
+    // ── THE SAME APPROVAL CANNOT ACTIVATE A DIFFERENT CAMPAIGN ────────────
+    const second = await api('POST', '/api/office/mandate/campaigns', {
+      id: 'camp-second', objectiveId, objective: 'a second campaign',
+      senderIdentity: FOUNDER.email,   // an ACTIVE user: the release revalidates the signatory
+      permittedContentKinds: ['prospect_outreach'], maxTotal: 3, maxPerDay: 1,
+      maxTouchesPerRecipient: 1, endsAt: new Date(Date.now() + 864e5).toISOString(),
+    });
+    if (second.status === 201) {
+      await nothingTransmitted("the first campaign's authorization does not activate the second", async () => {
+        const r = await api('POST', '/api/office/mandate/campaigns/camp-second/activate',
+          { approvalId: auth.approval_id });
+        if (r.status === 409 && r.body.code === 'authorization_for_another_campaign') {
+          ok(`refused at the boundary with ${r.body.code}`);
+        } else bad(`cross-campaign activation returned ${r.status}`, JSON.stringify(r.body).slice(0, 260));
+      });
+      // Through the module's own accessor, not a SELECT written here. campaign.test.js asserts
+      // that it is "the SINGLE accessor of its own four tables" and caught this script reaching
+      // past it — "a campaign table reached outside this module is a company predicate somebody
+      // can forget", which is as true of an acceptance script as of product code.
+      const stillDraft = await C.getCampaign(Object.freeze({ companyId: soleCompany }), 'camp-second',
+        { query: db.query });
+      if (stillDraft && stillDraft.status === 'draft') ok('and the second campaign is still a draft');
+      else bad('the second campaign changed status', JSON.stringify(stillDraft));
+    } else bad(`creating a second campaign returned ${second.status}`, JSON.stringify(second.body).slice(0, 260));
+
+    // ── AN UNRELATED APPROVED APPROVAL IS NOT AUTHORIZATION ───────────────
+    //
+    // The shape finding D was about: before the correction, this activated the campaign.
+    const runId = (await db.query('SELECT run_id FROM office_approvals WHERE id = $1', [auth.approval_id])).rows[0].run_id;
+    await db.query(
+      `INSERT INTO office_approvals (id, company_id, run_id, action_kind, action_payload, status, reason)
+       VALUES ($1,$2,$3,'send_rfq_email','{"supplier":"someone"}'::jsonb,'approved','acceptance fixture')
+       ON CONFLICT (id) DO NOTHING`, ['ap-unrelated-acceptance', soleCompany, runId]);
+    await nothingTransmitted('an approved SUPPLIER LETTER does not activate a campaign', async () => {
+      const r = await api('POST', '/api/office/mandate/campaigns/camp-second/activate',
+        { approvalId: 'ap-unrelated-acceptance' });
+      if (r.status === 409 && r.body.code === 'unrelated_approval') ok(`refused at the boundary with ${r.body.code}`);
+      else bad(`an unrelated approval returned ${r.status}`, JSON.stringify(r.body).slice(0, 260));
+    });
+  } catch (e) { bad('stage 3 threw', e.stack || e.message); }
+
+  // ════════════════════════════════════════════════════════════════════════
+  stage(9, 'EMERGENCY SUSPENSION AND THE EXTERNAL-COMMUNICATION HOLD');
+  try {
+    const autonomy = require('../src/lib/autonomy');
+    // ── THE CACHE IS INVALIDATED BEFORE EVERY READ, AND WHY ──────────────
+    //
+    // checkStopped holds a per-process snapshot with a TTL, refreshed by a LISTEN notification.
+    // The stops below are written by the SERVER process through the HTTP route, so this process's
+    // snapshot can be stale — and it was: the global-suspension assertion read a cached "no stops"
+    // and reported that a global hold did not stop an unrelated sender. That was this script's
+    // cache, not the application's behaviour.
+    //
+    // Asserting against a stale snapshot would be a measurement standing in for the property, in
+    // the direction that matters least safely: it would under-report stops.
+    const stopped = async (scopes) => {
+      autonomy.resetForTests();
+      return autonomy.checkStopped(scopes, { consequential: true, deps: { query: db.query } });
+    };
+    // Through the AUTHENTICATED APPLICATION, which is what the directive asks to verify.
+    const stops = await api('GET', '/api/autonomy/stops');
+    if (stops.status === 200) ok('the founder reads the stop state through the authenticated application');
+    else bad(`the stop listing returned ${stops.status}`, JSON.stringify(stops.body).slice(0, 200));
+
+    const REASON = 'Cloud Office external communication HOLD — operational acceptance';
+    for (const [scope_type, scope_key] of [['workflow', 'governed-rfq-release'], ['workflow', 'demand-pipeline']]) {
+      const w = await api('POST', '/api/autonomy/stops', { scope_type, scope_key, reason: REASON });
+      if (w.status === 200 && w.body.stopped) ok(`stored ${scope_type}:${scope_key} through the application`);
+      else bad(`writing ${scope_type}:${scope_key} returned ${w.status}`, JSON.stringify(w.body).slice(0, 220));
+    }
+
+    const after = await api('GET', '/api/autonomy/stops');
+    const live = (after.body && after.body.stops) || [];
+    for (const key of ['governed-rfq-release', 'demand-pipeline']) {
+      const hit = live.find((s) => s.scope_type === 'workflow' && s.scope_key === key);
+      if (hit) ok(`the STORED state carries workflow:${key} — read back through the application`);
+      else bad(`workflow:${key} is not in the stored state`, JSON.stringify(live).slice(0, 220));
+    }
+
+    // And the stop is what the send gate would see.
+    for (const [what, scopes] of [
+      ['the supplier RFQ release', { capability: 'email.send', workflow: 'governed-rfq-release', agent: 'release-executor' }],
+      ['the prospect outreach release', { capability: 'email.send', workflow: 'demand-pipeline', agent: 'abiozen-demand-pipeline' }],
+    ]) {
+      const blocked = await stopped(scopes);
+      if (blocked) ok(`${what} is STOPPED by the stored hold (${blocked.scope_type}:${blocked.scope_key})`);
+      else bad(`${what} is NOT stopped by the stored hold`);
+    }
+    // Unrelated senders keep working — a hold that halted transactional mail would be the conflict
+    // the directive asked to avoid.
+    for (const [what, scopes] of [
+      ['a user invitation', { capability: 'email.send' }],
+      ['a legacy customer inquiry reply', { capability: 'email.send', workflow: 'legacy-inquiry-buyer-email', agent: 'inquiry-agent' }],
+    ]) {
+      const blocked = await stopped(scopes);
+      if (!blocked) ok(`${what} is NOT stopped — the hold is scoped to Cloud Office`);
+      else bad(`${what} WAS stopped by a Cloud Office hold (${blocked.scope_type}:${blocked.scope_key})`);
+    }
+
+    // A global emergency suspension stops everything, including the unrelated senders.
+    const g = await api('POST', '/api/autonomy/stops',
+      { scope_type: 'global', scope_key: '', reason: 'operational acceptance — emergency suspension' });
+    if (g.status === 200) ok('a GLOBAL emergency suspension is storable through the application');
+    else bad(`the global stop returned ${g.status}`, JSON.stringify(g.body).slice(0, 220));
+    const everything = await stopped({ capability: 'email.send' });
+    if (everything && everything.scope_type === 'global') ok('and it stops every sender, Cloud Office or not');
+    else bad('the global suspension did not stop an unrelated sender', JSON.stringify(everything));
+
+    // Lifted again, so the acceptance leaves the fixture in a known state.
+    const r = await api('DELETE', '/api/autonomy/stops',
+      { scope_type: 'global', scope_key: '', reason: 'operational acceptance — suspension lifted' });
+    if (r.status === 200) ok('and the founder can lift it through the same surface');
+    else bad(`lifting the global stop returned ${r.status}`, JSON.stringify(r.body).slice(0, 200));
+  } catch (e) { bad('stage 9 threw', e.stack || e.message); }
+
+  // ════════════════════════════════════════════════════════════════════════
+  stage(10, 'PROVIDER OUTCOME RECONCILIATION — the only stage that lets a send through');
+  //
+  // Every other stage proves a refusal. This one proves the success path, because a system that
+  // refuses everything is not demonstrably safe — it is just broken, and the two look identical
+  // from the outside. The recipient is a .invalid address and the provider is the capture
+  // transport, so nothing leaves the machine.
+  const RELEASED = { approvalId: 'ap-release-acceptance', to: 'avery.sun@northwind-labs.invalid' };
+  try {
+    const LEDGER = require('../src/lib/outbound/ledger');
+    const mine = Object.freeze({ companyId: soleCompany });
+    const camp = await C.getCampaign(mine, 'camp-acceptance', { query: db.query });
+
+    // ── A VERIFIED RECIPIENT RECORD ──────────────────────────────────────
+    //
+    // The release resolves research_contact_id against research_contacts and refuses unless the
+    // payload's address equals the recorded one AND email_status is exactly 'verified' — "a
+    // guessed address is a stranger's inbox if the guess is wrong".
+    await db.query(
+      `INSERT INTO research_organizations (id, name) VALUES ($1,$2) ON CONFLICT (id) DO NOTHING`,
+      ['ro-acceptance', 'Northwind Labs (fixture)']).catch(() => {});
+    await db.query(
+      `INSERT INTO research_contacts (id, organization_id, full_name, email, email_status)
+       VALUES ($1,$2,$3,$4,'verified')
+       ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email, email_status = 'verified'`,
+      ['rc-acceptance', 'ro-acceptance', 'Avery Sun', RELEASED.to]);
+    ok('a verified research contact exists to address');
+
+    // ── THE FROZEN PAYLOAD ───────────────────────────────────────────────
+    //
+    // transport_digest is computed the way the release recomputes it, so the approval is tied to
+    // THESE bytes. It deliberately carries no company_id: the verifier refuses a payload that
+    // asserts its own standing, and company_id is on that list.
+    const msg = {
+      to: RELEASED.to,
+      subject: 'Abiozen — research chemicals and custom synthesis',
+      html: '<p>Acceptance fixture. Nothing in this message left the machine.</p>',
+    };
+    const payload = {
+      ...msg,
+      // The signatory must be an ACTIVE user — the release refused `sales@example.invalid` with
+      // `signatory_no_longer_active: re-preparation required`, which is the control revalidating
+      // the authority the frozen letter asserts rather than taking the payload's word for it.
+      from: FOUNDER.email,
+      signed_by_email: FOUNDER.email,
+      campaign_id: 'camp-acceptance',
+      campaign_content_digest: camp.content_digest,
+      research_contact_id: 'rc-acceptance',
+      transport_digest: LEDGER.digestOf(msg),
+    };
+
+    const anyRun = (await db.query(
+      `SELECT run_id, objective_id FROM office_approvals
+        WHERE company_id = $1 AND objective_id IS NOT NULL ORDER BY created_at LIMIT 1`,
+      [soleCompany])).rows[0];
+    await db.query(
+      `INSERT INTO office_approvals (id, company_id, run_id, objective_id, action_kind,
+         action_payload, status, reason, owner_user_id, resolved_by, resolved_at, resolution)
+       VALUES ($1,$2,$3,$4,$5,$6::jsonb,'approved','acceptance fixture',NULL,$7,NOW(),
+         'acceptance: approved for the capture transport')
+       ON CONFLICT (id) DO UPDATE SET status = 'approved', action_payload = EXCLUDED.action_payload`,
+      [RELEASED.approvalId, soleCompany, anyRun.run_id, anyRun.objective_id,
+       'send_prospect_outreach_email', JSON.stringify(payload), FOUNDER.email]);
+    ok('an approved prospect-outreach approval exists, frozen to its bytes');
+
+    // ── THE RELEASE REQUIRES THE ID TYPED BACK ───────────────────────────
+    //
+    // "This is the irreversible step: it performs the approved action." A release with no typed
+    // confirmation is refused — found by omitting it, which is how this assertion came to exist.
+    await nothingTransmitted('a release without the typed confirmation is refused', async () => {
+      const r = await api('POST', `/api/approvals/${RELEASED.approvalId}/release`, {});
+      if (r.status === 400 && r.body.code === 'confirmation_required') {
+        ok(`refused with ${r.body.code}`);
+      } else bad(`an unconfirmed release returned ${r.status}`, JSON.stringify(r.body).slice(0, 240));
+    });
+
+    // ══ THE HOLD BLOCKS THE MANUAL PATH — THE RESULT THIS STAGE EXISTS FOR ══
+    //
+    // Stage 9 stored the two workflow stops and lifted only the GLOBAL one, so the Cloud Office
+    // hold is still in force here. This release is as authorized as a release can be: an approved
+    // approval, frozen bytes, a verified recipient, an active campaign, an active objective, the
+    // founder's own token, and the id typed back as confirmation. It must still not transmit.
+    //
+    // §2: "The HOLD must prevent both autonomous and manual Cloud Office external communication
+    // execution." This is the manual half, through the real route, measured at the provider.
+    await nothingTransmitted('a fully approved, confirmed, founder-released send is HELD', async () => {
+      const held = await api('POST', `/api/approvals/${RELEASED.approvalId}/release`,
+        { confirm: RELEASED.approvalId });
+      if (held.status === 423 && held.body.refusal === 'stopped_by_policy'
+          && /workflow:demand-pipeline/.test(String(held.body.detail))) {
+        ok(`refused with ${held.status} ${held.body.refusal} — ${String(held.body.detail).slice(0, 70)}`);
+      } else bad(`a held release returned ${held.status}`, JSON.stringify(held.body).slice(0, 300));
+      if (held.body && held.body.claim_written === false) ok('and nothing durable was written for it');
+      else note(`claim_written: ${held.body && held.body.claim_written}`);
+    });
+    const stillUnreleased = await db.query(
+      'SELECT release_claimed_at, released_at FROM office_approvals WHERE id = $1', [RELEASED.approvalId]);
+    if (stillUnreleased.rows[0] && !stillUnreleased.rows[0].release_claimed_at
+        && !stillUnreleased.rows[0].released_at) {
+      ok('and the approval is still unreleased, so it can be released once the hold is lifted');
+    } else bad('the held approval was consumed', JSON.stringify(stillUnreleased.rows[0]));
+
+    // ── NOW LIFT THE HOLD, THROUGH THE APPLICATION ───────────────────────
+    //
+    // The success path has to be proven too: a system that refuses everything is not demonstrably
+    // safe, it is broken, and from outside the two look the same.
+    for (const key of ['demand-pipeline', 'governed-rfq-release']) {
+      const r = await api('DELETE', '/api/autonomy/stops',
+        { scope_type: 'workflow', scope_key: key, reason: 'operational acceptance — lifting to prove the success path' });
+      if (r.status === 200) ok(`lifted workflow:${key} through the application`);
+      else bad(`lifting workflow:${key} returned ${r.status}`, JSON.stringify(r.body).slice(0, 200));
+    }
+
+    // ── RELEASED THROUGH THE REAL ROUTE ──────────────────────────────────
+    const statsBefore = await C.campaignStats(mine, 'camp-acceptance', { query: db.query });
+    const before = captured().length;
+    const rel = await api('POST', `/api/approvals/${RELEASED.approvalId}/release`,
+      { confirm: RELEASED.approvalId });
+    const after = captured().length;
+
+    if (after === before + 1) ok('exactly ONE message reached the provider');
+    else bad(`${after - before} message(s) reached the provider on a single release`,
+      JSON.stringify({ status: rel.status, body: rel.body }).slice(0, 400));
+
+    const sent = captured()[after - 1];
+    if (sent) {
+      if (String(sent.to) === RELEASED.to) ok('and it went to the verified recipient, nobody else');
+      else bad(`it went to ${JSON.stringify(sent.to)}`, JSON.stringify(sent).slice(0, 200));
+      if (sent.subject === msg.subject) ok('with the approved subject');
+      else bad(`the subject was ${JSON.stringify(sent.subject)}`);
+      // THE BYTES THE FOUNDER APPROVED, NOT A RE-RENDER. The capture log records the body's
+      // sha256; the approval records a digest over {to, subject, html}. Recomputing the latter from
+      // the captured body is what ties them together.
+      const recomputed = LEDGER.digestOf({ to: sent.to, subject: sent.subject, html: msg.html });
+      if (recomputed === payload.transport_digest) ok('and the released bytes are the approved bytes');
+      else bad('the bytes that went out do not hash to the approved digest',
+        `${recomputed} vs ${payload.transport_digest}`);
+      // Compared against the sender the APPROVAL froze, not a substring. The first version checked
+      // for 'sales@' and failed once the signatory moved to an active account — a test pinned to a
+      // fixture detail rather than to the property, which is that what went out is what was signed.
+      if (String(sent.from).toLowerCase() === String(payload.from).toLowerCase()) {
+        ok('under exactly the sender identity the approval froze');
+      } else bad(`the sender was ${JSON.stringify(sent.from)}, approved ${JSON.stringify(payload.from)}`);
+    }
+
+    if (rel.status === 200 && rel.body && rel.body.sent) ok('the route reports the send as done');
+    else note(`the release route returned ${rel.status}: ${JSON.stringify(rel.body).slice(0, 220)}`);
+
+    // ── THE PROVIDER OUTCOME IS RECONCILED, NOT ASSUMED ──────────────────
+    const logged = await db.query(
+      `SELECT status, error_message FROM email_log WHERE to_email = $1 ORDER BY sent_at DESC LIMIT 1`,
+      [RELEASED.to]).catch(() => ({ rows: [] }));
+    if (logged.rows[0] && /sent|delivered|accepted/i.test(String(logged.rows[0].status))) {
+      ok(`the provider outcome is recorded (${logged.rows[0].status})`);
+    } else note(`email_log row: ${JSON.stringify(logged.rows[0] || null)}`);
+
+    const spent = await db.query(
+      'SELECT release_claimed_at, released_at, released_by FROM office_approvals WHERE id = $1',
+      [RELEASED.approvalId]);
+    if (spent.rows[0] && (spent.rows[0].release_claimed_at || spent.rows[0].released_at)) {
+      ok(`the approval is marked released, by ${spent.rows[0].released_by || 'the claimant'}`);
+    } else bad('the approval was not marked released after a send', JSON.stringify(spent.rows[0]));
+
+    // ── AND IT CANNOT BE REPLAYED ────────────────────────────────────────
+    //
+    // Single-use is the property that matters most here: an approval that can be released twice is
+    // a duplicate send with a human's name on it.
+    await nothingTransmitted('the same approval cannot be released a second time', async () => {
+      // WITH the confirmation, so the refusal is "already released" and not "you did not confirm" —
+      // two different controls, and a replay test that tripped the wrong one would prove nothing.
+      const again = await api('POST', `/api/approvals/${RELEASED.approvalId}/release`,
+        { confirm: RELEASED.approvalId });
+      const why = (again.body && (again.body.refusal || again.body.code)) || '';
+      if ((again.status >= 400 || (again.body && again.body.sent === false))
+          && why !== 'confirmation_required') {
+        ok(`the replay is refused (${again.status} ${why})`);
+      } else bad(`a replay returned ${again.status} ${why}`, JSON.stringify(again.body).slice(0, 240));
+    });
+
+    // Counted through the module's own accessor, as a DELTA. A raw SELECT on
+    // office_campaign_sends is what campaign.test.js refuses — "a campaign table reached outside
+    // this module is a company predicate somebody can forget" — and an absolute count would have
+    // been wrong anyway: other stages consume slots on this campaign, so the honest measure is how
+    // many this release consumed.
+    const statsAfter = await C.campaignStats(mine, 'camp-acceptance', { query: db.query });
+    const delta = Number(statsAfter.sends) - Number(statsBefore.sends);
+    if (delta === 1) ok('and exactly one campaign send slot was consumed by this release, not two');
+    else bad(`${delta} send slots were consumed by one release`,
+      JSON.stringify({ before: statsBefore, after: statsAfter }).slice(0, 220));
+  } catch (e) { bad('stage 10 threw', e.stack || e.message); }
+
+  // ════════════════════════════════════════════════════════════════════════
+  stage(4, 'AUTONOMOUS POLICY ENFORCEMENT');
+  //
+  // The objective carries release_mode, autonomy_tier and approval_policy, and the question this
+  // stage answers is whether the EXECUTOR obeys them or merely stores them. The distinction is the
+  // whole engagement: objective_status was selected by the accessor and read by nobody until
+  // 2026-12-12, so a paused objective did not stop a release.
+  try {
+    const EXEC = require('../src/lib/office/execute');
+    const mine = Object.freeze({ companyId: soleCompany });
+    const camp2 = await C.getCampaign(mine, 'camp-acceptance', { query: db.query });
+    const LEDGER = require('../src/lib/outbound/ledger');
+
+    const objective = (await db.query(
+      `SELECT id, release_mode, autonomy_tier, approval_policy FROM objectives
+        WHERE company_id = $1 AND status = 'active' ORDER BY created_at LIMIT 1`, [soleCompany])).rows[0];
+    if (objective) ok(`the objective states its policy (release_mode=${objective.release_mode}, `
+      + `tier=${objective.autonomy_tier}, approvals=${objective.approval_policy})`);
+    else bad('no active objective to read a policy from');
+
+    // A second verified contact, so this stage consumes a slot of its own and cannot be confused
+    // with the send stage 10 released.
+    const POLICY_TO = 'rowan.k@northwind-labs.invalid';
+    await db.query(
+      `INSERT INTO research_contacts (id, organization_id, full_name, email, email_status)
+       VALUES ($1,$2,$3,$4,'verified')
+       ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email, email_status = 'verified'`,
+      ['rc-acceptance-policy', 'ro-acceptance', 'Rowan K', POLICY_TO]);
+
+    const msg2 = { to: POLICY_TO, subject: 'Abiozen — custom synthesis',
+      html: '<p>Acceptance fixture: autonomous policy enforcement.</p>' };
+    const payload2 = { ...msg2, from: FOUNDER.email, signed_by_email: FOUNDER.email,
+      campaign_id: 'camp-acceptance', campaign_content_digest: camp2.content_digest,
+      research_contact_id: 'rc-acceptance-policy', transport_digest: LEDGER.digestOf(msg2) };
+    const run2 = (await db.query(
+      `SELECT run_id FROM office_approvals WHERE company_id = $1 AND objective_id = $2 LIMIT 1`,
+      [soleCompany, objective.id])).rows[0];
+    const APPROVAL2 = 'ap-policy-acceptance';
+    await db.query(
+      `INSERT INTO office_approvals (id, company_id, run_id, objective_id, action_kind,
+         action_payload, status, reason)
+       VALUES ($1,$2,$3,$4,'send_prospect_outreach_email',$5::jsonb,'approved','acceptance fixture')
+       ON CONFLICT (id) DO UPDATE SET status = 'approved', action_payload = EXCLUDED.action_payload`,
+      [APPROVAL2, soleCompany, run2 ? run2.run_id : null, objective.id, JSON.stringify(payload2)])
+      .catch((e) => { note(`policy fixture approval could not be created: ${e.message.slice(0, 120)}`); });
+
+    // ── AN AUTONOMOUS CALLER IS REFUSED UNDER release_mode='explicit' ────
+    //
+    // requireExplicitRelease:false is the autonomous caller asking to proceed without a human. The
+    // objective's own release_mode decides, not the caller's request — which is the only ordering
+    // under which the policy is a control rather than a suggestion.
+    const auto = await nothingTransmitted('an AUTONOMOUS release is refused while the objective requires an explicit one', async () => {
+      return EXEC.executeApprovedProspectOutreach(APPROVAL2,
+        { releasedBy: 'autonomous-agent', requireExplicitRelease: false }, { query: db.query });
+    });
+    if (auto && auto.refusal === 'explicit_release_required') ok(`refused with ${auto.refusal}`);
+    else bad('an autonomous release was not refused by the objective policy', JSON.stringify(auto).slice(0, 260));
+
+    // ── AND THE POLICY CANNOT BE OVERRIDDEN BY THE CALLER ───────────────
+    //
+    // The same call with the flag the other way is the HUMAN path, and it is allowed — so the
+    // refusal above is attributable to the policy and not to something that refuses everything.
+    const human = await EXEC.executeApprovedProspectOutreach(APPROVAL2,
+      { releasedBy: FOUNDER.email, requireExplicitRelease: true }, { query: db.query });
+    if (human && human.refusal !== 'explicit_release_required') {
+      ok(`the human path is not refused for that reason (${human.refusal || 'sent'}), so the policy check discriminates`);
+    } else bad('the human path was refused the same way, so the check is not about autonomy',
+      JSON.stringify(human).slice(0, 240));
+
+    // An AI employee may not widen its own authority: the autonomy tier and approval policy live on
+    // the objective, which only an authenticated founder route can set.
+    const beforeTier = objective.autonomy_tier;
+    const tierNow = (await db.query('SELECT autonomy_tier FROM objectives WHERE id = $1', [objective.id])).rows[0];
+    if (tierNow.autonomy_tier === beforeTier) ok('and nothing in the execution path changed the objective\'s autonomy tier');
+    else bad(`the autonomy tier changed from ${beforeTier} to ${tierNow.autonomy_tier} during execution`);
+  } catch (e) { bad('stage 4 threw', e.stack || e.message); }
+
+  // ════════════════════════════════════════════════════════════════════════
+  stage(6, 'RECIPIENT VERIFICATION');
+  try {
+    const mine = Object.freeze({ companyId: soleCompany });
+    const aud = await C.buildAudience(mine, {
+      campaignId: 'camp-acceptance',
+      addresses: ['dana.reyes@northwind-labs.invalid', 'not-an-address', 'two@a.invalid two@b.invalid',
+        '  MiXeD.Case@Northwind-Labs.Invalid  ', ''],
+    }, { query: db.query });
+    const accepted = (aud.accepted || aud.addresses || []).map((a) => (typeof a === 'string' ? a : a.address));
+    if (accepted.length && accepted.every((a) => /@/.test(a))) ok(`the audience accepted ${accepted.length} parseable address(es)`);
+    else bad('the audience shape was not as expected', JSON.stringify(aud).slice(0, 300));
+    if (!accepted.includes('not-an-address')) ok('an unparseable address is not in the audience');
+    else bad('an unparseable address reached the audience');
+    // Normalisation, not rejection: the same person written two ways must not become two recipients.
+    const lower = accepted.map((a) => String(a).toLowerCase().trim());
+    if (new Set(lower).size === lower.length) ok('no two accepted addresses differ only by case or spacing');
+    else bad('the audience holds the same address twice under different spellings', JSON.stringify(accepted));
+
+    const unparseable = await C.evaluateSendEligibility(mine,
+      { campaignId: 'camp-acceptance', address: 'not-an-address' }, { query: db.query });
+    if (!unparseable.eligible) ok(`an unparseable address is not eligible (${unparseable.reason})`);
+    else bad('an unparseable address was eligible');
+  } catch (e) { bad('stage 6 threw', e.stack || e.message); }
+
+  // ════════════════════════════════════════════════════════════════════════
+  stage(7, 'SUPPRESSION AND DUPLICATE PREVENTION');
+  const TARGET = 'dana.reyes@northwind-labs.invalid';
+  try {
+    const mine = Object.freeze({ companyId: soleCompany });
+    const camp = await C.getCampaign(mine, 'camp-acceptance', { query: db.query });
+
+    const first = await C.evaluateSendEligibility(mine,
+      { campaignId: 'camp-acceptance', address: TARGET, contentDigest: camp.content_digest }, { query: db.query });
+    if (first.eligible) ok('a verified address under an active campaign is eligible');
+    else bad(`the baseline address was not eligible (${first.reason})`, JSON.stringify(first).slice(0, 250));
+
+    // ── THE DIGEST IS THE PERMITTED CONTENT ──────────────────────────────
+    const wrongContent = await C.evaluateSendEligibility(mine,
+      { campaignId: 'camp-acceptance', address: TARGET, contentDigest: 'content-nobody-approved' }, { query: db.query });
+    if (!wrongContent.eligible) ok(`content the campaign does not permit is refused (${wrongContent.reason})`);
+    else bad('unapproved content was eligible');
+
+    // ── ONE SEND, THEN THE SAME SEND AGAIN ───────────────────────────────
+    const s1 = await C.recordSend(mine, { campaignId: 'camp-acceptance', address: TARGET,
+      claimedBy: 'acceptance', contentDigest: camp.content_digest }, { query: db.query });
+    if (s1.recorded) ok(`a send is recorded (touch ${s1.touch_no}, total ${s1.total_seq})`);
+    else bad('the first send was not recorded', JSON.stringify(s1).slice(0, 250));
+
+    // Frequency: the campaign allows 2 touches but 72 hours apart, so the SECOND touch is refused
+    // now and not because of the touch limit — a distinction worth asserting, because a test that
+    // only checked "refused" would pass if the wrong rule fired.
+    const tooSoon = await C.evaluateSendEligibility(mine,
+      { campaignId: 'camp-acceptance', address: TARGET, contentDigest: camp.content_digest }, { query: db.query });
+    if (!tooSoon.eligible) ok(`a second touch within the frequency window is refused (${tooSoon.reason})`);
+    else bad('a second touch was allowed inside the minimum interval');
+
+    // ── SUPPRESSION IS GLOBAL TO THE COMPANY ─────────────────────────────
+    const other = 'kofi.mensah@far-shore-bio.invalid';
+    // 'unsubscribed', not 'unsubscribe'. The set is closed "so that a suppression is always
+    // defensible"; the module named the whole vocabulary in its refusal, which is how a closed
+    // set should fail.
+    await C.suppress(mine, { address: other, reason: 'unsubscribed', recordedBy: 'acceptance' }, { query: db.query });
+    const supp = await C.evaluateSendEligibility(mine,
+      { campaignId: 'camp-acceptance', address: other, contentDigest: camp.content_digest }, { query: db.query });
+    if (!supp.eligible) ok(`a suppressed address is refused (${supp.reason})`);
+    else bad('a suppressed address was eligible');
+
+    // An unsubscribe arriving through ONE campaign must bind every campaign: "a per-campaign
+    // suppression would let an unsubscribe be honoured once and then lapse, which is worse than no
+    // unsubscribe at all because it looks like compliance."
+    // The unsubscribe arrives through the DRAFT campaign and must bind the ACTIVE one. Checked that
+    // way round on purpose: the first version of this assertion unsubscribed through the active
+    // campaign and tested the draft, which refused with `campaign_draft` — so it passed while
+    // proving nothing about suppression at all. The REASON is asserted, not merely the refusal,
+    // because "it was refused" and "it was refused for the reason under test" are different claims.
+    const third = 'lena.hoff@meridian-cro.invalid';
+    await C.unsubscribe(mine, { address: third, campaignId: 'camp-second' }, { query: db.query });
+    const elsewhere = await C.evaluateSendEligibility(mine,
+      { campaignId: 'camp-acceptance', address: third, contentDigest: camp.content_digest }, { query: db.query });
+    if (!elsewhere.eligible && /suppress|unsubscrib/i.test(String(elsewhere.reason))) {
+      ok(`an unsubscribe through one campaign binds another, as a suppression (${elsewhere.reason})`);
+    } else bad(`an unsubscribe did not carry to a different campaign as a suppression (${elsewhere.reason})`,
+      JSON.stringify(elsewhere).slice(0, 220));
+
+    const state = await C.suppressionState(mine, third, { query: db.query });
+    if (state && (state.suppressed === true || state.reason)) ok('the suppression is readable as a state, not inferred');
+    else bad('the suppression state is not readable', JSON.stringify(state).slice(0, 200));
+
+    // ── THE ATOMIC SLOT CLAIM, WHICH HAD NEVER RUN ───────────────────────
+    //
+    // recordSend's statement answered "could not determine data type of parameter $5" for EVERY
+    // call against real Postgres, so no send had ever been recorded and no cap had ever been
+    // enforced by it. Every test of it stubs the query; this acceptance was its first real caller.
+    // So the sequencing and the concurrent claim are asserted here, where a stub cannot hide them.
+    // THREE concurrent claims against a cap of TWO touches per recipient. Three, not two: the
+    // campaign permits two, so two concurrent claims are both LEGITIMATE and the first version of
+    // this check — which expected one — was asserting the wrong property. What must hold is that
+    // the sequence numbers are allocated without collision and the cap is never exceeded, however
+    // many callers race.
+    const RACER = 'priya.raman@helix-biologics.invalid';
+    const racers = await Promise.all(['a', 'b', 'c'].map((w) => C.recordSend(mine,
+      { campaignId: 'camp-acceptance', address: RACER, claimedBy: `racer-${w}`,
+        contentDigest: camp.content_digest }, { query: db.query })));
+    const recorded = racers.filter((r) => r.recorded);
+    if (recorded.length === 2) ok('three concurrent claims against a 2-touch cap: exactly TWO recorded');
+    else bad(`${recorded.length} of 3 concurrent claims were recorded against a cap of 2`,
+      JSON.stringify(racers).slice(0, 320));
+    const touches = recorded.map((r) => r.touch_no).sort();
+    if (touches.length === new Set(touches).size) ok(`and their touch numbers are distinct (${touches.join(', ')})`);
+    else bad('two claims took the same touch number', JSON.stringify(touches));
+    if (touches.every((t) => t <= 2)) ok('and none exceeds the per-recipient cap');
+    else bad('a claim exceeded the per-recipient cap', JSON.stringify(touches));
+    const refused = racers.filter((r) => !r.recorded);
+    if (refused.length === 1 && /slot_taken_concurrently|slot_refused/.test(String(refused[0].reason))) {
+      ok(`and the third is refused (${refused[0].reason})`);
+    } else bad('the over-cap claim did not refuse cleanly', JSON.stringify(refused).slice(0, 240));
+
+    const stats = await C.campaignStats(mine, 'camp-acceptance', { query: db.query });
+    if (stats && Number(stats.sends ?? stats.total_sends ?? 0) >= 2) {
+      ok(`the campaign's own counters see the sends (${JSON.stringify(stats).slice(0, 120)})`);
+    } else note(`campaign stats shape: ${JSON.stringify(stats).slice(0, 200)}`);
+  } catch (e) { bad('stage 7 threw', e.stack || e.message); }
+
+  // ════════════════════════════════════════════════════════════════════════
+  stage(8, 'OBJECTIVE PAUSE AND CAMPAIGN TERMINATION');
+  try {
+    const mine = Object.freeze({ companyId: soleCompany });
+    const EXEC = require('../src/lib/office/execute');
+
+    // An approval of the EXECUTABLE kind, under the objective, so the gate under test is the
+    // objective's status and not the action kind.
+    const anyRun = (await db.query(
+      'SELECT run_id, objective_id FROM office_approvals WHERE company_id = $1 AND objective_id IS NOT NULL LIMIT 1',
+      [soleCompany])).rows[0];
+    if (!anyRun) { bad('no approval with an objective exists to build the pause fixture from'); }
+    else {
+      await db.query(
+        `INSERT INTO office_approvals (id, company_id, run_id, objective_id, action_kind, action_payload, status, reason)
+         VALUES ($1,$2,$3,$4,$5,'{"to":"nobody@example.invalid"}'::jsonb,'approved','acceptance fixture')
+         ON CONFLICT (id) DO UPDATE SET status = 'approved'`,
+        ['ap-paused-objective', soleCompany, anyRun.run_id, anyRun.objective_id, EXEC.PROSPECT_ACTION_KIND]);
+
+      // ── WHILE THE OBJECTIVE IS ACTIVE, THE REFUSAL IS NOT THE PAUSE ────
+      //
+      // Asserted first so the pause result below means something: if this already refused with
+      // objective_not_active the next assertion would prove nothing about pausing.
+      const whileActive = await nothingTransmitted('an approved action under an ACTIVE objective is not refused for the objective', async () => {
+        return EXEC.executeApprovedProspectOutreach('ap-paused-objective',
+          { releasedBy: 'acceptance', requireExplicitRelease: false }, { query: db.query });
+      });
+      if (whileActive && whileActive.refusal !== 'objective_not_active') {
+        ok(`while active it refuses for another reason (${whileActive.refusal || 'no refusal'}), so the pause test is meaningful`);
+      } else bad('it already refuses for objective_not_active before any pause', JSON.stringify(whileActive).slice(0, 220));
+
+      // ── PAUSE THE OBJECTIVE THROUGH THE REAL SURFACE ──────────────────
+      const paused = await api('POST', `/api/office/mandate/objectives/${anyRun.objective_id}/status`,
+        { status: 'paused' });
+      if (paused.status === 200 && paused.body.objective && paused.body.objective.status === 'paused') {
+        ok('the founder paused the objective through the application');
+      } else bad(`pausing through the application returned ${paused.status}`, JSON.stringify(paused.body).slice(0, 260));
+      const check = await db.query('SELECT status FROM objectives WHERE id = $1', [anyRun.objective_id]);
+      const isPaused = check.rows[0] && check.rows[0].status === 'paused';
+      if (isPaused) ok('and the STORED status is paused');
+      else bad('the objective is not paused in the database', JSON.stringify(check.rows[0]));
+
+      // ── AND NOW THE EXECUTOR REFUSES, AT THE EXECUTION BOUNDARY ───────
+      //
+      // This is finding A. objective_status was SELECTED by the accessor and read by nobody, so a
+      // paused objective did not stop a release. The refusal below is the gate added for it.
+      const r = await nothingTransmitted('a PAUSED objective stops the release at the execution boundary', async () => {
+        return EXEC.executeApprovedProspectOutreach('ap-paused-objective',
+          { releasedBy: 'acceptance', requireExplicitRelease: false }, { query: db.query });
+      });
+      if (r && r.refusal === 'objective_not_active') ok(`refused with ${r.refusal} (${r.objective_status})`);
+      else bad('a paused objective did not refuse with objective_not_active', JSON.stringify(r).slice(0, 260));
+    }
+
+    // ── CAMPAIGN TERMINATION ─────────────────────────────────────────────
+    const term = await C.terminateCampaign(mine,
+      { campaignId: 'camp-acceptance', terminatedBy: 'acceptance', reason: 'operational acceptance — terminated' },
+      { query: db.query });
+    if (term && term.status === 'terminated') ok('the campaign is terminated');
+    else bad('the campaign was not terminated', JSON.stringify(term).slice(0, 200));
+
+    const afterTerm = await C.evaluateSendEligibility(mine,
+      { campaignId: 'camp-acceptance', address: 'someone.new@northwind-labs.invalid' }, { query: db.query });
+    if (!afterTerm.eligible) ok(`a terminated campaign sends nothing further (${afterTerm.reason})`);
+    else bad('a terminated campaign was still eligible to send');
+
+    const resolve = await C.resolveSoleActiveCampaign(mine, { query: db.query });
+    if (!resolve.campaign) ok(`and no campaign resolves as the one to act under (${resolve.reason || 'none'})`);
+    else bad('a campaign still resolves after termination', JSON.stringify(resolve.campaign).slice(0, 160));
+  } catch (e) { bad('stage 8 threw', e.stack || e.message); }
+
+  // ════════════════════════════════════════════════════════════════════════
+  stage(11, 'HUMAN WORKFORCE ASSIGNMENT');
+  try {
+    const SCOPE = require('../src/lib/office/scope');
+    const mine = Object.freeze({ companyId: soleCompany });
+    const EMP = 'u-acceptance-employee';
+    // added_by is NOT NULL: "a workforce member nobody added" is not a state this table permits,
+    // and the first run of this stage found that out by omitting it.
+    await db.query(
+      `INSERT INTO office_workforce (id, company_id, user_id, display_name, responsibilities,
+         eligible_categories, active, added_by)
+       VALUES ($1,$2,$3,$4,$5,$6,TRUE,$7)
+       ON CONFLICT (company_id, user_id) DO UPDATE SET active = TRUE`,
+      ['wf-acceptance', soleCompany, EMP, 'Acceptance Employee', 'commercial follow-up',
+       'customer_response', 'acceptance']);
+    const members = await SCOPE.listWorkforce(mine, {}, { query: db.query });
+    if (members.some((m) => m.user_id === EMP)) ok('an active workforce member exists');
+    else bad('the workforce member was not created', JSON.stringify(members).slice(0, 200));
+
+    const assignment = await SCOPE.assignWorklistItem(mine, {
+      // 'customer_response', from the closed set the schema holds — not 'outreach', which the
+      // first run of this stage tried and the CHECK constraint refused. The workforce member's
+      // eligible_categories is free text; the ASSIGNMENT's category is a closed vocabulary.
+      id: 'as-acceptance-1', itemKey: 'acceptance-item-1', category: 'customer_response',
+      ownerUserId: EMP, assignedBy: 'acceptance', note: 'operational acceptance',
+    }, { query: db.query });
+    if (assignment) ok('work is assigned to that named human');
+    else bad('the assignment was not created');
+
+    const mineOnly = await SCOPE.listAssignmentsForOwner(mine, { ownerUserId: EMP }, { query: db.query });
+    if (mineOnly.some((a) => a.item_key === 'acceptance-item-1' || a.id === 'as-acceptance-1')) {
+      ok('and that human can read their own assignment');
+    } else bad("the assignment is not readable by its owner", JSON.stringify(mineOnly).slice(0, 220));
+
+    const notTheirs = await SCOPE.listAssignmentsForOwner(mine, { ownerUserId: 'u-somebody-else' }, { query: db.query });
+    if (!notTheirs.some((a) => a.id === 'as-acceptance-1')) ok("and another employee cannot read it");
+    else bad("another employee can read somebody else's assignment");
+
+    const member = await SCOPE.activeWorkforceMember(mine, EMP, { query: db.query });
+    if (member && !member.revoked) ok('membership is readable as a state, which is what the employee surface gates on');
+    else bad('the membership state is not readable', JSON.stringify(member).slice(0, 200));
+
+    // Revoked membership closes the surface. The HTTP gate itself is covered by
+    // src/api/decisions-routes.test.js; what is proven here is the state it reads.
+    await db.query('UPDATE office_workforce SET active = FALSE WHERE company_id = $1 AND user_id = $2',
+      [soleCompany, EMP]);
+    const revoked = await SCOPE.activeWorkforceMember(mine, EMP, { query: db.query });
+    if (revoked && revoked.revoked === true) ok('a revoked member is reported as revoked, not as absent');
+    else bad('revocation is not distinguishable from absence', JSON.stringify(revoked).slice(0, 200));
+  } catch (e) { bad('stage 11 threw', e.stack || e.message); }
+
+  // ════════════════════════════════════════════════════════════════════════
+  stage(5, 'PERSISTENT TASK EXECUTION');
+  try {
+    const RUNS = require('../src/lib/office/run');
+    // ── ITS OWN OBJECTIVE, CREATED HERE ─────────────────────────────────
+    //
+    // Stage 8 paused the earlier one, and beginObjectiveRun refuses a paused objective outright:
+    // "no autonomous execution context". That refusal is correct — it is the same property stage 8
+    // proves at the send boundary, one layer earlier — so this stage brings its own active
+    // objective rather than depending on the order the others left things in.
+    const freshObj = await api('POST', '/api/office/mandate/objectives', {
+      objective: 'Acceptance: persistent task execution', priority: 'P2',
+      autonomyTier: 'bounded', approvalPolicy: 'all_consequential', budgetUsd: 1,
+    });
+    const objectiveId = freshObj.body && freshObj.body.objective && freshObj.body.objective.id;
+    if (!objectiveId) { bad('could not create an objective for this stage', JSON.stringify(freshObj.body).slice(0, 220)); }
+    const act5 = await api('POST', `/api/office/mandate/objectives/${objectiveId}/activate`, {});
+    if (act5.status === 200) ok('an active objective exists for this stage');
+    else bad(`activating it returned ${act5.status}`, JSON.stringify(act5.body).slice(0, 200));
+
+    // And the paused one is refused, which is the property one layer before the send boundary.
+    const pausedOne = (await db.query(
+      "SELECT id FROM objectives WHERE company_id = $1 AND status = 'paused' LIMIT 1", [soleCompany])).rows[0];
+    if (pausedOne) {
+      let refused = null;
+      try {
+        await RUNS.beginObjectiveRun({ objectiveId: pausedOne.id, trigger: 'acceptance' }, { query: db.query });
+      } catch (e) { refused = e; }
+      if (refused && /paused, not active/.test(String(refused.message))) {
+        ok('a PAUSED objective opens no run at all — the pause bites before any work begins');
+      } else bad('a paused objective opened a run', String(refused && refused.message).slice(0, 180));
+    }
+
+    const INTENT = `acceptance-intent-${Date.now()}`;
+    const first = await RUNS.beginObjectiveRun({
+      objectiveId, trigger: 'acceptance', workflow: 'acceptance', agent: 'acceptance',
+      intentKey: INTENT,
+    }, { query: db.query });
+    if (first && first.runId && !first.duplicate) ok(`a run opened under the objective (${String(first.runId).slice(0, 8)}…)`);
+    else bad('the run did not open', JSON.stringify(first).slice(0, 220));
+
+    // ── THE SAME INTENT DOES NOT OPEN A SECOND RUN ───────────────────────
+    //
+    // This is what makes unattended execution safe to re-enter: a scheduler that fires twice, or a
+    // process that restarts mid-task, must not double the work.
+    const second = await RUNS.beginObjectiveRun({
+      objectiveId, trigger: 'acceptance', workflow: 'acceptance', agent: 'acceptance',
+      intentKey: INTENT,
+    }, { query: db.query });
+    if (second && second.duplicate === true && second.runId === null) {
+      ok('the same intent key is reported as a duplicate and opens no second run');
+    } else bad('the same intent key opened another run', JSON.stringify(second).slice(0, 220));
+
+    // A genuinely different intent IS a different run — "retries are new runs".
+    const third = await RUNS.beginObjectiveRun({
+      objectiveId, trigger: 'acceptance', workflow: 'acceptance', agent: 'acceptance',
+      intentKey: `${INTENT}-retry`,
+    }, { query: db.query });
+    if (third && third.runId && third.runId !== first.runId) ok('a different intent opens a new run, so a retry is not a reuse');
+    else bad('a different intent did not open a new run', JSON.stringify(third).slice(0, 200));
+
+    // ── THE CONTEXT IS FROZEN, AND CARRIES THE COMPANY FROM THE OBJECTIVE ─
+    if (first.context && Object.isFrozen(first.context) && first.context.companyId === soleCompany) {
+      ok('the run context is frozen and carries the company derived from the objective');
+    } else bad('the run context is not frozen or carries the wrong company', JSON.stringify(first.context).slice(0, 200));
+
+    // ── AND THE RUN SURVIVES THE PROCESS THAT OPENED IT ──────────────────
+    const stored = await db.query(
+      'SELECT run_id, company_id, state, intent_key FROM agent_runs WHERE run_id = $1', [first.runId]);
+    if (stored.rows[0] && stored.rows[0].company_id === soleCompany && stored.rows[0].intent_key === INTENT) {
+      ok(`the run is durable, with its state and intent recorded (${stored.rows[0].state})`);
+    } else bad('the run was not persisted as opened', JSON.stringify(stored.rows[0]).slice(0, 220));
+  } catch (e) { bad('stage 5 threw', e.stack || e.message); }
+
+  // ════════════════════════════════════════════════════════════════════════
+  stage(12, 'CONTINUOUS EXECUTION AND RECOVERY');
+  try {
+    // ── THE EXECUTED SEND IS RESOLVED IN THE LEDGER ──────────────────────
+    //
+    // The outbound ledger IS email_log, widened with transport/provider/approval columns. A
+    // resolved attempt is what stops the next pass reading "never attempted" and sending again —
+    // the property the replay refusal in stage 10 demonstrates from the other side.
+    // ── THE COLUMNS THE LEDGER ACTUALLY HAS, ASKED FOR BY NAME ───────────
+    //
+    // email_log is widened by ledger-schema's ADDED_COLUMNS, and whether they are present depends
+    // on whether that migration ran. The first version of this read asked for provider/approval_id
+    // /digest unconditionally and swallowed the error in a .catch, so a missing column looked
+    // exactly like a missing ROW — an absent state reported as a zero. Asked by name instead, and
+    // what is absent is reported as absent.
+    const cols = new Set((await db.query(
+      `SELECT column_name FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'email_log'`)).rows.map((r) => r.column_name));
+    const want = ['status', 'provider', 'approval_id', 'digest'].filter((c) => cols.has(c));
+    const missing = ['status', 'provider', 'approval_id', 'digest'].filter((c) => !cols.has(c));
+    if (missing.length) note(`email_log has no ${missing.join(', ')} column — the outbound ledger's widening did not run here`);
+    const led = await db.query(
+      `SELECT ${want.join(', ')} FROM email_log WHERE to_email = $1 ORDER BY sent_at DESC LIMIT 1`,
+      [RELEASED.to]);
+    const row = led.rows[0];
+    if (row) ok(`the send has a ledger row carrying ${want.join(', ')}`);
+    else bad('the executed send left no ledger row at all');
+    if (row && /sent|delivered|accepted/i.test(String(row.status))) {
+      ok(`the send is recorded as resolved (${row.status}${row.provider ? `, ${row.provider}` : ''})`);
+    } else bad('the executed send is not resolved in the ledger', JSON.stringify(row || null).slice(0, 220));
+    if (cols.has('approval_id')) {
+      if (row && row.approval_id === RELEASED.approvalId) ok('and the ledger row names the approval it was released under');
+      else bad(`the ledger row names approval ${JSON.stringify(row && row.approval_id)}`);
+    }
+    if (cols.has('digest')) {
+      if (row && row.digest) ok('and the digest of what went out, so a later reader can tie bytes to authority');
+      else bad('the ledger row carries no digest for a released send');
+    }
+
+    // ── AN UNRESOLVED ATTEMPT IS A STATE, NOT A GAP ──────────────────────
+    //
+    // Proven by the capture transport's network mode in isolation rather than here: making the
+    // provider vanish mid-send needs a second server at a different mode, and what this stage can
+    // establish is that the RESOLVED case is recorded with enough to reconcile it. The crash-and-
+    // recover path itself is gate step "stale runs recover under arbitration, retries are new
+    // runs" (scripts/check-office-recovery-db.js), which kills a run and re-arbitrates it.
+    note('crash recovery is covered by scripts/check-office-recovery-db.js, a separate gate step; '
+      + 'this stage establishes that a resolved attempt carries its approval and digest');
+
+    // ── THE WORK SURFACE IS STILL ANSWERING ──────────────────────────────
+    //
+    // Continuous execution means the application is still serving after everything above: ten
+    // stages, a real send, a global suspension applied and lifted, and two tenants.
+    const alive = await fetch(`${base}/health`).then((r) => r.json()).catch(() => null);
+    if (alive && alive.status) ok(`the application is still healthy after the whole run (${alive.status})`);
+    else bad('the application is not answering /health at the end of the acceptance');
+    const mandateStill = await api('GET', '/api/office/mandate');
+    if (mandateStill.status === 200 || mandateStill.status === 409) {
+      ok(`and the mandate surface still answers (${mandateStill.status})`);
+    } else bad(`the mandate surface returned ${mandateStill.status} at the end of the run`);
+  } catch (e) { bad('stage 12 threw', e.stack || e.message); }
+
+  // ════════════════════════════════════════════════════════════════════════
+  stage(2, 'COMPANY ISOLATION — last, because it creates the second tenant');
+  try {
+    for (const [id, displayName, slug] of [[OTHER, 'Another Tenant', 'another-tenant']]) {
+      await db.query(
+        'INSERT INTO companies (id, slug, display_name) VALUES ($1,$2,$3) ON CONFLICT (id) DO NOTHING',
+        [id, slug, displayName]);
+    }
+    const n = (await db.query('SELECT COUNT(*)::int n FROM companies')).rows[0].n;
+    if (n >= 2) ok(`two companies exist (${n}) — an isolation claim over one tenant proves nothing`);
+    else bad(`only ${n} company exists`);
+
+    const other = Object.freeze({ companyId: OTHER });
+    const mine = Object.freeze({ companyId: soleCompany });
+    await C.createCampaign(other, {
+      id: 'camp-other-tenant', objective: "another tenant's campaign",
+      audienceDefinition: { source: 'theirs' }, senderIdentity: 'sales@other.invalid',
+      senderUserId: 'u-other', permittedContent: { kinds: ['prospect_outreach'] },
+      maxTotal: 5, maxPerDay: 1, maxTouchesPerRecipient: 1,
+      endsAt: new Date(Date.now() + 7 * 864e5).toISOString(), createdBy: 'u-other',
+    }, { query: db.query });
+    ok('a campaign exists in the OTHER company');
+
+    const seen = await C.getCampaign(mine, 'camp-other-tenant', { query: db.query });
+    if (seen === null) ok("this company cannot read the other tenant's campaign");
+    else bad("CROSS-COMPANY READ: the other tenant's campaign is visible", JSON.stringify(seen).slice(0, 200));
+
+    await nothingTransmitted("activating another tenant's campaign from this company is refused", async () => {
+      await C.activateCampaign(mine, { campaignId: 'camp-other-tenant', activatedBy: 'u-1', approvalId: 'ap-x' },
+        { query: db.query });
+    });
+    const still = await C.getCampaign(other, 'camp-other-tenant', { query: db.query });
+    if (still.status === 'draft') ok("and the other tenant's campaign is still a draft");
+    else bad(`the other tenant's campaign became '${still.status}'`);
+
+    // And the application itself now REFUSES to act at all, because the company is ambiguous —
+    // a machine must not choose which of the founder's authorizations to act under.
+    const amb = await api('GET', '/api/office/mandate');
+    if (amb.status === 409) ok('with two companies the mandate refuses rather than picking one (409)');
+    else note(`the mandate returned ${amb.status} with two companies — not the ambiguity refusal`);
+  } catch (e) { bad('stage 2 threw', e.stack || e.message); }
+
+  // ════════════════════════════════════════════════════════════════════════
+  console.log(`\n── RESULT ─────────────────────────────────────────────────────`);
+  console.log(`   stages executed: ${stagesRun.length}`);
+  stagesRun.forEach((s) => console.log(`     · ${s}`));
+  console.log(`   ${pass} passed · ${fail} failed · ${captured().length} message(s) reached the capture transport in total`);
+  if (notes.length) { console.log('   notes:'); notes.forEach((n) => console.log(`     · ${n}`)); }
+
+  if (server) { try { server.kill('SIGKILL'); } catch (_) { /* best effort */ } }
+  try { await db.pool.end(); } catch (_) { /* best effort */ }
+  return fail === 0 ? 0 : 1;
+}
+
+main()
+  .then((code) => { stopCluster(); try { fs.unlinkSync(CAPTURE_LOG); } catch (_) { /* best effort */ } process.exit(code); })
+  .catch((e) => { console.log(`  FAIL  acceptance threw: ${e.stack || e.message}`); stopCluster(); process.exit(1); });

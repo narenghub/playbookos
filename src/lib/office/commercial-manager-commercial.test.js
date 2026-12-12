@@ -97,7 +97,9 @@ function pgError(code, message) {
  * for the wrong reason. That happened while writing these tests.
  */
 function makeQuery() {
-  return async (sql) => {
+  // `params` is accepted so a test can assert WHAT a predicate was bound to, not only that the
+  // statement mentions one.
+  return async (sql, params) => {
     const s = String(sql).replace(/\s+/g, ' ');
 
     if (/FROM inquiries WHERE id = ANY/i.test(s)) {
@@ -116,11 +118,24 @@ function makeQuery() {
       if (state.throwFor.leads) throw state.throwFor.leads;
       return { rows: state.leads };
     }
+    if (/FROM research_outreach/i.test(s)) {
+      if (state.throwFor.pipeline) throw state.throwFor.pipeline;
+      // The SQL AND ITS BINDINGS are captured. A stub that returns a fixed row cannot notice a
+      // company predicate going missing — mutation testing proved that: deleting the predicate
+      // from this statement left every assertion here green, so the test read as coverage of a
+      // company-scoped count while measuring nothing about the scoping.
+      state.pipelineSql = s;
+      state.pipelineParams = params || null;
+      return { rows: [state.pipelineCounts] };
+    }
     return { rows: [] };
   };
 }
 
 function reset() {
+  state.pipelineCounts = { drafts_held: 0, organizations: 0, awaiting_pick: 0 };
+  state.pipelineSql = null;
+  state.pipelineParams = null;
   state.stop = null;
   state.claims = [];
   state.claimAnswers = {};
@@ -163,8 +178,41 @@ test('an ABSENT leads table reports absent and a NULL count — never 0', async 
   const r = await CM.qualifyNewProspects(ctx, base());
 
   assert.equal(r.state, 'absent');
-  assert.equal(r.unworked, null);
+  assert.equal(r.considered, null);
   assert.equal(r.claimed, 0);
+});
+
+test('a prospect already worked is counted as already_worked, not as needing work', async () => {
+  reset();
+  state.leads = [
+    { id: 'L-done', company: 'Acme', classification: 'HOT', status: 'new', created_at: daysAgo(3) },
+    { id: 'L-new', company: 'Beta', classification: 'WARM', status: 'new', created_at: daysAgo(1) },
+  ];
+  // The claim ledger refuses the one this employee already settled.
+  state.claimAnswers['L-done'] = { claimed: false, reason: 'already_done' };
+
+  const r = await CM.qualifyNewProspects(ctx, base());
+
+  assert.equal(r.considered, 2, 'both status=new rows were read');
+  assert.equal(r.already_worked, 1, 'the refused-as-done one is counted as already worked');
+  assert.equal(r.qualified, 1, 'and only the genuinely new one is qualified');
+  // The live defect this replaces: 38 hours of shifts reported the same four qualified prospects
+  // as "4 unworked" because the count read leads.status, which qualifying never changes.
+  assert.ok(!('unworked' in r),
+    'there is no `unworked` field — it conflated "exists" with "needs work"');
+});
+
+test('a prospect held by someone else is NOT counted as already worked', async () => {
+  reset();
+  state.leads = [{ id: 'L1', classification: 'HOT', status: 'new', created_at: daysAgo(1) }];
+  state.claimAnswers.L1 = { claimed: false, reason: 'held_by_another_session' };
+
+  const r = await CM.qualifyNewProspects(ctx, base());
+
+  assert.equal(r.considered, 1);
+  assert.equal(r.already_worked, 0,
+    'held elsewhere means somebody is working it now — not that the work is finished');
+  assert.equal(r.skipped.length, 1);
 });
 
 test('a FAILED read reports unreadable, distinct from both absent and 0', async () => {
@@ -407,6 +455,124 @@ test('the shift still reports zero model calls and zero outbound with the new un
   assert.match(r.note, /no model call and no outbound action/i);
 });
 
+// ── A THIN QUEUE ASKS FOR WORK; AN UNMEASURABLE ONE DOES NOT ────────────────
+
+const counted = (o) => Object.assign({ state: 'counted' }, o);
+
+test('a queue below the floor requests governed discovery', async () => {
+  reset();
+  const report = {
+    prospects: counted({ considered: 4, already_worked: 4 }),  // 0 actionable
+    inquiries: counted({ waiting: 0 }),
+    follow_ups: counted({ due: 0 }),
+    demand_pipeline: counted({ drafts_held: 0 }),
+  };
+
+  const r = await CM.replenishPipeline(ctx, { ...base(), report });
+
+  assert.equal(r.actionable, 0);
+  assert.equal(r.requested, true, 'an empty queue must ask for more work rather than idle');
+  assert.equal(state.claims[0].purpose, 'research');
+  assert.equal(state.claims[0].window, 'day', 'one request per day, not one per shift');
+  assert.match(state.settles[0].finding, /queue is thin/i);
+});
+
+test('a healthy queue does NOT request discovery — it does not spend for nothing', async () => {
+  reset();
+  const report = {
+    prospects: counted({ considered: 10, already_worked: 2 }),  // 8 actionable
+    inquiries: counted({ waiting: 1 }),
+    follow_ups: counted({ due: 0 }),
+    demand_pipeline: counted({ drafts_held: 0 }),
+  };
+
+  const r = await CM.replenishPipeline(ctx, { ...base(), report });
+
+  assert.equal(r.actionable, 9);
+  assert.equal(r.requested, false);
+  assert.equal(state.claims.length, 0, 'nothing is claimed when there is work to do');
+  assert.match(r.reason, /at or above the floor/i);
+});
+
+test('the floor is a boundary, not an approximation', async () => {
+  reset();
+  const atFloor = { prospects: counted({ considered: CM.PROSPECT_FLOOR, already_worked: 0 }),
+    inquiries: counted({ waiting: 0 }), follow_ups: counted({ due: 0 }), demand_pipeline: counted({ drafts_held: 0 }) };
+  const below = { prospects: counted({ considered: CM.PROSPECT_FLOOR - 1, already_worked: 0 }),
+    inquiries: counted({ waiting: 0 }), follow_ups: counted({ due: 0 }), demand_pipeline: counted({ drafts_held: 0 }) };
+
+  const a = await CM.replenishPipeline(ctx, { ...base(), report: atFloor });
+  assert.equal(a.requested, false, `exactly ${CM.PROSPECT_FLOOR} is not below the floor`);
+
+  reset();
+  const b = await CM.replenishPipeline(ctx, { ...base(), report: below });
+  assert.equal(b.requested, true, `${CM.PROSPECT_FLOOR - 1} is`);
+});
+
+test('an UNMEASURABLE queue refuses to request paid discovery — fail closed on spending', async () => {
+  reset();
+  const report = {
+    prospects: { state: 'absent', considered: null },   // the leads table is gone
+    inquiries: counted({ waiting: 0 }),
+    follow_ups: counted({ due: 0 }),
+    demand_pipeline: counted({ drafts_held: 0 }),
+  };
+
+  const r = await CM.replenishPipeline(ctx, { ...base(), report });
+
+  assert.equal(r.state, 'unreadable');
+  assert.equal(r.requested, false,
+    'spending because a table could not be read is worse than idling for one shift');
+  assert.match(r.reason, /unknown/i);
+  assert.match(r.reason, /prospects:absent/);
+  assert.equal(state.claims.length, 0);
+});
+
+test('a second thin shift the same day does not request a second run', async () => {
+  reset();
+  const report = { prospects: counted({ considered: 0, already_worked: 0 }),
+    inquiries: counted({ waiting: 0 }), follow_ups: counted({ due: 0 }), demand_pipeline: counted({ drafts_held: 0 }) };
+  // The day-window claim was settled by the earlier shift.
+  state.claimAnswers['co-1'] = { claimed: false, reason: 'already_done' };
+
+  const r = await CM.replenishPipeline(ctx, { ...base(), report });
+
+  assert.equal(r.requested, false);
+  assert.match(r.reason, /already requested today/i);
+  assert.equal(state.settles.length, 0, 'and nothing is settled a second time');
+});
+
+test('the request is recorded with the numbers that justified it', async () => {
+  reset();
+  const report = { prospects: counted({ considered: 2, already_worked: 2 }),
+    inquiries: counted({ waiting: 1 }), follow_ups: counted({ due: 0 }), demand_pipeline: counted({ drafts_held: 0 }) };
+
+  await CM.replenishPipeline(ctx, { ...base(), report });
+
+  const ev = state.settles[0].evidence;
+  assert.equal(ev.actionable, 1);
+  assert.equal(ev.floor, CM.PROSPECT_FLOOR);
+  assert.deepEqual(ev.contributions, { prospects: 0, inquiries: 1, follow_ups: 0, demand_pipeline: 0 },
+    'the per-source breakdown is kept, so a request can be audited rather than trusted');
+  assert.equal(ev.requested_capability, 'clinical-demand-intelligence');
+});
+
+test('the shift runs replenish LAST, so it reads the units rather than re-counting', async () => {
+  reset();
+  state.leads = [{ id: 'L1', classification: 'HOT', status: 'new', created_at: daysAgo(1) }];
+
+  const r = await CM.runShift({ companyId: 'co-1', assessedBy: 'naren@abiozen.com', now: NOW,
+    deps: { query: makeQuery() } });
+
+  assert.equal(r.replenish.state, 'counted');
+  // 1 prospect qualified this shift (so 1 actionable), 0 waiting, 0 due → below the floor.
+  assert.equal(r.replenish.actionable, 1);
+  assert.equal(r.replenish.requested, true);
+  // And it still spends nothing itself.
+  assert.equal(r.ai_invocations, 0);
+  assert.equal(r.outbound_actions, 0);
+});
+
 // ── A STOP THAT ARRIVES MID-SHIFT ───────────────────────────────────────────
 
 test('a stop appearing mid-shift refuses the REMAINING units and says so', async () => {
@@ -497,4 +663,160 @@ test('a stop still refuses every commercial unit, not only the board units', asy
   assert.equal(r.refusal, 'stopped');
   assert.equal(state.claims.length, 0, 'a stopped shift claims no inquiry and no prospect');
   assert.equal(state.settles.length, 0);
+});
+
+// ── unit 7: the chain's last link ───────────────────────────────────────────
+//
+// The pipeline drafts a HELD email into research_outreach. If nothing surfaces it,
+// the draft sits where only someone opening that one study's page would see it —
+// which is the problem the pipeline exists to solve, moved one step later.
+
+test('the held-draft count is bound to THIS company — it feeds a decision to spend money', async () => {
+  // drafts_held decides whether to request another PAID discovery run. Counting another company's
+  // pitches as work in hand would suppress a run this company needs, or justify one it does not.
+  reset();
+  state.pipelineCounts = { drafts_held: 7, organizations: 3, awaiting_pick: 12 };
+  await CM.demandPipelineReport(ctx, { sessionId: 'S', now: NOW, deps: { query: makeQuery() } });
+
+  assert.match(state.pipelineSql, /FROM research_outreach WHERE company_id = \$1/,
+    'the draft count must carry a company predicate');
+  assert.ok(Array.isArray(state.pipelineParams) && state.pipelineParams[0] === ctx.companyId,
+    `the predicate must be bound to this company, got ${JSON.stringify(state.pipelineParams)}`);
+  // And the two GLOBAL counts stay global on purpose: the directory and the public study registry
+  // are shared, so there is no per-company number to report for them.
+  assert.match(state.pipelineSql, /FROM research_organizations\)/,
+    'the directory count is deliberately not company-scoped');
+});
+
+test('held drafts and unworked studies are reported, and the report is filed once a day', async () => {
+  reset();
+  state.pipelineCounts = { drafts_held: 7, organizations: 3, awaiting_pick: 12 };
+  const out = await CM.demandPipelineReport(ctx, { sessionId: 'S', now: NOW, deps: { query: makeQuery() } });
+
+  assert.equal(out.state, 'counted');
+  assert.equal(out.drafts_held, 7);
+  assert.equal(out.organizations, 3);
+  assert.equal(out.awaiting_pick, 12);
+  assert.equal(out.claimed, true);
+
+  const claim = state.claims.find((c) => c.purpose === 'enrich' && c.subjectType === 'company');
+  assert.ok(claim, 'the report is claimed so three shifts a day file one report');
+  assert.equal(claim.window, 'day');
+
+  const settle = state.settles.find((x) => x.purpose === 'enrich' && x.subjectType === 'company');
+  assert.ok(settle, 'and settled with an account of what it found');
+  assert.equal(settle.state, 'done');
+  assert.match(settle.finding, /7 outreach draft\(s\) are prepared and HELD/);
+  assert.match(settle.finding, /releasing a draft is a human act/);
+  assert.equal(settle.evidence.produced_by, 'abiozen-demand-pipeline',
+    'the evidence names which agent did the work, since this unit only counted it');
+});
+
+test('the second report of the day is refused, and that refusal is not an empty result', async () => {
+  reset();
+  state.pipelineCounts = { drafts_held: 4, organizations: 1, awaiting_pick: 2 };
+  state.claimAnswers['company:co-1:enrich'] = { claimed: false, reason: 'already_done' };
+  const out = await CM.demandPipelineReport(ctx, { sessionId: 'S', now: NOW, deps: { query: makeQuery() } });
+
+  assert.equal(out.state, 'counted', 'the counts were still read');
+  assert.equal(out.drafts_held, 4, 'and are still reported — a refused claim is not a zero');
+  assert.equal(out.claimed, false);
+  assert.match(out.reason, /already filed today/);
+  assert.equal(state.settles.filter((x) => x.purpose === 'enrich').length, 0);
+});
+
+test('nothing to report files nothing — a daily non-event does not belong in the work log', async () => {
+  reset();
+  state.pipelineCounts = { drafts_held: 0, organizations: 0, awaiting_pick: 0 };
+  state.pipelineSql = null;
+  state.pipelineParams = null;
+  const out = await CM.demandPipelineReport(ctx, { sessionId: 'S', now: NOW, deps: { query: makeQuery() } });
+  assert.equal(out.state, 'counted');
+  assert.equal(out.claimed, false);
+  assert.match(out.reason, /produced nothing to report yet/);
+  assert.equal(state.claims.filter((c) => c.purpose === 'enrich').length, 0,
+    'no claim at all, so the day window is not consumed by a non-event');
+});
+
+test('a missing research-intelligence schema is absent, not zero drafts', async () => {
+  reset();
+  const err = new Error('relation "research_outreach" does not exist'); err.code = '42P01';
+  state.throwFor.pipeline = err;
+  const out = await CM.demandPipelineReport(ctx, { sessionId: 'S', now: NOW, deps: { query: makeQuery() } });
+  assert.equal(out.state, 'absent');
+  assert.equal(out.detail, 'the table does not exist in this database',
+    'the state is a STRING plus a detail, like every sibling unit — not a nested object');
+  assert.equal(out.drafts_held, null, 'null, not 0 — "no drafts" and "no table" are different answers');
+  assert.equal(out.claimed, false);
+});
+
+test('an unreadable store is unreadable, and files no report on a number nobody measured', async () => {
+  reset();
+  const err = new Error('connection reset'); err.code = '08006';
+  state.throwFor.pipeline = err;
+  const out = await CM.demandPipelineReport(ctx, { sessionId: 'S', now: NOW, deps: { query: makeQuery() } });
+  assert.equal(out.state, 'unreadable');
+  assert.equal(out.awaiting_pick, null);
+  assert.equal(state.settles.filter((x) => x.purpose === 'enrich').length, 0);
+});
+
+test('unit 7 does not collide with the two other company-subject claims', async () => {
+  // deadlineWatch holds company/status_update and replenishPipeline holds
+  // company/research. A third unit reusing either triple would silently refuse itself
+  // every shift and look like "nothing to report".
+  reset();
+  state.pipelineCounts = { drafts_held: 1, organizations: 1, awaiting_pick: 1 };
+  await CM.demandPipelineReport(ctx, { sessionId: 'S', now: NOW, deps: { query: makeQuery() } });
+  const purposes = state.claims.filter((c) => c.subjectType === 'company').map((c) => c.purpose);
+  assert.deepEqual(purposes, ['enrich']);
+  assert.ok(!purposes.includes('status_update') && !purposes.includes('research'));
+});
+
+test('held drafts count as work in hand — it does not pay to discover what it already has', async () => {
+  // THE DEFECT THIS PINS. The discovery pipeline writes held drafts into research_outreach, and
+  // this unit decides whether to ask for MORE discovery. Counting only the sales tables meant
+  // twenty-five prepared pitches could sit unworked while the floor of five looked unmet, and the
+  // shift would request another paid run to find prospects it already had.
+  reset();
+  const report = {
+    prospects: counted({ considered: 4, already_worked: 4 }),   // 0 actionable
+    inquiries: counted({ waiting: 0 }),
+    follow_ups: counted({ due: 0 }),
+    demand_pipeline: counted({ drafts_held: 25 }),              // but 25 pitches are waiting
+  };
+  const r = await CM.replenishPipeline(ctx, { ...base(), report });
+  assert.equal(r.actionable, 25);
+  assert.equal(r.requested, false, 'it must not buy discovery while 25 drafts go unworked');
+  assert.equal(r.contributions.demand_pipeline, 25);
+});
+
+test('an ABSENT research area is a known zero, not a reason to stop asking for work', async () => {
+  // demandPipelineReport reports `absent` where research-intelligence was never migrated. Treating
+  // that as unknown would make this refuse to request discovery for ever in exactly the
+  // environments that have none of it.
+  reset();
+  const report = {
+    prospects: counted({ considered: 0, already_worked: 0 }),
+    inquiries: counted({ waiting: 0 }),
+    follow_ups: counted({ due: 0 }),
+    demand_pipeline: { state: 'absent', detail: 'never migrated here' },
+  };
+  const r = await CM.replenishPipeline(ctx, { ...base(), report });
+  assert.equal(r.state, 'counted');
+  assert.equal(r.requested, true, 'an empty queue in an environment without research-intel still asks');
+  assert.equal(r.contributions.demand_pipeline, 0);
+});
+
+test('an UNREADABLE research area still blocks the request — unknown is not zero', async () => {
+  reset();
+  const report = {
+    prospects: counted({ considered: 0, already_worked: 0 }),
+    inquiries: counted({ waiting: 0 }),
+    follow_ups: counted({ due: 0 }),
+    demand_pipeline: { state: 'unreadable', detail: 'connection terminated' },
+  };
+  const r = await CM.replenishPipeline(ctx, { ...base(), report });
+  assert.equal(r.state, 'unreadable');
+  assert.equal(r.requested, false, 'it must not spend on a queue depth nobody could measure');
+  assert.match(r.reason, /demand_pipeline:unreadable/);
 });

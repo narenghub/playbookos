@@ -47,6 +47,60 @@ const DISCOVERY_JOBS = Object.freeze([
   // SKIPPED_BY_ENVIRONMENT — the employee would never have run there, and a scheduled job that
   // never fires produces no error, which is the failure this file's own header warns about.
   'abiozen-commercial-manager-shift',
+  // ── THE ONE JOB HERE THAT SPENDS MONEY ──────────────────────────────────
+  //
+  // Clinical Demand Intelligence: reads ClinicalTrials.gov (public, free) and classifies studies
+  // into sponsor companies, research institutions, inferred molecules and catalog matches. It is
+  // genuinely discovery — it reads a public registry and writes our own tables, and it sends
+  // nothing to anyone.
+  //
+  // BUT UNLIKE THE THREE ABOVE, IT CALLS A MODEL AND THEREFORE COSTS MONEY. The entry above says
+  // of the Commercial Manager "it sends nothing, pays nothing and calls no model". That is NOT
+  // true of this one, and pretending otherwise by listing it silently alongside the others is how
+  // a whitelist stops meaning what it says.
+  //
+  // It is listed because expenditure is now bounded BEFORE it can run, by two independent limits:
+  //
+  //   • the aggregate pool in src/lib/llm-budget.js — one shared row per day that every agent
+  //     reserves against atomically, so the whole office cannot exceed the founder's figure no
+  //     matter how many agents run (LLM_AGGREGATE_DAILY_CAP_USD, staging partition $2)
+  //   • the orchestrator's own per-run cost fuse (RESEARCH_INTEL_DAILY_USD_CAP, default $2.00),
+  //     which stops mid-run before the next study would cross it
+  //
+  // and because LLM_BUDGET_ON_ERROR=refuse makes an unreachable budget ledger REFUSE the call
+  // rather than proceed unmetered. Remove any of those three and this line should come out with
+  // them: the justification for it is the bound, not the job's name.
+  'daily-2cst-research-intel',
+  // ── THE SECOND JOB HERE THAT SPENDS MONEY, AND IT SPENDS TWO CURRENCIES ──
+  //
+  // The demand pipeline walks the studies the job above discovered and works them into the
+  // commercial chain: sponsor name → Apollo organization → enriched procurement/R&D contacts →
+  // a drafted, HELD outreach email. It composes the existing resolve.js and outreach.js
+  // functions that already ran behind /research-intelligence/studies/:id/resolve-org — one
+  // study per human click. This schedule is the part that was missing, not the capability.
+  //
+  // It is listed here because it is discovery in the sense this mode means — it reads a public
+  // registry's output plus a data vendor and writes our own tables, and it SENDS NOTHING. That
+  // last point is structural rather than promised: no module in its graph holds a transport,
+  // and no sender reads research_outreach, which is a manual-copy surface by design.
+  //
+  // AND IT IS BOUNDED BEFORE IT CAN RUN, by three independent limits, because Apollo credits
+  // are a separate currency the dollar pool knows nothing about:
+  //
+  //   • the aggregate pool in src/lib/llm-budget.js — the shared daily row every agent reserves
+  //     against atomically (staging partition $2), proven by
+  //     scripts/check-llm-aggregate-budget-db.js
+  //   • its own per-run model-cost fuse, checked BEFORE each study (DEMAND_PIPELINE_MAX_USD)
+  //   • its own Apollo credit fuse (DEMAND_PIPELINE_MAX_CREDITS)
+  //
+  // with LLM_BUDGET_ON_ERROR=refuse making an unreachable ledger refuse rather than proceed
+  // unmetered, and the kill switch consulted as CONSEQUENTIAL between every study so a founder
+  // halt stops the next spend rather than being noticed after it.
+  //
+  // The fuses are not assertions: scripts/check-demand-pipeline-sql.js runs its SQL against the
+  // real DDL, and the mutation set behind src/lib/agents/demand-pipeline/index.test.js kills an
+  // off-by-one on either fuse. Remove those bounds and this line comes out with them.
+  'abiozen-demand-pipeline',
 ]);
 
 function cronMode(env = process.env) {

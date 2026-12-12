@@ -4777,6 +4777,88 @@ router.get('/research-intelligence/studies/:id/contacts', authMiddleware, requir
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// ── Demand pipeline — the workforce chain, on demand ─────────────────────────
+//
+// The pipeline runs on its own schedule (3:37/9:37/15:37/21:37 CST, see server.js).
+// These two routes exist so it can be VALIDATED and SUPERVISED without waiting for
+// 3:37am, and so the studies the auto-resolve rule declined to guess at are visible
+// as a worklist rather than only as lines in a cron log.
+//
+// It composes resolve.js and outreach.js — the same functions resolve-org above calls.
+// Nothing here can send: no module in its graph holds a transport, and no sender reads
+// research_outreach.
+
+// POST /research-intelligence/pipeline/run — work the next N discovered studies.
+// adminOnly, like the ingest route, because it spends Apollo credits and model tokens.
+router.post('/research-intelligence/pipeline/run', authMiddleware, adminOnly, async (req, res) => {
+  try {
+    if (!researchIntelEnabled()) return res.status(503).json({ api_version: RESEARCH_INTEL_API_VERSION, error: 'Clinical Demand Intelligence is not enabled (RESEARCH_INTEL_ENABLED)' });
+    const DP = require('../lib/agents/demand-pipeline');
+    const CM = require('../lib/office/commercial-manager');
+
+    // Number.isFinite so maxStudies=0 clamps to the floor of 1 rather than falling
+    // through `0 ||` to the default — the same falsy-value gotcha the ingest route
+    // above calls out by name.
+    const rawMax = parseInt(req.body?.maxStudies);
+    const maxStudies = Math.min(20, Math.max(1, Number.isFinite(rawMax) ? rawMax : DP.DEFAULT_MAX_STUDIES));
+
+    const co = await CM.resolveSoleCompanyForAgent({ query });
+    if (co.refusal) return res.status(409).json({ api_version: RESEARCH_INTEL_API_VERSION, error: co.refusal, detail: co.detail || null });
+
+    // The caller may tighten the fuses but not loosen them: a request asking for more
+    // than the module's own default would be an unbounded spend arriving over HTTP.
+    const maxCredits = Math.min(DP.DEFAULT_MAX_CREDITS, Math.max(1, parseInt(req.body?.maxCredits) || DP.DEFAULT_MAX_CREDITS));
+    const maxUsd = Math.min(DP.DEFAULT_MAX_USD, Math.max(0.01, Number(req.body?.maxUsd) || DP.DEFAULT_MAX_USD));
+
+    const summary = await DP.runDemandPipeline({ companyId: co.companyId, maxStudies, maxCredits, maxUsd, deps: { query } });
+    const ledger = await DP.reconcile({ queryFn: query });
+    res.json({ api_version: RESEARCH_INTEL_API_VERSION, ...summary, ledger });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// GET /research-intelligence/pipeline/queue — what the pipeline has and has not worked.
+// Read-only, no spend. The `needs_pick` rows are the founder's one-click work: a sponsor
+// whose name did not identify exactly one organization, so the rule declined to guess
+// and left it for a person. Resolve one through the existing
+// POST /studies/:id/resolve-org with the chosen org.
+router.get('/research-intelligence/pipeline/queue', authMiddleware, requireTier('intelligence'), async (req, res) => {
+  try {
+    if (!researchIntelEnabled()) return res.status(503).json({ api_version: RESEARCH_INTEL_API_VERSION, error: 'Clinical Demand Intelligence is not enabled (RESEARCH_INTEL_ENABLED)' });
+    const DP = require('../lib/agents/demand-pipeline');
+    const { rankStudies } = require('../lib/agents/demand-pipeline/select');
+
+    const loaded = await DP.loadCandidates({ limit: 200, queryFn: query });
+    // The state is reported rather than collapsed to an empty list: "nothing is
+    // waiting" and "the question could not be asked" are different answers and a
+    // worklist that shows zero for the second is worse than an error.
+    if (loaded.state !== 'counted') {
+      return res.json({ api_version: RESEARCH_INTEL_API_VERSION, state: loaded.state, error: loaded.error || null, needs_pick: [], held_drafts: null });
+    }
+    const ranked = rankStudies(loaded.studies).slice(0, 50).map((s) => ({
+      study_id: s.id, nct_id: s.nct_id, title: s.brief_title,
+      sponsor: s.lead_sponsor_name, phase: s.phase, therapeutic_area: s.therapeutic_area,
+      last_update: s.last_update_post_date,
+      molecules: (s.molecules || []).map((m) => ({ name: m.molecule_name, status: m.catalog_match_status })),
+    }));
+
+    const held = (await query(
+      `SELECT ro.id, ro.study_id, ro.subject, ro.generated_at, rc.full_name, rc.title, rc.email,
+              rc.role_category, cs.nct_id, cs.lead_sponsor_name
+         FROM research_outreach ro
+         JOIN research_contacts rc ON rc.id = ro.contact_id
+         JOIN clinical_studies cs ON cs.id = ro.study_id
+        ORDER BY ro.generated_at DESC LIMIT 100`
+    )).rows;
+
+    res.json({
+      api_version: RESEARCH_INTEL_API_VERSION, state: 'counted',
+      needs_pick: ranked, needs_pick_total: loaded.studies.length,
+      held_drafts: held, held_drafts_total: held.length,
+      note: 'Drafts are HELD. Releasing one is a human act — nothing here sends.',
+    });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 // ── Content Studio — multi-product content review (GolfNex first) ─────────────
 // Drafts generated by the content pipeline (src/lib/agents/content) land in content_queue.
 // A reviewer edits/approves/rejects and copies the text out MANUALLY — NO auto-publishing,

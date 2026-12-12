@@ -1,0 +1,750 @@
+// ── THE FOUNDER'S OPERATING MANDATE ─────────────────────────────────────────
+//
+//   POST /api/office/mandate/objectives            create a draft objective
+//   POST /api/office/mandate/objectives/:id/activate
+//   POST /api/office/mandate/campaigns             create a draft campaign
+//   POST /api/office/mandate/campaigns/:id/activate
+//   GET  /api/office/mandate                       what is actually enacted
+//
+// Founder directive §2: "Prepare the authenticated founder interface for creating and activating:
+// company business objectives… commercial campaign policies, expenditure limits, authorized
+// communication identities, campaign duration and volume… The founder should establish an
+// operating mandate once, and the workforce should continuously execute within it. Do not
+// manufacture founder authority or bypass existing controls."
+//
+// ── WHY THIS FILE EXISTS: THE FUNCTIONS HAD NO AUTHENTICATED CALLER ─────────
+//
+// scope.createObjective, campaign.createCampaign and campaign.activateCampaign are complete and
+// have NO caller anywhere in the application — grep returns only comments. The campaign table has
+// never been written to. That is the whole reason the commercial chain is idle: the demand
+// pipeline refuses without an active campaign, correctly, and there was no way to make one short
+// of a database insert.
+//
+// So this adds a surface and NO authority. Every refusal those functions already make is left in
+// place; nothing here defaults a value they require, because their errors say exactly why each
+// field is mandatory and a default would answer a question the founder is supposed to answer.
+//
+// ── THE AUTHORITY COMES FROM THE SESSION, NEVER FROM THE BODY ──────────────
+//
+// createObjective refuses without `createdBy` — "an objective with no author has no authority
+// behind it". createCampaign refuses without `createdBy` and `senderUserId`.
+// ceoSetObjectiveStatus refuses without an `actor` — "an activation with no author has no
+// authority behind it, and this is the row that turns scheduled automation on".
+//
+// All of those are taken from `req.user`, which authMiddleware populates from the DATABASE on
+// every request rather than from JWT claims. A body-supplied author would let a request name
+// whoever it liked as the human behind the mandate, which is precisely the manufactured authority
+// §2 prohibits. There is no code path here that reads an author from the body.
+//
+// ── WHAT IS DELIBERATELY NOT OFFERED: release_mode ─────────────────────────
+//
+// objectives.release_mode defaults to 'explicit', meaning an approved action still needs a
+// separate human release. Setting it to 'on_approval' is what allows an autonomous caller to
+// release — in other words, it is the act of lifting the external communication HOLD.
+//
+// execute.js says it in terms: "Promotion to on_approval is a deliberate policy change." §1 of the
+// same directive says to maintain the HOLD "until operational acceptance and authenticated founder
+// authorization". So these routes cannot set it, in either direction, and a body that tries is
+// REFUSED rather than ignored — an ignored field reads, to the next person, as though it worked.
+//
+// §2's "do not require individual founder approval for every routine email where a valid enacted
+// policy explicitly authorizes the action" is satisfied by the ENVELOPE, not by that flag: one
+// authored objective and one authored campaign authorize continuous execution within their caps.
+// The flag is a separate question about who may pull the trigger, and it belongs in its own
+// decision with its own acceptance.
+'use strict';
+
+const express = require('express');
+const crypto = require('crypto');
+const { query } = require('../lib/db');
+const { authMiddleware, adminOnly } = require('../lib/core');
+const scope = require('../lib/office/scope');
+// Read-only here: this surface REPORTS the kill switch and never sets it. Creating or lifting a
+// stop is POST /api/autonomy/stops, which is its own authenticated decision.
+const autonomy = require('../lib/autonomy');
+const campaign = require('../lib/office/campaign');
+const CM = require('../lib/office/commercial-manager');
+// Campaign creation establishes a PENDING campaign-specific authorization request, which needs a
+// run to attach to (office_approvals.run_id is NOT NULL — "an approval must attach to the run that
+// will act") and the objective's approval policy to bind. Both are existing infrastructure.
+const RUNS = require('../lib/office/run');
+const approval = require('../lib/office/approval');
+
+const router = express.Router();
+
+// The closed vocabularies the objectives table enforces. Validated HERE so a bad value is a 400
+// naming the permitted set, rather than a 500 carrying a Postgres CHECK-constraint string.
+const AUTONOMY_TIERS = Object.freeze(['none', 'supervised', 'bounded']);
+const APPROVAL_POLICIES = Object.freeze(['all_consequential', 'budget_threshold', 'none']);
+
+// Keys a caller must not be able to set through this surface. Refused rather than stripped.
+const FORBIDDEN_BODY_KEYS = Object.freeze({
+  release_mode: 'release_mode governs whether an autonomous caller may release an approved action. '
+    + 'Promotion to on_approval is the act of lifting the external communication HOLD and is a '
+    + 'separate, deliberate decision — not a field on a creation request.',
+  releaseMode: 'see release_mode',
+  created_by: 'the author is taken from your authenticated session, never from the request',
+  createdBy: 'the author is taken from your authenticated session, never from the request',
+  sender_user_id: 'the accountable user is taken from your authenticated session',
+  senderUserId: 'the accountable user is taken from your authenticated session',
+  company_id: 'the company is resolved from the active company register',
+  companyId: 'the company is resolved from the active company register',
+  status: 'status is set by the activation route, which records who activated it',
+});
+
+function rejectForbidden(req, res) {
+  const body = req.body || {};
+  const offending = Object.keys(FORBIDDEN_BODY_KEYS).filter((k) =>
+    Object.prototype.hasOwnProperty.call(body, k));
+  if (!offending.length) return false;
+  res.status(400).json({ ok: false, code: 'field_not_settable',
+    fields: offending.sort(),
+    detail: offending.sort().map((k) => `${k}: ${FORBIDDEN_BODY_KEYS[k]}`) });
+  return true;
+}
+
+// Which company is this mandate for? The same resolver the autonomous employee uses, with the same
+// two refusals: nothing active is a configuration gap, and more than one active company is
+// genuinely ambiguous. Neither is a server error, so both are 409.
+async function resolveCompany(res) {
+  const co = await CM.resolveSoleCompanyForAgent({ query });
+  if (co.refusal) {
+    res.status(409).json({ ok: false, refusal: co.refusal, detail: co.detail || null });
+    return null;
+  }
+  return co.companyId;
+}
+
+const actorOf = (req) => (req.user && (req.user.email || req.user.id)) || null;
+
+// ── OBJECTIVES ──────────────────────────────────────────────────────────────
+
+router.post('/office/mandate/objectives', authMiddleware, adminOnly, async (req, res) => {
+  if (rejectForbidden(req, res)) return;
+  const b = req.body || {};
+  const actor = actorOf(req);
+  if (!actor) return res.status(401).json({ ok: false, code: 'no_authenticated_actor' });
+
+  if (!b.objective || !String(b.objective).trim()) {
+    return res.status(400).json({ ok: false, code: 'objective_required',
+      detail: 'the objective is the sentence the workforce executes against; it is not defaulted' });
+  }
+  if (!AUTONOMY_TIERS.includes(b.autonomyTier)) {
+    return res.status(400).json({ ok: false, code: 'bad_autonomy_tier',
+      permitted: AUTONOMY_TIERS, got: b.autonomyTier ?? null });
+  }
+  if (!APPROVAL_POLICIES.includes(b.approvalPolicy)) {
+    return res.status(400).json({ ok: false, code: 'bad_approval_policy',
+      permitted: APPROVAL_POLICIES, got: b.approvalPolicy ?? null });
+  }
+  // The expenditure limit. Absent is permitted and means UNBOUNDED at the objective layer — said
+  // out loud in the response rather than left for a reader to infer from a null.
+  let budgetUsd = null;
+  if (b.budgetUsd !== undefined && b.budgetUsd !== null && b.budgetUsd !== '') {
+    budgetUsd = Number(b.budgetUsd);
+    if (!Number.isFinite(budgetUsd) || budgetUsd < 0) {
+      return res.status(400).json({ ok: false, code: 'bad_budget',
+        detail: 'budgetUsd must be a non-negative number, or omitted for no objective-level limit' });
+    }
+  }
+
+  const companyId = await resolveCompany(res);
+  if (!companyId) return;
+
+  // The schema's vocabulary, read from the schema rather than restated: P0–P3, defaulting to P1.
+  const PRIORITIES = ['P0', 'P1', 'P2', 'P3'];
+  const rawPriority = b.priority === undefined || b.priority === null || b.priority === ''
+    ? 'P1' : String(b.priority).trim().toUpperCase();
+  if (!PRIORITIES.includes(rawPriority)) {
+    return res.status(400).json({ ok: false, code: 'bad_priority',
+      detail: `priority must be one of ${PRIORITIES.join(', ')}; got ${JSON.stringify(b.priority)}` });
+  }
+  const priority = rawPriority;
+
+  try {
+    const row = await scope.createObjective({
+      id: b.id || `ob-${crypto.randomUUID()}`,
+      companyId,
+      objective: String(b.objective).trim(),
+      // ── A NUMBER HERE COULD NEVER BE STORED ────────────────────────────
+      //
+      // This read `Number.isFinite(Number(b.priority)) ? Number(b.priority) : 1`, so EVERY request
+      // produced a number — and objectives carries
+      // `CONSTRAINT objectives_priority_check CHECK (priority IN ('P0','P1','P2','P3'))`.
+      // So this route could never create an objective: the database refused every attempt and the
+      // caller got a 500 saying a check constraint was violated.
+      //
+      // It survived because scope.createObjective is STUBBED in this file's unit tests, which
+      // assert what the route PASSES rather than what the schema ACCEPTS. The acceptance run found
+      // it on its first execution against the real migrated database — which is the whole reason
+      // "do not report written acceptance tests as executed acceptance tests" is in the directive.
+      //
+      // An out-of-range value is now a 400 naming the valid set, rather than a 500 from Postgres:
+      // a bad request is a statement about the request.
+      priority: priority,
+      kpiMetric: b.kpiMetric || null,
+      kpiTarget: b.kpiTarget ?? null,
+      deadline: b.deadline || null,
+      budgetUsd,
+      autonomyTier: b.autonomyTier,
+      approvalPolicy: b.approvalPolicy,
+      createdBy: actor,
+    }, { query });
+    return res.status(201).json({
+      ok: true, objective: row, created_by: actor,
+      release_mode: 'explicit',
+      note: 'Created as a DRAFT. It is not executable until activated, which is a separate '
+        + 'request that records who activated it. release_mode is explicit: an approved action '
+        + 'still needs a human release.'
+        + (budgetUsd === null ? ' No objective-level expenditure limit was set.' : ''),
+    });
+  } catch (e) {
+    // A CHECK violation here means a vocabulary drifted from the lists above, which is a defect in
+    // this file rather than in the request.
+    if (e && e.code === '23505') {
+      return res.status(409).json({ ok: false, code: 'objective_exists', detail: e.message });
+    }
+    return res.status(500).json({ ok: false, code: 'create_failed', error: e.message });
+  }
+});
+
+router.post('/office/mandate/objectives/:id/activate', authMiddleware, adminOnly, async (req, res) => {
+  const actor = actorOf(req);
+  if (!actor) return res.status(401).json({ ok: false, code: 'no_authenticated_actor' });
+  const companyId = await resolveCompany(res);
+  if (!companyId) return;
+  try {
+    // ceoSetObjectiveStatus takes a companyId and no context ON PURPOSE: an agent-reachable path
+    // holds a context and can never express a company, so an agent cannot promote its own
+    // objective. An authenticated route is the intended caller.
+    const row = await scope.ceoSetObjectiveStatus({
+      companyId, id: req.params.id, status: 'active', actor,
+    }, { query });
+    if (!row) return res.status(404).json({ ok: false, code: 'no_such_objective', detail: req.params.id });
+    return res.json({ ok: true, objective: row, activated_by: actor,
+      note: 'This is the row that turns scheduled automation on.' });
+  } catch (e) {
+    return res.status(500).json({ ok: false, code: 'activate_failed', error: e.message });
+  }
+});
+
+// ── PAUSING AN OBJECTIVE WAS NOT REACHABLE FROM THE APPLICATION ────────────
+//
+// The route above hardcodes `status: 'active'`. ceoSetObjectiveStatus accepts the whole CEO
+// vocabulary — draft, active, paused, met, missed, cancelled — but nothing exposed any of it
+// except activation, so the founder could START autonomous work through the application and could
+// not STOP it. Pausing existed only as a library call.
+//
+// That matters more than it sounds. A paused objective is now refused at the execution boundary
+// (execute.js, `objective_not_active`), which makes pausing a real control over work already
+// approved — and a control nobody can reach is the shape this engagement keeps finding: a guard
+// that reads as protection and delivers nothing.
+//
+// Found while writing the operational acceptance, which needed to demonstrate "objective pause and
+// campaign termination" at the real boundary and had no surface to pause through.
+//
+// Deliberately NOT a second activation door: 'active' is refused here, so turning work ON stays
+// the one route that says so in its own name and in its own note.
+const CEO_STATUSES = Object.freeze(['paused', 'draft', 'met', 'missed', 'cancelled']);
+
+router.post('/office/mandate/objectives/:id/status', authMiddleware, adminOnly, async (req, res) => {
+  const actor = actorOf(req);
+  if (!actor) return res.status(401).json({ ok: false, code: 'no_authenticated_actor' });
+  const status = String((req.body && req.body.status) || '').trim().toLowerCase();
+  if (status === 'active') {
+    return res.status(400).json({ ok: false, code: 'use_the_activate_route',
+      detail: 'activation is POST /office/mandate/objectives/:id/activate — one door, which names '
+        + 'what it does and records who opened it' });
+  }
+  if (!CEO_STATUSES.includes(status)) {
+    return res.status(400).json({ ok: false, code: 'bad_status',
+      detail: `status must be one of ${CEO_STATUSES.join(', ')}; got ${JSON.stringify(req.body && req.body.status)}` });
+  }
+  const companyId = await resolveCompany(res);
+  if (!companyId) return;
+  try {
+    const row = await scope.ceoSetObjectiveStatus({ companyId, id: req.params.id, status, actor }, { query });
+    if (!row) return res.status(404).json({ ok: false, code: 'no_such_objective', detail: req.params.id });
+    return res.json({ ok: true, objective: row, changed_by: actor,
+      note: status === 'paused'
+        ? 'Paused. Work already approved under this objective is refused at the execution boundary '
+          + '(objective_not_active), so this stops transmission and not merely scheduling.'
+        : `Status is now ${status}.` });
+  } catch (e) {
+    return res.status(500).json({ ok: false, code: 'status_change_failed', error: e.message });
+  }
+});
+
+// ── CAMPAIGNS ───────────────────────────────────────────────────────────────
+//
+// A campaign carries the authorized communication identity, what may be said, how many, how often
+// and when it ends — §2's "campaign policies, authorized communication identities, campaign
+// duration and volume" in one authored record.
+
+router.post('/office/mandate/campaigns', authMiddleware, adminOnly, async (req, res) => {
+  if (rejectForbidden(req, res)) return;
+  const b = req.body || {};
+  const actor = actorOf(req);
+  const actorId = (req.user && req.user.id) || null;
+  if (!actor || !actorId) return res.status(401).json({ ok: false, code: 'no_authenticated_actor' });
+
+  // ── THE SENDER MUST BE INSIDE THE AUTHENTICATED USER'S OWN DOMAIN ─────────
+  //
+  // A campaign's sender_identity becomes the external identity of every email released under it,
+  // and the demand pipeline copies it into the frozen payload as both `from` and the accountable
+  // signatory. Without this check an admin could authorize sending as another company — and
+  // execute.js's sibling guard exists because exactly that nearly happened: a letter signed Abiozen
+  // would have left from another company's domain because the sender came from deployment config.
+  //
+  // A different local part is legitimate (sales@ rather than a personal address); a different
+  // domain is not something this surface may authorize.
+  const sender = String(b.senderIdentity || '').trim().toLowerCase();
+  if (!sender || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(sender)) {
+    return res.status(400).json({ ok: false, code: 'bad_sender_identity',
+      detail: 'senderIdentity must be a single well-formed address; it becomes the external '
+        + 'identity of every email released under this campaign' });
+  }
+  const actorDomain = String(req.user.email || '').toLowerCase().split('@')[1] || null;
+  const senderDomain = sender.split('@')[1];
+  if (!actorDomain || senderDomain !== actorDomain) {
+    return res.status(400).json({ ok: false, code: 'sender_outside_your_domain',
+      detail: `senderIdentity is at ${senderDomain} but your account is at ${actorDomain || '(no domain)'}. `
+        + 'A campaign may only send as the domain of the person authorizing it.' });
+  }
+
+  // ── AN OBJECTIVE IS NOW REQUIRED, AND WHY ────────────────────────────────
+  //
+  // objectiveId was optional (`b.objectiveId || null`). §3 requires the campaign's authorization
+  // to bind the "Applicable operating policy", and that policy is the OBJECTIVE's approval_policy
+  // — a campaign with no objective has no policy to bind and nothing to account its authorization
+  // run against (office_approvals.run_id is NOT NULL). So the campaign that cannot be authorized
+  // is refused at creation rather than created and found unauthorizable later.
+  const objectiveId = String((b.objectiveId || '')).trim();
+  if (!objectiveId) {
+    return res.status(400).json({ ok: false, code: 'objective_required',
+      detail: 'objectiveId is required: the campaign authorization binds the objective\'s '
+        + 'operating policy, and a campaign with no objective has no policy to bind' });
+  }
+
+  // permitted_content is the founder's statement of what may be said, and its digest is what every
+  // send must present. The demand pipeline only prepares drafts when 'prospect_outreach' is
+  // permitted, so an omitted value would produce an active campaign that refuses every draft with
+  // no indication why. Required explicitly instead.
+  const kinds = Array.isArray(b.permittedContentKinds) ? b.permittedContentKinds.filter(Boolean) : null;
+  if (!kinds || !kinds.length) {
+    return res.status(400).json({ ok: false, code: 'permitted_content_required',
+      detail: 'permittedContentKinds must list what may be said under this campaign, e.g. '
+        + '["prospect_outreach"]. Its digest is what each send presents and recordSend re-checks.' });
+  }
+
+  for (const [field, min] of [['maxTotal', 1], ['maxPerDay', 1], ['maxTouchesPerRecipient', 1]]) {
+    const v = Number(b[field]);
+    if (!Number.isInteger(v) || v < min) {
+      return res.status(400).json({ ok: false, code: 'bad_volume_limit', field,
+        detail: `${field} must be an integer of at least ${min}. These are the conservative volume `
+          + 'limits the directive asks for and the campaign enforces them inside its own INSERT.' });
+    }
+  }
+  const endsAt = b.endsAt ? new Date(b.endsAt) : null;
+  if (!endsAt || Number.isNaN(endsAt.getTime())) {
+    return res.status(400).json({ ok: false, code: 'bad_ends_at',
+      detail: 'endsAt must be a date; a campaign with no end is a standing authorization to mail' });
+  }
+  if (endsAt.getTime() <= Date.now()) {
+    return res.status(400).json({ ok: false, code: 'ends_at_in_past', detail: endsAt.toISOString() });
+  }
+
+  const companyId = await resolveCompany(res);
+  if (!companyId) return;
+  const ctx = Object.freeze({ companyId });
+
+  try {
+    const row = await campaign.createCampaign(ctx, {
+      id: b.id || `camp-${crypto.randomUUID()}`,
+      objective: String(b.objective || '').trim() || 'prospect outreach',
+      objectiveId,
+      audienceDefinition: b.audienceDefinition
+        || { source: 'research_contacts', email_status: 'verified',
+             note: 'verified enriched contacts on resolved research organizations' },
+      senderIdentity: sender,
+      senderUserId: actorId,
+      permittedContent: { kinds },
+      followupRules: b.followupRules || {},
+      maxTotal: Number(b.maxTotal),
+      maxPerDay: Number(b.maxPerDay),
+      maxTouchesPerRecipient: Number(b.maxTouchesPerRecipient),
+      minHoursBetweenTouches: b.minHoursBetweenTouches,
+      bounceRateThreshold: b.bounceRateThreshold,
+      complaintRateThreshold: b.complaintRateThreshold,
+      minSendsBeforeRateCheck: b.minSendsBeforeRateCheck,
+      endsAt: endsAt.toISOString(),
+      createdBy: actor,
+    }, { query });
+
+    // ── AND THE PENDING AUTHORIZATION REQUEST, IN THE SAME ACT ────────────
+    //
+    // Founder directive 2026-12-12 §3: "Campaign creation must establish a pending
+    // campaign-specific authorization request."
+    //
+    // Before this, nothing created one. There was no approval OF A CAMPAIGN anywhere in the
+    // system, which is precisely why activation had to accept an approval of some other kind —
+    // there was nothing else to point it at. Creating the campaign and requesting its
+    // authorization are one act here so that a draft cannot exist with nothing to approve.
+    //
+    // A FAILURE HERE DOES NOT UNDO THE CAMPAIGN, and does not pretend to have succeeded. The
+    // draft is harmless — it cannot send, because activation now refuses an unbound approval — so
+    // the honest outcome is the campaign plus a named reason the request is missing, rather than a
+    // rollback that throws away a founder's input or a 201 that implies an approval is waiting.
+    let authorization = null;
+    let authorizationRefusal = null;
+    try {
+      const obj = await scope.getObjective(ctx, objectiveId, { query });
+      if (!obj) {
+        authorizationRefusal = { code: 'no_such_objective',
+          detail: `objective ${objectiveId} is not in this company, so there is no operating `
+            + 'policy to bind the authorization to' };
+      } else {
+        const run = await RUNS.beginObjectiveRun({
+          objectiveId,
+          trigger: 'founder_campaign_creation',
+          triggerDetail: { campaign_id: row.id, created_by: actor },
+          workflow: 'campaign-authorization',
+          agent: 'mandate-surface',
+        }, { query });
+        const actx = Object.freeze({ companyId, objectiveId, runId: run.runId });
+        const full = await campaign.getCampaign(ctx, row.id, { query });
+        const payload = campaign.campaignAuthorizationPayload(full,
+          { operatingPolicy: obj.approval_policy || null });
+        const prepared = await approval.prepare(actx, {
+          actionKind: campaign.CAMPAIGN_AUTHORIZATION_KIND,
+          actionPayload: payload,
+          reason: `Authorize campaign ${row.id} to send as ${sender}: up to ${payload.max_total} `
+            + `total, ${payload.max_per_day}/day, ${payload.max_touches_per_recipient} touch(es) `
+            + `per recipient, ending ${payload.expires_at}.`,
+          ownerUserId: actorId,
+        }, { query });
+        authorization = {
+          approval_id: prepared && (prepared.id || prepared.approvalId || prepared.approval_id),
+          status: 'pending',
+          run_id: run.runId,
+          bound_to: { campaign_id: payload.campaign_id, terms_digest: payload.terms_digest,
+            content_digest: payload.content_digest, operating_policy: payload.operating_policy },
+        };
+      }
+    } catch (e) {
+      authorizationRefusal = { code: e && e.code ? e.code : 'authorization_request_failed',
+        detail: e && e.message ? e.message : String(e) };
+    }
+
+    return res.status(201).json({
+      ok: true, campaign: row, created_by: actor, sender_identity: sender,
+      authorization, authorization_refusal: authorizationRefusal,
+      note: authorization
+        ? 'Created as a DRAFT with a PENDING campaign-specific authorization request. Activation '
+          + 'requires THAT approval, approved: it is bound to this campaign, this version, this '
+          + 'sender, this recipient scope, these limits and this expiry, and an approval of any '
+          + 'other kind is refused.'
+        : 'Created as a DRAFT, but its authorization request could NOT be created — see '
+          + 'authorization_refusal. The draft cannot send: activation refuses any approval not '
+          + 'bound to this campaign, so there is currently no way to activate it.',
+    });
+  } catch (e) {
+    if (e && e.code === '23505') {
+      return res.status(409).json({ ok: false, code: 'campaign_exists', detail: e.message });
+    }
+    // createCampaign throws a sentence explaining which field is missing and why. Relayed as a 400
+    // because it is a statement about the request, not a server fault.
+    return res.status(400).json({ ok: false, code: 'create_refused', error: e.message });
+  }
+});
+
+router.post('/office/mandate/campaigns/:id/activate', authMiddleware, adminOnly, async (req, res) => {
+  const actor = actorOf(req);
+  if (!actor) return res.status(401).json({ ok: false, code: 'no_authenticated_actor' });
+  const approvalId = (req.body && req.body.approvalId) || null;
+  if (!approvalId) {
+    return res.status(400).json({ ok: false, code: 'approval_required',
+      detail: 'activateCampaign requires the approvalId that authorises it: access to a contact '
+        + 'list is not authorization to send' });
+  }
+
+  const companyId = await resolveCompany(res);
+  if (!companyId) return;
+  const ctx = Object.freeze({ companyId });
+
+  // ── THE APPROVAL IS VERIFIED, NOT MERELY STORED ──────────────────────────
+  //
+  // activateCampaign records approvalId and does not check it. Passing an arbitrary string would
+  // make "access to a contact list is not authorization to send" a stored decoration — the exact
+  // failure class this codebase keeps finding in its own code. So it is resolved and its status
+  // checked here, within this company's scope.
+  let approval;
+  try {
+    approval = await scope.approvalReleaseState(ctx, approvalId, { query });
+  } catch (e) {
+    return res.status(503).json({ ok: false, code: 'approval_unreadable', error: e.message,
+      detail: 'an unverifiable authorization is not an authorization' });
+  }
+  if (!approval) {
+    return res.status(404).json({ ok: false, code: 'no_such_approval',
+      detail: `no approval ${approvalId} in this company` });
+  }
+  if (approval.status !== 'approved') {
+    return res.status(409).json({ ok: false, code: 'approval_not_granted',
+      detail: `approval ${approvalId} is '${approval.status}'` });
+  }
+
+  try {
+    const row = await campaign.activateCampaign(ctx, {
+      campaignId: req.params.id, activatedBy: actor, approvalId,
+    }, { query });
+    if (!row) {
+      return res.status(409).json({ ok: false, code: 'not_activatable',
+        detail: 'no draft campaign with that id in this company — an already-active or terminated '
+          + 'campaign is not re-activated' });
+    }
+    return res.json({ ok: true, campaign: row, activated_by: actor, approval_id: approvalId });
+  } catch (e) {
+    // ── A BINDING REFUSAL IS A STATEMENT ABOUT THE REQUEST, NOT A FAULT ────
+    //
+    // activateCampaign now verifies that the approval authorises THIS campaign at THIS version
+    // and throws a coded refusal when it does not. Relayed as 409 with the code, because a 500
+    // would read as "the server broke" for what is in fact the control working.
+    const BINDING = new Set(['no_such_approval', 'approval_not_granted', 'unrelated_approval',
+      'authorization_payload_unreadable', 'authorization_for_another_campaign',
+      'authorization_for_another_company', 'campaign_changed_since_authorization']);
+    if (e && BINDING.has(e.code)) {
+      return res.status(409).json({ ok: false, code: e.code, detail: e.message });
+    }
+    if (e && e.code === 'authorization_unreadable') {
+      return res.status(503).json({ ok: false, code: e.code, detail: e.message });
+    }
+    return res.status(500).json({ ok: false, code: 'activate_failed', error: e.message });
+  }
+});
+
+// ── WHAT IS ACTUALLY ENACTED ────────────────────────────────────────────────
+//
+// A mandate the founder cannot read back is a mandate he cannot audit. This reports the enacted
+// state from the records themselves rather than echoing what was requested.
+router.get('/office/mandate', authMiddleware, adminOnly, async (req, res) => {
+  const companyId = await resolveCompany(res);
+  if (!companyId) return;
+  const out = { ok: true, company_id: companyId, objectives: null, campaigns: null,
+    expenditure: null, holds: null };
+
+  // ── READ THROUGH THE ACCESSORS THAT OWN THESE TABLES ─────────────────────
+  //
+  // The first version of this handler wrote the SELECTs itself. Two gates caught it:
+  // campaign.js's own test asserts it is "the SINGLE accessor of its own four tables", and the
+  // office scope-discipline checker refuses a product file that names a kernel table. Both were
+  // right — a predicate written here is a `company_id` predicate somebody can forget, which is
+  // exactly what those accessors exist to make impossible.
+  const ctx = Object.freeze({ companyId });
+  try {
+    out.objectives = await scope.listObjectives(ctx, { query });
+  } catch (e) { out.objectives = { state: 'unreadable', error: e.message }; }
+
+  try {
+    out.campaigns = await campaign.listCampaigns(ctx, { limit: 50 }, { query });
+  } catch (e) {
+    // An absent table is a real and reportable state — no mandate surface has ever been used —
+    // and it is not zero campaigns.
+    const code = e && e.code;
+    out.campaigns = { state: code === '42P01' ? 'absent' : 'unreadable', error: e.message };
+  }
+
+  // The expenditure limits that actually bind, named with where they live, because a founder
+  // reading a mandate should not have to guess which of three things caps spend.
+  // ── THE EFFECTIVE CEILING, NOT THE RAW VARIABLE ──────────────────────────
+  //
+  // This reported `aggregate_daily_usd: process.env.LLM_AGGREGATE_DAILY_CAP_USD || null`, and an
+  // unset variable therefore read as `null` — which a founder reads as NO LIMIT. It is the
+  // opposite: llm-budget.js's poolCapUsd falls back to the $20 pilot figure, and its own comment
+  // says why ("an aggregate that disappears when a variable is missing is the failure this whole
+  // file is about"). So the surface was reporting "no ceiling" for the one state in which the
+  // ceiling is the founder's own declared figure.
+  //
+  // It now reports the figure that actually binds and says where it came from. This matters for
+  // the $18 production / $2 staging partition specifically: that split exists ONLY if the variable
+  // is set in BOTH environments. Unset, each one independently gets the $20 default — $40 of
+  // combined daily exposure rather than $20 — and `source` is how that is visible here instead of
+  // being inferred from a null.
+  // ── AND, SINCE 2026-12-12, A DEPLOYMENT WITH NO FIGURE SPENDS NOTHING ────
+  //
+  // The note below used to end "...is enforced by this variable being set in each, not by anything
+  // in the code: with it unset an environment gets the full pilot figure." That was true, and it is
+  // how production came to enforce $20 against an authorized $18 share. pilot-budget.poolCapState
+  // now refuses spend in a DEPLOYED environment with no figure, so an unset variable costs
+  // availability instead of money, and `configured: false` with `usd: 0` is what that looks like
+  // here. Outside a deployment the pilot total still applies, so local work and tests are unchanged.
+  let capState = null;
+  try { capState = require('../lib/pilot-budget').poolCapState(process.env); } catch (_) { capState = null; }
+  out.expenditure = {
+    aggregate_daily_usd: capState ? capState.usd : null,
+    aggregate_source: capState ? capState.source : 'unreadable',
+    ceiling_configured: capState ? capState.configured : null,
+    deployed_environment: capState ? capState.deployed : null,
+    pilot_total_usd: require('../lib/pilot-budget').PILOT_AGGREGATE_USD,
+    ...(capState && capState.detail ? { ceiling_note: capState.detail } : {}),
+    budget_mode: process.env.LLM_BUDGET_MODE || null,
+    on_error: process.env.LLM_BUDGET_ON_ERROR || null,
+    per_agent_caps: process.env.LLM_AGENT_DAILY_CAPS_USD ? 'set' : null,
+    apollo_credits: { state: 'unaccounted',
+      detail: 'Apollo returns credits_used on every call and nothing persists it, so there is no '
+        + 'stored total to report here. A credit is a separate currency from a dollar and the '
+        + 'aggregate pool does not cover it.' },
+    note: 'The aggregate pool binds across every agent. Per-agent caps are a second, tighter '
+      + 'limit. on_error=refuse makes an unreadable ledger refuse the call rather than proceed '
+      + 'unmetered. The $18 production / $2 staging split requires the variable to be SET in each: '
+      + 'a deployed environment without it now refuses AI spend rather than taking the pilot '
+      + 'total, so the split cannot be exceeded by a missing configuration.',
+  };
+
+  // ── WHO THE WORK CAN BE GIVEN TO, AND WHETHER IT IS MOVING ───────────────
+  //
+  // An objective and a campaign say what the office is authorized to do. They do not say whether
+  // anybody is there to do it, and a mandate read that omits that reports an enacted policy over
+  // an empty roster as though it were operating. The workforce directory and the assignment
+  // lifecycle became part of the operating mandate when the employee surface shipped, so they are
+  // reported here.
+  //
+  // Read-only, through the accessors that own the tables. This route gains NO authority: the
+  // directory is configured on /api/workforce and nothing here writes.
+  try {
+    const members = await scope.listWorkforce(ctx, {}, { query });
+    const eligible = members.filter((m) => String(m.eligible_categories || '').trim().length > 0);
+    out.workforce = {
+      state: 'counted',
+      active_members: members.length,
+      // Named rather than counted silently: a member eligible for nothing is in the directory and
+      // can be given nothing, which reads as staffed and is not.
+      eligible_for_something: eligible.length,
+      eligible_for_nothing: members.length - eligible.length,
+      detail: members.length === 0
+        ? 'Nobody is in the workforce directory, so automatic assignment has nobody to choose and '
+          + 'every item becomes an unassigned-work exception. An enacted objective over an empty '
+          + 'roster is authorization without capacity.'
+        : 'Configured on /api/workforce. Automatic assignment chooses only among members eligible '
+          + 'for the item\'s category and inside their recorded working hours.',
+    };
+  } catch (e) {
+    const code = e && e.code;
+    out.workforce = { state: code === '42P01' ? 'absent' : 'unreadable', error: e.message };
+  }
+
+  try {
+    const att = await scope.listAssignmentAttention(ctx, {}, { query });
+    out.assignments = {
+      state: 'counted',
+      overdue: att.overdue.length,
+      unacknowledged: att.unacknowledged.length,
+      detail: 'Overdue and unacknowledged are reported separately because they are different '
+        + 'problems: nobody has looked at an unacknowledged item, while an overdue one may be in '
+        + 'hand and late. Collapsing them makes a silent queue look busy.',
+    };
+  } catch (e) {
+    const code = e && e.code;
+    out.assignments = { state: code === '42P01' ? 'absent' : 'unreadable', error: e.message };
+  }
+
+  try {
+    const exc = await scope.listOpenExceptions(ctx, { query });
+    const unassigned = exc.filter((x) => /unassigned/i.test(String(x.id || ''))
+      || /no eligible/i.test(String(x.reason || '')));
+    out.exceptions = {
+      state: 'counted', open: exc.length, unassigned_work: unassigned.length,
+      breached: exc.filter((x) => x.sla_breached === true).length,
+    };
+  } catch (e) {
+    const code = e && e.code;
+    out.exceptions = { state: code === '42P01' ? 'absent' : 'unreadable', error: e.message };
+  }
+
+  // ── THE HOLD, READ FROM WHAT ACTUALLY HOLDS IT ───────────────────────────
+  //
+  // THIS BLOCK HAS NOW BEEN WRONG TWICE, AND THE SECOND TIME WAS MINE.
+  //
+  // It first said "no caller releases a prospect-outreach approval... nothing invokes it", which
+  // went stale the day the prospect executor was wired. I replaced that with "release_mode is
+  // 'explicit', so stored policy holds it" — and then checked what the executor actually does with
+  // that flag:
+  //
+  //     if (row.release_mode === 'explicit' && !requireExplicitRelease) → refuse
+  //
+  // POST /api/approvals/:id/release passes `requireExplicitRelease: true`. It IS the separate human
+  // release that 'explicit' demands, so 'explicit' refuses an AUTONOMOUS caller and the
+  // authenticated founder route goes straight through. Reporting that as the external-email hold
+  // said "nothing can leave" about a path that sends.
+  //
+  // So the two facts are now reported as two facts, because they answer different questions:
+  //
+  //   autonomous_release   release_mode. Whether the office may send without a human in the loop.
+  //   external_email       the kill switch. Whether ANYTHING may send, human included.
+  //
+  // The kill switch is the one that actually stops a send: both executors call
+  // autonomy.checkStopped on capability 'email.send' before anything durable is written, the
+  // mailer checks it again, and an UNREADABLE stop state refuses rather than proceeds. It is also
+  // the only one of the two that a human release cannot talk past.
+  const objRows = Array.isArray(out.objectives) ? out.objectives : [];
+  const active = objRows.filter((o) => o.status === 'active');
+  const promoted = active.filter((o) => o.release_mode === 'on_approval');
+  const objectivesReadable = Array.isArray(out.objectives);
+
+  let stops = null;
+  try {
+    stops = await autonomy.listStops();
+  } catch (e) { stops = { error: e.message }; }
+  const stopRows = Array.isArray(stops) ? stops : null;
+  const emailStopped = stopRows && stopRows.find((st) => st.scope_type === 'global'
+    || (st.scope_type === 'capability' && st.scope_key === 'email.send'));
+
+  out.holds = {
+    // UNKNOWN, not HELD, when the stops cannot be read. The executors fail closed on an unreadable
+    // kill state, so nothing would send — but this surface reports what it can establish, and
+    // "I could not read the control" is not "the control is on".
+    external_email: !stopRows ? 'UNKNOWN' : (emailStopped ? 'STOPPED' : 'OPEN'),
+    external_email_basis: 'autonomy_stops (capability email.send, or global)',
+    external_email_stop: emailStopped
+      ? { scope_type: emailStopped.scope_type, scope_key: emailStopped.scope_key, reason: emailStopped.reason }
+      : null,
+    external_email_detail: !stopRows
+      ? 'The kill switch could not be read, so whether sending is stopped cannot be established '
+        + 'here. The executors refuse on an unreadable kill state, so nothing would send \u2014 but '
+        + 'that is their behaviour, not a confirmed safe state reported by this surface.'
+      : emailStopped
+        ? 'A stop covering email.send is in force. Every executor checks it before anything durable '
+          + 'is written and the transport checks it again, so neither an autonomous caller nor an '
+          + 'authenticated human release can send.'
+        : 'NO STOP COVERS email.send. An approved action released through '
+          + 'POST /api/approvals/:id/release by an authenticated admin WOULD reach the provider. '
+          + 'What stands between an approval and a send today is the absence of an approved, '
+          + 'in-window action and an active campaign \u2014 which is circumstance, not policy. To make '
+          + 'it policy: POST /api/autonomy/stops with scope_type "capability" and scope_key '
+          + '"email.send".',
+
+    // The autonomous half. This is what release_mode governs, and it is genuinely stored policy.
+    autonomous_release: !objectivesReadable ? 'UNKNOWN' : (promoted.length === 0 ? 'HELD' : 'PERMITTED'),
+    autonomous_release_basis: 'objectives.release_mode',
+    active_objectives: active.length,
+    promoted_objectives: promoted.map((o) => ({ id: o.id, objective: o.objective })),
+    autonomous_release_detail: !objectivesReadable
+      ? 'The objectives could not be read, so whether autonomous release is permitted cannot be '
+        + 'established here. Unknown is not held.'
+      : promoted.length === 0
+        ? 'Every active objective has release_mode=\'explicit\', so a caller with no human in the '
+          + 'loop is refused by stored policy. This does NOT hold the authenticated release route, '
+          + 'which is the human step that \'explicit\' requires \u2014 see external_email above.'
+        : 'One or more active objectives are promoted to release_mode=\'on_approval\', so an '
+          + 'approved action under them can be released with no second human step.',
+
+    // An approval under a non-active objective is refused by both executors. Reported because a
+    // paused objective is the control a founder reaches for first, and until 2026-12-12 it stopped
+    // nothing: objective_status was selected by the accessor and read by no code path.
+    non_active_objective: 'refused at execution (objective_not_active)',
+  };
+
+  return res.json(out);
+});
+
+module.exports = router;

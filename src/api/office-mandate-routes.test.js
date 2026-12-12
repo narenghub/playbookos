@@ -1,0 +1,990 @@
+// ── THE MANDATE SURFACE ADDS A SURFACE AND NO AUTHORITY ─────────────────────
+//
+//   node --test src/api/office-mandate-routes.test.js
+//
+// Two kinds of assertion, and the split is deliberate. The gates are asserted STRUCTURALLY — that
+// authMiddleware and adminOnly are actually attached to every route — because a handler that
+// validates beautifully behind no gate is an open endpoint, and a test that only drives handlers
+// would never notice. The authority rules are then driven as functions.
+//
+// The failure this guards against is not "a field was missing". It is a surface that lets a
+// request NAME ITS OWN AUTHOR, which is the manufactured founder authority the directive
+// prohibits, or that quietly accepts release_mode and so lifts the external-email HOLD through a
+// creation request.
+'use strict';
+
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const path = require('node:path');
+
+process.env.JWT_SECRET = process.env.JWT_SECRET || 'preflight';
+
+const SCOPE = require.resolve(path.join(__dirname, '../lib/office/scope'));
+const CAMPAIGN = require.resolve(path.join(__dirname, '../lib/office/campaign'));
+const CM = require.resolve(path.join(__dirname, '../lib/office/commercial-manager'));
+const DB = require.resolve(path.join(__dirname, '../lib/db'));
+const AUTONOMY = require.resolve(path.join(__dirname, '../lib/autonomy'));
+// §3: campaign creation establishes a PENDING campaign-specific authorization request, which
+// needs a run to attach to and the objective's policy to bind. Both are stubbed so the test can
+// assert WHAT was prepared, not merely that the route returned 201.
+const RUNS = require.resolve(path.join(__dirname, '../lib/office/run'));
+const APPROVAL = require.resolve(path.join(__dirname, '../lib/office/approval'));
+
+const state = {};
+function reset(over = {}) {
+  Object.assign(state, {
+    company: { companyId: 'co-1' },
+    createdObjective: { id: 'ob-1', status: 'draft' },
+    objectiveStatus: { id: 'ob-1', status: 'active' },
+    createdCampaign: { id: 'camp-1', status: 'draft', content_digest: 'cd' },
+    activatedCampaign: { id: 'camp-1', status: 'active' },
+    approval: { status: 'approved' },
+    approvalThrows: null,
+    createObjectiveThrows: null,
+    createCampaignThrows: null,
+    rows: [],
+    calls: [],
+    campaignsAbsent: false,
+    stops: [],
+    stopsThrow: null,
+    members: [],
+    attention: { overdue: [], unacknowledged: [] },
+    exceptions: [],
+    workforceThrows: null,
+    objective: { id: 'ob-1', status: 'active', approval_policy: 'founder_approves_external' },
+    beginRun: { duplicate: false, runId: 'run-1', rootRunId: 'run-1' },
+    beginRunThrows: null,
+    prepared: { id: 'ap-camp-1' },
+    prepareThrows: null,
+    campaignRow: null,
+  }, over);
+}
+
+function install(mod, exports) {
+  require.cache[mod] = { id: mod, filename: mod, loaded: true, exports };
+}
+
+// The routes file destructures `query` at module load, so the stub must decide from the start
+// rather than be swapped later — a later swap would leave the captured reference untouched, which
+// is a real property of that file and not something to work around.
+install(DB, { query: async (sql) => {
+  const q = String(sql);
+  state.calls.push({ fn: 'query', sql: q.slice(0, 40) });
+  if (state.campaignsAbsent && /office_campaigns/.test(q)) {
+    const e = new Error('relation "office_campaigns" does not exist'); e.code = '42P01'; throw e;
+  }
+  return { rows: state.rows };
+} });
+install(CM, {
+  AGENT: 'abiozen-commercial-manager',
+  DEFAULT_MAX_ITEMS: 25,
+  resolveSoleCompanyForAgent: async () => state.company,
+});
+install(SCOPE, {
+  listObjectives: async () => { state.calls.push({ fn: 'listObjectives' }); return state.rows; },
+  createObjective: async (spec) => {
+    state.calls.push({ fn: 'createObjective', spec });
+    if (state.createObjectiveThrows) throw state.createObjectiveThrows;
+    return state.createdObjective;
+  },
+  ceoSetObjectiveStatus: async (args) => {
+    state.calls.push({ fn: 'ceoSetObjectiveStatus', args });
+    return state.objectiveStatus;
+  },
+  listWorkforce: async () => { state.calls.push({ fn: 'listWorkforce' }); if (state.workforceThrows) throw state.workforceThrows; return state.members; },
+  listAssignmentAttention: async () => { state.calls.push({ fn: 'listAssignmentAttention' }); return state.attention; },
+  listOpenExceptions: async () => { state.calls.push({ fn: 'listOpenExceptions' }); return state.exceptions; },
+  getObjective: async (ctx, id) => { state.calls.push({ fn: 'getObjective', id }); return state.objective; },
+  approvalReleaseState: async (ctx, id) => {
+    state.calls.push({ fn: 'approvalReleaseState', id });
+    if (state.approvalThrows) throw state.approvalThrows;
+    return state.approval;
+  },
+});
+install(AUTONOMY, {
+  // The kill switch, which is what actually stops a send. Read-only from this surface.
+  listStops: async () => { state.calls.push({ fn: 'listStops' }); if (state.stopsThrow) throw state.stopsThrow; return state.stops; },
+  SCOPE_TYPES: ['global', 'company', 'agent', 'workflow', 'capability'],
+  CAPABILITIES: ['email.send', 'whatsapp.send', 'llm.call'],
+});
+install(CAMPAIGN, {
+  listCampaigns: async () => {
+    state.calls.push({ fn: 'listCampaigns' });
+    if (state.campaignsAbsent) {
+      const e = new Error('relation "office_campaigns" does not exist'); e.code = '42P01'; throw e;
+    }
+    return state.rows;
+  },
+  createCampaign: async (ctx, spec) => {
+    state.calls.push({ fn: 'createCampaign', spec });
+    if (state.createCampaignThrows) throw state.createCampaignThrows;
+    return state.createdCampaign;
+  },
+  activateCampaign: async (ctx, args) => {
+    state.calls.push({ fn: 'activateCampaign', args });
+    if (state.activateThrows) throw state.activateThrows;
+    return state.activatedCampaign;
+  },
+  getCampaign: async (ctx, id) => {
+    state.calls.push({ fn: 'getCampaign', id });
+    return state.campaignRow || { id, company_id: ctx.companyId, terms_digest: 'td',
+      content_digest: 'cd', sender_identity: 'sales@abiozen.com', sender_user_id: 'u-1',
+      permitted_content: { kinds: ['prospect_outreach'] }, audience_definition: { fixture: true },
+      max_total: 50, max_per_day: 10, max_touches_per_recipient: 1,
+      min_hours_between_touches: 72, ends_at: '2026-12-31T00:00:00Z', objective_id: 'ob-1' };
+  },
+  // The REAL pure builder and the REAL constant, not a stub: the point of the assertions below is
+  // that the payload the route prepares is the one the verifier will check, and a stubbed builder
+  // would let those two drift while the test stayed green.
+  CAMPAIGN_AUTHORIZATION_KIND: require('../lib/office/campaign').CAMPAIGN_AUTHORIZATION_KIND,
+  campaignAuthorizationPayload: require('../lib/office/campaign').campaignAuthorizationPayload,
+});
+
+install(RUNS, {
+  beginObjectiveRun: async (spec) => {
+    state.calls.push({ fn: 'beginObjectiveRun', spec });
+    if (state.beginRunThrows) throw state.beginRunThrows;
+    return state.beginRun;
+  },
+});
+
+install(APPROVAL, {
+  prepare: async (ctx, spec) => {
+    state.calls.push({ fn: 'prepare', ctx, spec });
+    if (state.prepareThrows) throw state.prepareThrows;
+    return state.prepared;
+  },
+});
+
+const ROUTER = require('./office-mandate.routes');
+
+// ── driving a route ─────────────────────────────────────────────────────────
+
+function layerFor(method, routePath) {
+  const l = ROUTER.stack.find((x) => x.route && x.route.path === routePath && x.route.methods[method]);
+  assert.ok(l, `no ${method.toUpperCase()} ${routePath} route`);
+  return l;
+}
+
+// The handler is the LAST function in the chain; the ones before it are the gates.
+async function call(method, routePath, { body = {}, params = {}, user } = {}) {
+  const layer = layerFor(method, routePath);
+  const chain = layer.route.stack.map((s) => s.handle);
+  const handler = chain[chain.length - 1];
+  const res = { statusCode: 200, body: null,
+    status(c) { this.statusCode = c; return this; },
+    json(b) { this.body = b; return this; } };
+  await handler({ body, params, user }, res);
+  return res;
+}
+
+const FOUNDER = { id: 'u-naren', email: 'naren@abiozen.com', role: 'admin' };
+
+const GOOD_OBJECTIVE = {
+  objective: 'Acquire pharmaceutical API customers',
+  autonomyTier: 'bounded', approvalPolicy: 'all_consequential', budgetUsd: 20,
+};
+const GOOD_CAMPAIGN = {
+  senderIdentity: 'sales@abiozen.com',
+  permittedContentKinds: ['prospect_outreach'],
+  maxTotal: 50, maxPerDay: 10, maxTouchesPerRecipient: 1,
+  endsAt: new Date(Date.now() + 7 * 864e5).toISOString(),
+  // objectiveId is REQUIRED since the §3 correction: the campaign's authorization binds the
+  // objective's operating policy, so a campaign with no objective has no policy to bind and no
+  // run to account its authorization against. Every case below that is about something else —
+  // sender domain, permitted content, limits, expiry — needs it present to reach what it tests.
+  objectiveId: 'ob-1',
+};
+
+// ── the gates are ATTACHED, not merely intended ─────────────────────────────
+
+test('every mandate route is behind authMiddleware and adminOnly', () => {
+  const routes = ROUTER.stack.filter((l) => l.route).map((l) => l.route);
+  // Six: two creates, two activations, one objective STATUS change, one read. The status route
+  // was added because pausing an objective was not reachable from the application at all —
+  // ceoSetObjectiveStatus accepts the whole CEO vocabulary and only 'active' was exposed, so
+  // the founder could start autonomous work and could not stop it. Counted rather than listed
+  // loosely, so a seventh door cannot appear without this line changing.
+  assert.equal(routes.length, 6,
+    'six routes: two creates, two activations, one status change, one read');
+  for (const r of routes) {
+    const names = r.stack.map((s) => s.handle.name);
+    assert.ok(names.length >= 3,
+      `${r.path} has ${names.length} handler(s); a mandate route needs two gates and a handler`);
+    assert.ok(names.includes('authMiddleware'), `${r.path} is not behind authMiddleware`);
+    assert.ok(names.includes('adminOnly'), `${r.path} is not behind adminOnly`);
+  }
+});
+
+// ── authority comes from the session ────────────────────────────────────────
+
+test('the objective author is the authenticated user, never the body', async () => {
+  reset();
+  const r = await call('post', '/office/mandate/objectives', { body: GOOD_OBJECTIVE, user: FOUNDER });
+  assert.equal(r.statusCode, 201);
+  assert.equal(state.calls.find((c) => c.fn === 'createObjective').spec.createdBy, 'naren@abiozen.com');
+});
+
+test('a body naming its own author is REFUSED, not ignored', async () => {
+  // Ignoring it would leave a request that reads, to the next person, as though it worked.
+  for (const key of ['createdBy', 'created_by']) {
+    reset();
+    const r = await call('post', '/office/mandate/objectives',
+      { body: { ...GOOD_OBJECTIVE, [key]: 'someone.else@elsewhere.com' }, user: FOUNDER });
+    assert.equal(r.statusCode, 400, `${key} must be refused`);
+    assert.equal(r.body.code, 'field_not_settable');
+    assert.ok(r.body.fields.includes(key));
+    assert.equal(state.calls.filter((c) => c.fn === 'createObjective').length, 0);
+  }
+});
+
+test('release_mode cannot be set through a creation request — that would lift the HOLD', async () => {
+  for (const key of ['release_mode', 'releaseMode']) {
+    reset();
+    const r = await call('post', '/office/mandate/objectives',
+      { body: { ...GOOD_OBJECTIVE, [key]: 'on_approval' }, user: FOUNDER });
+    assert.equal(r.statusCode, 400);
+    assert.equal(r.body.code, 'field_not_settable');
+    assert.match(r.body.detail.join(' '), /lifting the external communication HOLD|see release_mode/);
+  }
+});
+
+test('a created objective is a DRAFT with release_mode explicit, and says so', async () => {
+  reset();
+  const r = await call('post', '/office/mandate/objectives', { body: GOOD_OBJECTIVE, user: FOUNDER });
+  assert.equal(r.body.release_mode, 'explicit');
+  assert.match(r.body.note, /DRAFT/);
+  assert.match(r.body.note, /still needs a human release/);
+});
+
+test('no authenticated actor creates nothing', async () => {
+  reset();
+  const r = await call('post', '/office/mandate/objectives', { body: GOOD_OBJECTIVE, user: null });
+  assert.equal(r.statusCode, 401);
+  assert.equal(state.calls.filter((c) => c.fn === 'createObjective').length, 0);
+});
+
+// ── closed vocabularies ─────────────────────────────────────────────────────
+
+test('the autonomy tier and approval policy are validated against the closed sets', async () => {
+  reset();
+  let r = await call('post', '/office/mandate/objectives',
+    { body: { ...GOOD_OBJECTIVE, autonomyTier: 'unlimited' }, user: FOUNDER });
+  assert.equal(r.statusCode, 400);
+  assert.equal(r.body.code, 'bad_autonomy_tier');
+  assert.deepEqual(r.body.permitted, ['none', 'supervised', 'bounded']);
+
+  reset();
+  r = await call('post', '/office/mandate/objectives',
+    { body: { ...GOOD_OBJECTIVE, approvalPolicy: 'whatever' }, user: FOUNDER });
+  assert.equal(r.statusCode, 400);
+  assert.equal(r.body.code, 'bad_approval_policy');
+});
+
+test('an omitted tier or policy is refused rather than defaulted', async () => {
+  for (const field of ['autonomyTier', 'approvalPolicy']) {
+    reset();
+    const body = { ...GOOD_OBJECTIVE }; delete body[field];
+    const r = await call('post', '/office/mandate/objectives', { body, user: FOUNDER });
+    assert.equal(r.statusCode, 400, `${field} must not be defaulted — it is a policy decision`);
+  }
+});
+
+test('an absent expenditure limit is reported as unbounded rather than left as a null', async () => {
+  reset();
+  const body = { ...GOOD_OBJECTIVE }; delete body.budgetUsd;
+  const r = await call('post', '/office/mandate/objectives', { body, user: FOUNDER });
+  assert.equal(r.statusCode, 201);
+  assert.match(r.body.note, /No objective-level expenditure limit was set/);
+});
+
+test('a negative or unreadable budget is refused', async () => {
+  for (const v of [-1, 'lots', NaN]) {
+    reset();
+    const r = await call('post', '/office/mandate/objectives',
+      { body: { ...GOOD_OBJECTIVE, budgetUsd: v }, user: FOUNDER });
+    assert.equal(r.statusCode, 400, `budgetUsd ${JSON.stringify(v)} must be refused`);
+  }
+});
+
+// ── activation records who did it ───────────────────────────────────────────
+
+test('activating an objective records the authenticated activator', async () => {
+  reset();
+  const r = await call('post', '/office/mandate/objectives/:id/activate',
+    { params: { id: 'ob-1' }, user: FOUNDER });
+  assert.equal(r.statusCode, 200);
+  const c = state.calls.find((x) => x.fn === 'ceoSetObjectiveStatus');
+  assert.equal(c.args.actor, 'naren@abiozen.com');
+  assert.equal(c.args.status, 'active');
+  assert.equal(c.args.companyId, 'co-1', 'scoped by company, so one company cannot activate another’s');
+});
+
+test('activating an objective that does not exist is a 404, not a success', async () => {
+  reset({ objectiveStatus: null });
+  const r = await call('post', '/office/mandate/objectives/:id/activate',
+    { params: { id: 'nope' }, user: FOUNDER });
+  assert.equal(r.statusCode, 404);
+});
+
+// ── the campaign's communication identity ───────────────────────────────────
+
+test('a sender outside the authenticated domain is refused', async () => {
+  reset();
+  const r = await call('post', '/office/mandate/campaigns',
+    { body: { ...GOOD_CAMPAIGN, senderIdentity: 'sales@othercompany.com' }, user: FOUNDER });
+  assert.equal(r.statusCode, 400);
+  assert.equal(r.body.code, 'sender_outside_your_domain');
+  assert.equal(state.calls.filter((c) => c.fn === 'createCampaign').length, 0,
+    'authorizing a send as another company is not something this surface may do');
+});
+
+test('a different local part in the same domain is legitimate', async () => {
+  reset();
+  const r = await call('post', '/office/mandate/campaigns', { body: GOOD_CAMPAIGN, user: FOUNDER });
+  assert.equal(r.statusCode, 201);
+  assert.equal(state.calls.find((c) => c.fn === 'createCampaign').spec.senderIdentity, 'sales@abiozen.com');
+});
+
+test('the sender must be a single well-formed address', async () => {
+  for (const bad of ['', 'not-an-address', 'a@b.com, c@d.com', null]) {
+    reset();
+    const r = await call('post', '/office/mandate/campaigns',
+      { body: { ...GOOD_CAMPAIGN, senderIdentity: bad }, user: FOUNDER });
+    assert.equal(r.statusCode, 400, `senderIdentity ${JSON.stringify(bad)} must be refused`);
+  }
+});
+
+test('the accountable user is the authenticated id, never the body', async () => {
+  reset();
+  await call('post', '/office/mandate/campaigns', { body: GOOD_CAMPAIGN, user: FOUNDER });
+  const spec = state.calls.find((c) => c.fn === 'createCampaign').spec;
+  assert.equal(spec.senderUserId, 'u-naren');
+  assert.equal(spec.createdBy, 'naren@abiozen.com');
+});
+
+test('a body naming its own sender user is refused', async () => {
+  for (const key of ['senderUserId', 'sender_user_id']) {
+    reset();
+    const r = await call('post', '/office/mandate/campaigns',
+      { body: { ...GOOD_CAMPAIGN, [key]: 'u-someone' }, user: FOUNDER });
+    assert.equal(r.statusCode, 400);
+    assert.equal(r.body.code, 'field_not_settable');
+  }
+});
+
+// ── campaign policy: content, volume, duration ──────────────────────────────
+
+test('permitted content is required, not defaulted', async () => {
+  // An omitted value would make an active campaign that refuses every draft with no indication why.
+  reset();
+  const body = { ...GOOD_CAMPAIGN }; delete body.permittedContentKinds;
+  const r = await call('post', '/office/mandate/campaigns', { body, user: FOUNDER });
+  assert.equal(r.statusCode, 400);
+  assert.equal(r.body.code, 'permitted_content_required');
+  assert.match(r.body.detail, /prospect_outreach/);
+});
+
+test('the volume limits must be positive integers', async () => {
+  for (const [field, v] of [['maxTotal', 0], ['maxPerDay', -2], ['maxTouchesPerRecipient', 1.5],
+    ['maxTotal', 'many']]) {
+    reset();
+    const r = await call('post', '/office/mandate/campaigns',
+      { body: { ...GOOD_CAMPAIGN, [field]: v }, user: FOUNDER });
+    assert.equal(r.statusCode, 400, `${field}=${v} must be refused`);
+    assert.equal(r.body.code, 'bad_volume_limit');
+    assert.equal(r.body.field, field);
+  }
+});
+
+test('a campaign with no end, or one already ended, is refused', async () => {
+  reset();
+  let body = { ...GOOD_CAMPAIGN }; delete body.endsAt;
+  let r = await call('post', '/office/mandate/campaigns', { body, user: FOUNDER });
+  assert.equal(r.body.code, 'bad_ends_at');
+  assert.match(r.body.detail, /standing authorization to mail/);
+
+  reset();
+  body = { ...GOOD_CAMPAIGN, endsAt: new Date(Date.now() - 864e5).toISOString() };
+  r = await call('post', '/office/mandate/campaigns', { body, user: FOUNDER });
+  assert.equal(r.body.code, 'ends_at_in_past');
+});
+
+test("createCampaign's own refusal is relayed as a 400 with its sentence intact", async () => {
+  reset({ createCampaignThrows: new Error('createCampaign requires maxTotal: a campaign missing any of these is a contact list with a name') });
+  const r = await call('post', '/office/mandate/campaigns', { body: GOOD_CAMPAIGN, user: FOUNDER });
+  assert.equal(r.statusCode, 400);
+  assert.match(r.body.error, /contact list with a name/);
+});
+
+// ── campaign activation verifies the approval rather than storing a string ──
+
+test('activation without an approval id is refused', async () => {
+  reset();
+  const r = await call('post', '/office/mandate/campaigns/:id/activate',
+    { params: { id: 'camp-1' }, body: {}, user: FOUNDER });
+  assert.equal(r.statusCode, 400);
+  assert.equal(r.body.code, 'approval_required');
+  assert.match(r.body.detail, /not authorization to send/);
+});
+
+test('an approval that does not exist does not activate anything', async () => {
+  reset({ approval: null });
+  const r = await call('post', '/office/mandate/campaigns/:id/activate',
+    { params: { id: 'camp-1' }, body: { approvalId: 'made-up' }, user: FOUNDER });
+  assert.equal(r.statusCode, 404);
+  assert.equal(state.calls.filter((c) => c.fn === 'activateCampaign').length, 0,
+    'activateCampaign only STORES the id, so an unverified string would make the control decorative');
+});
+
+test('an approval that is not granted does not activate anything', async () => {
+  for (const status of ['pending', 'rejected', 'superseded']) {
+    reset({ approval: { status } });
+    const r = await call('post', '/office/mandate/campaigns/:id/activate',
+      { params: { id: 'camp-1' }, body: { approvalId: 'ap-1' }, user: FOUNDER });
+    assert.equal(r.statusCode, 409, `${status} must not activate`);
+    assert.equal(r.body.code, 'approval_not_granted');
+    assert.equal(state.calls.filter((c) => c.fn === 'activateCampaign').length, 0);
+  }
+});
+
+test('an unreadable approval refuses — an unverifiable authorization is not one', async () => {
+  reset({ approvalThrows: new Error('db down') });
+  const r = await call('post', '/office/mandate/campaigns/:id/activate',
+    { params: { id: 'camp-1' }, body: { approvalId: 'ap-1' }, user: FOUNDER });
+  assert.equal(r.statusCode, 503);
+  assert.equal(r.body.code, 'approval_unreadable');
+  assert.equal(state.calls.filter((c) => c.fn === 'activateCampaign').length, 0);
+});
+
+test('an approved approval activates, and the activator is recorded', async () => {
+  reset();
+  const r = await call('post', '/office/mandate/campaigns/:id/activate',
+    { params: { id: 'camp-1' }, body: { approvalId: 'ap-1' }, user: FOUNDER });
+  assert.equal(r.statusCode, 200);
+  const c = state.calls.find((x) => x.fn === 'activateCampaign');
+  assert.equal(c.args.activatedBy, 'naren@abiozen.com');
+  assert.equal(c.args.approvalId, 'ap-1');
+  assert.ok(state.calls.findIndex((x) => x.fn === 'approvalReleaseState')
+    < state.calls.findIndex((x) => x.fn === 'activateCampaign'),
+    'the approval is verified BEFORE the campaign is activated');
+});
+
+test('a campaign that is not a draft is not re-activated', async () => {
+  reset({ activatedCampaign: null });
+  const r = await call('post', '/office/mandate/campaigns/:id/activate',
+    { params: { id: 'camp-1' }, body: { approvalId: 'ap-1' }, user: FOUNDER });
+  assert.equal(r.statusCode, 409);
+  assert.equal(r.body.code, 'not_activatable');
+});
+
+// ── reading the mandate back ────────────────────────────────────────────────
+
+// ── THE HOLD, AND THE TWO SENTENCES THAT WENT STALE ────────────────────────
+//
+// This block has been wrong twice. First it asserted the detail matched /No caller releases/, which
+// was true until the prospect executor was wired. Then I replaced it with "release_mode holds it"
+// and these tests asserted THAT — but the release route passes requireExplicitRelease: true, so
+// 'explicit' refuses an AUTONOMOUS caller and the authenticated human route goes straight through.
+// Both versions of this test would have kept passing while the surface told the founder the
+// opposite of the truth.
+//
+// So they are now pinned to the two MECHANISMS, separately: the kill switch for whether anything
+// may send, and release_mode for whether it may send with no human in the loop.
+test('external email is OPEN when no stop covers it, and says so plainly', async () => {
+  reset({ rows: [{ id: 'ob-1', objective: 'Q1', status: 'active', release_mode: 'explicit' }] });
+  const r = await call('get', '/office/mandate', { user: FOUNDER });
+  assert.equal(r.statusCode, 200);
+  assert.equal(r.body.holds.external_email, 'OPEN',
+    'with no stop in force an authenticated release WOULD reach the provider');
+  assert.match(r.body.holds.external_email_detail, /WOULD reach the provider/);
+  assert.match(r.body.holds.external_email_detail, /circumstance, not policy/);
+  // And the autonomous half is held, which is a different fact about a different caller.
+  assert.equal(r.body.holds.autonomous_release, 'HELD');
+});
+
+test('a capability stop on email.send reports external email STOPPED, with its reason', async () => {
+  reset({
+    rows: [{ id: 'ob-1', objective: 'Q1', status: 'active', release_mode: 'on_approval' }],
+    stops: [{ scope_type: 'capability', scope_key: 'email.send', reason: 'held pending acceptance' }],
+  });
+  const r = await call('get', '/office/mandate', { user: FOUNDER });
+  assert.equal(r.body.holds.external_email, 'STOPPED');
+  assert.equal(r.body.holds.external_email_stop.scope_key, 'email.send');
+  assert.equal(r.body.holds.external_email_stop.reason, 'held pending acceptance');
+  // Promoted objectives do not matter once sending is stopped outright, and the surface must not
+  // report the lifted autonomous policy as though anything could leave.
+  assert.equal(r.body.holds.autonomous_release, 'PERMITTED');
+  assert.match(r.body.holds.external_email_detail, /neither an autonomous caller nor an/);
+});
+
+test('a global stop also stops external email', async () => {
+  reset({ stops: [{ scope_type: 'global', scope_key: null, reason: 'everything halted' }] });
+  const r = await call('get', '/office/mandate', { user: FOUNDER });
+  assert.equal(r.body.holds.external_email, 'STOPPED');
+});
+
+test('a stop on some OTHER capability does not stop email', async () => {
+  reset({ stops: [{ scope_type: 'capability', scope_key: 'whatsapp.send', reason: 'unrelated' }] });
+  const r = await call('get', '/office/mandate', { user: FOUNDER });
+  assert.equal(r.body.holds.external_email, 'OPEN',
+    'a stop on another capability must not be read as covering email');
+});
+
+test('an unreadable kill switch is UNKNOWN, which is not stopped', async () => {
+  reset({ stopsThrow: new Error('autonomy_stops unreadable') });
+  const r = await call('get', '/office/mandate', { user: FOUNDER });
+  assert.equal(r.body.holds.external_email, 'UNKNOWN');
+  assert.match(r.body.holds.external_email_detail, /not a confirmed safe state/);
+});
+
+test('autonomous release is HELD while every active objective says explicit', async () => {
+  reset({ rows: [
+    { id: 'ob-1', objective: 'Q1 supply', status: 'active', release_mode: 'explicit' },
+    { id: 'ob-2', objective: 'old one', status: 'met', release_mode: 'on_approval' },
+  ] });
+  const r = await call('get', '/office/mandate', { user: FOUNDER });
+  assert.equal(r.body.holds.autonomous_release, 'HELD');
+  assert.equal(r.body.holds.autonomous_release_basis, 'objectives.release_mode');
+  assert.equal(r.body.holds.active_objectives, 1, 'a closed objective is not an active one');
+  assert.deepEqual(r.body.holds.promoted_objectives, []);
+  // The surface must say that this does NOT hold the human route, or HELD is read as "nothing
+  // can leave" — which is the error this test exists because of.
+  assert.match(r.body.holds.autonomous_release_detail, /does NOT hold the authenticated release route/);
+});
+
+test('one promoted ACTIVE objective reports autonomous release as permitted, and names it', async () => {
+  reset({ rows: [
+    { id: 'ob-1', objective: 'Q1 supply', status: 'active', release_mode: 'explicit' },
+    { id: 'ob-2', objective: 'Outreach', status: 'active', release_mode: 'on_approval' },
+  ] });
+  const r = await call('get', '/office/mandate', { user: FOUNDER });
+  assert.equal(r.body.holds.autonomous_release, 'PERMITTED');
+  assert.deepEqual(r.body.holds.promoted_objectives, [{ id: 'ob-2', objective: 'Outreach' }]);
+});
+
+test('a promoted objective that is NOT active does not permit autonomous release', async () => {
+  reset({ rows: [{ id: 'ob-9', objective: 'draft', status: 'draft', release_mode: 'on_approval' }] });
+  const r = await call('get', '/office/mandate', { user: FOUNDER });
+  assert.equal(r.body.holds.autonomous_release, 'HELD');
+});
+
+test('unreadable objectives make autonomous release UNKNOWN, which is not held', async () => {
+  reset({ rows: [] });
+  const SCOPE2 = require.resolve('../lib/office/scope');
+  const real = require.cache[SCOPE2].exports.listObjectives;
+  require.cache[SCOPE2].exports.listObjectives = async () => { throw new Error('pool gone'); };
+  try {
+    const r = await call('get', '/office/mandate', { user: FOUNDER });
+    assert.equal(r.body.holds.autonomous_release, 'UNKNOWN');
+    assert.match(r.body.holds.autonomous_release_detail, /Unknown is not held/);
+  } finally { require.cache[SCOPE2].exports.listObjectives = real; }
+});
+
+test('the surface records that a non-active objective is refused at execution', async () => {
+  // The executor gate and this surface must not drift: a paused objective is refused by both, and
+  // the founder reading the mandate should see that pausing is load-bearing.
+  reset();
+  const r = await call('get', '/office/mandate', { user: FOUNDER });
+  assert.match(r.body.holds.non_active_objective, /objective_not_active/);
+});
+
+test('the mandate reports the roster, because authorization without capacity is not operating', async () => {
+  reset();
+  const empty = await call('get', '/office/mandate', { user: FOUNDER });
+  assert.equal(empty.body.workforce.active_members, 0);
+  assert.match(empty.body.workforce.detail, /authorization without capacity/);
+
+  reset({ members: [
+    { user_id: 'u-a', eligible_categories: 'qualified_lead' },
+    { user_id: 'u-b', eligible_categories: '' },
+  ] });
+  const r = await call('get', '/office/mandate', { user: FOUNDER });
+  assert.equal(r.body.workforce.active_members, 2);
+  assert.equal(r.body.workforce.eligible_for_something, 1);
+  assert.equal(r.body.workforce.eligible_for_nothing, 1,
+    'a member eligible for nothing reads as staffed and is not');
+});
+
+test('an absent workforce table is absent, not an empty roster', async () => {
+  const e = new Error('relation "office_workforce" does not exist'); e.code = '42P01';
+  reset({ workforceThrows: e });
+  const r = await call('get', '/office/mandate', { user: FOUNDER });
+  assert.equal(r.body.workforce.state, 'absent');
+  assert.ok(!('active_members' in r.body.workforce), 'an absent table must not report a count');
+});
+
+test('overdue and unacknowledged assignments are reported separately', async () => {
+  reset({ attention: { overdue: [{ id: 'a1' }, { id: 'a2' }], unacknowledged: [{ id: 'a3' }] } });
+  const r = await call('get', '/office/mandate', { user: FOUNDER });
+  assert.equal(r.body.assignments.overdue, 2);
+  assert.equal(r.body.assignments.unacknowledged, 1);
+  assert.match(r.body.assignments.detail, /different/);
+});
+
+test('unassigned-work exceptions are counted as their own number', async () => {
+  reset({ exceptions: [
+    { id: 'ex-unassigned-co-1-qualified_lead-2026-12-12', reason: 'no eligible employee', sla_breached: true },
+    { id: 'ex-send-abc', reason: 'a send failed', sla_breached: false },
+  ] });
+  const r = await call('get', '/office/mandate', { user: FOUNDER });
+  assert.equal(r.body.exceptions.open, 2);
+  assert.equal(r.body.exceptions.unassigned_work, 1);
+  assert.equal(r.body.exceptions.breached, 1);
+});
+
+test('the mandate names where each expenditure limit lives', async () => {
+  reset();
+  const r = await call('get', '/office/mandate', { user: FOUNDER });
+  assert.ok('aggregate_daily_usd' in r.body.expenditure);
+  assert.ok('on_error' in r.body.expenditure);
+  assert.ok('pilot_total_usd' in r.body.expenditure, 'the pilot total is named beside the effective figure');
+  // Apollo is its own currency and nothing stores it, so the surface says so in its own field
+  // rather than in a sentence at the end of a note.
+  assert.equal(r.body.expenditure.apollo_credits.state, 'unaccounted');
+  assert.match(r.body.expenditure.apollo_credits.detail, /separate currency/);
+  assert.match(r.body.expenditure.note, /\$18 production \/ \$2 staging/);
+});
+
+test('an absent campaign table is reported as absent, not as zero campaigns', async () => {
+  reset({ campaignsAbsent: true });
+  const r = await call('get', '/office/mandate', { user: FOUNDER });
+  assert.equal(r.body.campaigns.state, 'absent',
+    'no mandate surface has ever been used is a reportable state, not zero campaigns');
+  assert.ok(Array.isArray(r.body.objectives), 'the readable half is still reported');
+});
+
+// ── no company, no mandate ──────────────────────────────────────────────────
+
+test('an ambiguous or missing company is a 409 on every write route', async () => {
+  for (const [method, routePath, body, params] of [
+    ['post', '/office/mandate/objectives', GOOD_OBJECTIVE, {}],
+    ['post', '/office/mandate/objectives/:id/activate', {}, { id: 'ob-1' }],
+    ['post', '/office/mandate/campaigns', GOOD_CAMPAIGN, {}],
+    ['post', '/office/mandate/campaigns/:id/activate', { approvalId: 'ap-1' }, { id: 'camp-1' }],
+  ]) {
+    reset({ company: { refusal: 'ambiguous_company', detail: '2 active companies' } });
+    const r = await call(method, routePath, { body, params, user: FOUNDER });
+    assert.equal(r.statusCode, 409, `${routePath} must refuse without one active company`);
+    assert.equal(r.body.refusal, 'ambiguous_company');
+  }
+});
+
+// ── THE CEILING THAT ACTUALLY BINDS ────────────────────────────────────────
+//
+// `aggregate_daily_usd` used to be the raw env var, so an UNSET variable reported `null` — which
+// reads as "no limit" and is the exact opposite of the truth: poolCapUsd falls back to the $20
+// pilot figure. These tests pin the effective figure and its source, because the $18/$2
+// production/staging partition exists only while that variable is set in each environment.
+// Saves and restores both the figure and the deployment signal, because these cases differ only
+// in whether the process looks deployed — and a leaked RAILWAY_PROJECT_ID would silently change
+// every later test in this file.
+async function withEnv(vars, fn) {
+  const prev = {};
+  for (const k of Object.keys(vars)) prev[k] = process.env[k];
+  for (const [k, v] of Object.entries(vars)) {
+    if (v === undefined) delete process.env[k]; else process.env[k] = v;
+  }
+  try { return await fn(); } finally {
+    for (const k of Object.keys(vars)) {
+      if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k];
+    }
+  }
+}
+
+test('an unset aggregate cap OUTSIDE a deployment reports the pilot figure, not null', async () => {
+  reset();
+  await withEnv({ LLM_AGGREGATE_DAILY_CAP_USD: undefined, RAILWAY_PROJECT_ID: undefined,
+    RAILWAY_ENVIRONMENT_NAME: undefined, RAILWAY_ENVIRONMENT: undefined,
+    RAILWAY_SERVICE_ID: undefined, NODE_ENV: 'test' }, async () => {
+    const r = await call('get', '/office/mandate', { user: FOUNDER });
+    assert.equal(r.body.expenditure.aggregate_daily_usd, 20,
+      'an unset variable must report the figure that binds, never null');
+    assert.equal(r.body.expenditure.aggregate_source, 'pilot_default');
+    assert.equal(r.body.expenditure.ceiling_configured, false);
+    assert.equal(r.body.expenditure.deployed_environment, false);
+  });
+});
+
+// ── THE CASE THE DIRECTIVE IS ABOUT ────────────────────────────────────────
+//
+// Production was in exactly this state on 2026-12-12: deployed, no figure, enforcing the whole
+// $20 pilot total from one of two deployments. The surface must now report a refusal rather than
+// a comfortable-looking $20.
+test('an unset aggregate cap IN a deployment reports a refusal, not the pilot total', async () => {
+  reset();
+  await withEnv({ LLM_AGGREGATE_DAILY_CAP_USD: undefined, RAILWAY_PROJECT_ID: 'proj_test' }, async () => {
+    const r = await call('get', '/office/mandate', { user: FOUNDER });
+    assert.equal(r.body.expenditure.aggregate_daily_usd, 0);
+    assert.equal(r.body.expenditure.aggregate_source, 'unconfigured_in_deployment');
+    assert.equal(r.body.expenditure.ceiling_configured, false);
+    assert.equal(r.body.expenditure.deployed_environment, true);
+    assert.match(r.body.expenditure.ceiling_note, /LLM_AGGREGATE_DAILY_CAP_USD/);
+  });
+});
+
+test('the authorized production share is reported as the set figure in a deployment', async () => {
+  reset();
+  await withEnv({ LLM_AGGREGATE_DAILY_CAP_USD: '18', RAILWAY_PROJECT_ID: 'proj_test' }, async () => {
+    const r = await call('get', '/office/mandate', { user: FOUNDER });
+    assert.equal(r.body.expenditure.aggregate_daily_usd, 18);
+    assert.equal(r.body.expenditure.aggregate_source, 'environment');
+    assert.equal(r.body.expenditure.ceiling_configured, true);
+    assert.equal(r.body.expenditure.pilot_total_usd, 20,
+      'the pilot total is still visible, so an $18 share is not mistaken for the whole budget');
+  });
+});
+
+test('a set aggregate cap is reported as the set figure, and named as set', async () => {
+  reset();
+  await withEnv({ LLM_AGGREGATE_DAILY_CAP_USD: '18' }, async () => {
+    const r = await call('get', '/office/mandate', { user: FOUNDER });
+    assert.equal(r.body.expenditure.aggregate_daily_usd, 18);
+    assert.equal(r.body.expenditure.aggregate_source, 'environment');
+    assert.equal(r.body.expenditure.ceiling_configured, true);
+  });
+});
+
+test('a junk aggregate cap does not report itself as an enforced figure', async () => {
+  // poolCapUsd falls back to the pilot figure on a non-finite or negative value, and the surface
+  // must report what binds rather than echoing the junk back as a ceiling.
+  reset();
+  const prev = process.env.LLM_AGGREGATE_DAILY_CAP_USD;
+  process.env.LLM_AGGREGATE_DAILY_CAP_USD = 'eighteen';
+  try {
+    const r = await call('get', '/office/mandate', { user: FOUNDER });
+    assert.equal(r.body.expenditure.aggregate_daily_usd, 20);
+  } finally {
+    if (prev === undefined) delete process.env.LLM_AGGREGATE_DAILY_CAP_USD;
+    else process.env.LLM_AGGREGATE_DAILY_CAP_USD = prev;
+  }
+});
+
+// ══ §3 — CREATION ESTABLISHES A PENDING CAMPAIGN-SPECIFIC AUTHORIZATION ════
+//
+// Founder directive 2026-12-12 §3: "Campaign creation must establish a pending campaign-specific
+// authorization request."
+//
+// Before this, nothing in the system created an approval ABOUT a campaign. That absence is why
+// activation had to accept an approval of some other kind — there was nothing else to point it at.
+
+test('creating a campaign prepares a pending authorization bound to it', async () => {
+  reset();
+  const r = await call('post', '/office/mandate/campaigns', { user: FOUNDER, body: GOOD_CAMPAIGN });
+  assert.equal(r.statusCode, 201);
+  assert.equal(r.body.authorization.status, 'pending');
+  assert.equal(r.body.authorization.approval_id, 'ap-camp-1');
+  assert.equal(r.body.authorization_refusal, null);
+
+  const prep = state.calls.find((c) => c.fn === 'prepare');
+  assert.ok(prep, 'an authorization was actually prepared, not merely reported');
+  assert.equal(prep.spec.actionKind, 'authorize_campaign');
+  assert.equal(prep.ctx.runId, 'run-1', 'the approval attaches to the run that will act');
+  // Bound to the exact terms the directive lists.
+  const p = prep.spec.actionPayload;
+  assert.equal(p.campaign_id, 'camp-1');
+  assert.equal(p.company_id, 'co-1');
+  assert.equal(p.terms_digest, 'td');
+  assert.equal(p.content_digest, 'cd');
+  assert.equal(p.sender_identity, 'sales@abiozen.com');
+  assert.deepEqual(p.recipient_scope, { fixture: true });
+  assert.equal(p.max_total, 50);
+  assert.equal(p.max_per_day, 10);
+  assert.equal(p.max_touches_per_recipient, 1);
+  assert.equal(p.expires_at, '2026-12-31T00:00:00Z');
+  assert.equal(p.operating_policy, 'founder_approves_external',
+    'the applicable operating policy comes from the objective and is bound into the approval');
+});
+
+test('the authorization is owned by the authenticated founder, so a self-approval is recorded as one', async () => {
+  reset();
+  await call('post', '/office/mandate/campaigns', { user: FOUNDER, body: GOOD_CAMPAIGN });
+  const prep = state.calls.find((c) => c.fn === 'prepare');
+  assert.equal(prep.spec.ownerUserId, FOUNDER.id,
+    'ownerUserId is the requester, so approving it is visibly a self-approval rather than an '
+    + 'anonymous one — §4 permits it for routine commercial campaigns WITH audit history');
+  assert.match(prep.spec.reason, /Authorize campaign camp-1/);
+  assert.match(prep.spec.reason, /50 total/);
+});
+
+test('a campaign with no objective is refused, because there is no policy to bind', async () => {
+  reset();
+  const { objectiveId, ...noObjective } = GOOD_CAMPAIGN;
+  const r = await call('post', '/office/mandate/campaigns', { user: FOUNDER, body: noObjective });
+  assert.equal(r.statusCode, 400);
+  assert.equal(r.body.code, 'objective_required');
+  assert.equal(state.calls.some((c) => c.fn === 'createCampaign'), false,
+    'and nothing was created');
+});
+
+test('an objective outside this company cannot supply the policy', async () => {
+  reset({ objective: null });
+  const r = await call('post', '/office/mandate/campaigns', { user: FOUNDER, body: GOOD_CAMPAIGN });
+  assert.equal(r.statusCode, 201, 'the draft still exists — it is harmless and cannot send');
+  assert.equal(r.body.authorization, null);
+  assert.equal(r.body.authorization_refusal.code, 'no_such_objective');
+  assert.match(r.body.note, /could NOT be created/);
+});
+
+test('a failure preparing the authorization is reported, never reported as success', async () => {
+  for (const [field, thrown, code] of [
+    ['beginRunThrows', Object.assign(new Error('objective is not active'), { code: 'objective_not_active' }), 'objective_not_active'],
+    ['prepareThrows', new Error('prepare requires a reason'), 'authorization_request_failed'],
+  ]) {
+    reset({ [field]: thrown });
+    const r = await call('post', '/office/mandate/campaigns', { user: FOUNDER, body: GOOD_CAMPAIGN });
+    assert.equal(r.statusCode, 201);
+    assert.equal(r.body.authorization, null);
+    assert.equal(r.body.authorization_refusal.code, code);
+    assert.match(r.body.note, /refuses any approval not bound to this campaign/,
+      'and the note says plainly that the draft cannot be activated');
+  }
+});
+
+// ══ ACTIVATION RELAYS A BINDING REFUSAL AS A REFUSAL, NOT A SERVER FAULT ═══
+
+test('an unbound approval is a 409 naming the binding that failed, not a 500', async () => {
+  for (const code of ['unrelated_approval', 'authorization_for_another_campaign',
+    'authorization_for_another_company', 'campaign_changed_since_authorization',
+    'no_such_approval', 'approval_not_granted', 'authorization_payload_unreadable']) {
+    reset({ activateThrows: Object.assign(new Error(`refused: ${code}`), { code }) });
+    const r = await call('post', '/office/mandate/campaigns/:id/activate',
+      { user: FOUNDER, params: { id: 'camp-1' }, body: { approvalId: 'ap-whatever' } });
+    assert.equal(r.statusCode, 409, code);
+    assert.equal(r.body.code, code);
+    assert.equal(r.body.ok, false);
+  }
+});
+
+test('an unreadable approval store is a 503, because it is not a statement about the request', async () => {
+  reset({ activateThrows: Object.assign(new Error('db down'), { code: 'authorization_unreadable' }) });
+  const r = await call('post', '/office/mandate/campaigns/:id/activate',
+    { user: FOUNDER, params: { id: 'camp-1' }, body: { approvalId: 'ap-1' } });
+  assert.equal(r.statusCode, 503);
+  assert.equal(r.body.code, 'authorization_unreadable');
+});
+
+test('an unexpected failure is still a 500 — the relay did not swallow everything', async () => {
+  reset({ activateThrows: new Error('something else entirely') });
+  const r = await call('post', '/office/mandate/campaigns/:id/activate',
+    { user: FOUNDER, params: { id: 'camp-1' }, body: { approvalId: 'ap-1' } });
+  assert.equal(r.statusCode, 500);
+  assert.equal(r.body.code, 'activate_failed');
+});
+
+// ══ THE PRIORITY THE SCHEMA WILL ACTUALLY ACCEPT ═══════════════════════════
+//
+// The route sent `Number(b.priority) : 1` — a NUMBER — while objectives carries
+// `CHECK (priority IN ('P0','P1','P2','P3'))`. Every objective creation therefore failed with a
+// 500 from Postgres, and this file did not notice because scope.createObjective is STUBBED here:
+// these tests assert what the route PASSES, and the schema is what ACCEPTS. The acceptance run
+// against a real migrated database found it on its first execution.
+//
+// Pinned against the schema's own vocabulary, read out of the DDL rather than restated, so a
+// change to either side fails here.
+
+const SCHEMA_DDL = require('../lib/office/schema').DDL.join('\n');
+
+test('the objective priority the route sends is one the schema accepts', async () => {
+  reset();
+  const r = await call('post', '/office/mandate/objectives', { user: FOUNDER, body: GOOD_OBJECTIVE });
+  assert.equal(r.statusCode, 201);
+  const sent = state.calls.find((c) => c.fn === 'createObjective').spec.priority;
+  const m = SCHEMA_DDL.match(/CONSTRAINT objectives_priority_check CHECK \(priority IN \(([^)]*)\)\)/);
+  assert.ok(m, 'the priority constraint is still in the DDL — if it moved, this test is pinned to nothing');
+  const allowed = m[1].split(',').map((s) => s.trim().replace(/^'|'$/g, ''));
+  assert.ok(allowed.includes(String(sent)),
+    `the route sent priority ${JSON.stringify(sent)}, which the schema does not accept (${allowed.join(', ')})`);
+  assert.equal(sent, 'P1', 'and the default is P1');
+});
+
+test('each priority the schema accepts is passed through unchanged', async () => {
+  for (const p of ['P0', 'P1', 'P2', 'P3', 'p2']) {
+    reset();
+    const r = await call('post', '/office/mandate/objectives',
+      { user: FOUNDER, body: { ...GOOD_OBJECTIVE, priority: p } });
+    assert.equal(r.statusCode, 201, p);
+    assert.equal(state.calls.find((c) => c.fn === 'createObjective').spec.priority, p.toUpperCase());
+  }
+});
+
+test('a priority the schema cannot store is a 400, not a 500 from Postgres', async () => {
+  for (const p of [1, 0, 'P9', 'urgent', 'high', -1, 'P', {}]) {
+    reset();
+    const r = await call('post', '/office/mandate/objectives',
+      { user: FOUNDER, body: { ...GOOD_OBJECTIVE, priority: p } });
+    assert.equal(r.statusCode, 400, `priority ${JSON.stringify(p)}`);
+    assert.equal(r.body.code, 'bad_priority');
+    assert.equal(state.calls.some((c) => c.fn === 'createObjective'), false,
+      'and nothing was attempted against the database');
+  }
+});
+
+// ══ PAUSING AN OBJECTIVE, WHICH HAD NO SURFACE AT ALL ══════════════════════
+//
+// The activate route hardcodes status 'active'. Nothing exposed 'paused', so the founder could
+// start autonomous work through the application and could not stop it — while a paused objective
+// IS refused at the execution boundary (execute.js, objective_not_active). A control nobody can
+// reach is the shape this codebase keeps finding in itself.
+
+test('the founder can pause an objective through the application', async () => {
+  reset({ objectiveStatus: { id: 'ob-1', status: 'paused' } });
+  const r = await call('post', '/office/mandate/objectives/:id/status',
+    { user: FOUNDER, params: { id: 'ob-1' }, body: { status: 'paused' } });
+  assert.equal(r.statusCode, 200);
+  assert.equal(r.body.objective.status, 'paused');
+  assert.equal(r.body.changed_by, FOUNDER.email);
+  const call0 = state.calls.find((c) => c.fn === 'ceoSetObjectiveStatus');
+  assert.equal(call0.args.status, 'paused');
+  assert.equal(call0.args.id, 'ob-1');
+  assert.equal(call0.args.actor, FOUNDER.email, 'and the change names the human who made it');
+  assert.match(r.body.note, /refused at the execution boundary/,
+    'the note says what pausing actually stops, so it is not read as merely descheduling');
+});
+
+test('the whole CEO vocabulary is reachable except activation', async () => {
+  for (const status of ['paused', 'draft', 'met', 'missed', 'cancelled']) {
+    reset({ objectiveStatus: { id: 'ob-1', status } });
+    const r = await call('post', '/office/mandate/objectives/:id/status',
+      { user: FOUNDER, params: { id: 'ob-1' }, body: { status } });
+    assert.equal(r.statusCode, 200, status);
+    assert.equal(state.calls.find((c) => c.fn === 'ceoSetObjectiveStatus').args.status, status);
+  }
+});
+
+test('the status route is not a second activation door', async () => {
+  reset();
+  const r = await call('post', '/office/mandate/objectives/:id/status',
+    { user: FOUNDER, params: { id: 'ob-1' }, body: { status: 'active' } });
+  assert.equal(r.statusCode, 400);
+  assert.equal(r.body.code, 'use_the_activate_route');
+  assert.equal(state.calls.some((c) => c.fn === 'ceoSetObjectiveStatus'), false,
+    'turning work ON stays the one route that names what it does');
+});
+
+test('a status the CEO vocabulary does not hold is refused before the database', async () => {
+  for (const status of ['suspended', 'stopped', '', undefined, 'DELETED', 42]) {
+    reset();
+    const r = await call('post', '/office/mandate/objectives/:id/status',
+      { user: FOUNDER, params: { id: 'ob-1' }, body: { status } });
+    assert.equal(r.statusCode, 400, JSON.stringify(status));
+    assert.equal(r.body.code, 'bad_status');
+    assert.equal(state.calls.some((c) => c.fn === 'ceoSetObjectiveStatus'), false);
+  }
+});
+
+test('status is case-insensitive, because a founder typing PAUSED means paused', async () => {
+  reset({ objectiveStatus: { id: 'ob-1', status: 'paused' } });
+  const r = await call('post', '/office/mandate/objectives/:id/status',
+    { user: FOUNDER, params: { id: 'ob-1' }, body: { status: '  PAUSED  ' } });
+  assert.equal(r.statusCode, 200);
+  assert.equal(state.calls.find((c) => c.fn === 'ceoSetObjectiveStatus').args.status, 'paused');
+});
+
+test('an objective in another company is a 404, not a silent no-op', async () => {
+  reset({ objectiveStatus: null });
+  const r = await call('post', '/office/mandate/objectives/:id/status',
+    { user: FOUNDER, params: { id: 'ob-elsewhere' }, body: { status: 'paused' } });
+  assert.equal(r.statusCode, 404);
+  assert.equal(r.body.code, 'no_such_objective');
+});

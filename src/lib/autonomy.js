@@ -456,6 +456,7 @@ const CRON_SCOPES = {
   // both are listed because an operator reaching for a halt should find it whether the process has
   // loaded the module yet or not.
   'abiozen-commercial-manager-shift':        { company: 'abiozen', agent: 'abiozen-commercial-manager' },
+  'abiozen-demand-pipeline':                 { company: 'abiozen', agent: 'abiozen-demand-pipeline' },
   // TWO watchdogs, both registered. They read different channels — the first `workflow_health`, the
   // second the C13 heartbeat ledger — so an unregistered one is not a tidier list, it is a cron the
   // kill switch cannot name and scopesForCron() cannot scope.

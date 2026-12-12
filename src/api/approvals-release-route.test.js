@@ -77,9 +77,14 @@ function resDouble() {
 // because the handler resolves the executor at call time — which is itself deliberate, so that the
 // module graph of this route file does not reach the mailer at load.
 async function run({ id = 'ap-1', body = {}, user = { email: 'naren@abiozen.com', role: 'admin' },
-  row = { id: 'ap-1', status: 'approved', resolved_at: new Date(), released_at: null },
+  // action_kind is part of the fixture now, not an omission: the handler DISPATCHES on it, and a
+  // row without one is an approval nothing is authorized to perform. The supplier kind is the
+  // default because that is what these tests are about.
+  row = { id: 'ap-1', status: 'approved', resolved_at: new Date(), released_at: null,
+    action_kind: 'send_rfq_email' },
   executorResult = { ok: true, sent: true }, executorThrows = null } = {}) {
   const calls = [];
+  const prospectCalls = [];
   const execPath = require.resolve('../lib/office/execute');
   const realExec = require.cache[execPath];
   require.cache[execPath] = {
@@ -87,8 +92,15 @@ async function run({ id = 'ap-1', body = {}, user = { email: 'naren@abiozen.com'
     filename: execPath,
     loaded: true,
     exports: {
+      ACTION_KIND: 'send_rfq_email',
+      PROSPECT_ACTION_KIND: 'send_prospect_outreach_email',
       executeApprovedAction: async (...args) => {
         calls.push(args);
+        if (executorThrows) throw new Error(executorThrows);
+        return executorResult;
+      },
+      executeApprovedProspectOutreach: async (...args) => {
+        prospectCalls.push(args);
         if (executorThrows) throw new Error(executorThrows);
         return executorResult;
       },
@@ -106,7 +118,7 @@ async function run({ id = 'ap-1', body = {}, user = { email: 'naren@abiozen.com'
     scope.approvalForReview = realReview;
     if (realExec) require.cache[execPath] = realExec; else delete require.cache[execPath];
   }
-  return { ...out, calls };
+  return { ...out, calls, prospectCalls };
 }
 
 // ── REGISTRATION AND GATING ─────────────────────────────────────────────────
@@ -131,7 +143,7 @@ test('authMiddleware runs before adminOnly, and both run before the handler', ()
 // ── 1. AN ID, AND NOTHING ELSE ──────────────────────────────────────────────
 
 test('the executor is given the approval id and the releasing actor — no destination', async () => {
-  const r = await run({ id: 'ap-77', body: { confirm: 'ap-77' }, row: { id: 'ap-77', status: 'approved', resolved_at: new Date(), released_at: null } });
+  const r = await run({ id: 'ap-77', body: { confirm: 'ap-77' }, row: { id: 'ap-77', status: 'approved', resolved_at: new Date(), released_at: null, action_kind: 'send_rfq_email' } });
   assert.equal(r.calls.length, 1, 'the executor should have been called exactly once');
   const [first, second] = r.calls[0];
   assert.equal(first, 'ap-77', 'the first argument must be the approval id');
@@ -145,7 +157,7 @@ test('no recipient, subject or body can be smuggled through the request body', a
   const r = await run({
     id: 'ap-9',
     body: { confirm: 'ap-9', to: 'attacker@example.invalid', subject: 'hi', body: 'x', recipients: ['a@b.c'] },
-    row: { id: 'ap-9', status: 'approved', resolved_at: new Date(), released_at: null },
+    row: { id: 'ap-9', status: 'approved', resolved_at: new Date(), released_at: null, action_kind: 'send_rfq_email' },
   });
   const passed = JSON.stringify(r.calls[0]);
   for (const leaked of ['attacker@example.invalid', 'subject', 'recipients']) {
@@ -285,7 +297,66 @@ test('an unidentifiable actor is refused before the executor is reached', async 
 // the handler never reaches the executor for any reason, so this proves the spy records a real call
 // on the one path that should reach it — without which every refusal test above is vacuous.
 test('the spy observes a call on the path that is meant to reach the executor', async () => {
-  const r = await run({ id: 'ap-5', body: { confirm: 'ap-5' }, row: { id: 'ap-5', status: 'approved', resolved_at: new Date(), released_at: null } });
+  const r = await run({ id: 'ap-5', body: { confirm: 'ap-5' }, row: { id: 'ap-5', status: 'approved', resolved_at: new Date(), released_at: null, action_kind: 'send_rfq_email' } });
   assert.equal(r.calls.length, 1, 'the spy records nothing at all — the refusal assertions prove nothing');
   assert.equal(r.calls[0][0], 'ap-5');
+});
+
+// ── DISPATCH BY ACTION KIND ─────────────────────────────────────────────────
+//
+// The review surface has recognised governed prospect outreach for some time, but this handler
+// called the supplier executor unconditionally — so the one kind the founder most needs to release
+// came back `unsupported_action_kind` from an executor that was never the right one to ask. These
+// tests assert the dispatch, and that EXACTLY ONE executor is entered per release: a release that
+// reached both would be two external attempts behind one typed confirmation.
+
+test('a supplier RFQ approval reaches the supplier executor and only that one', async () => {
+  const r = await run({ body: { confirm: 'ap-1' }, row: { id: 'ap-1', status: 'approved', resolved_at: new Date(),
+    released_at: null, action_kind: 'send_rfq_email' } });
+  assert.equal(r.calls.length, 1);
+  assert.equal(r.prospectCalls.length, 0);
+});
+
+test('a prospect-outreach approval reaches the prospect executor and only that one', async () => {
+  // The payload carries a digest and a signatory because validity() requires both of a
+  // digest-bearing kind and prospect outreach IS one — a fixture without them is refused as
+  // not_releasable before any dispatch, which is the gate working, not a dispatch failure.
+  const r = await run({ body: { confirm: 'ap-1' }, row: { id: 'ap-1', status: 'approved', resolved_at: new Date(),
+    released_at: null, action_kind: 'send_prospect_outreach_email',
+    action_payload: { transport_digest: 'sha256:abc', signed_by_email: 'naren@abiozen.com' } } });
+  assert.equal(r.prospectCalls.length, 1, 'this is the kind the founder needs to release');
+  assert.equal(r.calls.length, 0, 'the supplier executor must not see another kind');
+  // Still an id and an actor. No destination crosses this boundary for either kind.
+  assert.equal(r.prospectCalls[0][0], 'ap-1');
+  assert.deepEqual(Object.keys(r.prospectCalls[0][1]).sort(), ['releasedBy', 'requireExplicitRelease']);
+  assert.equal(r.prospectCalls[0][1].requireExplicitRelease, true,
+    'the hold must not be waived by the surface that releases');
+});
+
+test('an unrecognised action kind is refused here, not forwarded to an executor', async () => {
+  const r = await run({ body: { confirm: 'ap-1' }, row: { id: 'ap-1', status: 'approved', resolved_at: new Date(),
+    released_at: null, action_kind: 'send_invoice_email' } });
+  assert.equal(r.code, 409);
+  assert.equal(r.body.refusal, 'unsupported_action_kind');
+  assert.equal(r.body.sent, false);
+  assert.equal(r.calls.length, 0);
+  assert.equal(r.prospectCalls.length, 0);
+});
+
+test('an approval with no action kind recorded releases nothing', async () => {
+  const r = await run({ body: { confirm: 'ap-1' }, row: { id: 'ap-1', status: 'approved', resolved_at: new Date(),
+    released_at: null } });
+  assert.equal(r.code, 409);
+  assert.equal(r.body.refusal, 'unsupported_action_kind');
+  assert.equal(r.calls.length + r.prospectCalls.length, 0);
+});
+
+test('a prospect approval with no digest or signatory is refused before any dispatch', async () => {
+  const r = await run({ body: { confirm: 'ap-1' }, row: { id: 'ap-1', status: 'approved',
+    resolved_at: new Date(), released_at: null, action_kind: 'send_prospect_outreach_email',
+    action_payload: {} } });
+  assert.equal(r.code, 409);
+  assert.equal(r.body.code, 'not_releasable');
+  assert.equal(r.prospectCalls.length + r.calls.length, 0,
+    'an approval that cannot be tied to the bytes it authorises must not reach an executor');
 });

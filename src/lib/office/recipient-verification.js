@@ -146,7 +146,8 @@ const CONTRADICTABLE_COPIES = Object.freeze({
 // `rfq_id` is the instructive case: it names a real record, and an RFQ has MANY suppliers, so it
 // determines no single address. Listing it as unresolvable-by-design is more useful than omitting
 // it, because an omitted key would be reported as unknown and read as a bug.
-const REFERENCE_RESOLVERS = Object.freeze(['inquiry_id', 'order_id', 'supplier_id', 'quotation_id', 'quote_id']);
+const REFERENCE_RESOLVERS = Object.freeze(['inquiry_id', 'order_id', 'supplier_id', 'quotation_id', 'quote_id',
+  'research_contact_id']);
 
 const NON_DETERMINING_REFERENCES = Object.freeze({
   rfq_id: 'an RFQ addresses many suppliers, so it determines no single recipient; pass supplier_id',
@@ -239,7 +240,8 @@ async function attributeRecordsToCompany(ctx, deps = {}) {
   }
   if (rows.length > 1) {
     return refusal('company_attribution_unprovable',
-      `${rows.length} active companies exist and inquiries/orders/suppliers/inquiry_quotes carry no `
+      `${rows.length} active companies exist and inquiries/orders/suppliers/inquiry_quotes/`
+      + 'research_contacts carry no '
       + 'company_id column, so which company this record belongs to is UNKNOWN. Refusing rather '
       + 'than attributing it to the context\'s company by assumption. Resolving this needs a '
       + 'company column on the business tables, not a default here.',
@@ -369,8 +371,55 @@ async function resolveQuotation(id, deps) {
     kind: 'inquiry', viaInquiryId: rows[0].inquiry_id };
 }
 
+// ── A RESEARCH CONTACT, AND THE ONE EXTRA RULE IT NEEDS ──────────────────────
+//
+// "the enriched contact on this research organization" — the recipient of governed prospect
+// outreach. Same shape as the supplier resolver, with ONE additional refusal that the others do
+// not need:
+//
+//   research_contacts.email_status MUST be 'verified'.
+//
+// Apollo records its own verdict there: verified | unverified | likely_to_engage | null. Only the
+// first is a confirmed mailbox. `likely_to_engage` is the one to watch — it reads as a quality
+// signal and says NOTHING about whether the address is correct, being a propensity guess about a
+// person rather than a confirmation of their inbox.
+//
+// This lives HERE, in the release path, and not only in the preparation that built the approval.
+// A gate enforced solely at prepare time is a gate a hand-made approval walks around, and the
+// release must not depend on the preparation having been careful. It is the same reasoning that
+// put recipient verification in this module rather than in the two *-email-approval files.
+async function resolveResearchContact(id, deps) {
+  let rows;
+  try {
+    rows = (await q(deps)(
+      `SELECT id, email, email_status FROM research_contacts WHERE id = $1`, [id])).rows;
+  } catch (e) {
+    return refusal('records_unreadable', `research contact ${id} could not be read (${e && e.message})`);
+  }
+  if (!rows.length) return refusal('no_such_record', `no research contact ${id} exists`);
+  if (rows.length > 1) return refusal('ambiguous_record', `research contact ${id} matched ${rows.length} rows`);
+  const address = normalizeAddress(rows[0].email);
+  if (!address) {
+    return refusal('record_has_no_address',
+      `research contact ${id} records no email, so there is no recorded address to match against`);
+  }
+  if (!isWellFormed(address)) {
+    return refusal('record_address_unparseable',
+      `research contact ${id} records email '${address}', which is not a single well-formed address`);
+  }
+  if (rows[0].email_status !== 'verified') {
+    return refusal('record_address_unverified',
+      `research contact ${id} records email_status '${rows[0].email_status || 'null'}'. Only `
+      + "'verified' is a confirmed mailbox: a guessed address is a stranger's inbox if the guess is "
+      + 'wrong, and the bounce it earns counts against the campaign threshold protecting every '
+      + 'other recipient.');
+  }
+  return { verified: true, address, label: `research contact ${id}`, kind: 'research_contact' };
+}
+
 const RESOLVERS = Object.freeze({
   inquiry_id: resolveInquiry,
+  research_contact_id: resolveResearchContact,
   supplier_id: resolveSupplier,
   order_id: resolveOrder,
   quotation_id: resolveQuotation,
@@ -512,5 +561,5 @@ module.exports = {
   RECIPIENT_SHAPED, RECIPIENT_KEYS, NON_RECIPIENT_KEYS, SELF_ATTESTATION_KEYS,
   CONTRADICTABLE_COPIES, REFERENCE_RESOLVERS, NON_DETERMINING_REFERENCES,
   normalizeAddress, isWellFormed, addressesInPayload,
-  attributeRecordsToCompany, verifyRecipients,
+  attributeRecordsToCompany, verifyRecipients, resolveResearchContact,
 };

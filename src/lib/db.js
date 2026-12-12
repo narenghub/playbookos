@@ -1259,6 +1259,42 @@ async function migrateResearchIntelligencePhase3() {
       );
       CREATE INDEX IF NOT EXISTS idx_rout_study   ON research_outreach (study_id);
       CREATE INDEX IF NOT EXISTS idx_rout_contact ON research_outreach (contact_id);
+
+      -- ── OWNERSHIP OF A GENERATED PITCH ───────────────────────────────────
+      --
+      -- A generated pitch is a commercial ACT, so the company that authored it is recorded ON the
+      -- row rather than inferred through research_prospects. Inferring it would mean a draft's
+      -- author changes the day somebody releases the prospect, and a historical act whose owner
+      -- moves is not a record.
+      --
+      -- It lives here, not in src/lib/office/schema.js, because migrate-all.js runs the office
+      -- schema BEFORE this step: an ALTER on research_outreach over there raises 42P01 on a fresh
+      -- database and kills a required migration. The ownership table itself (research_prospects)
+      -- is over there, since it depends only on companies.
+      --
+      -- NULLable: rows that predate ownership keep NULL and are read as owned by nobody, never as
+      -- ours. Purely additive, so the rollback is dropping the column.
+      ALTER TABLE research_outreach ADD COLUMN IF NOT EXISTS company_id TEXT;
+      CREATE INDEX IF NOT EXISTS idx_rout_company ON research_outreach (company_id);
+
+      -- ⚠️ A KNOWN LIMIT, LEFT STANDING DELIBERATELY — AND WHAT HAS TO HAPPEN BEFORE IT BITES.
+      --
+      -- research_outreach still carries UNIQUE (study_id, contact_id). Once a SECOND company
+      -- drafts, that constraint makes the second company to pitch the same contact about the same
+      -- study lose its draft to the first company's row via ON CONFLICT DO UPDATE — one company
+      -- silently overwriting another's commercial content.
+      --
+      -- Not widened here, and the reason is the rollback rather than the effort: both live writers
+      -- (src/lib/agents/demand-pipeline/index.js and the research-intel route in src/api/routes.js)
+      -- say ON CONFLICT (study_id, contact_id), and an ON CONFLICT target must match an existing
+      -- unique index exactly. Dropping the constraint makes every draft insert fail 42P10 on any
+      -- container still running the previous deploy's code, so a migration that lands while the new
+      -- image fails to boot takes the draft step DOWN instead of degrading it.
+      --
+      -- Unreachable today: exactly one company generates drafts. BEFORE A SECOND ONE DOES, widen to
+      -- UNIQUE NULLS NOT DISTINCT (company_id, study_id, contact_id) — PG 18 supports it, and NULLS
+      -- NOT DISTINCT is required or the legacy NULL-company rows lose dedup entirely — and change
+      -- both ON CONFLICT targets in the same commit as the index.
     `);
     console.log('✅ Research-intelligence Phase 3 schema applied (research_organizations, research_contacts, research_outreach + clinical_studies.resolved_organization_id)');
   } catch (e) { console.error('Research-intel Phase 3 migration error:', e.message); }

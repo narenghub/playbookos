@@ -186,19 +186,63 @@ console.log(`${roles.length} roles\n`);
 // `approvals` IS NO LONGER LISTED — it landed, so it is the baseline.
 // 2026-12-07, EstateNex Property Intelligence (PR #3): the same TWO roles gain the four EstateNex
 // workspace pages, all on [["estatenex"]]. `estatenex-command` landed in the previous PR and is baseline.
-// 2026-12-11, EstateNex menu restored (founder, option 2): every EstateNex page is back in the section,
-// on the tiers it had at 18ab30c. Against d4cf89d the administrators regain the four plumbing pages and
-// the associate regains those four plus the Command Center. Nobody LOSES anything, and no other role changes.
+// ── TWO SETS OF GAINS AGAINST ONE BASELINE, SO THE RESOLUTION IS THE UNION ──
+//
+// 2026-12-11, EstateNex menu restored (founder, option 2): every EstateNex page is back in the
+// section, on the tiers it had at 18ab30c. Against d4cf89d the administrators regain the four
+// plumbing pages and the associate regains those four plus the Command Center.
+//
+// 2026-12-12, the Cloud Office work adds `workforce` and `my-work`. `workforce` goes to
+// super_admin and admin and ONLY those two: it sits in EXECUTIVE (access: admin + director), so a
+// director would see the section — but the page is named in the admin-only list inside
+// passesPageReads(), for the same reason 'decisions' is, because /api/workforce and
+// /api/workforce/report are adminOnly server-side and drawing the link for a director would offer
+// a door that 403s. If a director ever appears in this diff, the gate and the nav have drifted.
+//
+// `my-work` is listed here only for the roles that have an EXPECTED override; every other role
+// picks it up from defaultExpectedFor() below. An override must state EVERYTHING its role gains,
+// because it replaces the default rather than adding to it.
+//
+// Both changes are gains against the SAME baseline, so neither reduces the other: the EstateNex
+// pages and the two Cloud Office pages are simply both expected. Resolving this by picking one
+// side would have reported the other as an undeclared nav change.
+// ── AND THE ESTATENEX EXPECTATIONS ARE GONE, BECAUSE THE BASELINE MOVED ─────
+//
+// They were correct when written: at d4cf89d those pages were missing and the restoration added
+// them back, so each role GAINED them. The comparison baseline is now fc85574, which contains the
+// restoration — so they are BASELINE, not gains, and expecting them made every listed role expect
+// pages it already has. The checker said so precisely: super_admin and admin gain
+// "workforce, my-work", nothing else.
+//
+// This is the trap this file's own comment names, met for the second time in two days: a stale
+// expectation is harmless only while no role's nav differs, and becomes a wrong expectation the
+// moment one does. The rule it implies is worth stating — an EXPECTED entry describes a DIFFERENCE
+// from a baseline, so it has to be re-derived whenever the baseline advances, and it cannot be
+// carried forward across a reconciliation on the assumption that it still holds.
+//
+// estatenex_team has no entry at all now: its only gain is `my-work`, which defaultExpectedFor()
+// already gives every non-partner role. An override that merely restates the default is one more
+// place for the two to drift apart.
 const EXPECTED = {
-  super_admin:          { gained: ['estatenex-early', 'estatenex-sources', 'estatenex-runs', 'estatenex-import'], lost: [] },
-  admin:                { gained: ['estatenex-early', 'estatenex-sources', 'estatenex-runs', 'estatenex-import'], lost: [] },
-  estatenex_team:       { gained: ['estatenex-command', 'estatenex-early', 'estatenex-sources', 'estatenex-runs', 'estatenex-import'], lost: [] },
+  super_admin:          { gained: ['workforce', 'my-work'], lost: [] },
+  admin:                { gained: ['workforce', 'my-work'], lost: [] },
 };
+// 'my-work' is §2's employee surface and it lives in OPERATIONS, whose access is '*' — so EVERY
+// role gains it, and that is the point: an employee who cannot reach the page cannot see the work
+// they were given. Declared as the default rather than listed fifteen times, because the next role
+// added should inherit it without anybody remembering to.
+//
+// It is NOT a widening: every read behind it is scoped to the caller's own assignments at the
+// database, and a non-member is refused with a reason rather than shown an empty list.
+const DEFAULT_GAINED = ['my-work'];
+// The one role that does NOT gain it: a partner is an external party, not an employee, and the
+// server would refuse them. Declared so the exclusion is visible here rather than only in the SPA.
+const NO_MY_WORK = new Set(['partner']);
 // Retired to empty, because 'outreach' is now in the BASELINE. Left as-is it expected every unchanged
 // role to gain a page it already has — which is harmless only while no role's nav differs at all, and
 // becomes a wrong expectation the moment one does. EXPECTED[role] REPLACES this rather than merging, so
 // the entries above must each list their full gained set.
-const DEFAULT_EXPECTED = { gained: [], lost: [] };
+const defaultExpectedFor = (role) => ({ gained: NO_MY_WORK.has(role) ? [] : DEFAULT_GAINED, lost: [] });
 const linksOf = (html) => [...html.matchAll(/navigate\('([^']+)'\)/g)].map(m => m[1]);
 
 let mismatched = 0, added = 0, accepted = 0;
@@ -219,7 +263,7 @@ for (const role of roles) {
   // anything about what actually changed.
   const gained = linksOf(b).filter(x => !linksOf(a).includes(x));
   const lost = linksOf(a).filter(x => !linksOf(b).includes(x));
-  const exp = EXPECTED[role] || DEFAULT_EXPECTED;
+  const exp = EXPECTED[role] || defaultExpectedFor(role);
   const matches = exp && String(exp.gained.slice().sort()) === String(gained.slice().sort())
                       && String(exp.lost.slice().sort()) === String(lost.slice().sort());
   if (matches) {

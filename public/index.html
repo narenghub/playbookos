@@ -997,6 +997,7 @@ const NAV_SECTIONS = [
   {title:'EXECUTIVE', access:['admin','director'], items:[
     {id:'command-center', label:'Command Center', icon:'🎯'},
     {id:'dashboard', label:'Dashboard', icon:'📊'},
+    {id:'workforce', label:'Workforce', icon:'👥'},
     // NOT FIRST, deliberately. firstNavPage() returns the first visible item of the first
     // visible section, so putting a page at the top of EXECUTIVE changes where every admin
     // LANDS. Placed here it is one click away and the landing page is unchanged.
@@ -1057,6 +1058,7 @@ const NAV_SECTIONS = [
   // shows the lists the viewer can see, so a partner sees their own events and nothing else, and no
   // product owns it. It is scoped by the same boundary as everything else, so '*' widens nothing.
   {title:'OPERATIONS', access:'*', items:[
+    {id:'my-work', label:'My Work', icon:'📋'},
     {id:'my-tasks', label:'My Tasks', icon:'✓'},
     {id:'my-kpis', label:'My KPIs', icon:'📈'},
     {id:'my-performance', label:'My Performance', icon:'🥇'},
@@ -1197,7 +1199,14 @@ function passesPageReads(pageId, role, tiers) {
   // door that 403s, and a nav rule that let them THROUGH would be a disclosure change dressed as
   // a sidebar entry. Named here rather than given tier requirements because tiers describe
   // product reads, and this page is not a product's.
-  if (['decisions', 'spend', 'approvals', 'autonomy'].indexOf(pageId) !== -1) return role === 'admin' || role === 'super_admin';
+  if (['decisions', 'spend', 'approvals', 'autonomy', 'workforce'].indexOf(pageId) !== -1) return role === 'admin' || role === 'super_admin';
+  // 'my-work' is for our own people. A PARTNER is not an employee and can never hold a row in the
+  // workforce directory, so the server refuses them by design — and a nav entry whose only
+  // possible outcome is a refusal is the thing the paragraph above exists to avoid. Hidden from
+  // the partner role only; every internal role keeps it, because an employee who cannot reach the
+  // page cannot see the work they were given. Narrowing, so it is checked BEFORE the admin
+  // short-circuit like the rule above it.
+  if (pageId === 'my-work') return role !== 'partner';
   if (role === 'admin' || role === 'super_admin') return true; // admins pass every read
   const reqs = NAV_PAGE_REQS[pageId];
   if (!reqs) return true;                 // no tier-gated implied reads -> always passes
@@ -1223,7 +1232,7 @@ function passesPageReads(pageId, role, tiers) {
 // platform + me are NOT products: they render to the right of the product tabs, separated.
 const PRODUCTS = [
   { key:'abiozen',  label:'Abiozen',  icon:'🧪', kind:'product',
-    pages:['command-center','dashboard','decisions','approvals','autonomy','spend','performance','revenue','sales-pipeline','reorder-agent','inquiry-agent','apollo-outreach','email-engine','market-intelligence','procurement-agent','meet-agent','research-agent','clinical-demand-intelligence','research-institutions','lab-connect','lab-connect-agent','seo-intelligence','seo-content','linkedin-content','cphi-milan','scope-europe','prpa-command','prpa-tracker','federal-workflow'] },
+    pages:['command-center','dashboard','workforce','decisions','approvals','autonomy','spend','performance','revenue','sales-pipeline','reorder-agent','inquiry-agent','apollo-outreach','email-engine','market-intelligence','procurement-agent','meet-agent','research-agent','clinical-demand-intelligence','research-institutions','lab-connect','lab-connect-agent','seo-intelligence','seo-content','linkedin-content','cphi-milan','scope-europe','prpa-command','prpa-tracker','federal-workflow'] },
   { key:'golfnex',  label:'GolfNex',  icon:'⛳', kind:'product', pages:['content-studio','prospects'] },
   { key:'favly',    label:'Favly',    icon:'💇', kind:'product', pages:['prospects'] },
   { key:'linkabl',  label:'Linkabl',  icon:'🧑‍💼', kind:'product', pages:['prospects'] },
@@ -1242,7 +1251,7 @@ const PRODUCTS = [
   // execution-graph, decision-engine, my-activity) — they stay non-navigable and never surface
   // in product mode either (pageVisibleToRole is false for anything not in the classic nav).
   { key:'platform', label:'Platform', icon:'⚙️', kind:'global', pages:['team','agent-control','settings','sku-economics','data-pipeline','execution-graph','decision-engine'] },
-  { key:'me',       label:'Me',       icon:'👤', kind:'global', pages:['my-tasks','my-kpis','my-performance','my-activity','outreach'] },
+  { key:'me',       label:'Me',       icon:'👤', kind:'global', pages:['my-work','my-tasks','my-kpis','my-performance','my-activity','outreach'] },
 ];
 // DEFAULT ON as of the final nav model. The product shell IS the nav now: held products, plus Platform
 // for a super admin, plus Me.
@@ -1983,7 +1992,7 @@ function navigate(page) {
   document.querySelectorAll('#nav-links a').forEach(a => a.classList.remove('active'));
   const el = document.getElementById('nav-'+page);
   if (el) el.classList.add('active');
-  const titles = {decisions:'Decision Queue',approvals:'Approvals',autonomy:'Operating Policies',spend:'AI Spend',dashboard:'Dashboard','command-center':'Command Center','agent-control':'Agent Control','ai-insights':'AI Insights','seo-intelligence':'SEO Intelligence','seo-content':'SEO Content','linkedin-content':'LinkedIn Content','my-tasks':'My Tasks','performance':'Performance','my-performance':'My Performance','my-kpis':'My KPIs','my-activity':'My Activity',outreach:'Outreach',playbook:'Playbook',milestones:'Milestones',revenue:'Revenue & Orders','sales-pipeline':'Sales Pipeline','reorder-agent':'Reorder Agent','inquiry-agent':'Inquiry Agent','apollo-outreach':'Apollo Outreach',prospects:'Prospects','market-intelligence':'Market Intelligence','procurement-agent':'Procurement Agent','meet-agent':'Google Meet Agent','research-agent':'Research Agent','clinical-demand-intelligence':'Clinical Demand Intelligence','research-institutions':'Research Institutions','lab-connect':'LabConnect','lab-connect-agent':'LabConnect Agent','content-studio':'Content Studio','prpa-command':'Federal Pipeline','prpa-tracker':'Federal Contracts','federal-workflow':'Federal Workflow','cphi-milan':'CPHI Milan 2026','scope-europe':'SCOPE Europe 2026','aros-establishments':'FDA Establishments','sitenex-prospects':'SiteNex Prospects','sitenex-deals':'SiteNex Deals','sitenex-contracts':'SiteNex Contracts','sitenex-partners':'SiteNex Partners','sitenex-packages':'SiteNex Packages','estatenex-command':'EstateNex Command Center','estatenex-find':'Find Properties','estatenex-early':'Early Acquisition','estatenex-sources':'Sources and Approvals','estatenex-runs':'Collection History','estatenex-import':'Imports','email-engine':'Email Engine',team:'Team Management','decision-engine':'Automation Rules','employee-activity':'Employee Activity','sku-economics':'SKU Economics','data-pipeline':'Data Pipeline','execution-graph':'Execution Graph',settings:'Settings'};
+  const titles = {decisions:'Decision Queue',approvals:'Approvals',autonomy:'Operating Policies',spend:'AI Spend',dashboard:'Dashboard','command-center':'Command Center',workforce:'Workforce','agent-control':'Agent Control','ai-insights':'AI Insights','seo-intelligence':'SEO Intelligence','seo-content':'SEO Content','linkedin-content':'LinkedIn Content','my-work':'My Work','my-tasks':'My Tasks','performance':'Performance','my-performance':'My Performance','my-kpis':'My KPIs','my-activity':'My Activity',outreach:'Outreach',playbook:'Playbook',milestones:'Milestones',revenue:'Revenue & Orders','sales-pipeline':'Sales Pipeline','reorder-agent':'Reorder Agent','inquiry-agent':'Inquiry Agent','apollo-outreach':'Apollo Outreach',prospects:'Prospects','market-intelligence':'Market Intelligence','procurement-agent':'Procurement Agent','meet-agent':'Google Meet Agent','research-agent':'Research Agent','clinical-demand-intelligence':'Clinical Demand Intelligence','research-institutions':'Research Institutions','lab-connect':'LabConnect','lab-connect-agent':'LabConnect Agent','content-studio':'Content Studio','prpa-command':'Federal Pipeline','prpa-tracker':'Federal Contracts','federal-workflow':'Federal Workflow','cphi-milan':'CPHI Milan 2026','scope-europe':'SCOPE Europe 2026','aros-establishments':'FDA Establishments','sitenex-prospects':'SiteNex Prospects','sitenex-deals':'SiteNex Deals','sitenex-contracts':'SiteNex Contracts','sitenex-partners':'SiteNex Partners','sitenex-packages':'SiteNex Packages','estatenex-command':'EstateNex Command Center','estatenex-find':'Find Properties','estatenex-early':'Early Acquisition','estatenex-sources':'Sources and Approvals','estatenex-runs':'Collection History','estatenex-import':'Imports','email-engine':'Email Engine',team:'Team Management','decision-engine':'Automation Rules','employee-activity':'Employee Activity','sku-economics':'SKU Economics','data-pipeline':'Data Pipeline','execution-graph':'Execution Graph',settings:'Settings'};
   document.getElementById('page-title').textContent = titles[page] || page;
   if (productNavEnabled()) updateBreadcrumb(page);   // presentation-only chrome hook; no-op when flag OFF
   // keep the help panel's facts true rather than stale
@@ -3543,6 +3552,191 @@ window.prpaImportCsv = async function prpaImportCsv() {
   }
 };
 
+// ── WORKFORCE DIRECTORY HANDLERS ────────────────────────────────────────────
+//
+// `window.name = async function name(...)` and not a bare `async function`. Annex B hoists a plain
+// function declaration out of a block but NOT an async one, so an async handler named by an inline
+// onclick throws ReferenceError on click and does nothing visible — which is the failure mode
+// CLAUDE.md records for this file.
+window.wfReset = function wfReset() {
+  const set = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+  ['wf-user','wf-name','wf-tz','wf-days','wf-start','wf-end','wf-cap','wf-away','wf-awayreason','wf-resp']
+    .forEach(id => set(id, ''));
+  document.querySelectorAll('.wf-cat').forEach(c => { c.checked = false; });
+  const act = document.getElementById('wf-active'); if (act) act.checked = true;
+  const t = document.getElementById('wf-form-title'); if (t) t.textContent = 'Add an employee';
+  const m = document.getElementById('wf-msg'); if (m) m.textContent = '';
+};
+
+window.wfEdit = function wfEdit(userId) {
+  const m = (window._wfMembers || []).find(x => x.user_id === userId);
+  if (!m) return;
+  const set = (id, v) => { const el = document.getElementById(id); if (el) el.value = (v == null ? '' : v); };
+  set('wf-user', m.user_id);
+  set('wf-name', m.display_name);
+  set('wf-tz', m.timezone);
+  set('wf-days', m.work_days);
+  set('wf-start', m.work_start_hour);
+  set('wf-end', m.work_end_hour);
+  set('wf-cap', m.max_open_items);
+  // A timestamptz rendered into a date input needs the date part only, or the field stays empty and
+  // saving would silently clear somebody's recorded leave.
+  set('wf-away', m.unavailable_until ? String(m.unavailable_until).slice(0, 10) : '');
+  set('wf-awayreason', m.unavailable_reason);
+  set('wf-resp', m.responsibilities);
+  const want = (m.eligible_categories || '').split(',').map(s => s.trim()).filter(Boolean);
+  document.querySelectorAll('.wf-cat').forEach(c => { c.checked = want.indexOf(c.value) !== -1; });
+  const act = document.getElementById('wf-active'); if (act) act.checked = !!m.active;
+  const t = document.getElementById('wf-form-title');
+  if (t) t.textContent = 'Editing ' + (m.display_name || m.user_id);
+  const msg = document.getElementById('wf-msg'); if (msg) msg.textContent = '';
+  window.scrollTo({ top: document.body.scrollHeight / 2, behavior: 'smooth' });
+};
+
+window.wfSave = async function wfSave() {
+  const msg = document.getElementById('wf-msg');
+  const val = id => { const el = document.getElementById(id); return el ? el.value.trim() : ''; };
+  const userId = val('wf-user');
+  if (!userId) { if (msg) { msg.style.color = '#dc2626'; msg.textContent = 'A user id is required.'; } return; }
+
+  const start = val('wf-start');
+  const end = val('wf-end');
+  // Half a window is not a window. Caught here as well as server-side so the person is told
+  // immediately rather than by a 400 after a round trip.
+  if ((start === '') !== (end === '')) {
+    if (msg) { msg.style.color = '#dc2626'; msg.textContent = 'Working hours need both a start and an end, or neither.'; }
+    return;
+  }
+
+  const cats = [...document.querySelectorAll('.wf-cat')].filter(c => c.checked).map(c => c.value);
+  const away = val('wf-away');
+  const body = {
+    user_id: userId,
+    display_name: val('wf-name') || null,
+    responsibilities: val('wf-resp') || null,
+    eligible_categories: cats.join(','),
+    timezone: val('wf-tz') || null,
+    work_days: val('wf-days') || null,
+    work_start_hour: start === '' ? null : Number(start),
+    work_end_hour: end === '' ? null : Number(end),
+    max_open_items: val('wf-cap') === '' ? null : Number(val('wf-cap')),
+    // A date input gives a local date; sent as an explicit UTC instant so "away until the 20th"
+    // does not become the 19th for whoever reads it in another zone.
+    unavailable_until: away ? new Date(away + 'T00:00:00Z').toISOString() : null,
+    unavailable_reason: val('wf-awayreason') || null,
+    active: !!(document.getElementById('wf-active') || {}).checked
+  };
+
+  if (msg) { msg.style.color = '#666'; msg.textContent = 'Saving…'; }
+  try {
+    const res = await API('/workforce', { method: 'POST', body: JSON.stringify(body) });
+    // API() IS `.then(r => r.json())` — IT NEVER THROWS ON A NON-2xx. A 400 arrives here as an
+    // ordinary object with `error` on it, so a try/catch alone treats every refusal as a success:
+    // the first version of this handler navigated away on "no such user", which re-rendered the
+    // page and wiped the very message explaining why nothing was saved.
+    if (!res || res.error) {
+      if (msg) {
+        msg.style.color = '#dc2626';
+        msg.textContent = 'Not saved: ' + ((res && (res.detail || res.error)) || 'no response');
+      }
+      return;
+    }
+    if (msg) {
+      msg.style.color = res.warning ? '#b45309' : '#166534';
+      msg.textContent = (res.warning ? res.warning + ' ' : '')
+        + (cats.length
+          ? 'Saved. The next AI COO shift assigns within these rules.'
+          : 'Saved — but with NO eligible categories this person is eligible for nothing.');
+    }
+    // Re-render so the directory shows the change — but AFTER the message is set, and only on a
+    // real success, because navigate() replaces the element the message lives in.
+    const keep = msg ? { color: msg.style.color, text: msg.textContent } : null;
+    await navigate('workforce');
+    const after = document.getElementById('wf-msg');
+    if (after && keep) { after.style.color = keep.color; after.textContent = keep.text; }
+  } catch (e) {
+    if (msg) { msg.style.color = '#dc2626'; msg.textContent = 'Not saved: ' + e.message; }
+  }
+};
+
+// ── MY WORK: the employee's own commercial worklist (§2) ────────────────────
+//
+// Assigned onto `window` as named async function expressions. An inline onclick resolves against
+// the global scope, and Annex B hoists a plain `function` out of a block but NOT an `async
+// function` — a block-scoped async handler throws ReferenceError on click and does nothing
+// visible, which is the SPA defect this file's own header warns about.
+//
+// Every handler re-renders the page rather than patching the row, because the server decides what
+// the caller may now see: a completed item leaves their list, and a patched row would stay on
+// screen with buttons that no longer apply.
+//
+// API() NEVER THROWS ON A NON-2xx — it resolves the JSON — so each handler inspects the body. A
+// 403 read as success is how a revoked employee would watch their work tick along while the server
+// refused every write.
+window.mwSay = function mwSay(msg, bad) {
+  const el = document.getElementById('mw-msg');
+  if (el) { el.textContent = msg; el.style.color = bad ? '#c0392b' : '#1e7e34'; }
+};
+// Each handler takes THE CLICKED ELEMENT and reads the identity off a data- attribute, rather
+// than having an item key interpolated into the onclick string. Two reasons, and the second is why
+// it changed: a key with a quote in it would break the attribute, and
+// src/lib/inline-handlers.test.js reads the onclick text to prove every named function is
+// reachable from the global scope — an interpolated `' + esc(x) + '` made it see `esc` as a
+// handler and fail. No interpolation, nothing to escape, nothing to misparse.
+window.mwAck = async function mwAck(el) {
+  const itemKey = (el && el.dataset && el.dataset.itemKey) || '';
+  const r = await API('/worklist/acknowledge', { method: 'POST', body: JSON.stringify({ item_key: itemKey }) })
+    .catch(e => ({ error: e.message }));
+  if (!r || r.error || r.acknowledged !== true) {
+    return window.mwSay((r && (r.error || r.detail)) || 'could not acknowledge', true);
+  }
+  await pages['my-work']();
+  return window.mwSay('Acknowledged. Nobody was notified.');
+};
+window.mwProgress = async function mwProgress(el) {
+  const assignmentId = (el && el.dataset && el.dataset.assignmentId) || '';
+  const input = document.getElementById('mw-note-' + assignmentId);
+  const note = input ? String(input.value || '').trim() : '';
+  if (!note) return window.mwSay('Write what has happened before saving progress.', true);
+  const r = await API('/worklist/progress', { method: 'POST',
+    body: JSON.stringify({ assignment_id: assignmentId, note }) }).catch(e => ({ error: e.message }));
+  if (!r || r.error || r.recorded !== true) {
+    return window.mwSay((r && (r.error || r.detail)) || 'could not save progress', true);
+  }
+  await pages['my-work']();
+  return window.mwSay('Progress saved. This contacts nobody.');
+};
+window.mwComplete = async function mwComplete(el) {
+  const itemKey = (el && el.dataset && el.dataset.itemKey) || '';
+  const r = await API('/worklist/complete', { method: 'POST', body: JSON.stringify({ item_key: itemKey }) })
+    .catch(e => ({ error: e.message }));
+  if (!r || r.error || r.completed !== true) {
+    return window.mwSay((r && (r.error || r.detail)) || 'could not complete', true);
+  }
+  await pages['my-work']();
+  return window.mwSay('Completed. It has left your list.');
+};
+window.mwAppt = async function mwAppt(el) {
+  const itemKey = (el && el.dataset && el.dataset.itemKey) || '';
+  const when = document.getElementById('mw-when-' + itemKey);
+  const subj = document.getElementById('mw-subj-' + itemKey);
+  const t = when ? String(when.value || '') : '';
+  const sj = subj ? String(subj.value || '').trim() : '';
+  if (!t) return window.mwSay('Pick a date and time for the follow-up.', true);
+  if (!sj) return window.mwSay('Say what the follow-up is for.', true);
+  const at = new Date(t);
+  if (isNaN(at.getTime())) return window.mwSay('That date could not be read.', true);
+  const r = await API('/my-appointments', { method: 'POST',
+    body: JSON.stringify({ related_item_key: itemKey, subject: sj, scheduled_at: at.toISOString() }) })
+    .catch(e => ({ error: e.message }));
+  if (!r || r.error || r.created !== true) {
+    return window.mwSay((r && (r.error || r.detail)) || 'could not save the follow-up', true);
+  }
+  await pages['my-work']();
+  return window.mwSay('Follow-up recorded as proposed. No invitation was sent and the customer was '
+    + 'not contacted.');
+};
+
 const pages = {
 
 // ── DASHBOARD ─────────────────────────────────────────────────────────────────
@@ -3638,14 +3832,254 @@ async dashboard() {
 },
 
 // ── COMMAND CENTER (admin) ────────────────────────────────────────────────────
+// ── MY WORK (§2) ──────────────────────────────────────────────────────────
+//
+// Declared as a method inside this object literal, which is valid shorthand here — unlike a
+// `function` DECLARATION, which would be a syntax error and would take the whole app down.
+//
+// The page shows the caller's own assigned commercial items and nothing else. That is enforced on
+// the server, at the database; this is the surface, and a surface is not a security control. What
+// it adds is honesty about what each button does: none of them contacts anybody.
+async 'my-work'() {
+  document.getElementById('content').innerHTML = '<p style="color:#888;padding:20px">Loading your work…</p>';
+  const [wl, appts] = await Promise.all([
+    API('/my-worklist').catch(e => ({ error: e.message })),
+    API('/my-appointments').catch(e => ({ error: e.message })),
+  ]);
+  const esc = s => String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+
+  // A refusal is shown as a refusal. "You have no work" and "you may not act on your work" are
+  // different facts, and rendering the second as an empty list is how somebody sits waiting for an
+  // assignment they already hold.
+  if (wl && wl.error) {
+    const code = wl.code || '';
+    const why = code === 'not_a_member'
+      ? 'You are not in this company&#39;s workforce directory yet. An administrator adds people before they can hold commercial work.'
+      : code === 'membership_revoked'
+        ? 'Your workforce membership is inactive. Any work you hold is unchanged, but you cannot act on it until an administrator reactivates you.'
+        : code === 'membership_unreadable'
+          ? 'Your membership could not be checked just now, so access is refused rather than assumed. Try again shortly.'
+          : esc(wl.error);
+    document.getElementById('content').innerHTML =
+      '<div style="padding:20px;max-width:900px"><h2>My Work</h2>'
+      + '<p style="color:#c0392b;max-width:60ch">' + why + '</p></div>';
+    return;
+  }
+
+  const items = (wl && wl.items) || [];
+  const orphaned = (wl && wl.orphaned) || [];
+  const myAppts = (appts && appts.appointments) || [];
+  const stamp = v => { const d = new Date(v); return isNaN(d.getTime()) ? '' : d.toISOString().slice(0, 16).replace('T', ' '); };
+
+  const rows = items.map(it => {
+    const a = it.assignment || {};
+    const due = a.due_at ? new Date(a.due_at) : null;
+    const overdue = due && !isNaN(due.getTime()) && due.getTime() < Date.now();
+    const seen = !!a.acknowledged_at;
+    return '<div style="border:1px solid #ddd;border-radius:6px;padding:14px;margin-bottom:12px;background:#fff">'
+      + '<div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap">'
+      + '<div><strong>' + esc(it.title || it.id) + '</strong>'
+      + '<div style="color:#666;font-size:13px">' + esc(a.category || '')
+      + (due ? ' · due ' + esc(stamp(a.due_at)) + (overdue ? ' (overdue)' : '') : ' · no due date')
+      + '</div></div>'
+      + '<div style="font-size:12px;color:' + (seen ? '#1e7e34' : '#b8860b') + '">'
+      + (seen ? 'acknowledged' : 'not yet acknowledged') + '</div></div>'
+      + (it.evidence ? '<p style="margin:8px 0;color:#333">' + esc(it.evidence) + '</p>' : '')
+      + (Array.isArray(it.missing) && it.missing.length
+        ? '<p style="margin:8px 0;color:#b8860b;font-size:13px">Missing before this can go further: '
+          + esc(it.missing.join(', ')) + '</p>' : '')
+      + (a.note ? '<p style="margin:6px 0;color:#555;font-size:13px">Assigned with: ' + esc(a.note) + '</p>' : '')
+      + (a.progress_note ? '<p style="margin:6px 0;color:#333;font-size:13px"><em>Last update'
+          + (a.progress_at ? ' ' + esc(stamp(a.progress_at)) : '') + ':</em> ' + esc(a.progress_note) + '</p>' : '')
+      + '<div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">'
+      + (seen ? '' : '<button data-item-key="' + esc(it.id) + '" onclick="mwAck(this)">I have seen this</button>')
+      + '<input id="mw-note-' + esc(a.id) + '" placeholder="what has happened" style="flex:1;min-width:200px;padding:6px">'
+      + '<button data-assignment-id="' + esc(a.id) + '" onclick="mwProgress(this)">Save progress</button>'
+      + '<button data-item-key="' + esc(it.id) + '" onclick="mwComplete(this)">Done</button>'
+      + '</div>'
+      + '<div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">'
+      + '<input id="mw-subj-' + esc(it.id) + '" placeholder="follow-up subject" style="flex:1;min-width:160px;padding:6px">'
+      + '<input id="mw-when-' + esc(it.id) + '" type="datetime-local" style="padding:6px">'
+      + '<button data-item-key="' + esc(it.id) + '" onclick="mwAppt(this)">Propose a follow-up</button>'
+      + '</div></div>';
+  }).join('');
+
+  document.getElementById('content').innerHTML =
+    '<div style="padding:20px;max-width:900px">'
+    + '<h2>My Work</h2>'
+    + '<p style="color:#666;max-width:70ch">Commercial items assigned to you. This page shows nothing '
+    + 'else — no organization-wide figures, no colleague&#39;s assignments and no supplier records. '
+    + 'And nothing here contacts a customer: the buttons record what you have done.</p>'
+    + '<div id="mw-msg" style="min-height:20px;margin:8px 0;font-size:14px"></div>'
+    + (items.length ? rows
+      : '<p style="color:#666">You hold no live commercial assignments. That is an empty list of '
+        + 'YOUR work, not an empty company.</p>')
+    + (orphaned.length
+      ? '<div style="margin-top:16px;padding:12px;border:1px dashed #b8860b;border-radius:6px">'
+        + '<strong>Assigned to you, but the underlying record has moved</strong><ul>'
+        + orphaned.map(o => '<li>' + esc(o.item_key) + ' — ' + esc(o.detail) + '</li>').join('')
+        + '</ul><p style="font-size:13px;color:#666;margin:0">Reported rather than dropped: the work '
+        + 'was given to you, so losing it silently would be worse than saying so.</p></div>' : '')
+    + '<h3 style="margin-top:24px">My follow-ups</h3>'
+    + (myAppts.length
+      ? '<ul>' + myAppts.map(ap => '<li>' + esc(stamp(ap.scheduled_at)) + ' — ' + esc(ap.subject)
+          + ' <span style="color:#666">(' + esc(ap.status) + ')</span></li>').join('') + '</ul>'
+      : '<p style="color:#666">None. A follow-up you propose here is recorded against your own work '
+        + 'and sends no invitation.</p>')
+    + '</div>';
+},
+
+async workforce() {
+  document.getElementById('content').innerHTML = '<p style="color:#888;padding:20px">Loading Workforce…</p>';
+  const [dir, report] = await Promise.all([
+    API('/workforce').catch(e => ({error:e.message})),
+    API('/workforce/report').catch(e => ({error:e.message}))
+  ]);
+
+  const esc = s => String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+
+  if (dir.error) {
+    document.getElementById('content').innerHTML =
+      `<div class="card" style="background:#fef2f2;border:2px solid #dc2626">
+         <div style="font-weight:700;color:#dc2626">The workforce directory could not be read</div>
+         <div style="font-size:12px;color:#7f1d1d;margin-top:6px">${esc(dir.error)}</div>
+         <div style="font-size:12px;color:#7f1d1d;margin-top:6px">This is NOT an empty directory. Nothing was changed.</div>
+       </div>`;
+    return;
+  }
+
+  const members = dir.members || [];
+  const cats = dir.categories || [];
+  window._wfCats = cats;
+  window._wfMembers = members;
+
+  // THE EMPTY STATE SAYS WHAT THE SYSTEM WILL DO, because an empty directory is the normal
+  // starting state and the automatic assignment's refusal to invent a person reads like a fault.
+  const emptyNote = members.length ? '' : `
+    <div class="card" style="background:#fffbeb;border:1px solid #f59e0b;margin-bottom:16px">
+      <div style="font-weight:700;color:#92400e">Nobody is in the directory yet</div>
+      <div style="font-size:12px;color:#78350f;margin-top:6px">
+        Until somebody is added, automatic assignment assigns nothing and opens an unassigned-work
+        exception instead. That is correct behaviour, not a failure: nothing here invents an employee.
+      </div>
+    </div>`;
+
+  const hours = m => (m.work_start_hour==null||m.work_end_hour==null)
+    ? '<span style="color:#b45309">not recorded</span>'
+    : `${m.work_start_hour}:00–${m.work_end_hour}:00 ${esc(m.timezone||'UTC')}`;
+  const cap = m => (m.max_open_items==null)
+    ? '<span style="color:#b45309">no cap</span>' : esc(m.max_open_items);
+  const away = m => {
+    if (!m.unavailable_until) return '';
+    const until = new Date(m.unavailable_until);
+    if (!(until > new Date())) return '';
+    return `<div style="font-size:11px;color:#b45309">away until ${until.toLocaleDateString()}${m.unavailable_reason?' — '+esc(m.unavailable_reason):''}</div>`;
+  };
+
+  const rows = members.map(m => `
+    <tr${m.active?'':' style="opacity:.55"'}>
+      <td><strong>${esc(m.display_name||m.user_id)}</strong>
+          <div style="font-size:11px;color:#888">${esc(m.user_id)}</div>${away(m)}</td>
+      <td style="font-size:12px">${(m.eligible_categories?esc(m.eligible_categories).split(',').join(', '):'<span style="color:#dc2626">none — eligible for nothing</span>')}</td>
+      <td style="font-size:12px">${hours(m)}</td>
+      <td style="font-size:12px">${m.open_items} open${m.max_open_items!=null?' / '+esc(m.max_open_items):''}</td>
+      <td style="font-size:12px">${cap(m)}</td>
+      <td style="font-size:12px">${m.active?'active':'inactive'}</td>
+      <td><button class="btn" style="font-size:11px;padding:3px 8px" onclick="wfEdit('${esc(m.user_id)}')">Edit</button></td>
+    </tr>`).join('');
+
+  const catChecks = cats.map(c =>
+    `<label style="display:inline-block;margin:2px 10px 2px 0;font-size:12px">
+       <input type="checkbox" class="wf-cat" value="${esc(c)}"> ${esc(c)}</label>`).join('');
+
+  const att = (report && report.attention) || {overdue:[],unacknowledged:[]};
+  const attBlock = (att.overdue.length || att.unacknowledged.length) ? `
+    <div class="card" style="background:#fef2f2;border:1px solid #dc2626;margin-bottom:16px">
+      <div style="font-weight:700;color:#dc2626">Needs attention</div>
+      ${att.overdue.length?`<div style="font-size:12px;color:#7f1d1d;margin-top:6px"><strong>${att.overdue.length} overdue</strong> — past a due date and not completed: ${att.overdue.slice(0,8).map(a=>esc(a.item_key)+' ('+esc(a.owner_user_id)+')').join(', ')}${att.overdue.length>8?' …':''}</div>`:''}
+      ${att.unacknowledged.length?`<div style="font-size:12px;color:#7f1d1d;margin-top:6px"><strong>${att.unacknowledged.length} unacknowledged</strong> — nobody has looked at these yet: ${att.unacknowledged.slice(0,8).map(a=>esc(a.item_key)+' ('+esc(a.owner_user_id)+')').join(', ')}${att.unacknowledged.length>8?' …':''}</div>`:''}
+      <div style="font-size:11px;color:#991b1b;margin-top:6px">Overdue and unacknowledged are different problems: the first is late work somebody is holding, the second is work nobody has opened.</div>
+    </div>` : '';
+
+  const perf = (report && report.performance) || [];
+  const hrs = v => v==null ? '—' : (Math.round(v*10)/10)+'h';
+  const perfRows = perf.map(p => `
+    <tr>
+      <td style="font-size:12px"><strong>${esc(p.owner_user_id)}</strong></td>
+      <td style="font-size:12px">${p.assigned}</td>
+      <td style="font-size:12px">${p.acknowledged}</td>
+      <td style="font-size:12px">${p.completed}</td>
+      <td style="font-size:12px"${p.overdue_now?' class="neg"':''}>${p.overdue_now}</td>
+      <td style="font-size:12px">${hrs(p.median_hours_to_acknowledge)}</td>
+      <td style="font-size:12px">${hrs(p.median_hours_to_complete)}</td>
+    </tr>`).join('');
+
+  document.getElementById('content').innerHTML = `
+    ${emptyNote}
+    ${attBlock}
+    <div class="card" style="margin-bottom:16px">
+      <div style="font-size:14px;font-weight:700;margin-bottom:10px">Workforce directory</div>
+      <div style="font-size:12px;color:#666;margin-bottom:10px">
+        Who may be given this company's commercial work. The AI COO assigns within these rules and
+        never outside them: a person with no eligible categories is eligible for nothing, and
+        unrecorded working hours mean availability is not checked rather than assumed.
+      </div>
+      ${members.length?`<table class="table"><thead><tr>
+        <th>Employee</th><th>Eligible for</th><th>Working hours</th><th>Workload</th><th>Cap</th><th>Status</th><th></th>
+      </tr></thead><tbody>${rows}</tbody></table>`:''}
+    </div>
+
+    <div class="card" style="margin-bottom:16px">
+      <div style="font-size:14px;font-weight:700;margin-bottom:10px" id="wf-form-title">Add an employee</div>
+      <div style="font-size:12px;color:#666;margin-bottom:10px">
+        The user id must be an existing user. This records what they do — it creates no login and
+        notifies nobody.
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px">
+        <label style="font-size:12px">User id<input id="wf-user" class="input" placeholder="existing users.id"></label>
+        <label style="font-size:12px">Display name<input id="wf-name" class="input"></label>
+        <label style="font-size:12px">Timezone<input id="wf-tz" class="input" placeholder="America/Chicago"></label>
+        <label style="font-size:12px">Work days<input id="wf-days" class="input" placeholder="mon,tue,wed,thu,fri"></label>
+        <label style="font-size:12px">Start hour<input id="wf-start" class="input" type="number" min="0" max="23" placeholder="9"></label>
+        <label style="font-size:12px">End hour<input id="wf-end" class="input" type="number" min="1" max="24" placeholder="17"></label>
+        <label style="font-size:12px">Max open items<input id="wf-cap" class="input" type="number" min="1" placeholder="leave blank for no cap"></label>
+        <label style="font-size:12px">Away until<input id="wf-away" class="input" type="date"></label>
+        <label style="font-size:12px">Away reason<input id="wf-awayreason" class="input"></label>
+      </div>
+      <label style="font-size:12px;display:block;margin-top:10px">Responsibilities
+        <textarea id="wf-resp" class="input" rows="2" placeholder="what this person is responsible for"></textarea></label>
+      <div style="margin-top:10px;font-size:12px;font-weight:600">Eligible work categories</div>
+      <div style="margin-top:4px">${catChecks}</div>
+      <label style="font-size:12px;display:block;margin-top:10px">
+        <input type="checkbox" id="wf-active" checked> Active</label>
+      <div style="margin-top:12px">
+        <button class="btn" onclick="wfSave()">Save</button>
+        <button class="btn" style="background:#eee;color:#333" onclick="wfReset()">Clear</button>
+        <span id="wf-msg" style="margin-left:10px;font-size:12px"></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div style="font-size:14px;font-weight:700;margin-bottom:6px">Per-employee performance${report&&report.window_days?` — last ${report.window_days} days`:''}</div>
+      <div style="font-size:12px;color:#666;margin-bottom:10px">${esc((report&&report.detail)||'')}</div>
+      ${perf.length?`<table class="table"><thead><tr>
+        <th>Employee</th><th>Assigned</th><th>Acknowledged</th><th>Completed</th><th>Overdue now</th><th>Median to ack</th><th>Median to done</th>
+      </tr></thead><tbody>${perfRows}</tbody></table>`
+      :'<div style="font-size:12px;color:#888">No assignments in this window yet.</div>'}
+    </div>`;
+},
 async 'command-center'() {
   document.getElementById('content').innerHTML = '<p style="color:#888;padding:20px">Loading Command Center…</p>';
-  const [briefing, kpis, warm, outreach, metrics] = await Promise.all([
+  const [briefing, kpis, warm, outreach, metrics, worklist] = await Promise.all([
     API('/briefing/latest').catch(e => ({error:e.message})),
     API('/goals/team-week').catch(e => ({error:e.message})),
     API('/customers/warm-leads').catch(e => ({error:e.message})),
     API('/customers/outreach-today').catch(e => ({error:e.message})),
-    API('/metrics/today').catch(e => ({error:e.message}))
+    API('/metrics/today').catch(e => ({error:e.message})),
+    // The commercial worklist: what a person owes, and on which customer. Caught like its
+    // siblings, so a worklist outage degrades this block instead of blanking the whole page.
+    API('/worklist').catch(e => ({error:e.message}))
   ]);
 
   const anomalies = (briefing && briefing.available && briefing.anomalies) || [];
@@ -3703,6 +4137,107 @@ async 'command-center'() {
         : `<div style="color:var(--gray);font-size:13px">No snapshot yet — midnight UTC cron writes the first row.${metrics && metrics.note ? ' ' + metrics.note : ''}</div>`}
     </div>`;
 
+  // ── THE COMMERCIAL WORKLIST — what a person owes, and on which customer ────
+  //
+  // Reads GET /api/worklist. Everything above this block is a SUMMARY: a briefing to read, metrics
+  // to glance at, recommendations to consider. This is the only block that names a customer and the
+  // next action somebody owes them.
+  //
+  // THREE RULES IT RENDERS RATHER THAN HIDES.
+  //
+  // 1. A total that omits an unreadable store is NOT shown as a number. The API answers `total:
+  //    null` with `total_state: 'partial'` in that case, and this says so — because a count a
+  //    person plans their day from must not be wrong in the direction of comfort.
+  // 2. A category that could not be read is not an empty category. `absent` (the table or column
+  //    is not there), `unreadable` (the read failed) and `unavailable` (no store exists at all, as
+  //    for appointments) each render with their own reason, never as "nothing to do".
+  // 3. `missing` is shown per item. An unassigned lead or an unverified address is a gap in the
+  //    record, and a dash where a name should be is how it stays unnoticed.
+  //
+  // It performs nothing — every action is taken on the page the item names.
+  const wlStateBadge = st => {
+    if (st === 'counted') return '';
+    const colour = st === 'unavailable' ? 'gray' : 'red';
+    return `<span class="badge badge-${colour}" style="margin-left:6px">${escapeHtml(st)}</span>`;
+  };
+  const wlSevBadge = sev => {
+    const colour = {urgent:'red', due:'blue', unknown:'gray', ok:'green'}[sev] || 'gray';
+    return `<span class="badge badge-${colour}">${escapeHtml(sev)}</span>`;
+  };
+  const wlCategoryTitles = {
+    qualified_lead:'Qualified leads &amp; discovered prospects',
+    customer_response:'Customers awaiting a reply',
+    appointment:'Customer appointments',
+    quotation:'RFQs &amp; quotations',
+    order_attention:'Orders needing attention',
+    commercial_exception:'Commercial exceptions',
+    overdue_follow_up:'Overdue follow-ups',
+  };
+  const wlItemRow = it => {
+    const who = [it.customer && it.customer.company, it.customer && it.customer.name]
+      .filter(Boolean).map(escapeHtml).join(' · ') || '<span style="color:var(--gray)">customer not recorded</span>';
+    const gaps = (it.missing || []).length
+      ? `<div style="font-size:11px;color:#b45309;margin-top:2px">missing: ${(it.missing).map(escapeHtml).join(', ')}</div>`
+      : '';
+    // A negative age is a FUTURE date — an appointment that has not happened yet. Rendering it as
+    // "-9d" reads like a bug; "in 9d" is the same number said correctly.
+    const age = typeof it.age_days === 'number'
+      ? (it.age_days < 0 ? `in ${Math.abs(it.age_days)}d` : `${it.age_days}d`)
+      : '<span style="color:var(--gray)">age unknown</span>';
+    return `<tr>
+      <td>${wlSevBadge(it.severity)}</td>
+      <td><div style="font-size:13px;font-weight:600">${escapeHtml(it.title || '')}</div>
+          <div style="font-size:11px;color:var(--text-muted)">${who}</div>${gaps}</td>
+      <td style="font-size:12px">${escapeHtml(it.next_action || '—')}</td>
+      <td style="font-size:12px">${it.assigned_to ? escapeHtml(it.assigned_to) : '<span style="color:#b45309">unassigned</span>'}</td>
+      <td style="font-size:12px;text-align:right">${age}</td>
+    </tr>`;
+  };
+  const worklistBlock = (() => {
+    if (!worklist || worklist.error) {
+      return `<div class="card"><div class="card-title">Commercial worklist</div>
+        <div style="color:var(--gray);font-size:13px">The worklist could not be read${worklist && worklist.error ? ': ' + escapeHtml(worklist.error) : ''}. This is not an empty worklist — it is an unanswered question.</div></div>`;
+    }
+    const cats = worklist.categories || {};
+    const sev = worklist.by_severity || {};
+    const totalLine = worklist.total_state === 'counted'
+      ? `<strong>${worklist.total}</strong> item(s)`
+      : `<strong>count unavailable</strong> <span class="badge badge-red">partial</span> <span style="color:var(--gray)">— ${escapeHtml((worklist.unreadable_categories || []).join(', ') || 'a store could not be read')}</span>`;
+
+    const sections = Object.keys(wlCategoryTitles).map(key => {
+      const c = cats[key];
+      if (!c) return '';
+      const title = `${wlCategoryTitles[key]}${wlStateBadge(c.state)}`;
+      if (c.state !== 'counted') {
+        return `<div style="padding:8px 0;border-bottom:1px solid var(--border)">
+          <div style="font-size:13px;font-weight:600">${title}</div>
+          <div style="font-size:11px;color:var(--gray);margin-top:2px">${escapeHtml(c.detail || 'this category could not be read')}</div></div>`;
+      }
+      const items = (worklist.items || []).filter(i => i.category === key);
+      if (!items.length) {
+        return `<div style="padding:8px 0;border-bottom:1px solid var(--border)">
+          <div style="font-size:13px;font-weight:600">${title}</div>
+          <div style="font-size:11px;color:var(--gray);margin-top:2px">Nothing outstanding — this store was read and is empty.</div></div>`;
+      }
+      return `<div style="margin:12px 0">
+        <div style="font-size:13px;font-weight:700;margin-bottom:4px">${title} <span style="color:var(--gray);font-weight:400">(${items.length})</span></div>
+        <table><tr><th style="width:70px">Severity</th><th>Who &amp; what</th><th>Next action</th><th style="width:140px">Owner</th><th style="width:80px;text-align:right">Age</th></tr>
+        ${items.map(wlItemRow).join('')}</table></div>`;
+    }).join('');
+
+    return `<div class="card" style="margin-bottom:16px">
+      <div class="card-title">Commercial worklist — ${totalLine}</div>
+      <div style="font-size:11px;color:var(--gray);margin-bottom:8px">
+        ${sev.urgent || 0} urgent · ${sev.due || 0} due · ${sev.unknown || 0} age unknown · ${sev.ok || 0} on time
+        ${worklist.follow_up_silence_days ? ` · a conversation is late after ${worklist.follow_up_silence_days} days of silence` : ''}
+      </div>
+      ${sections}
+      <div style="font-size:11px;color:var(--gray);margin-top:10px;border-top:1px solid var(--border);padding-top:8px">
+        ${escapeHtml(worklist.performs_nothing || 'This view performs nothing.')}
+      </div>
+    </div>`;
+  })();
+
   const kpisBlock = `
     <div class="card">
       <div class="card-title">Current week team KPIs${kpis && kpis.week_start ? ' (week of ' + kpis.week_start + ')' : ''}</div>
@@ -3716,6 +4251,7 @@ async 'command-center'() {
 
   document.getElementById('content').innerHTML = `
     ${anomalyBlock}
+    ${worklistBlock}
     ${briefingBlock}
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px">${warmLeadsBlock}${outreachBlock}</div>
     ${metricsBlock}

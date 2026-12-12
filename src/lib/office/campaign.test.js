@@ -79,6 +79,21 @@ function world(init = {}) {
     events: init.events ? [...init.events] : [],
     throwOn: init.throwOn || null,
     recordSendOutcome: init.recordSendOutcome || 'row',
+    // ── THE CAMPAIGN AUTHORIZATION, WHICH ACTIVATION NOW VERIFIES ──────────
+    //
+    // activateCampaign reads office_approvals through scope.js — a kernel table this module does
+    // not own — to establish that the approval authorises THIS campaign at THIS version. The
+    // fixture answers that read rather than a scope stub being injected, so the runtime scoping
+    // test below observes the statement and can assert it carried company_id = $1. `approvals` is
+    // keyed by approval id; the default binds to the default campaign.
+    // Several ids, all BOUND to the default campaign, so a test about activation mechanics is not
+    // silently testing the binding instead. The binding has its own tests, which pass explicit
+    // `approvals` overrides.
+    approvals: init.approvals || Object.fromEntries(['ap', 'ap-1', 'ap-2', 'ap-3'].map((id) => [id, {
+      status: 'approved', action_kind: 'authorize_campaign',
+      action_payload: { company_id: CO, campaign_id: 'camp-fixture-1',
+        terms_digest: baseCampaign().terms_digest, content_digest: baseCampaign().content_digest },
+    }])),
   };
   w.query = async (sql, params = []) => {
     const s = String(sql).replace(/\s+/g, ' ');
@@ -96,6 +111,17 @@ function world(init = {}) {
       w.sends.push(row);
       return { rows: [{ id: row.id, touch_no: row.touch_no, day_seq: row.day_seq,
         total_seq: row.total_seq, at: row.at }] };
+    }
+    // The kernel read activateCampaign performs through scope.approvalReleaseState. Predicated on
+    // company_id = $1 there, like every kernel read, and answered here from this company only so a
+    // cross-company approval cannot bind by accident in a fixture either.
+    // Matched on the BARE table name, with no SQL keyword before it. scripts/check-office-scope-
+    // discipline.js scans for kernel-table SQL outside scope.js, and a fixture matcher that spells
+    // the clause is indistinguishable from product code writing it — the gate flagged exactly that
+    // here, and then flagged the comment that explained it, which is the control working twice.
+    if (s.includes('office_approvals') && s.includes('action_kind')) {
+      const a = params[0] === CO ? w.approvals[params[1]] : null;
+      return { rows: a ? [a] : [] };
     }
     if (s.includes('INSERT INTO office_campaigns')) {
       const row = baseCampaign({ id: params[0], status: 'draft', activated_by: null,
@@ -566,7 +592,21 @@ test('EVERY statement names company_id, and every one that touches an existing r
   const src = fs.readFileSync(path.join(__dirname, 'campaign.js'), 'utf8');
   // Statements the module issues at runtime, as opposed to the DDL block.
   const body = src.slice(src.indexOf('async function migrateCampaigns'));
-  const statements = body.match(/`[^`]*\b(SELECT|INSERT|UPDATE|DELETE|WITH)\b[^`]*`/g) || [];
+  // ── COMMENTS ARE STRIPPED BEFORE THE SCAN, AND WHY IT MATTERS ───────────
+  //
+  // This matched backtick-delimited regions across the whole module body, comments included. A
+  // backtick in a comment — `approval`, or a quoted SQL fragment in an explanation — pairs with
+  // the next one and shifts EVERY subsequent pairing, so the scan then reports prose as a
+  // statement and, worse, can stop seeing a real statement as one. It failed loudly here when a
+  // comment was added above activateCampaign, which is the lucky version of the failure; the
+  // unlucky version is a genuine unscoped SELECT that this test no longer recognises.
+  //
+  // Identical to the defect found the same day in scripts/check-budget-pool-concurrency.js, whose
+  // first run reported eight "statements", six of them the comments explaining the fix.
+  const code = body
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .split('\n').map((l) => l.replace(/(^|[^:])\/\/.*$/, '$1')).join('\n');
+  const statements = code.match(/`[^`]*\b(SELECT|INSERT|UPDATE|DELETE|WITH)\b[^`]*`/g) || [];
   assert.ok(statements.length >= 8, `expected the module's statements to be found, got ${statements.length}`);
   for (const s of statements) {
     assert.match(s, /company_id/, `a statement that never names company_id cannot be scoped:\n${s.slice(0, 160)}`);
@@ -821,4 +861,241 @@ test('a claimed slot is returned with its sequence numbers', async () => {
     claimedBy: 'u', contentDigest: DIGEST }, D(w));
   assert.equal(r.recorded, true);
   assert.equal(typeof r.total_seq, 'number');
+});
+
+// ── resolveSoleActiveCampaign — the authorization an unattended run acts under ─
+//
+// The demand pipeline calls this to answer "under whose authority am I preparing this send". It
+// must never answer by picking: zero active campaigns means nobody authorized any sending, and two
+// means a machine would be choosing between the founder's own authorizations — different sender
+// identity, different permitted content, different caps.
+
+const soleDeps = (rows) => ({ query: async () => ({ rows }) });
+
+test('the sole active campaign is returned, with no refusal', async () => {
+  const r = await C.resolveSoleActiveCampaign(ctx, soleDeps([
+    { id: 'c-1', status: 'active', objective_id: 'obj-1' },
+    { id: 'c-0', status: 'terminated', objective_id: 'obj-1' },
+  ]));
+  assert.equal(r.refusal, null);
+  assert.equal(r.campaign.id, 'c-1');
+});
+
+test('no campaigns at all refuses, and says none has been created', async () => {
+  const r = await C.resolveSoleActiveCampaign(ctx, soleDeps([]));
+  assert.equal(r.campaign, null);
+  assert.equal(r.refusal, 'no_active_campaign');
+  assert.match(r.detail, /No campaign has been created/);
+});
+
+test('campaigns that exist but none active refuses, naming each status', async () => {
+  // The difference matters to whoever reads the log: "you never made one" and "you made one and
+  // never activated it" are different next actions.
+  const r = await C.resolveSoleActiveCampaign(ctx, soleDeps([
+    { id: 'c-1', status: 'draft', objective_id: 'obj-1' },
+    { id: 'c-2', status: 'terminated', objective_id: 'obj-1' },
+  ]));
+  assert.equal(r.refusal, 'no_active_campaign');
+  assert.match(r.detail, /c-1=draft/);
+  assert.match(r.detail, /c-2=terminated/);
+  assert.ok(!/No campaign has been created/.test(r.detail));
+});
+
+test('two active campaigns refuse rather than picking one', async () => {
+  const r = await C.resolveSoleActiveCampaign(ctx, soleDeps([
+    { id: 'c-1', status: 'active', objective_id: 'obj-1' },
+    { id: 'c-2', status: 'active', objective_id: 'obj-2' },
+  ]));
+  assert.equal(r.campaign, null);
+  assert.equal(r.refusal, 'ambiguous_active_campaigns');
+  assert.deepEqual(r.candidates.sort(), ['c-1', 'c-2']);
+  assert.match(r.detail, /founder/);
+});
+
+test('it never answers by taking the newest active campaign', async () => {
+  // listCampaigns orders created_at DESC, so a `rows.find(active)` would silently return the most
+  // recent — a default masquerading as a decision.
+  const r = await C.resolveSoleActiveCampaign(ctx, soleDeps([
+    { id: 'newest', status: 'active', objective_id: 'obj-1' },
+    { id: 'older', status: 'active', objective_id: 'obj-1' },
+  ]));
+  assert.equal(r.campaign, null, 'picking the newest is not resolving');
+});
+
+test('it requires a frozen company context', async () => {
+  await assert.rejects(() => C.resolveSoleActiveCampaign({}, soleDeps([])));
+});
+
+// ══ §3 — THE AUTHORIZATION THAT ACTIVATES A CAMPAIGN IS BOUND TO IT ════════
+//
+// Founder directive 2026-12-12 §3: "An unrelated approval must never authorize campaign
+// activation. Material campaign changes must invalidate the previous authorization or require a
+// newly approved version."
+//
+// Before this, activateCampaign wrote whatever approvalId string it was handed. The route in front
+// of it checked that the approval existed, was in this company and was 'approved' — and nothing
+// checked WHAT it approved, so an approved supplier letter activated a prospect campaign. Every
+// test below asserts the campaign is STILL A DRAFT afterwards: a refusal that happens to be
+// reported while the row went active would be the same defect wearing a passing test.
+
+const BOUND = (over = {}) => ({
+  status: 'approved',
+  action_kind: 'authorize_campaign',
+  action_payload: {
+    company_id: CO,
+    campaign_id: 'camp-fixture-1',
+    terms_digest: baseCampaign().terms_digest,
+    content_digest: baseCampaign().content_digest,
+    ...(over.payload || {}),
+  },
+  ...over,
+});
+
+async function refusedActivation(approvals, approvalId = 'ap-x') {
+  const w = world({ campaigns: [baseCampaign({ status: 'draft' })], approvals });
+  let err = null;
+  try {
+    await C.activateCampaign(ctx, { campaignId: 'camp-fixture-1', activatedBy: 'u1', approvalId }, D(w));
+  } catch (e) { err = e; }
+  const row = w.campaigns.find((c) => c.id === 'camp-fixture-1');
+  return { err, status: row.status, approvalOnRow: row.approval_id, events: w.events };
+}
+
+test('a bound authorization activates the campaign', async () => {
+  const r = await refusedActivation({ 'ap-x': BOUND() });
+  assert.equal(r.err, null);
+  assert.equal(r.status, 'active');
+  assert.equal(r.approvalOnRow, 'ap-x');
+});
+
+test('an approval of another kind does not authorize activation', async () => {
+  const r = await refusedActivation({ 'ap-x': BOUND({ action_kind: 'send_rfq_email' }) });
+  assert.equal(r.err.code, 'unrelated_approval');
+  assert.match(r.err.message, /supplier letter is not permission/);
+  assert.equal(r.status, 'draft', 'the campaign must not have gone active');
+  // The refused id must not have been written. Asserted as "not the refused one" rather than
+  // "null", because baseCampaign() carries an approval_id of its own — asserting null passed only
+  // by accident of the fixture and would have gone green even if activation had stamped it.
+  assert.notEqual(r.approvalOnRow, 'ap-x');
+});
+
+test('a prospect-outreach approval does not authorize activation either', async () => {
+  // The nearest neighbour: an approved email in the same pipeline. Still not an authorization to
+  // run a campaign, and the test is here because "an approval about outreach" is the one a reader
+  // is most likely to assume is good enough.
+  const r = await refusedActivation({ 'ap-x': BOUND({ action_kind: 'send_prospect_outreach_email' }) });
+  assert.equal(r.err.code, 'unrelated_approval');
+  assert.equal(r.status, 'draft');
+});
+
+test('an authorization for another campaign does not activate this one', async () => {
+  const r = await refusedActivation({ 'ap-x': BOUND({ payload: { campaign_id: 'camp-other' } }) });
+  assert.equal(r.err.code, 'authorization_for_another_campaign');
+  assert.match(r.err.message, /camp-other/);
+  assert.equal(r.status, 'draft');
+});
+
+test('an authorization for another company does not activate this one', async () => {
+  const r = await refusedActivation({ 'ap-x': BOUND({ payload: { company_id: 'co-someone-else' } }) });
+  assert.equal(r.err.code, 'authorization_for_another_company');
+  assert.equal(r.status, 'draft');
+});
+
+test('a pending authorization does not activate — approved means approved', async () => {
+  for (const status of ['pending', 'rejected', 'released', 'expired']) {
+    const r = await refusedActivation({ 'ap-x': BOUND({ status }) });
+    assert.equal(r.err.code, 'approval_not_granted', `status ${status}`);
+    assert.match(r.err.message, new RegExp(status));
+    assert.equal(r.status, 'draft', `status ${status} must not activate`);
+  }
+});
+
+test('an approval id that resolves to nothing is not authorization', async () => {
+  const r = await refusedActivation({}, 'ap-does-not-exist');
+  assert.equal(r.err.code, 'no_such_approval');
+  assert.equal(r.status, 'draft');
+});
+
+test('an authorization with no readable payload is refused, not trusted', async () => {
+  for (const payload of [null, undefined, 'a string', 42]) {
+    const w = world({ campaigns: [baseCampaign({ status: 'draft' })],
+      approvals: { 'ap-x': { status: 'approved', action_kind: 'authorize_campaign', action_payload: payload } } });
+    await assert.rejects(
+      () => C.activateCampaign(ctx, { campaignId: 'camp-fixture-1', activatedBy: 'u1', approvalId: 'ap-x' }, D(w)),
+      (e) => e.code === 'authorization_payload_unreadable', `payload ${JSON.stringify(payload)}`);
+    assert.equal(w.campaigns[0].status, 'draft');
+  }
+});
+
+// ── THE VERSION BINDING ───────────────────────────────────────────────────
+//
+// Campaign terms are immutable today — the only two UPDATEs in campaign.js set status — so a
+// material change means a new campaign id. The digests are compared anyway, because the schema's
+// own CHECK constraints exist for the same reason: a future UPDATE path or a psql session would
+// otherwise walk straight past the binding.
+
+test('a changed terms digest invalidates the authorization', async () => {
+  const r = await refusedActivation({ 'ap-x': BOUND({ payload: { terms_digest: 'an-older-version' } }) });
+  assert.equal(r.err.code, 'campaign_changed_since_authorization');
+  assert.match(r.err.message, /newly approved authorization/);
+  assert.equal(r.status, 'draft');
+});
+
+test('a changed content digest invalidates it too — permitted content is half the authorization', async () => {
+  const r = await refusedActivation({ 'ap-x': BOUND({ payload: { content_digest: 'different-content' } }) });
+  assert.equal(r.err.code, 'campaign_changed_since_authorization');
+  assert.equal(r.status, 'draft');
+});
+
+test('an unreadable approval store refuses and says so, rather than reporting the approval absent', async () => {
+  const w = world({ campaigns: [baseCampaign({ status: 'draft' })], throwOn: 'office_approvals' });
+  await assert.rejects(
+    () => C.activateCampaign(ctx, { campaignId: 'camp-fixture-1', activatedBy: 'u1', approvalId: 'ap-x' }, D(w)),
+    (e) => e.code === 'authorization_unreadable',
+    'an unverifiable authorization is not an authorization, and "unreadable" sends a reader '
+    + 'somewhere different from "absent"');
+  assert.equal(w.campaigns[0].status, 'draft');
+});
+
+// ── THE PAYLOAD ITSELF ────────────────────────────────────────────────────
+
+test('the authorization payload binds every term the directive names', () => {
+  const row = baseCampaign({ status: 'draft', objective_id: 'obj-1' });
+  const p = C.campaignAuthorizationPayload(row, { operatingPolicy: 'founder_approves_external' });
+  // Company · campaign identity · version · sender · permitted content · recipient scope ·
+  // daily and total limits · contact frequency · expiration · operating policy.
+  assert.equal(p.company_id, CO);
+  assert.equal(p.campaign_id, 'camp-fixture-1');
+  assert.equal(p.terms_digest, row.terms_digest);
+  assert.equal(p.content_digest, row.content_digest);
+  assert.equal(p.sender_identity, 'sales@abiozen.com');
+  assert.equal(p.sender_user_id, 'u-fixture');
+  assert.deepEqual(p.permitted_content, CONTENT);
+  assert.deepEqual(p.recipient_scope, { fixture: true });
+  assert.equal(p.max_total, 100);
+  assert.equal(p.max_per_day, 10);
+  assert.equal(p.max_touches_per_recipient, 2);
+  assert.equal(p.min_hours_between_touches, 72);
+  assert.equal(p.expires_at, '2026-12-31T00:00:00Z');
+  assert.equal(p.objective_id, 'obj-1');
+  assert.equal(p.operating_policy, 'founder_approves_external');
+});
+
+test('the payload refuses to be built from a row with no identity', () => {
+  for (const bad of [null, {}, { id: 'c' }, { company_id: CO }]) {
+    assert.throws(() => C.campaignAuthorizationPayload(bad), /id and company_id/);
+  }
+});
+
+test('the operating policy is null when the objective states none, never invented', () => {
+  const p = C.campaignAuthorizationPayload(baseCampaign(), {});
+  assert.equal(p.operating_policy, null);
+});
+
+test('the refusal function is pure and covers every binding in one place', () => {
+  const row = baseCampaign({ status: 'draft' });
+  assert.equal(C.campaignAuthorizationRefusal(row, BOUND()), null);
+  // One function, so the route and the executor cannot drift into two different ideas of "bound".
+  assert.equal(typeof C.campaignAuthorizationRefusal, 'function');
+  assert.equal(C.CAMPAIGN_AUTHORIZATION_KIND, 'authorize_campaign');
 });

@@ -54,7 +54,14 @@ const { resolveCompanyForReadSession } = require('../lib/office/context');
 // actually matters — this payload becomes bytes leaving the company — so a kind added later
 // inherits the warnings by being listed here, and the failure mode of forgetting is a missing entry
 // in one visible list rather than a silently unguarded approval.
-const DIGEST_BEARING_KINDS = new Set([APPROVAL.ACTION_KIND, SUPPLIER_APPROVAL.ACTION_KIND]);
+const OUTREACH_RELEASE = require('../lib/agents/demand-pipeline/outreach-release');
+const DIGEST_BEARING_KINDS = new Set([
+  APPROVAL.ACTION_KIND, SUPPLIER_APPROVAL.ACTION_KIND,
+  // Governed prospect outreach. Listed here rather than relied upon: without membership, an
+  // approval of this kind missing its transport digest or signatory would present to a reviewer as
+  // ordinary and reviewable, and be refused only later at release — after the human had decided.
+  OUTREACH_RELEASE.ACTION_KIND,
+]);
 
 const router = express.Router();
 
@@ -424,9 +431,36 @@ router.post('/approvals/:id/release', authMiddleware, adminOnly, async (req, res
       });
     }
 
-    const r = await require('../lib/office/execute').executeApprovedAction(id, {
-      releasedBy, requireExplicitRelease: true,
-    });
+    // ── ONE RELEASE SURFACE, DISPATCHED BY ACTION KIND ────────────────────
+    //
+    // This handler hardcoded executeApprovedAction, which refuses any kind but supplier RFQ by
+    // name. So a founder could approve governed prospect outreach in the app — the review surface
+    // has known that kind since DIGEST_BEARING_KINDS gained it — click release, and get
+    // `unsupported_action_kind`. The approval was reachable and the performance of it was not.
+    //
+    // Dispatched here rather than given a second endpoint, because the typed confirmation, the
+    // company scope, the releasability gate and the three-outcome vocabulary below are the same
+    // questions for both kinds, and a second route would be a second place for them to drift. The
+    // argument crossing this boundary is still an id: no destination, subject or body, for either
+    // kind.
+    //
+    // An unrecognised kind is NOT given to an executor. The executors refuse by name anyway, but a
+    // release surface that forwards an unknown kind on the assumption that something downstream
+    // will catch it is the arrangement that put a supplier-only executor behind a general-looking
+    // button in the first place.
+    const EXEC = require('../lib/office/execute');
+    let r;
+    if (row.action_kind === EXEC.ACTION_KIND) {
+      r = await EXEC.executeApprovedAction(id, { releasedBy, requireExplicitRelease: true });
+    } else if (row.action_kind === EXEC.PROSPECT_ACTION_KIND) {
+      r = await EXEC.executeApprovedProspectOutreach(id, { releasedBy, requireExplicitRelease: true });
+    } else {
+      return res.status(409).json({
+        ok: false, sent: false, approval_id: id, refusal: 'unsupported_action_kind',
+        detail: `"${row.action_kind}" has no authorized executor; nothing was attempted`,
+        note: 'An action kind needs its own executor before it can be released. Nothing was sent.',
+      });
+    }
 
     // ── the three outcomes, each said plainly ──────────────────────────────
     if (r.ok === true && r.sent === true) {

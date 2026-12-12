@@ -209,7 +209,18 @@ async function buildBriefing(ctx, { deps = {}, now = Date.now(), env = process.e
   };
 
   // ── EXPENDITURE — THROUGH K5, AND HONEST ABOUT COVERAGE ───────────────────
-  report.expenditure = { aggregate_ceiling_usd: require('./budget').PILOT_AGGREGATE_USD };
+  // THE EFFECTIVE CEILING, NOT THE CONSTANT. This read PILOT_AGGREGATE_USD, so on staging — pool
+  // configured at $2 — the briefing reported a $20 ceiling while $2 was enforced. The founder
+  // reading a ceiling needs the one in force in THIS deployment, and needs to know when it came
+  // from a default rather than from a decision.
+  const capState = require('../pilot-budget').poolCapState(process.env);
+  report.expenditure = {
+    aggregate_ceiling_usd: capState.usd,
+    pilot_total_usd: require('./budget').PILOT_AGGREGATE_USD,
+    ceiling_configured: capState.configured,
+    ceiling_source: capState.source,
+    ...(capState.detail ? { ceiling_note: capState.detail } : {}),
+  };
   try {
     const s = await scope.spendToday(ctx, deps);
     report.expenditure.measured_today_usd = Number(s.usd || 0);

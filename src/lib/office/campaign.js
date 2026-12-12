@@ -373,11 +373,155 @@ async function createCampaign(ctx, spec = {}, deps = {}) {
  * Arbitrated by the WHERE clause on `status = 'draft'`, so a second activation of the same
  * campaign matches nothing rather than re-stamping it.
  */
+// ── THE AUTHORIZATION THAT ACTIVATES A CAMPAIGN IS BOUND TO THAT CAMPAIGN ──
+//
+// Founder directive 2026-12-12 §3: "Campaign activation must require an approved authorization
+// bound to the exact: Company. Campaign identity and version. Sender identity. Permitted content.
+// Recipient scope. Daily and total limits. Contact frequency. Expiration. Applicable operating
+// policy. An unrelated approval must never authorize campaign activation."
+//
+// WHAT WAS WRONG. activateCampaign took an approvalId string and WROTE IT, checking nothing. The
+// route in front of it resolved the approval and checked that it existed, was in this company and
+// had status 'approved' — and stopped there. So any approved approval of any kind activated any
+// campaign: an approved supplier RFQ letter was sufficient authority to start mailing strangers.
+// The schema's CHECK requires an approval_id for an active campaign, which made the field look
+// load-bearing while nothing tied it to the thing it authorised.
+//
+// And the check lived in ONE CALLER. A second caller — scripts/check-demand-pipeline-sql.js is
+// already one — got no verification at all. A guard that exists in one of two callers is the
+// defect class this codebase keeps finding in itself, so it moved here, to the function whose own
+// error sentence claims the approval authorises the activation.
+//
+// WHAT BINDS IT. terms_digest already digests TERMS_FIELDS — objective, audience definition,
+// sender identity and user, permitted content, follow-up rules, total and daily limits, touches
+// per recipient, hours between touches, the rate thresholds and ends_at — and content_digest
+// digests the permitted content on its own. Those two digests ARE the campaign's version, so the
+// payload carries them and this function compares them against the row as it stands now.
+//
+// Campaign terms are immutable today: the only two UPDATEs in this file set status, on activation
+// and termination. So "a material change invalidates the previous authorization" is already true
+// structurally — a change means a new campaign id with new digests, which cannot match a payload
+// bound to the old one. The digests are compared anyway, for the same reason the schema's CHECK
+// constraints exist rather than relying on JavaScript: a future UPDATE path, or a psql session,
+// would otherwise walk straight past the binding.
+const CAMPAIGN_AUTHORIZATION_KIND = 'authorize_campaign';
+
+/**
+ * The immutable payload a campaign authorization is approved against.
+ *
+ * Pure, and exported, so the surface that PREPARES the approval and the function that VERIFIES it
+ * build the same object from the same row rather than two hand-written lists that can drift.
+ * approval.prepare freezes whatever it is given, so this is the artefact the founder reads and the
+ * artefact checked at activation.
+ */
+function campaignAuthorizationPayload(row, { operatingPolicy = null } = {}) {
+  if (!row || !row.id || !row.company_id) {
+    throw new Error('campaignAuthorizationPayload requires a campaign row carrying id and company_id');
+  }
+  return {
+    // Company and campaign identity.
+    company_id: String(row.company_id),
+    campaign_id: String(row.id),
+    // Version. Both digests, because permitted content is the half a reader cares most about and
+    // terms_digest alone would not say which content was approved.
+    terms_digest: String(row.terms_digest),
+    content_digest: String(row.content_digest),
+    // Named explicitly as well as digested, so the approval is readable by the human approving it.
+    // A digest is a binding, not a disclosure.
+    sender_identity: row.sender_identity,
+    sender_user_id: row.sender_user_id,
+    permitted_content: row.permitted_content,
+    recipient_scope: row.audience_definition,
+    max_total: Number(row.max_total),
+    max_per_day: Number(row.max_per_day),
+    max_touches_per_recipient: Number(row.max_touches_per_recipient),
+    min_hours_between_touches: Number(row.min_hours_between_touches),
+    expires_at: row.ends_at instanceof Date ? row.ends_at.toISOString() : String(row.ends_at),
+    objective_id: row.objective_id || null,
+    // The operating policy under which this campaign may run. Passed in rather than read here:
+    // it belongs to the objective, and this module owns campaigns.
+    operating_policy: operatingPolicy,
+  };
+}
+
+function bindingError(code, message) {
+  const e = new Error(message);
+  e.code = code;
+  return e;
+}
+
+/**
+ * Is `approval` an approved authorization for exactly this campaign as it stands?
+ *
+ * Returns null when it binds, or a coded Error when it does not. Separated and pure so each
+ * refusal can be exercised without a database, and so the reasons are distinguishable: "there is
+ * no such approval" and "that approval is about something else" are different failures and a
+ * single boolean would have hidden the second one.
+ */
+function campaignAuthorizationRefusal(campaignRow, approval) {
+  if (!approval) {
+    return bindingError('no_such_approval',
+      'no such approval in this company — an approval id that resolves to nothing is not authorization');
+  }
+  if (approval.status !== 'approved') {
+    return bindingError('approval_not_granted',
+      `the authorization is '${approval.status}', not 'approved'`);
+  }
+  if (approval.action_kind !== CAMPAIGN_AUTHORIZATION_KIND) {
+    return bindingError('unrelated_approval',
+      `that approval authorises '${approval.action_kind}', not campaign activation. An approved `
+      + 'supplier letter is not permission to start a campaign');
+  }
+  const p = approval.action_payload;
+  if (!p || typeof p !== 'object') {
+    return bindingError('authorization_payload_unreadable',
+      'the authorization carries no readable payload, so what it authorised cannot be established');
+  }
+  if (String(p.campaign_id) !== String(campaignRow.id)) {
+    return bindingError('authorization_for_another_campaign',
+      `that authorization is bound to campaign ${p.campaign_id}, not ${campaignRow.id}`);
+  }
+  if (String(p.company_id) !== String(campaignRow.company_id)) {
+    return bindingError('authorization_for_another_company',
+      `that authorization is bound to company ${p.company_id}, not ${campaignRow.company_id}`);
+  }
+  if (String(p.terms_digest) !== String(campaignRow.terms_digest)
+      || String(p.content_digest) !== String(campaignRow.content_digest)) {
+    return bindingError('campaign_changed_since_authorization',
+      'the campaign no longer matches the version that was authorised. A newly approved '
+      + 'authorization for the current version is required');
+  }
+  return null;
+}
+
 async function activateCampaign(ctx, { campaignId, activatedBy, approvalId }, deps = {}) {
   assertContext(ctx);
   if (!campaignId) throw new Error('activateCampaign requires a campaignId');
   if (!activatedBy) throw new Error('activateCampaign requires an activator: a campaign nobody activated has no authority behind it');
   if (!approvalId) throw new Error('activateCampaign requires the approvalId that authorises it: access to a contact list is not authorization to send');
+
+  // ── VERIFIED BEFORE ANYTHING IS WRITTEN ──────────────────────────────────
+  //
+  // office_approvals is a kernel table, so it is read through scope.js like every other kernel
+  // read in this repository — never with SQL written here. Injectable through deps for the same
+  // reason the query is.
+  const row = await getCampaign(ctx, campaignId, deps);
+  if (!row) return null;                    // no such campaign: the caller's existing 409 path
+  if (row.status !== 'draft') return null;  // already active or terminated: likewise
+
+  const scopeMod = (deps && deps.scope) || require('./scope');
+  let approval;
+  try {
+    approval = await scopeMod.approvalReleaseState(ctx, approvalId, deps);
+  } catch (e) {
+    // An unverifiable authorization is not an authorization. Fail closed and SAY it was
+    // unreadable, rather than reporting it as absent — those send a reader to different places.
+    throw bindingError('authorization_unreadable',
+      `the authorization could not be read, so it could not be verified: ${e && e.message ? e.message : e}`);
+  }
+  const refusal = campaignAuthorizationRefusal(row, approval);
+  if (refusal) throw refusal;
+
   const res = await q(deps)(
     `UPDATE office_campaigns
         SET status = 'active', activated_by = $3, activated_at = NOW(), approval_id = $4
@@ -389,6 +533,62 @@ async function activateCampaign(ctx, { campaignId, activatedBy, approvalId }, de
   await recordEvent(ctx, { campaignId, eventType: 'activation', recordedBy: activatedBy,
     detail: { approval_id: approvalId } }, deps);
   return res.rows[0];
+}
+
+// List this company's campaigns. Here rather than in a route because THIS MODULE IS THE SINGLE
+// ACCESSOR OF ITS OWN FOUR TABLES — its own test asserts that, and it caught a mandate route
+// reading office_campaigns directly. The predicate `company_id = $1` is written here precisely so
+// callers never write it and never see the table name.
+async function listCampaigns(ctx, { limit = 50 } = {}, deps = {}) {
+  assertContext(ctx);
+  const n = Math.max(1, Math.min(200, Math.floor(Number(limit)) || 50));
+  const res = await q(deps)(
+    `SELECT id, objective, objective_id, status, sender_identity, sender_user_id,
+            permitted_content, content_digest, max_total, max_per_day, max_touches_per_recipient,
+            min_hours_between_touches, bounce_rate_threshold, complaint_rate_threshold,
+            ends_at, created_by, created_at, activated_by, activated_at, approval_id,
+            terminated_by, terminated_at, terminate_reason
+       FROM office_campaigns WHERE company_id = $1 ORDER BY created_at DESC LIMIT ${n}`,
+    [ctx.companyId]
+  );
+  return res.rows;
+}
+
+/**
+ * The one ACTIVE campaign for this company, or an explicit refusal naming why there isn't one.
+ *
+ * ── WHY THIS REFUSES RATHER THAN PICKING ────────────────────────────────────
+ *
+ * An unattended agent needs an unambiguous answer to "under whose authority am I preparing this
+ * send". Zero active campaigns means nobody has authorized any sending at all, and the honest
+ * response is to stop. TWO means a machine would be choosing which of the founder's
+ * authorizations to act under — different sender identity, different permitted content, different
+ * volume caps — and that choice is the founder's, not the pipeline's. Picking the newest would be
+ * a default masquerading as a decision, which is the same shape as the slug default that
+ * context.js refuses for company resolution.
+ *
+ * Mirrors commercial-manager.resolveSoleCompanyForAgent deliberately, so the two reasons an
+ * autonomous run can decline to proceed read the same way in a log.
+ */
+async function resolveSoleActiveCampaign(ctx, deps = {}) {
+  assertContext(ctx);
+  const rows = await listCampaigns(ctx, { limit: 200 }, deps);
+  const active = rows.filter((c) => c.status === 'active');
+
+  if (!active.length) {
+    const other = rows.length
+      ? ` ${rows.length} campaign(s) exist, none active: ${rows.map((c) => `${c.id}=${c.status}`).join(', ')}.`
+      : ' No campaign has been created for this company.';
+    return { campaign: null, refusal: 'no_active_campaign',
+      detail: 'a campaign is the authorization to send, and no active one exists.' + other };
+  }
+  if (active.length > 1) {
+    return { campaign: null, refusal: 'ambiguous_active_campaigns',
+      candidates: active.map((c) => c.id),
+      detail: `${active.length} campaigns are active. Which authorization a send happens under is `
+        + 'the founder\'s choice, not this run\'s — terminate or let the others lapse first.' };
+  }
+  return { campaign: active[0], refusal: null };
 }
 
 async function getCampaign(ctx, campaignId, deps = {}) {
@@ -840,13 +1040,27 @@ async function recordSend(ctx, { campaignId, address, claimedBy, approvalId = nu
        INSERT INTO office_campaign_sends
          (company_id, campaign_id, address, touch_no, day_key, day_seq, total_seq,
           approval_id, content_digest, claimed_by, at)
+       -- ── EVERY TEXT PARAMETER IS CAST, AND WHY ──────────────────────────
+       -- This statement could NEVER run. Postgres answered
+       -- "could not determine data type of parameter $5" for every call — with an approval id,
+       -- without one, and with both null — so recordSend has never recorded a send against a real
+       -- database. The "$5 IS NOT NULL" test is where it comes from: it tells the planner nothing
+       -- about the parameter's type, and in a data-modifying CTE the INSERT target list does not
+       -- resolve it either.
+       --
+       -- It survived because every test of this function stubs the query — they assert the SQL this
+       -- module SENDS, and Postgres is what ACCEPTS it — and no DB-backed checker called it. The
+       -- Cloud Office operational acceptance was its first real caller, on 2026-12-12.
+       --
+       -- The casts are semantically identical: approval_id, content_digest and claimed_by are all
+       -- TEXT. What they remove is the dependence on inference.
        SELECT $1, $2, $3, n.touch_no, ($6::timestamptz AT TIME ZONE 'UTC')::date,
-              n.day_seq, n.total_seq, $4, $5, $7, $6::timestamptz
+              n.day_seq, n.total_seq, $4::text, $5::text, $7::text, $6::timestamptz
          FROM c, n
         WHERE n.touch_no  <= c.max_touches_per_recipient
           AND n.day_seq   <= c.max_per_day
           AND n.total_seq <= c.max_total
-          AND $5 IS NOT NULL AND $5 = c.content_digest
+          AND $5::text IS NOT NULL AND $5::text = c.content_digest
           AND NOT EXISTS (
             SELECT 1 FROM office_campaign_suppressions sup
              WHERE sup.company_id = $1 AND sup.address = $3)
@@ -909,7 +1123,8 @@ module.exports = {
   DEFAULT_BOUNCE_RATE, DEFAULT_COMPLAINT_RATE, DEFAULT_MIN_SAMPLE,
   campaignCounts,
   migrateCampaigns, digestOf, termsOf, canonical,
-  createCampaign, activateCampaign, getCampaign, terminateCampaign,
+  createCampaign, activateCampaign, getCampaign, listCampaigns, resolveSoleActiveCampaign, terminateCampaign,
+  CAMPAIGN_AUTHORIZATION_KIND, campaignAuthorizationPayload, campaignAuthorizationRefusal,
   suppress, unsubscribe, suppressionState,
   recordBounce, recordComplaint, campaignStats, enforceRateThresholds, recordEvent,
   buildAudience, evaluateSendEligibility, recordSend,

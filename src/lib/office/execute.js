@@ -69,6 +69,13 @@ const { assertContext } = require('./context');
 // never called at all.
 const defaultMailer = require('../mailer');
 
+// The prospect-outreach release boundary. Required at the top for the same reason the mailer is:
+// R1b's dependence on it should be VISIBLE in the require graph rather than hidden in a lazy
+// require. It holds no transport of its own — that is the whole point of its design — so this
+// creates no second outbound path. Overridable through `deps.releaseProspectOutreach` for
+// fixtures, which is how a test asserts the approval claim was never consumed.
+const { releaseProspectOutreach } = require('../agents/demand-pipeline/outreach-release');
+
 const WORKFLOW = 'governed-rfq-release';
 const AGENT = 'release-executor';
 const ACTION_KIND = 'send_rfq_email';
@@ -125,6 +132,19 @@ async function executeApprovedAction(approvalId, { releasedBy, requireExplicitRe
     return { ...report, ok: false, refusal: 'already_claimed',
       detail: 'an executor has already taken responsibility for this action; a second attempt is '
         + 'not permitted and the first attempt\'s outcome is what needs resolving' };
+  }
+
+  // ══ IS THE MANDATE STILL IN FORCE? ═════════════════════════════════════
+  //
+  // The same gap, in the executor that has been shipping longest: `objective_status` was selected
+  // and never read, so a PAUSED objective did not stop a supplier RFQ either. The reasoning is in
+  // full on the prospect executor below, including why 'met' and 'missed' refuse too.
+  if (row.objective_status !== 'active') {
+    return { ...report, ok: false, refusal: 'objective_not_active',
+      detail: `objective ${row.objective_id} is "${row.objective_status}", not active. An approval `
+        + 'authorizes an action under a mandate; a mandate that is paused, cancelled or closed does '
+        + 'not authorize anything. Reactivate the objective, or re-prepare under a live one.',
+      objective_status: row.objective_status, claimWritten: false };
   }
 
   // ── §16: THE POLICY IS DURABLE, NOT THE ABSENCE OF A CALLER ──────────────
@@ -324,6 +344,15 @@ async function executeApprovedAction(approvalId, { releasedBy, requireExplicitRe
     replyTo: approved.signed_by_email || undefined,
     ...(ccList.length ? { cc: ccList } : {}),
     capability: 'email.send',
+    // DECLARED TO THE TRANSPORT, NOT ONLY TO THE PREFLIGHT ABOVE. The checkStopped call at the top
+    // of this function passes workflow/agent; this send did not, so email-gate saw `workflow: null`
+    // and a `workflow:governed-rfq-release` stop was honoured in one place only — the preflight
+    // inside this very function. Any future caller of the mailer on this path, or a stop written
+    // between the preflight and the send, would have transmitted. The prospect path next door has
+    // declared both since it was written (outreach-release.js builds them into `message`); this is
+    // the same two layers, and it is what makes a workflow-scoped HOLD hold at the boundary.
+    workflow: WORKFLOW,
+    agent: AGENT,
   });
   report.cc = ccList;
   report.provider = mailResult.provider || 'resend';
@@ -392,6 +421,298 @@ async function executeApprovedAction(approvalId, { releasedBy, requireExplicitRe
     exception_id: exId, kpiTouched: false };
 }
 
+// ── R1b: THE PROSPECT-OUTREACH EXECUTOR ─────────────────────────────────────
+//
+// Directive §24: "Complete the governed production invocation path for prospect outreach... Use
+// the existing authorization, campaign, approval, recipient verification and transport
+// infrastructure. Maintain the external communication HOLD until operational acceptance and
+// authenticated founder activation."
+//
+// executeApprovedAction above refuses action_kind 'send_prospect_outreach_email' by name and says
+// "another action kind needs its own authorized executor". This is that executor, and it lives in
+// THIS FILE rather than a new module for one reason: this is the only office module permitted to
+// hold a transport, and scripts/check-commercial-manager-isolation.js asserts that. A second
+// mailer-holding module would have required that check's forbidden list to grow, and every such
+// growth widens the surface from which the autonomous employee could one day reach a provider.
+//
+// ── WHAT THIS ADDS, AND WHAT IT DELIBERATELY DOES NOT ───────────────────────
+//
+// releaseProspectOutreach already performs all eight gates — kill switch, payload shape, recipient
+// verification against our own record, eligibility probe, the arbitrated single-use approval
+// claim, authoritative eligibility, and the atomic campaign slot claim — and returns the bytes.
+// None of that is re-expressed here. This function contributes exactly three things that cannot
+// live there:
+//
+//   1. THE HOLD, as stored policy. See below; this is the point of the whole function.
+//   2. ACTION_ATTEMPTED before the transport, and no send if it cannot be written.
+//   3. The transport call, and an honest classification of what the provider said.
+//
+// ── THE HOLD WAS NOT STORED POLICY ON THIS PATH, AND NOW IT IS ──────────────
+//
+// `objectives.release_mode` is where the supplier path keeps its hold: executeApprovedAction
+// refuses with 'explicit_release_required' when the objective says 'explicit' (§16 — "the policy
+// is durable, not the absence of a caller"). releaseProspectOutreach never reads release_mode, and
+// neither does office/approval.release. So until this function existed, the only thing preventing
+// an approved prospect email from leaving was that nothing called the release — which is precisely
+// the arrangement §16 rejects, because it evaporates the moment anyone writes the caller.
+//
+// The check is HERE, before releaseProspectOutreach, because that call consumes the approval claim
+// and the campaign slot. A hold that fired after them would burn a human decision and a touch
+// slot to enforce a policy stop — a control causing the harm it exists to prevent, which is the
+// same reason the kill switch is step 1 there.
+//
+// Promotion of an objective to release_mode='on_approval' is the authenticated founder activation
+// the directive requires. It is a deliberate policy change, made through the application, not a
+// parameter a caller can pass: `requireExplicitRelease` defaults to true and a caller passing
+// false is refused by the stored policy, exactly as in the supplier path.
+//
+// ── THE SLOT IS SPENT BEFORE THE SEND, AND THAT IS THE SAFE DIRECTION ───────
+//
+// campaign.recordSend's own header: "the slot is deliberately claimed BEFORE the transport, so a
+// crash between them is a spent slot rather than an unrecorded send." office_campaign_sends has no
+// result column and no reconciler, so a failure after the claim cannot be marked — it is reported
+// as an exception naming the campaignSendId, and the slot stays spent. That is stated plainly here
+// rather than dressed up: the conservative outcome of a mid-flight failure is one fewer permitted
+// touch, never a second message to a prospect.
+//
+// NO AUTOMATIC RETRY, ever. A retry is a decision about possibly emailing a prospect twice.
+const PROSPECT_ACTION_KIND = 'send_prospect_outreach_email';
+const PROSPECT_WORKFLOW = 'demand-pipeline';
+const PROSPECT_AGENT = 'prospect-outreach-executor';
+
+/**
+ * Execute one human-approved prospect-outreach email. The only entry point for that action kind.
+ *
+ * @param {string} approvalId
+ * @param {object} opts  { releasedBy, requireExplicitRelease = true, now }
+ * Returns a report; never throws for a refusal, because a caller that treats an exception as the
+ * only failure mode would act on an undefined result.
+ */
+async function executeApprovedProspectOutreach(approvalId, {
+  releasedBy, requireExplicitRelease = true, now = new Date(),
+} = {}, deps = {}) {
+  if (!approvalId) return { ok: false, refusal: 'no_approval_id' };
+  if (!releasedBy) return { ok: false, refusal: 'no_releasing_actor' };
+
+  const query = (deps && deps.query) || require('../db').query;
+  const mailer = (deps && deps.mailer) || defaultMailer;
+  const release = (deps && deps.releaseProspectOutreach) || releaseProspectOutreach;
+
+  // Through the accessor, which owns every kernel table name — including the join to objectives
+  // that carries release_mode. A kernel predicate written here, in the office's only outbound
+  // module, is the last predicate anyone should be able to forget.
+  const row = await scope.bootstrapApprovalForExecution(approvalId, deps);
+  if (!row) return { ok: false, refusal: 'no_such_approval', approvalId };
+  if (row.action_kind !== PROSPECT_ACTION_KIND) {
+    return { ok: false, refusal: 'unsupported_action_kind', detail: row.action_kind,
+      note: `R1b executes ${PROSPECT_ACTION_KIND} only. Supplier RFQ goes through `
+        + 'executeApprovedAction; another action kind needs its own authorized executor.' };
+  }
+
+  const ctx = Object.freeze({
+    companyId: row.company_id, objectiveId: row.objective_id, runId: row.run_id,
+  });
+  assertContext(ctx);
+
+  const payload = row.action_payload || {};
+  const report = {
+    approvalId, objectiveId: row.objective_id, runId: row.run_id,
+    actionKind: row.action_kind, releaseMode: row.release_mode,
+    approvedBy: row.resolved_by, approvedAt: row.resolved_at,
+    destination: payload.to || null,
+    campaignId: payload.campaign_id || null,
+    researchContactId: payload.research_contact_id || null,
+    signatory: payload.signed_by_name ? {
+      name: payload.signed_by_name, title: payload.signed_by_title,
+      email: payload.signed_by_email, userId: payload.signed_by_user_id || null,
+    } : null,
+  };
+
+  if (row.status !== 'approved') {
+    return { ...report, ok: false, refusal: 'not_approved', detail: `status is "${row.status}"` };
+  }
+  if (row.release_claimed_at || row.released_at) {
+    return { ...report, ok: false, refusal: 'already_claimed',
+      detail: 'an executor has already taken responsibility for this action; a second attempt is '
+        + 'not permitted and the first attempt\'s outcome is what needs resolving' };
+  }
+
+  // ══ IS THE MANDATE STILL IN FORCE? ═════════════════════════════════════
+  //
+  // THIS GAP WAS FOUND BY TRACING THE AUTHORITY HIERARCHY, NOT BY A FAILING TEST.
+  // `bootstrapApprovalForExecution` has always selected `o.status AS objective_status`, and until
+  // now NOTHING READ IT — not this executor, not approval.release, not the prospect release
+  // boundary. Only scripts/office-release-approved.js even displayed it, as a field for a human to
+  // glance at.
+  //
+  // So release PERMISSION was checked (release_mode) and execution ELIGIBILITY was not. An
+  // objective that a founder had PAUSED — the first control anyone reaches for — still released
+  // approved external email, as did one that was cancelled, met or missed. Pausing the objective
+  // looked like stopping the work and stopped nothing.
+  //
+  // It also put the mandate surface at odds with this executor: GET /api/office/mandate computes
+  // the hold from ACTIVE objectives only, so a promoted-but-completed objective made the surface
+  // report HELD while a release would have gone through. A surface and an executor disagreeing
+  // about what is permitted is worse than either being wrong alone.
+  //
+  // Checked here, before anything is consumed, for the same reason the hold is: the release
+  // consumes a single-use approval claim and a campaign touch slot.
+  //
+  // REFUSING ON 'met' AND 'missed' IS A POLICY CHOICE AND IT IS THE CONSERVATIVE ONE. An approval
+  // prepared under an objective that has since closed is a decision taken under a mandate that no
+  // longer runs; reactivating the objective is a deliberate act, and inventing an exception for
+  // "closed but recently" would be the kind of almost-authorized path this file exists to refuse.
+  if (row.objective_status !== 'active') {
+    return { ...report, ok: false, refusal: 'objective_not_active',
+      detail: `objective ${row.objective_id} is "${row.objective_status}", not active. An approval `
+        + 'authorizes an action under a mandate; a mandate that is paused, cancelled or closed does '
+        + 'not authorize anything. Reactivate the objective, or re-prepare under a live one.',
+      objective_status: row.objective_status };
+  }
+
+  // ══ THE HOLD — STORED POLICY, BEFORE ANYTHING IS CONSUMED ════════════════
+  if (row.release_mode === 'explicit' && !requireExplicitRelease) {
+    return { ...report, ok: false, refusal: 'explicit_release_required',
+      detail: `objective ${row.objective_id} has release_mode='explicit': approval authorizes this `
+        + 'outreach but a separate human release is required. Promotion to on_approval is a '
+        + 'deliberate policy change made through the application.',
+      slotClaimed: false, sent: false };
+  }
+  if (row.release_mode !== 'explicit' && row.release_mode !== 'on_approval') {
+    return { ...report, ok: false, refusal: 'unknown_release_mode', detail: row.release_mode,
+      slotClaimed: false, sent: false };
+  }
+
+  // ══ THE EIGHT GATES, AND THE BYTES ═══════════════════════════════════════
+  //
+  // Not reimplemented. releaseProspectOutreach is the order in which the kill switch, the payload
+  // shape, recipient verification, eligibility, the approval claim and the campaign slot are
+  // consulted, and that order is the safety property.
+  let rel;
+  try {
+    rel = await release(ctx, { approvalId, releasedBy, now }, deps);
+  } catch (e) {
+    // The release itself is documented never to throw for a refusal, so an exception here is a
+    // defect or an outage rather than a decision. Nothing is sent, and whether anything durable
+    // was written is unknown — which is reported as unknown rather than guessed at.
+    return { ...report, ok: false, refusal: 'release_threw', detail: e && e.message,
+      slotClaimed: null, sent: false,
+      note: 'the release raised instead of refusing; whether a claim or slot was written is '
+        + 'unknown and must be established before any further attempt for this approval' };
+  }
+  if (!rel.released) {
+    return { ...report, ok: false, refusal: rel.reason, detail: rel.detail || null,
+      // `spent` is the release's own word for "the approval claim was consumed before this
+      // refusal", and it is passed through rather than flattened: a refusal that spent the
+      // decision needs re-preparation, and one that did not does not.
+      spent: rel.spent === true,
+      slotReason: rel.slot_reason || null,
+      slotClaimed: false, sent: false };
+  }
+  report.releaseClaimedBy = releasedBy;
+  report.campaignSendId = rel.campaignSendId || null;
+  report.touchNo = rel.touchNo ?? null;
+  report.from = rel.message.from;
+  report.slotClaimed = true;
+
+  // ══ ACTION_ATTEMPTED — AND IF IT CANNOT PERSIST, DO NOT SEND ═════════════
+  //
+  // actionAttempted THROWS when it cannot be written, and the platform rule is that the caller
+  // must not then perform the action: an external effect with no durable attempt evidence is
+  // indistinguishable from one that never happened.
+  const ledger = (deps && deps.ledger)
+    || require('../run-ledger').ledger({ query: (deps && deps.query) || undefined });
+  const subjectRef = `${rel.context.campaign_id}:${rel.context.research_contact_id}`;
+  try {
+    await ledger.actionAttempted(row.run_id, {
+      actionKind: PROSPECT_ACTION_KIND,
+      subjectType: 'prospect_outreach',
+      subjectRef,
+      detail: { approval_id: approvalId, campaign_send_id: rel.campaignSendId,
+        to: rel.message.to, touch_no: rel.touchNo, released_by: releasedBy },
+    });
+    report.actionAttempted = true;
+  } catch (e) {
+    const exId = await fileSendException(ctx, {
+      id: `ex-prospect-send-${approvalId}`, runId: row.run_id, severity: 'critical',
+      reason: `prospect outreach ${approvalId}: ACTION_ATTEMPTED could not be persisted `
+        + `(${e.message}), so NOTHING WAS SENT. Campaign send ${rel.campaignSendId} is already `
+        + 'claimed and office_campaign_sends records no outcome, so the slot stays spent — one '
+        + 'fewer permitted touch, which is the safe direction. NO AUTOMATIC RETRY.',
+    }, deps);
+    return { ...report, ok: false, refusal: 'attempt_evidence_not_persisted', detail: e.message,
+      sent: false, exception_id: exId,
+      note: 'the campaign slot is spent and carries no outcome; a human decides whether this '
+        + 'prospect is contacted at all' };
+  }
+
+  // ══ THE SEND — THE RELEASED BYTES, VERBATIM ══════════════════════════════
+  //
+  // expectedDigest and approvalId go with them, so email-gate's verifyReleasedApproval refuses
+  // bytes the approval does not authorise inside the transport itself — the mailer does not take
+  // this function's word for it. Nothing is re-rendered, re-resolved or sanitised here.
+  const mailResult = await mailer.sendEmailDetailed({
+    ...rel.message,
+    approvalId,
+    expectedDigest: rel.expectedDigest,
+  });
+  report.provider = mailResult.provider || 'resend';
+  report.providerPhase = mailResult.phase || (mailResult.ok ? 'provider_accepted' : 'unknown');
+  report.providerMessageId = mailResult.id || null;
+
+  if (mailResult.ok) {
+    await ledger.actionSucceeded(row.run_id, {
+      actionKind: PROSPECT_ACTION_KIND,
+      subjectType: 'prospect_outreach',
+      subjectRef,
+      detail: { approval_id: approvalId, campaign_send_id: rel.campaignSendId,
+        provider: report.provider, provider_message_id: mailResult.id || null },
+    });
+    return { ...report, ok: true, sent: true, providerAccepted: true,
+      // A send is an action fact, not a business outcome. The KPI is not touched by anyone here.
+      kpiTouched: false,
+      note: 'the provider ACCEPTED the message. That is not delivery, not a read, and not a reply.' };
+  }
+
+  // A definite pre-acceptance failure: the provider responded and rejected it, the request was
+  // never made, or a policy stop caught it inside the transport. Acceptance IS ruled out.
+  const definite = mailResult.phase === 'provider_rejected'
+    || mailResult.phase === 'refused_before_request'
+    || mailResult.phase === 'stopped_by_policy';
+
+  if (definite) {
+    await ledger.actionFailed(row.run_id, {
+      actionKind: PROSPECT_ACTION_KIND, subjectType: 'prospect_outreach', subjectRef,
+      error: mailResult.error || mailResult.phase,
+    }).catch(() => {});
+    const exId = await fileSendException(ctx, {
+      id: `ex-prospect-send-${approvalId}`, runId: row.run_id, severity: 'critical',
+      reason: `prospect outreach ${approvalId} DEFINITIVELY FAILED before provider acceptance `
+        + `(${mailResult.phase}): ${mailResult.error}. Campaign send ${rel.campaignSendId} stays `
+        + 'spent; the slot carries no outcome column. NO AUTOMATIC RETRY — retrying is a decision '
+        + 'about possibly emailing this prospect twice.',
+    }, deps);
+    return { ...report, ok: false, refusal: 'send_failed_definitively', detail: mailResult.error,
+      sent: false, providerAccepted: false, exception_id: exId, kpiTouched: false };
+  }
+
+  // ── THE KNOWN UNKNOWN ────────────────────────────────────────────────────
+  //
+  // The transport failed in a way where provider acceptance cannot be ruled out. Reported as
+  // neither sent nor failed, because asserting either would be a guess about what a prospect
+  // received.
+  const exId = await fileSendException(ctx, {
+    id: `ex-prospect-send-${approvalId}`, runId: row.run_id, severity: 'critical',
+    reason: `prospect outreach ${approvalId} outcome is UNKNOWN (${mailResult.phase}): `
+      + `${mailResult.error}. The request may have reached the provider and been accepted before `
+      + `this failed, so it is neither a failure nor a success. Campaign send ${rel.campaignSendId} `
+      + 'stays spent. NO AUTOMATIC RETRY. A human must establish what the prospect received.',
+  }, deps);
+  return { ...report, ok: false, refusal: 'send_outcome_unknown', detail: mailResult.error,
+    sent: null, providerAccepted: null, knownUnknown: true,
+    exception_id: exId, kpiTouched: false };
+}
+
 // Deterministic id, so a repeated attempt for the same claim does not multiply incidents (§13).
 async function fileSendException(ctx, { id: explicitId, approvalId, claimId, runId, reason, severity }, deps = {}) {
   // `ex-send-${claimId}` is the deterministic id for a failure AFTER a claim exists. A refusal
@@ -416,4 +737,7 @@ function escapeHtml(s) {
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
-module.exports = { executeApprovedAction, WORKFLOW, AGENT, ACTION_KIND };
+module.exports = {
+  executeApprovedAction, WORKFLOW, AGENT, ACTION_KIND,
+  executeApprovedProspectOutreach, PROSPECT_WORKFLOW, PROSPECT_AGENT, PROSPECT_ACTION_KIND,
+};
