@@ -603,6 +603,10 @@ async function bidContext(ctx, opportunityId) {
             WHERE company_id = $1 AND opportunity_id = $2 ORDER BY assessed_at DESC LIMIT 1`,
       [ctx.companyId, opportunityId]),
   ]);
+  const review = (await query(
+    `SELECT decision, rationale, source_url, eligibility_restriction, assessed_on, decided_at, decided_by
+       FROM opportunity_bid_reviews WHERE company_id = $1 AND opportunity_id = $2
+      ORDER BY decided_at DESC LIMIT 1`, [ctx.companyId, opportunityId])).rows[0] || null;
   if (!opp.rows[0]) return null;
   const o = opp.rows[0];
   const deadline = o.response_deadline ? new Date(o.response_deadline) : null;
@@ -616,8 +620,58 @@ async function bidContext(ctx, opportunityId) {
     deadlinePassed: BID.deadlinePassed(deadline, Date.now()),
     proposals: proposals.rows,
     submissions: submissions.rows,
+    review,
   };
 }
+
+// ── NO-BID, WITH ITS EVIDENCE (owner directive 2026-12-12 item 5) ──────────
+//
+// Writes the SAME table the tracker's review route writes (opportunity_bid_reviews) — one record
+// of human bid decisions, not a second one. What this adds is the evidence a no-bid needs to be
+// checked later: the notice text it was read against (source_url), the day it was read
+// (assessed_on), and, when it is an eligibility bar rather than a judgement, what the bar is.
+// A record only: nothing is sent to anyone, and a later 'bid' or 'undecided' review supersedes it.
+router.post('/federal/opportunities/:id/no-bid', write, async (req, res) => {
+  try {
+    const b = req.body || {};
+    const rationale = String(b.rationale || '').trim();
+    const sourceUrl = String(b.source_url || '').trim();
+    const restriction = String(b.eligibility_restriction || '').trim() || null;
+    const assessedOn = String(b.assessed_on || '').trim() || new Date().toISOString().slice(0, 10);
+    if (rationale.length < 10) {
+      return res.status(400).json({ error: 'a reason of at least 10 characters is required' });
+    }
+    if (!/^https?:\/\//i.test(sourceUrl)) {
+      return res.status(400).json({
+        error: 'source_url is required — the notice (or document) the decision was read against',
+      });
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(assessedOn)) {
+      return res.status(400).json({ error: 'assessed_on must be a date, YYYY-MM-DD' });
+    }
+    const opp = (await query(
+      `SELECT id, solicitation_number FROM federal_opportunities WHERE company_id = $1 AND id = $2`,
+      [req.ctx.companyId, String(req.params.id)])).rows[0];
+    if (!opp) return res.status(404).json({ error: 'opportunity not found' });
+
+    const r = await query(
+      `INSERT INTO opportunity_bid_reviews
+         (id, company_id, opportunity_id, decision, decided_by, rationale,
+          source_url, eligibility_restriction, assessed_on)
+       VALUES ($1, $2, $3, 'no_bid', $4, $5, $6, $7, $8) RETURNING id, decided_at`,
+      [newId('review'), req.ctx.companyId, opp.id, actorOf(req), rationale,
+        sourceUrl, restriction, assessedOn]);
+    await audit(req, {
+      action: 'review.recorded', opportunityId: opp.id,
+      detail: {
+        decision: 'no_bid', solicitation_number: opp.solicitation_number, source_url: sourceUrl,
+        eligibility_restriction: restriction, assessed_on: assessedOn,
+        note: 'a recorded decision only — nothing was submitted and no contracting officer was contacted',
+      },
+    });
+    return res.json({ ok: true, review_id: r.rows[0].id, decided_at: r.rows[0].decided_at });
+  } catch (e) { return schemaMissing(res, e) || bad(res, e, 500); }
+});
 
 /** The pipeline view for one opportunity: where it is, what blocks it, who moves it next. */
 router.get('/federal/opportunities/:id/pipeline', read, async (req, res) => {
@@ -641,6 +695,7 @@ router.get('/federal/opportunities/:id/pipeline', read, async (req, res) => {
       assessment: ctx.assessment,
       proposals: ctx.proposals,
       submissions: ctx.submissions,
+      review: ctx.review,
     });
   } catch (e) { return schemaMissing(res, e) || bad(res, e, 500); }
 });
@@ -1283,7 +1338,7 @@ router.post('/federal/submissions/:id/outcome', owner, async (req, res) => {
 router.get('/federal/pipeline', read, async (req, res) => {
   try {
     const cid = req.ctx.companyId;
-    const [opps, tasks, props, subs, asses, quotes] = await Promise.all([
+    const [opps, tasks, props, subs, asses, quotes, reviews] = await Promise.all([
       // source_detail and source live on opportunity_import_batches, NOT on
       // federal_opportunities. Selecting them from the opportunity table returned HTTP 500 from
       // the deployed build on 2026-12-02 — `column "source_detail" does not exist` — and nothing
@@ -1319,12 +1374,19 @@ router.get('/federal/pipeline', read, async (req, res) => {
                FROM federal_supplier_quotations
               WHERE company_id = $1
               GROUP BY opportunity_id`, [cid, QE.APPROVAL_GRADE_KINDS]),
+      // The LATEST human decision per opportunity row. A recorded no-bid ends the row's journey
+      // on this board (BID.stage), so nobody re-assesses a notice that was already ruled out.
+      query(`SELECT DISTINCT ON (opportunity_id) opportunity_id, decision, rationale, source_url,
+                    eligibility_restriction, assessed_on, decided_at, decided_by
+               FROM opportunity_bid_reviews WHERE company_id = $1
+              ORDER BY opportunity_id, decided_at DESC`, [cid]),
     ]);
     const byOpp = (rows) => rows.reduce((m, r) => {
       (m[r.opportunity_id] = m[r.opportunity_id] || []).push(r); return m;
     }, {});
     const taskN = tasks.rows.reduce((m, r) => { m[r.opportunity_id] = r.n; return m; }, {});
     const P = byOpp(props.rows); const S = byOpp(subs.rows); const A = byOpp(asses.rows);
+    const R = reviews.rows.reduce((m, r) => { m[r.opportunity_id] = r; return m; }, {});
 
     const counts = {};
     const rows = opps.rows.map((o) => {
@@ -1333,6 +1395,7 @@ router.get('/federal/pipeline', read, async (req, res) => {
         openVerificationTasks: taskN[o.id] || 0,
         proposals: P[o.id] || [],
         submissions: S[o.id] || [],
+        review: R[o.id] || null,
       };
       const st = BID.stage(ctx);
       counts[st.stage] = (counts[st.stage] || 0) + 1;
@@ -1342,6 +1405,7 @@ router.get('/federal/pipeline', read, async (req, res) => {
         because: st.because,
         next_action: st.next_action,
         open_verification_tasks: ctx.openVerificationTasks,
+        review: ctx.review,
         // Surfaced on every row, because a fixture appearing on a live board is the thing the
         // owner asked to be made impossible, and the honest way to show it is to label it.
         evidence_basis: (A[o.id] && A[o.id][0] && A[o.id][0].evidence_basis) || null,
@@ -1374,7 +1438,7 @@ router.get('/federal/pipeline', read, async (req, res) => {
       as_of: new Date().toISOString(),
       counts,
       stages: ['discovered', 'verifying', 'assemblable', 'assembling', 'awaiting_approval',
-        'approved', 'submitted', 'decided'],
+        'approved', 'submitted', 'decided', 'no_bid'],
       opportunities: rows,
       supplier_quotations_required: quotationsRequired,
       supplier_quotations_note: quotationsRequired.length === 0

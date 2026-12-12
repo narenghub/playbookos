@@ -34,7 +34,8 @@
 
 // v9 adds the commercial-evidence columns on opportunity_proposals and the two constraints that
 // bind an approval to the terms it approved. Additive and nullable; see the block at the end of DDL.
-const VERSION = '2026-12-05.opportunities.v9';
+// v10 adds the structured no-bid fields on opportunity_bid_reviews. Additive and nullable.
+const VERSION = '2026-12-12.opportunities.v10';
 
 const CREATED_TABLES = Object.freeze([
   'opportunity_import_batches',
@@ -331,6 +332,10 @@ const DDL = [
      decided_by      TEXT NOT NULL,
      decided_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
      rationale       TEXT NOT NULL,
+     -- v10: the evidence behind a no-bid. Also added by ALTER below, for databases that predate it.
+     source_url              TEXT,
+     eligibility_restriction TEXT,
+     assessed_on             DATE,
      CONSTRAINT opportunity_bid_reviews_opp_fk
        FOREIGN KEY (opportunity_id, company_id)
        REFERENCES federal_opportunities(id, company_id) MATCH FULL ON DELETE RESTRICT,
@@ -967,6 +972,19 @@ const DDL = [
   `ALTER TABLE opportunity_proposals
      ADD CONSTRAINT opportunity_proposals_approved_hash_only_when_approved CHECK (
        state = 'approved' OR commercial_approved_hash IS NULL)`,
+
+  // ── v10 — A NO-BID THAT CAN BE AUDITED (owner directive 2026-12-12 item 5) ──
+  // A no-bid recorded as one free-text sentence could not be checked later: which notice text
+  // was it read against, on what day, and was it an eligibility bar (8(a), Buy Indian, a named
+  // source) or a judgement? These three columns make that explicit. They describe the decision on
+  // THIS version row only; an amended notice is a new row with no review, so it comes back for
+  // assessment by construction rather than by a rule somebody has to remember.
+  `ALTER TABLE opportunity_bid_reviews ADD COLUMN IF NOT EXISTS source_url TEXT`,
+  `ALTER TABLE opportunity_bid_reviews ADD COLUMN IF NOT EXISTS eligibility_restriction TEXT`,
+  `ALTER TABLE opportunity_bid_reviews ADD COLUMN IF NOT EXISTS assessed_on DATE`,
+  `ALTER TABLE opportunity_bid_reviews DROP CONSTRAINT IF EXISTS opportunity_bid_reviews_source_url_http`,
+  `ALTER TABLE opportunity_bid_reviews ADD CONSTRAINT opportunity_bid_reviews_source_url_http
+     CHECK (source_url IS NULL OR source_url ~* '^https?://')`,
 ];
 
 const ROLLBACK_EXTRA_DDL = [

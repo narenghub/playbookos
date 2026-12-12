@@ -312,6 +312,9 @@ const PRPA = [
   'GET /api/federal/verification-tasks',
   'POST /api/federal/verification-tasks/:id/settle',
   'GET /api/federal/opportunities/:id/pipeline',
+  // A recorded no-bid with its evidence (owner directive 2026-12-12 item 5). Same product as the
+  // rest of the federal lifecycle; writes only opportunity_bid_reviews and contacts no one.
+  'POST /api/federal/opportunities/:id/no-bid',
   'POST /api/federal/opportunities/:id/proposals',
   'POST /api/federal/proposals/:id/ready',
   'POST /api/federal/proposals/:id/approve',
