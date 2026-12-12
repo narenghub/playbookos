@@ -37,6 +37,16 @@ Usage: node scripts/migrate-estatenex.js --check | --apply | --rollback --i-unde
     for (const t of ALL_TABLES) if (!(await exists(t))) missing.push(t);
     console.log(`EstateNex schema ${MODULES.map((m) => m.VERSION).join(' + ')}: ${ALL_TABLES.length - missing.length}/${ALL_TABLES.length} tables present`);
     if (missing.length) console.log(`  missing: ${missing.join(', ')}`);
+    for (const o of (readiness.REQUIRED_OBJECTS || [])) {
+      const sql = o.kind === 'column'
+        ? `SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name=$1 AND column_name=$2`
+        : o.kind === 'constraint'
+          ? `SELECT 1 FROM pg_constraint WHERE conrelid = to_regclass('public.' || $1) AND conname = $2`
+          : `SELECT 1 FROM pg_trigger WHERE tgrelid = to_regclass('public.' || $1) AND tgname = $2 AND NOT tgisinternal`;
+      if (!(await query(sql, [o.table, o.name])).rows.length) missing.push(`${o.kind} ${o.table}.${o.name}`);
+    }
+    if (missing.length) console.log(`  missing objects: ${missing.filter((m) => m.includes(' ')).join(', ') || 'none'}`);
+    else console.log(`  required objects: ${(readiness.REQUIRED_OBJECTS || []).length} present`);
     process.exit(missing.length ? 2 : 0);
   }
 

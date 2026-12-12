@@ -27,6 +27,45 @@ const INVESTMENT_POLICY = Object.freeze({
 const ASSUMED_FINANCING = Object.freeze({ rate_bps: 1350, points_bps: 250, ltc_bps: 8500, ltv_arv_bps: 8000, fees_cents: 150000,
   draws: 4, draw_fee_cents: 25000, reserve_months: 6, source: 'assumption — conservative published terms; no quote received' });
 
+// ── SHERIFF-SALE PRELIMINARY SCREENING (founder approval, 9 Dec 2026) ─────────
+// Judicial-sale properties cannot be inspected and are paid for in cash, so they are screened on harsher
+// assumptions and on the CASH basis, against the SAME profit, downside and return rules above. The result is
+// a preliminary maximum bid for research. It is never a bid: bidding stays disabled, and every bid needs a
+// verified opening bid, title review, an occupancy risk assessment, confirmed auction terms and the founder's
+// individual approval first.
+const JUDICIAL_SALE_POLICY = Object.freeze({
+  assumed_renovation_cents: 5000000,        // $50,000 floor: the interior is unseen
+  contingency_bps: 1500,                    // + 15% on it
+  min_possession_allowance_cents: 500000,   // ≥ $5,000 for occupancy and possession
+  extra_holding_months: 3,
+  bidding_enabled: false,
+  bid_prerequisites: Object.freeze([
+    'opening bid verified with the sheriff or the plaintiff\'s attorney, at or below the preliminary maximum bid',
+    'title review (prior liens, taxes and what survives the sale)',
+    'occupancy risk assessment',
+    'confirmed auction terms (deposit, balance deadline, confirmation and redemption)',
+    'individual founder approval for this bid',
+  ]),
+  source: 'Founder approval 2026-12-09 — preliminary screening only',
+});
+
+/**
+ * Preliminary maximum bid for a judicial sale, or null when no non-negative bid meets every rule. Cash basis:
+ * the sale is paid in cash. Renovation is the larger of the estimate and $50,000; the possession allowance is
+ * added to acquisition costs; holding runs three months longer. The combined downside is applied on top.
+ */
+function judicialSaleScreen(inputs, { possession_allowance_cents: possession = null } = {}) {
+  if (!inputs) return null;
+  const J = JUDICIAL_SALE_POLICY;
+  const allowance = Math.max(J.min_possession_allowance_cents, possession || 0);
+  const adjusted = { ...inputs, renovation_cents: Math.max(inputs.renovation_cents || 0, J.assumed_renovation_cents),
+    closing_cents: (inputs.closing_cents || 0) + allowance, holding_months: inputs.holding_months + J.extra_holding_months };
+  const m = maxOffer({ ...adjusted, financing: null }, { contingency_bps: J.contingency_bps });
+  return { basis: 'cash — judicial sale', max_bid_cents: m ? m.max_offer_cents : null, binding: m ? m.binding : null,
+    assumptions: { renovation_cents: adjusted.renovation_cents, contingency_bps: J.contingency_bps, possession_allowance_cents: allowance,
+      holding_months: adjusted.holding_months }, bidding_enabled: false, bid_prerequisites: J.bid_prerequisites, source: J.source };
+}
+
 /** The combined downside inputs for a scenario. */
 function downsideInputs({ arv_cents: arv, renovation_cents: reno, holding_months: m }) {
   const D = INVESTMENT_POLICY.downside;
@@ -72,4 +111,4 @@ function maxOffer(inputs, { contingency_bps = INVESTMENT_POLICY.contingency_bps 
   return { max_offer_cents: lo, binding: at(lo + 100).failed, contingency_bps, at_ceiling: at(lo) };
 }
 
-module.exports = { INVESTMENT_POLICY, ASSUMED_FINANCING, downsideInputs, evaluate, maxOffer };
+module.exports = { INVESTMENT_POLICY, ASSUMED_FINANCING, JUDICIAL_SALE_POLICY, downsideInputs, evaluate, maxOffer, judicialSaleScreen };

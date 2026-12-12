@@ -143,8 +143,8 @@ async function load(q, propertyId) {
       WHERE d.property_id=$1 ORDER BY r.id DESC LIMIT 1`, [propertyId]);
   const owner = await one(`SELECT owner_name, instrument_ref, interest_from::text, verification_id FROM estatenex_ownership_records
       WHERE property_id=$1 AND role='recorded_owner' AND verification_status='verified' AND interest_to IS NULL ORDER BY interest_from DESC NULLS LAST LIMIT 1`, [propertyId]);
-  const liens = await all(`SELECT lien_type, holder_name, recorded_amount, verified_payoff_amount FROM estatenex_liens WHERE property_id=$1`, [propertyId]);
-  const auction = await one(`SELECT plaintiff, scheduled_for, auction_status FROM estatenex_auctions WHERE property_id=$1 ORDER BY updated_at DESC LIMIT 1`, [propertyId]);
+  const liens = await all(`SELECT lien_type, holder_name, recorded_amount, recorded_on::text, document_number, lien_status, verified_payoff_amount FROM estatenex_liens WHERE property_id=$1`, [propertyId]);
+  const auction = await one(`SELECT plaintiff, scheduled_for, auction_status, opening_bid, opening_bid_observed_at, judgment_amount, case_number FROM estatenex_auctions WHERE property_id=$1 ORDER BY updated_at DESC LIMIT 1`, [propertyId]);
   // Directive 012 §4–§5: the latest listing (asking price, type, status, listed date) and the verified access facts.
   const listing = await one(`SELECT l.listing_type, l.listing_status, l.asking_price, l.listed_on::text, l.delisted_on::text, l.updated_at, s.key AS source_key
       FROM estatenex_listings l JOIN estatenex_sources s ON s.id = l.source_id WHERE l.property_id=$1 ORDER BY l.updated_at DESC LIMIT 1`, [propertyId]);
@@ -201,7 +201,13 @@ function gatesFor(d) {
 
 async function dossier(q, propertyId, opts = {}) {
   const d = await dossierCore(q, propertyId, opts);
-  if (d) { d.capital_screen = capitalScreen(d); d.classification = require('./classification').classify(d); }
+  if (d) {
+    d.capital_screen = capitalScreen(d);
+    // Sheriff-sale properties get their own preliminary screen (cash basis, harsher assumptions). Never a bid.
+    const a = d.ownership && d.ownership.auction;
+    d.judicial_sale_screen = a && ['scheduled', 'postponed'].includes(a.status) ? POLICY.judicialSaleScreen(d.policy_inputs) : null;
+    d.classification = require('./classification').classify(d);
+  }
   return d;
 }
 async function dossierCore(q, propertyId, { today, availableCapitalCents = null } = {}) {
@@ -248,7 +254,12 @@ async function dossierCore(q, propertyId, { today, availableCapitalCents = null 
   return {
     property_id: d.p.id, as_of: today, address: d.p.normalized_address, parcel_id: d.p.parcel_id, identity_status: d.p.identity_status,
     ownership: { verified_owner: d.owner || null, verifications: d.verifications, documents: d.documents.map(({ sha256, ...x }) => ({ ...x, sha256: sha256.slice(0, 12) })),
-      recorded_liens: d.liens, foreclosure_plaintiff_as_published: d.auction ? d.auction.plaintiff : null, auction: d.auction ? { scheduled_for: d.auction.scheduled_for, status: d.auction.auction_status } : null },
+      recorded_liens: d.liens, foreclosure_plaintiff_as_published: d.auction ? d.auction.plaintiff : null, auction: d.auction ? { scheduled_for: d.auction.scheduled_for, status: d.auction.auction_status, case_number: d.auction.case_number || null,
+        // Both as published by the sale source. An opening bid is where bidding starts; a judgment is what the court found owed
+        // on the judgment date. Neither is a current payoff.
+        opening_bid_cents: d.auction.opening_bid != null ? Math.round(Number(d.auction.opening_bid) * 100) : null,
+        opening_bid_observed_at: d.auction.opening_bid_observed_at || null,
+        judgment_amount_cents: d.auction.judgment_amount != null ? Math.round(Number(d.auction.judgment_amount) * 100) : null } : null },
     comparables: compInputs(d), unadjusted_indication: unadjustedIndication(d.facts.living_sqft, compInputs(d).filter((c) => c.included).map((c) => ({ price: c.price, living_sqft: c.living_sqft }))),
     valuation: { after_repair: arv, as_is: asIs, assessor_implied_value: assessed ? { dollars: assessed, basis: 'assessed value ÷ ⅓ (35 ILCS 200/9-145) — an assessment, not a market value' } : null },
     renovation: reno, gates, score, strategies, decision, blockers,
@@ -258,6 +269,7 @@ async function dossierCore(q, propertyId, { today, availableCapitalCents = null 
     policy_inputs: arv.scenarios && arv.scenarios.conservative ? { arv_cents: arv.scenarios.conservative * 100,
       renovation_cents: reno.subtotal_cents != null ? reno.subtotal_cents : reno.total_cents, holding_months: S.holding_months,
       holding_monthly_cents: S.holding_cost_monthly_cents, closing_cents: S.acquisition_closing_cents, resale_bps: S.resale_cost_bps } : null,
+    financing_research: require('./financing-research').financingResearch(d.liens),
     contact_eligibility: 'Not evaluated here. No owner outreach is authorised (Directive 006 §8); contact eligibility needs a verified owner, a contact from an approved source, a suppression check and a passing compliance review.',
   };
 }

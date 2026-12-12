@@ -12,9 +12,10 @@ const { query } = require('./db');
 // API tiers: self, sales, procurement, revenue, technical, intelligence, goals, admin, sitenex, estatenex.
 //
 // 'estatenex' gates the EstateNex real estate investment surface (internal only — never sold as SaaS).
-// The estatenex_team role holds it READ-ONLY today: every EstateNex route that exists is a GET, and 'rw'
-// would pre-authorise write routes that do not exist yet. Writes arrive with the acquisition workflow,
-// and every BINDING action (offer, contract, bid, money movement) goes through approvals regardless.
+// The estatenex_team role holds it READ-ONLY: 'rw' would open every EstateNex write. Since 9 Dec 2026
+// (founder approval) the role writes through exactly six operational routes, which accept it explicitly
+// and scope it to properties with an open task assigned to the caller (src/api/estatenex.routes.js
+// opGate). Every BINDING action (offer, contract, bid, money movement) goes through approvals regardless.
 //
 // 'sitenex' is the first tier that exists for an OUTSIDE account rather than an internal function. It
 // gates only the SiteNex referral surface. It is deliberately narrow and deliberately read-only for the
@@ -148,7 +149,8 @@ const BUILT_IN_ROLES = {
   estatenex_team: {
     display_name: 'EstateNex Team',
     level: 5, domain: 'real_estate', data_scope: 'own',
-    pages: ['estatenex-command', 'estatenex-find', 'estatenex-early', 'estatenex-sources', 'estatenex-runs', 'estatenex-import', 'my-tasks', 'my-kpis', 'my-performance', 'my-activity', 'playbook', 'milestones'],
+    // No 'my-activity': that page implies the role catalogue (admin.roles.list), which this role does not get.
+    pages: ['estatenex-command', 'estatenex-find', 'estatenex-early', 'estatenex-sources', 'estatenex-runs', 'estatenex-import', 'my-tasks', 'my-kpis', 'my-performance', 'playbook', 'milestones'],
     tiers: { self: 'rw', estatenex: 'r' },
     metrics: ['properties_researched', 'owners_verified', 'deals_underwritten', 'sellers_contacted'],
     baseline: 10,

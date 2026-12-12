@@ -814,7 +814,8 @@ pf_step "the release sequence refuses at every gate, and deploys the exact commi
 
 # The application must not be able to reach the migrator's credential. Scans src/ and server.js
 # with comments stripped, asserts src/lib/db.js builds its pool from DATABASE_URL, asserts
-# railway.json declares no privileged pre-deploy, and PLANTS a violation in a copy of the tree —
+# the Railway configuration (.railway/railway.ts, or a railway.json if one returns) declares no
+# privileged pre-deploy, and PLANTS a violation in a copy of the tree —
 # because a clean sweep and a broken sweep look identical from the outside. It states in its own
 # output the half it cannot prove: whether the variable is PRESENT in the application service's
 # environment is a Railway placement fact, not a repository fact, and remains an owner action.
@@ -867,6 +868,8 @@ pf_step "EstateNex early acquisition rules hold in the database" node scripts/ch
 # be revoked (never widened, extended or deleted), and every contact access is logged append-only.
 pf_step "EstateNex delegated contact access is scoped, approved, revocable and logged" node scripts/check-estatenex-pilot-db.js
 pf_step "EstateNex ownership is verified only from reviewed documents; reviews and weights hold" node scripts/check-estatenex-readiness-db.js
+pf_step "EstateNex associate: six scoped writes, no admin, no other company, revocable, audited" node scripts/check-estatenex-associate-db.js
+pf_step "EstateNex search: price, beds, baths and home type filters return exactly what they should" node scripts/check-estatenex-search-db.js
 
 # ── FOUR GATES THAT PASSED BY HAND AND RAN IN NOTHING ────────────────────────
 #

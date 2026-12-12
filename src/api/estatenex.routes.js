@@ -20,6 +20,7 @@
 const express = require('express');
 const { query, withTransaction } = require('../lib/db');
 const { authMiddleware, requireTier, requireTierRead } = require('../lib/core');
+const { getRoleTier } = require('../lib/roles');
 const { overview } = require('../lib/estatenex/plan');
 const { effectiveProducts } = require('../lib/products/held');
 const ingest = require('../lib/estatenex/ingest');
@@ -34,6 +35,7 @@ const compliance = require('../lib/estatenex/compliance');
 const acq = require('../lib/estatenex/acquisition-schema');
 const pilot = require('../lib/estatenex/pilot');
 
+const { missingCharacteristics } = require('../lib/estatenex/missing-info');
 const router = express.Router();
 
 // ── THE GRANT IS CHECKED HERE TOO, WHATEVER PRODUCT_BOUNDARY_MODE SAYS ─────────
@@ -52,6 +54,38 @@ async function requireEstateNexGrant(req, res, next) {
   }
 }
 const gate = [authMiddleware, requireTier('estatenex'), requireEstateNexGrant];
+
+// ── THE ASSOCIATE'S SIX OPERATIONAL WRITES (founder approval, 9 Dec 2026) ──────
+// The EstateNex Team role holds EstateNex READ-only, so `gate` refuses every write it makes. Exactly six
+// routes use `opGate` instead: research tasks (create, update), evidence upload, ownership verification,
+// comparable review, correspondence drafting, and recording an APPROVED letter as sent. Every other write
+// keeps `gate`, so it stays with admin and super admin.
+//
+// Admin and super admin (tier 'rw') keep full scope. The team role gets 'assigned' scope: it writes only on
+// a property where it holds an open research task assigned to it, and updates only its own tasks. The
+// boundary is still the server's: authMiddleware, the EstateNex grant (refused without 'estatenex' in
+// user_products, whatever PRODUCT_BOUNDARY_MODE says), then this. Revoking the grant or deactivating the
+// account closes all six. Approval, founder decisions, contact grants, sources, imports and settings are
+// not reachable from here.
+const OPERATIONAL_WRITER_ROLES = new Set(['estatenex_team']);
+function operationalWriter(req, res, next) {
+  const access = getRoleTier(req.user.role, 'estatenex');
+  if (access === 'rw') { req.estatenexScope = 'full'; return next(); }
+  if (access === 'r' && OPERATIONAL_WRITER_ROLES.has(req.user.role)) { req.estatenexScope = 'assigned'; return next(); }
+  return res.status(403).json({ error: `Role "${req.user.role}" lacks write access to estatenex` });
+}
+const opGate = [authMiddleware, requireTierRead('estatenex'), requireEstateNexGrant, operationalWriter];
+// Full scope, or an open task on this property assigned to the caller.
+async function assignedOnProperty(q, req, propertyId) {
+  if (req.estatenexScope === 'full') return true;
+  return (await q(`SELECT 1 FROM estatenex_research_tasks WHERE property_id = $1 AND assigned_to = $2 AND status NOT IN ('done','cancelled') LIMIT 1`,
+    [propertyId, String(req.user.id)])).rows.length > 0;
+}
+const NOT_ASSIGNED = Object.assign(new Error('refused: this property has no open research task assigned to you'), { status: 403 });
+// Reads that stay with admin and super admin: the founder's decisions and the scoring policy.
+function fullScopeRead(req, res, next) {
+  return getRoleTier(req.user.role, 'estatenex') === 'rw' ? next() : res.status(403).json({ error: 'restricted to EstateNex administrators' });
+}
 const fail = (res, e, what) => { console.error(`[estatenex] ${what}:`, e.message); res.status(500).json({ error: `could not ${what}` }); };
 // Every write runs in one transaction carrying the actor, which the audit triggers record.
 const asActor = (req, fn) => withTransaction(async (c) => {
@@ -103,21 +137,48 @@ router.get('/estatenex/stats', ...gate, async (req, res) => {
 const INVENTORY_SQL = `
   SELECT p.id, p.state, p.county, p.municipality, p.zip, p.normalized_address, p.parcel_id_display, p.identity_status,
          p.latitude, p.longitude,
-         a.id AS auction_id, a.sale_authority, a.auction_status, a.scheduled_for, a.opening_bid, a.opening_bid_observed_at, a.judgment_amount,
+         a.id AS auction_id, a.sale_authority, a.auction_status, a.scheduled_for, a.opening_bid, a.opening_bid_observed_at, a.judgment_amount, a.plaintiff,
          l.id AS listing_id, l.listing_type, l.listing_status, l.asking_price,
          m.outcome AS match_outcome,
          src.keys AS source_keys, src.last_seen, COALESCE(src.removed, FALSE) AS removed, src.urls,
-         (SELECT COUNT(*)::int FROM estatenex_research_tasks t WHERE t.property_id=p.id AND t.status IN ('open','in_progress','blocked')) AS open_tasks
+         (SELECT COUNT(*)::int FROM estatenex_research_tasks t WHERE t.property_id=p.id AND t.status IN ('open','in_progress','blocked')) AS open_tasks,
+         fx.beds, fx.full_baths, fx.half_baths, fx.living_sqft, fx.year_built, fx.property_class, src.first_seen,
+         (SELECT v.amount FROM estatenex_valuations v WHERE v.property_id=p.id ORDER BY v.as_of DESC LIMIT 1) AS est_value,
+         -- Three separate statuses for the card (never merged): foreclosure stage, market status, qualification.
+         fc.case_number AS fc_case_number, fc.filed_on AS fc_filed_on, fc.lis_pendens_recorded_on AS fc_lis_pendens_on, fc.status AS fc_status,
+         (SELECT MAX(ds.signal_date) FROM estatenex_distress_signals ds WHERE ds.property_id=p.id AND ds.signal='lis_pendens') AS lis_pendens_signal_on,
+         op.recommendation AS opp_recommendation, op.score AS opp_score, op.status AS opp_status, dl.stage AS deal_stage
     FROM estatenex_properties p
+    LEFT JOIN LATERAL (SELECT x.case_number, x.filed_on, x.lis_pendens_recorded_on, x.status FROM estatenex_foreclosure_cases x
+                        WHERE x.property_id=p.id ORDER BY x.filed_on DESC NULLS LAST, x.id DESC LIMIT 1) fc ON TRUE
+    LEFT JOIN LATERAL (SELECT x.recommendation, x.score, x.status FROM estatenex_opportunities x
+                        WHERE x.property_id=p.id ORDER BY x.updated_at DESC, x.id DESC LIMIT 1) op ON TRUE
+    LEFT JOIN LATERAL (SELECT x.stage FROM estatenex_deals x WHERE x.property_id=p.id ORDER BY x.stage_changed_at DESC, x.id DESC LIMIT 1) dl ON TRUE
     LEFT JOIN LATERAL (SELECT * FROM estatenex_auctions x WHERE x.property_id=p.id ORDER BY x.scheduled_for DESC NULLS LAST, x.id DESC LIMIT 1) a ON TRUE
     LEFT JOIN LATERAL (SELECT * FROM estatenex_listings x WHERE x.property_id=p.id ORDER BY x.updated_at DESC LIMIT 1) l ON TRUE
     LEFT JOIN LATERAL (SELECT outcome FROM estatenex_parcel_matches x WHERE x.property_id=p.id ORDER BY matched_at DESC, id DESC LIMIT 1) m ON TRUE
-    LEFT JOIN LATERAL (SELECT array_agg(DISTINCT s.key) keys, MAX(r.last_seen_at) last_seen,
+    LEFT JOIN LATERAL (SELECT MAX(f.value_numeric) FILTER (WHERE f.field='bedrooms') beds,
+                              MAX(f.value_numeric) FILTER (WHERE f.field='full_baths') full_baths,
+                              MAX(f.value_numeric) FILTER (WHERE f.field='half_baths') half_baths,
+                              MAX(f.value_numeric) FILTER (WHERE f.field='living_sqft') living_sqft,
+                              MAX(f.value_numeric) FILTER (WHERE f.field='year_built') year_built,
+                              MAX(COALESCE(f.value_text, f.value_numeric::text)) FILTER (WHERE f.field='property_class') property_class
+                         FROM estatenex_property_current_facts f WHERE f.property_id=p.id) fx ON TRUE
+    LEFT JOIN LATERAL (SELECT array_agg(DISTINCT s.key) keys, MAX(r.last_seen_at) last_seen, MIN(r.first_seen_at) first_seen,
                               bool_and(r.removed_at_source_at IS NOT NULL) removed,
                               array_agg(DISTINCT r.source_url) FILTER (WHERE r.source_url IS NOT NULL) urls
                          FROM estatenex_source_records r JOIN estatenex_sources s ON s.id=r.source_id
                         WHERE r.property_id=p.id AND r.record_kind NOT IN ('parcel','external_report')) src ON TRUE
    WHERE p.identity_status IN ('provisional','verified')`;
+
+// Home type from the county property class. Cook County Assessor classes; a county whose class codes are not
+// mapped here simply does not match a home-type filter (it is never guessed).
+const HOME_TYPES = {
+  house: ['202', '203', '204', '205', '206', '207', '208', '209', '210', '234', '278'],
+  multi_unit: ['211', '212'],
+  townhouse: ['295'],
+  condo: ['299'],
+};
 
 function inventoryFilters(qs) {
   const where = []; const params = [];
@@ -130,6 +191,8 @@ function inventoryFilters(qs) {
   if (qs.match) where.push(`match_outcome = ${p(String(qs.match))}`);
   if (qs.acquisition === 'auction') where.push('auction_id IS NOT NULL');
   if (qs.acquisition === 'listing') where.push('listing_id IS NOT NULL');
+  // Early stage: a foreclosure filing or lis pendens is known and no sheriff sale is listed yet.
+  if (qs.acquisition === 'early') where.push('auction_id IS NULL AND (fc_case_number IS NOT NULL OR fc_filed_on IS NOT NULL OR fc_lis_pendens_on IS NOT NULL OR lis_pendens_signal_on IS NOT NULL)');
   if (qs.auction_status) where.push(`auction_status = ${p(String(qs.auction_status))}`);
   if (qs.price_type === 'opening_bid') where.push('opening_bid IS NOT NULL');
   if (qs.price_type === 'asking_price') where.push('asking_price IS NOT NULL');
@@ -143,9 +206,17 @@ function inventoryFilters(qs) {
   if (qs.source) where.push(`${p(String(qs.source))} = ANY(source_keys)`);
   if (qs.listed === 'current') where.push('NOT removed');
   if (qs.listed === 'removed') where.push('removed');
+  // Search-page filters (the simple, Redfin-style flow): price, beds, baths, home type.
+  numf('max_price', 'COALESCE(asking_price, opening_bid) <= ?');
+  numf('min_beds', 'beds >= ?');
+  numf('min_baths', '(COALESCE(full_baths,0) + 0.5 * COALESCE(half_baths,0)) >= ?');
+  if (HOME_TYPES[qs.home_type]) where.push(`property_class = ANY(${p(HOME_TYPES[qs.home_type])})`);
   if (qs.q) {
-    const t = p(String(qs.q).slice(0, 100));
-    where.push(`(normalized_address ILIKE '%' || ${t} || '%' OR parcel_id_display ILIKE '%' || ${t} || '%')`);
+    const raw = String(qs.q).trim().slice(0, 100);
+    const t = p(raw);
+    // "Lake County", "lake county, il" or just "Cook" match the county as well as the address.
+    const county = p(raw.replace(/,?\s*(il|illinois)$/i, '').replace(/\s+county$/i, '').trim());
+    where.push(`(normalized_address ILIKE '%' || ${t} || '%' OR parcel_id_display ILIKE '%' || ${t} || '%' OR municipality ILIKE ${t} || '%' OR zip = ${t} OR county ILIKE ${county})`);
   }
   return { where, params };
 }
@@ -153,8 +224,9 @@ function inventoryFilters(qs) {
 router.get('/estatenex/properties', ...gate, async (req, res) => {
   try {
     const { where, params } = inventoryFilters(req.query);
-    const sort = { auction: 'scheduled_for ASC NULLS LAST', opening_bid: 'opening_bid ASC NULLS LAST', recent: 'last_seen DESC NULLS LAST',
-      address: 'normalized_address ASC' }[req.query.sort] || 'scheduled_for ASC NULLS LAST';
+    // 'auction': upcoming sales first (soonest first), then undated, then past sales (most recent first).
+    const sort = { auction: 'CASE WHEN scheduled_for >= NOW() THEN 0 WHEN scheduled_for IS NULL THEN 1 ELSE 2 END, CASE WHEN scheduled_for >= NOW() THEN scheduled_for END ASC, scheduled_for DESC', opening_bid: 'opening_bid ASC NULLS LAST', recent: 'last_seen DESC NULLS LAST',
+      address: 'normalized_address ASC', newest: 'first_seen DESC NULLS LAST', price: 'COALESCE(asking_price, opening_bid) ASC NULLS LAST' }[req.query.sort] || 'scheduled_for ASC NULLS LAST';
     const pageSize = Math.min(200, Math.max(10, Number(req.query.page_size) || 50));
     const page = Math.max(1, Number(req.query.page) || 1);
     const filtered = `SELECT * FROM (${INVENTORY_SQL}) i${where.length ? ` WHERE ${where.join(' AND ')}` : ''}`;
@@ -224,22 +296,25 @@ router.get('/estatenex/properties/:id', ...gate, async (req, res) => {
                                 FROM estatenex_research_tasks t LEFT JOIN users u ON u.id=t.assigned_to WHERE t.property_id=$1 ORDER BY t.created_at DESC`);
     const comps = await rows(`SELECT * FROM estatenex_comparable_sales WHERE subject_property_id=$1`);
     const valuations = await rows(`SELECT valuation_type, amount, as_of, method, confidence, verified, prepared_by FROM estatenex_valuations WHERE property_id=$1 ORDER BY as_of DESC`);
-    const has = (field) => facts.some((f) => f.field === field);
+    // Every recorded sale price the sources gave, newest first. The current-facts view keeps one value per
+    // field and source, so a parcel's second recorded sale is only in the fact history.
+    const salesHistory = await rows(`SELECT f.value_numeric AS price, f.as_of AS sale_date, f.note, f.observed_at, s.name source_name
+                                       FROM estatenex_property_facts f JOIN estatenex_sources s ON s.id=f.source_id
+                                      WHERE f.property_id=$1 AND f.field='transaction_price' AND f.verification_status <> 'superseded'
+                                      ORDER BY f.as_of DESC NULLS LAST, f.id DESC`);
     const missing = [];
     if (p.identity_status !== 'verified') missing.push({ item: 'verified parcel identity', why: matches.length ? `latest parcel match: ${matches[0].outcome}` : 'not yet matched against the county parcel registry' });
     if (!auctions.some((a) => a.opening_bid != null) && !listings.some((l) => l.asking_price != null)) missing.push({ item: 'opening bid or asking price', why: 'not published by any collected source yet' });
     if (!ownership.length) missing.push({ item: 'ownership', why: 'no ownership record collected' });
     else if (!ownership.some((o) => o.role === 'recorded_owner')) missing.push({ item: 'recorded owner (deed)', why: 'only the taxpayer of record is known — that is not proof of ownership' });
     if (!liens.length) missing.push({ item: 'recorded liens', why: 'no recorder source is integrated' });
-    for (const [field, label] of [['building_sqft', 'building size'], ['bedrooms', 'bedrooms'], ['year_built', 'year built'], ['assessed_value', 'assessed value']]) {
-      if (!has(field)) missing.push({ item: label, why: 'not available from the collected sources' });
-    }
+    missing.push(...missingCharacteristics(facts));
     if (!comps.length) missing.push({ item: 'comparable sales', why: 'none selected' });
     if (!valuations.length) missing.push({ item: 'valuation', why: 'none prepared — an assessed value, an opening bid or an automated estimate is not a valuation' });
     res.json({
       property: p, records, auctions, listings, facts,
       conflicts: Object.entries(byField).filter(([, v]) => v.size > 1).map(([field, v]) => ({ field, values: [...v] })),
-      ownership, liens, events, parcel_matches: matches, research_tasks: tasks, comparable_sales: comps, valuations,
+      ownership, liens, events, parcel_matches: matches, research_tasks: tasks, comparable_sales: comps, valuations, sales_history: salesHistory,
       acquisition_authority: auctions.map((a) => ({ type: a.sale_authority, agency: a.agency, contact: a.official_contact,
         note: 'Sold at public auction by the sheriff under a court judgment; confirm sale terms and title independently before any action.' })),
       missing,
@@ -391,26 +466,50 @@ router.post('/estatenex/parcel-matches', ...gate, async (req, res) => {
   }
 });
 
-router.post('/estatenex/research-tasks', ...gate, async (req, res) => {
+router.post('/estatenex/research-tasks', ...opGate, async (req, res) => {
   try {
-    const { property_id: propertyId, task_type: taskType, title, due_on: dueOn } = req.body || {};
+    const { property_id: propertyId, task_type: taskType, title, due_on: dueOn, assigned_to: assignTo } = req.body || {};
     if (!Number.isInteger(Number(propertyId)) || !taskType || !title) return res.status(400).json({ error: 'property_id, task_type and title are required' });
-    const t = await asActor(req, async (q) => (await q(`INSERT INTO estatenex_research_tasks (property_id, task_type, title, due_on, created_by, assigned_to)
-                                                       VALUES ($1,$2,$3,$4,$5,$5) RETURNING *`, [Number(propertyId), String(taskType), String(title).slice(0, 300), dueOn || null, String(req.user.id)])).rows[0]);
+    // An associate adds follow-up tasks on a property already assigned to them, always to themselves.
+    // Only full scope assigns a property to someone, and only to an active account holding EstateNex.
+    if (req.estatenexScope !== 'full' && assignTo !== undefined && String(assignTo) !== String(req.user.id)) {
+      return res.status(403).json({ error: 'refused: only an EstateNex administrator assigns tasks to someone else' });
+    }
+    const assignee = req.estatenexScope === 'full' && assignTo !== undefined ? String(assignTo) : String(req.user.id);
+    const t = await asActor(req, async (q) => {
+      if (!(await assignedOnProperty(q, req, Number(propertyId)))) throw NOT_ASSIGNED;
+      if (assignee !== String(req.user.id)) {
+        const ok = (await q(`SELECT 1 FROM users u WHERE u.id = $1 AND COALESCE(u.is_active, 1) = 1
+            AND (u.role = 'super_admin' OR EXISTS (SELECT 1 FROM user_products p WHERE p.user_id = u.id AND p.product = 'estatenex'))`, [assignee])).rows.length;
+        if (!ok) throw Object.assign(new Error('the assignee is not an active account holding EstateNex'), { status: 400 });
+      }
+      return (await q(`INSERT INTO estatenex_research_tasks (property_id, task_type, title, due_on, created_by, assigned_to)
+                       VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`, [Number(propertyId), String(taskType), String(title).slice(0, 300), dueOn || null, String(req.user.id), assignee])).rows[0];
+    });
     res.json(t);
-  } catch (e) { res.status(400).json({ error: e.message }); }
+  } catch (e) { res.status(e.status || 400).json({ error: e.message }); }
 });
 
-router.put('/estatenex/research-tasks/:id', ...gate, async (req, res) => {
+router.put('/estatenex/research-tasks/:id', ...opGate, async (req, res) => {
   try {
-    const { status, outcome_note: note } = req.body || {};
+    const { status, outcome_note: note, assigned_to: assignTo } = req.body || {};
     if (!schema.TASK_STATUSES.includes(status)) return res.status(400).json({ error: `status must be one of ${schema.TASK_STATUSES.join(', ')}` });
-    const t = await asActor(req, async (q) => (await q(`UPDATE estatenex_research_tasks SET status=$2, outcome_note=COALESCE($3, outcome_note),
-                                                       completed_at = CASE WHEN $2='done' THEN NOW() ELSE NULL END WHERE id=$1 RETURNING *`,
-    [Number(req.params.id), status, note || null])).rows[0]);
+    if (assignTo !== undefined && req.estatenexScope !== 'full') return res.status(403).json({ error: 'refused: only an EstateNex administrator reassigns a task' });
+    const t = await asActor(req, async (q) => {
+      if (assignTo !== undefined) {
+        const ok = (await q(`SELECT 1 FROM users u WHERE u.id = $1 AND COALESCE(u.is_active, 1) = 1
+            AND (u.role = 'super_admin' OR EXISTS (SELECT 1 FROM user_products p WHERE p.user_id = u.id AND p.product = 'estatenex'))`, [String(assignTo)])).rows.length;
+        if (!ok) throw Object.assign(new Error('the assignee is not an active account holding EstateNex'), { status: 400 });
+      }
+      // Assigned scope: only a task assigned to the caller. Someone else's task is "not found", not "forbidden".
+      return (await q(`UPDATE estatenex_research_tasks SET status=$2, outcome_note=COALESCE($3, outcome_note),
+                         completed_at = CASE WHEN $2='done' THEN NOW() ELSE NULL END, assigned_to = COALESCE($5, assigned_to)
+                       WHERE id=$1 AND ($4::text IS NULL OR assigned_to = $4) RETURNING *`,
+      [Number(req.params.id), status, note || null, req.estatenexScope === 'full' ? null : String(req.user.id), assignTo !== undefined ? String(assignTo) : null])).rows[0];
+    });
     if (!t) return res.status(404).json({ error: 'not found' });
     res.json(t);
-  } catch (e) { res.status(400).json({ error: e.message }); }
+  } catch (e) { res.status(e.status || 400).json({ error: e.message }); }
 });
 
 // ══ EARLY ACQUISITION (Founder Directive 004) ═══════════════════════════════
@@ -596,7 +695,7 @@ router.get('/estatenex/documents/:id/content', ...gate, async (req, res) => {
   } catch (e) { fail(res, e, 'read the document'); }
 });
 // Upload: the body is the file (application/octet-stream); metadata in the query string.
-router.post('/estatenex/properties/:id/documents', ...gate, rawDoc, async (req, res) => {
+router.post('/estatenex/properties/:id/documents', ...opGate, rawDoc, async (req, res) => {
   try {
     const id = propId(req); if (!id) return res.status(400).json({ error: 'bad property id' });
     const m = req.query || {};
@@ -607,6 +706,7 @@ router.post('/estatenex/properties/:id/documents', ...gate, rawDoc, async (req, 
     const sha = crypto.createHash('sha256').update(req.body).digest('hex');
     if (m.sha256 && m.sha256 !== sha) return res.status(400).json({ error: 'the file does not match the sha256 you sent' });
     const r = await asActor(req, async (q) => {
+      if (!(await assignedOnProperty(q, req, id))) throw NOT_ASSIGNED;
       const src = (await q(`SELECT id FROM estatenex_sources WHERE key=$1`, [m.source_key])).rows[0];
       if (!src) throw Object.assign(new Error('unknown source'), { status: 400 });
       return (await q(`INSERT INTO estatenex_evidence_documents (property_id, kind, document_ref, recording_date, source_id, obtained_via, filename, mime_type, size_bytes, sha256, content, uploaded_by)
@@ -619,13 +719,14 @@ router.post('/estatenex/properties/:id/documents', ...gate, rawDoc, async (req, 
 // The reviewer is the caller; the preparer is whoever uploaded the evidence. The database refuses a
 // person verifying their own upload, a document that is not a deed or title commitment, a mismatch with
 // the deed's number or date, and an older deed displacing a newer verified owner.
-router.post('/estatenex/properties/:id/ownership-verifications', ...gate, async (req, res) => {
+router.post('/estatenex/properties/:id/ownership-verifications', ...opGate, async (req, res) => {
   try {
     const id = propId(req); if (!id) return res.status(400).json({ error: 'bad property id' });
     const b = req.body || {};
     if (!readinessSchema.VERIFY_RESULTS.includes(b.result)) return res.status(400).json({ error: `result must be one of ${readinessSchema.VERIFY_RESULTS.join(', ')}` });
     if (!Number.isSafeInteger(b.evidence_document_id)) return res.status(400).json({ error: 'evidence_document_id is required: verification is made from an uploaded document' });
     const r = await asActor(req, async (q) => {
+      if (!(await assignedOnProperty(q, req, id))) throw NOT_ASSIGNED;
       const d = (await q(`SELECT uploaded_by FROM estatenex_evidence_documents WHERE id=$1 AND property_id=$2`, [b.evidence_document_id, id])).rows[0];
       if (!d) throw Object.assign(new Error('that document is not on this property'), { status: 400 });
       if (d.uploaded_by === userLabel(req)) throw Object.assign(new Error('refused: the person who uploaded the evidence cannot also verify it — a second person reviews'), { status: 409 });
@@ -640,15 +741,20 @@ router.post('/estatenex/properties/:id/ownership-verifications', ...gate, async 
     res.json(r);
   } catch (e) { if (e.status) return res.status(e.status).json({ error: e.message }); pgRefusal(res, e); }
 });
-router.post('/estatenex/comp-reviews', ...gate, async (req, res) => {
+router.post('/estatenex/comp-reviews', ...opGate, async (req, res) => {
   try {
     const b = req.body || {};
     if (!Number.isSafeInteger(b.comp_id)) return res.status(400).json({ error: 'comp_id is required' });
-    const r = await asActor(req, async (q) => (await q(`INSERT INTO estatenex_comp_reviews (comp_id, arms_length, arms_length_basis, condition, included, exclusion_reason, reviewer)
-        VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id, reviewed_at`,
-      [b.comp_id, b.arms_length, b.arms_length_basis || null, b.condition || null, b.included === true, b.exclusion_reason || null, userLabel(req)])).rows[0]);
+    const r = await asActor(req, async (q) => {
+      const c = (await q(`SELECT subject_property_id FROM estatenex_comparable_sales WHERE id=$1`, [b.comp_id])).rows[0];
+      if (!c) throw Object.assign(new Error('comparable sale not found'), { status: 404 });
+      if (!(await assignedOnProperty(q, req, Number(c.subject_property_id)))) throw NOT_ASSIGNED;
+      return (await q(`INSERT INTO estatenex_comp_reviews (comp_id, arms_length, arms_length_basis, condition, included, exclusion_reason, reviewer)
+          VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id, reviewed_at`,
+        [b.comp_id, b.arms_length, b.arms_length_basis || null, b.condition || null, b.included === true, b.exclusion_reason || null, userLabel(req)])).rows[0];
+    });
     res.json(r);
-  } catch (e) { pgRefusal(res, e); }
+  } catch (e) { if (e.status) return res.status(e.status).json({ error: e.message }); pgRefusal(res, e); }
 });
 router.post('/estatenex/properties/:id/valuation-reviews', ...gate, async (req, res) => {
   try {
@@ -737,7 +843,7 @@ router.post('/estatenex/agencies/:id/status', ...gate, async (req, res) => {
     res.json(r);
   } catch (e) { pgRefusal(res, e); }
 });
-router.post('/estatenex/agencies/:id/correspondence', ...gate, async (req, res) => {
+router.post('/estatenex/agencies/:id/correspondence', ...opGate, async (req, res) => {
   try {
     const id = propId(req); if (!id) return res.status(400).json({ error: 'bad id' });
     const b = req.body || {};
@@ -770,12 +876,17 @@ router.post('/estatenex/correspondence/:id/approve', ...gate, superAdminOnly, as
     res.json(r);
   } catch (e) { if (e.status) return res.status(e.status).json({ error: e.message }); pgRefusal(res, e); }
 });
-router.post('/estatenex/correspondence/:id/record-sent', ...gate, async (req, res) => {
+router.post('/estatenex/correspondence/:id/record-sent', ...opGate, async (req, res) => {
   try {
     const id = propId(req); if (!id) return res.status(400).json({ error: 'bad id' });
     const b = req.body || {};
-    const r = await asActor(req, async (q) => (await q(`UPDATE estatenex_correspondence SET status='sent', sent_by=$2, sent_at=COALESCE($3::timestamptz, NOW()), follow_up_on=COALESCE($4::date, follow_up_on)
-        WHERE id=$1 RETURNING id, status, sent_at`, [id, userLabel(req), b.sent_at || null, b.follow_up_on || null])).rows[0]);
+    // Evidence of sending is required of everyone (the database enforces it too): the sent message's
+    // reference, e.g. "Sent from research@… 9 Dec 14:02, Gmail message id …". Only an APPROVED letter can
+    // become sent, and its content cannot change on the way (the correspondence guard trigger).
+    const evidence = typeof b.evidence === 'string' ? b.evidence.trim() : '';
+    if (evidence.length < 10) return res.status(400).json({ error: 'evidence is required: how and where the approved letter was sent (at least 10 characters)' });
+    const r = await asActor(req, async (q) => (await q(`UPDATE estatenex_correspondence SET status='sent', sent_by=$2, sent_at=COALESCE($3::timestamptz, NOW()), follow_up_on=COALESCE($4::date, follow_up_on),
+        sent_evidence=$5 WHERE id=$1 AND direction='outbound' RETURNING id, status, sent_at`, [id, userLabel(req), b.sent_at || null, b.follow_up_on || null, evidence.slice(0, 2000)])).rows[0]);
     if (!r) return res.status(404).json({ error: 'not found' });
     res.json(r);
   } catch (e) { pgRefusal(res, e); }
@@ -826,7 +937,7 @@ router.post('/estatenex/partners/:id/status', ...gate, async (req, res) => {
 // action + scope: an approval already recorded is returned, not asked for again. Deciding is the super
 // admin's alone and records a decision only; nothing is sent, opened, signed or paid from here.
 const founderDecisions = require('../lib/estatenex/founder-decisions');
-router.get('/estatenex/founder-decisions', ...gate, async (req, res) => {
+router.get('/estatenex/founder-decisions', ...gate, fullScopeRead, async (req, res) => {
   try { res.json(await founderDecisions.actionCenter((sql, p) => query(sql, p))); }
   catch (e) { fail(res, e, 'founder action center'); }
 });

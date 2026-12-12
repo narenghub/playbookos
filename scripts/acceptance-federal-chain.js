@@ -71,6 +71,15 @@ function record(name, passed) { stages.push({ name, passed }); }
 // Verbatim from sam.gov's live search index, 2026-12-06. The description of SPE4A627T226M is the
 // whole notice body: DLA DIBBS notices carry no attachment but a link, so this text IS the
 // document the extractor must read.
+// ── THE INSTANT THIS CHAIN IS JUDGED AT ────────────────────────────────────
+// The notice below is real and its deadline (2026-12-11) is real, so on the wall clock this chain
+// expired on 2026-12-11 and went red although the application was right to refuse a closed
+// solicitation. The whole chain therefore runs at a fixed instant three days before the deadline,
+// in this process and in the spawned server. The refusal itself is still exercised: stage 12 asks
+// the server at an instant after the deadline and expects CLOSED (see EXPIRED_AT below).
+const CHAIN_CLOCK_AT = '2026-12-08T15:00:00.000Z';
+require('./lib/test-clock').install(CHAIN_CLOCK_AT);
+
 const REAL_QUALIFIED = {
   solicitation_number: 'SPE4A627T226M',
   notice_id: 'd6fc77e4bd144899b495613279b8ab89',
@@ -254,9 +263,12 @@ async function main() {
       else { bad(`${t} MISSING after migration`); s0 = false; }
     }
 
-    server = spawn('node', ['server.js'], {
+    // The server runs on the injected clock (scripts/lib/test-clock.js), preloaded with -r, so the
+    // real DIBBS notice is judged at CHAIN_CLOCK_AT rather than at whatever today is.
+    server = spawn('node', ['-r', './scripts/lib/test-clock.js', 'server.js'], {
       env: {
         ...process.env, DATABASE_URL: url, PORT: String(PORT), NODE_ENV: 'development',
+        TEST_CLOCK_AT: CHAIN_CLOCK_AT,
       },
       cwd: process.cwd(),
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -818,6 +830,46 @@ async function main() {
   // ── STAGE 12: PROPOSAL PREPARATION ──────────────────────────────────────
   stage(12, 'PROPOSAL PREPARATION — on the opportunity discovery produced');
   let s12 = true;
+  // EXPIRED: the same database, a second server whose clock reads after the 2026-12-11 deadline.
+  // The real route must refuse with CLOSED. Without this the injected clock above would quietly
+  // remove the only HTTP proof that a closed solicitation is refused. (The exact-instant boundary
+  // is pinned in bid-workflow.test.js, where an instant can be held still.)
+  {
+    const EXPIRED_AT = '2026-12-11T00:05:00.000Z';
+    const XPORT = PORT + 1;
+    const xbase = `http://127.0.0.1:${XPORT}`;
+    let late = null;
+    try {
+      late = spawn('node', ['-r', './scripts/lib/test-clock.js', 'server.js'], {
+        env: { ...process.env, DATABASE_URL: url, PORT: String(XPORT), NODE_ENV: 'development',
+          TEST_CLOCK_AT: EXPIRED_AT },
+        cwd: process.cwd(), stdio: ['ignore', 'ignore', 'ignore'],
+      });
+      let up = false;
+      for (let i = 0; i < 120 && !up; i++) {
+        try { up = (await fetch(`${xbase}/health`)).ok; } catch (_) { /* wait */ }
+        if (!up) await new Promise((r) => setTimeout(r, 500));
+      }
+      if (!up) { bad('the expired-clock server never became healthy'); s12 = false; } else {
+        await new Promise((r) => setTimeout(r, 8000));
+        const call = async (method, pth, body, tok) => {
+          const r = await fetch(`${xbase}${pth}`, { method, headers: { 'Content-Type': 'application/json',
+            ...(tok ? { Authorization: `Bearer ${tok}` } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
+          let b = null; try { b = await r.json(); } catch (_) { b = null; }
+          return { status: r.status, body: b };
+        };
+        const lin = await call('POST', '/api/auth/login', ADMIN);
+        const ltok = lin.body && lin.body.token;
+        const x = await call('POST', `/api/federal/opportunities/${oppId}/proposals`,
+          { content_summary: 'expired-clock probe: must be refused', unmet_requirements: [] }, ltok);
+        if (x.status === 409 && x.body && x.body.code === 'CLOSED') {
+          ok(`EXPIRED: at ${EXPIRED_AT} the real route refuses the same opportunity with CLOSED`);
+        } else { bad(`EXPIRED: after the deadline a proposal returned ${x.status}`, JSON.stringify(x.body)); s12 = false; }
+      }
+    } catch (e) { bad('expired-clock probe threw', e.stack || e.message); s12 = false; } finally {
+      if (late) late.kill('SIGKILL');
+    }
+  }
   try {
     // No evidence_basis in the body ON PURPOSE: the route takes it from the OPPORTUNITY's
     // assessment and ignores the request, so a caller cannot relabel a fixture as real. Asserted

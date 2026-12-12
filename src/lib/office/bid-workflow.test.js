@@ -258,3 +258,21 @@ test('the fixture bar still precedes the quotation bar', () => {
     { approvalId: 'appr-1' });
   assert.equal(r.code, 'FIXTURE');
 });
+
+// ── THE DEADLINE BOUNDARY, WITHOUT A CALENDAR ──────────────────────────────
+// The proposal route asks deadlinePassed(deadline, Date.now()). These pin expired, valid and the
+// exact boundary at fixed instants, so they cannot expire the way the e2e fixtures did.
+test('deadlinePassed: expired, valid and the exact boundary', () => {
+  const due = new Date('2026-12-11T17:00:00.000Z');
+  assert.strictEqual(B.deadlinePassed(due, due.getTime() + 1), true, 'one millisecond after is expired');
+  assert.strictEqual(B.deadlinePassed(due, due.getTime() + 86400000), true, 'a day after is expired');
+  assert.strictEqual(B.deadlinePassed(due, due.getTime()), false, 'the deadline instant itself is still open');
+  assert.strictEqual(B.deadlinePassed(due, due.getTime() - 1), false, 'one millisecond before is valid');
+  assert.strictEqual(B.deadlinePassed(null, due.getTime()), false, 'an unknown deadline is not a passed one');
+});
+
+test('deadlinePassed: a date-only deadline is judged at 00:00 UTC on that date (existing behaviour)', () => {
+  const dateOnly = new Date('2026-12-11');
+  assert.strictEqual(B.deadlinePassed(dateOnly, Date.parse('2026-12-10T23:59:59.999Z')), false);
+  assert.strictEqual(B.deadlinePassed(dateOnly, Date.parse('2026-12-11T00:00:00.001Z')), true);
+});

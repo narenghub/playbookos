@@ -186,10 +186,13 @@ console.log(`${roles.length} roles\n`);
 // `approvals` IS NO LONGER LISTED — it landed, so it is the baseline.
 // 2026-12-07, EstateNex Property Intelligence (PR #3): the same TWO roles gain the four EstateNex
 // workspace pages, all on [["estatenex"]]. `estatenex-command` landed in the previous PR and is baseline.
+// 2026-12-11, EstateNex menu restored (founder, option 2): every EstateNex page is back in the section,
+// on the tiers it had at 18ab30c. Against d4cf89d the administrators regain the four plumbing pages and
+// the associate regains those four plus the Command Center. Nobody LOSES anything, and no other role changes.
 const EXPECTED = {
-  super_admin:          { gained: ['estatenex-early'], lost: [] },
-  admin:                { gained: ['estatenex-early'], lost: [] },
-  estatenex_team:       { gained: ['estatenex-early'], lost: [] },
+  super_admin:          { gained: ['estatenex-early', 'estatenex-sources', 'estatenex-runs', 'estatenex-import'], lost: [] },
+  admin:                { gained: ['estatenex-early', 'estatenex-sources', 'estatenex-runs', 'estatenex-import'], lost: [] },
+  estatenex_team:       { gained: ['estatenex-command', 'estatenex-early', 'estatenex-sources', 'estatenex-runs', 'estatenex-import'], lost: [] },
 };
 // Retired to empty, because 'outreach' is now in the BASELINE. Left as-is it expected every unchanged
 // role to gain a page it already has — which is harmless only while no role's nav differs at all, and
