@@ -131,3 +131,31 @@ test('no file in src/ calls an Apollo sending endpoint except email-engine.js, a
     assert.ok(firstCall < 0 || gate < firstCall, `${fn}: the gate must come before the first Apollo request`);
   }
 });
+
+// ── THE SCHEDULED ROAD ──────────────────────────────────────────────────────
+// The reorder agent runs from cron (Wed 10:00 and Sun 20:00 Chicago) and creates Apollo sequences
+// with no person pressing anything. It calls publishSequenceToApollo with NO deps, so the real gate
+// is consulted for real — and here there is no database, which is the "authorization cannot be
+// determined" case. That must refuse, and Apollo must not be called.
+test('scheduled reorder agent: with authorization undeterminable, no Apollo request is made', async () => {
+  const savedKey = process.env.APOLLO_API_KEY;
+  const savedDb = process.env.DATABASE_URL;
+  const savedFetch = global.fetch;
+  const calls = [];
+  process.env.APOLLO_API_KEY = 'test-key-not-real';
+  process.env.DATABASE_URL = 'postgres://nobody:nothing@127.0.0.1:1/none';
+  global.fetch = async (url) => { calls.push(String(url)); return { ok: true, status: 200, text: async () => '{}', json: async () => ({}) }; };
+  try {
+    const { createReorderSequenceInApollo } = require('./reorder-agent');
+    const r = await createReorderSequenceInApollo(
+      { contact_name: 'A', company_name: 'B' },
+      { molecule_name: 'M', email_subject: 's', email_body: 'b' });
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.refused, true, JSON.stringify(r));
+    assert.deepStrictEqual(calls.filter((u) => u.includes('apollo.io')), [], 'Apollo must not be called');
+  } finally {
+    global.fetch = savedFetch;
+    if (savedKey === undefined) delete process.env.APOLLO_API_KEY; else process.env.APOLLO_API_KEY = savedKey;
+    if (savedDb === undefined) delete process.env.DATABASE_URL; else process.env.DATABASE_URL = savedDb;
+  }
+});
