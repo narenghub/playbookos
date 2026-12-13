@@ -231,6 +231,7 @@ const INTERNAL = [
   // workforce, not a product feature. It was added because nothing exposed any CEO status except
   // 'active', so autonomous work could be started through the application and not stopped.
   'POST /api/office/mandate/objectives/:id/status',
+  'POST /api/office/commercial/import-first20',
   'POST /api/office/mandate/campaigns', 'POST /api/office/mandate/campaigns/:id/activate',
   'POST /api/office/mandate/supplier-letters',
   'GET /api/office/mandate',
@@ -367,6 +368,9 @@ const PRPA = [
   'GET /api/federal/verification-tasks',
   'POST /api/federal/verification-tasks/:id/settle',
   'GET /api/federal/opportunities/:id/pipeline',
+  // A recorded no-bid with its evidence (owner directive 2026-12-12 item 5). Same product as the
+  // rest of the federal lifecycle; writes only opportunity_bid_reviews and contacts no one.
+  'POST /api/federal/opportunities/:id/no-bid',
   'POST /api/federal/opportunities/:id/proposals',
   'POST /api/federal/proposals/:id/ready',
   'POST /api/federal/proposals/:id/approve',

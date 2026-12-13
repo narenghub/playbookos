@@ -276,3 +276,31 @@ test('deadlinePassed: a date-only deadline is judged at 00:00 UTC on that date (
   assert.strictEqual(B.deadlinePassed(dateOnly, Date.parse('2026-12-10T23:59:59.999Z')), false);
   assert.strictEqual(B.deadlinePassed(dateOnly, Date.parse('2026-12-11T00:00:00.001Z')), true);
 });
+
+test('a recorded no-bid takes the opportunity off the board, with its reason and date', () => {
+  const s = B.stage({
+    assessed: true,
+    review: {
+      decision: 'no_bid', rationale: 'Set aside for 8(a) participants; we are not one.',
+      eligibility_restriction: '8(a) sole source', assessed_on: '2026-12-12',
+    },
+  });
+  assert.strictEqual(s.stage, 'no_bid');
+  assert.match(s.because, /2026-12-12/);
+  assert.match(s.because, /8\(a\) sole source/);
+  assert.strictEqual(s.next_action, null);
+});
+
+test('a no-bid never hides a live proposal or a recorded submission', () => {
+  const review = { decision: 'no_bid', rationale: 'ruled out earlier', assessed_on: '2026-12-12' };
+  assert.notStrictEqual(B.stage({ assessed: true, review, proposals: [proposal()] }).stage, 'no_bid');
+  assert.strictEqual(
+    B.stage({ assessed: true, review, submissions: [{ outcome: 'lost' }] }).stage, 'decided');
+});
+
+test('a bid or undecided review does not end the journey', () => {
+  for (const decision of ['bid', 'undecided']) {
+    const s = B.stage({ assessed: true, review: { decision, rationale: 'still looking' } });
+    assert.strictEqual(s.stage, 'assemblable');
+  }
+});

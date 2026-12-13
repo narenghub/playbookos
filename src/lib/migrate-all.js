@@ -184,6 +184,15 @@ const SCHEMA_STEPS = [
   },
   { name: 'research intelligence', required: true, usesOwnPool: true, run: () => db.migrateResearchIntelligence() },
   { name: 'research intelligence phase 3', required: true, usesOwnPool: true, run: () => db.migrateResearchIntelligencePhase3() },
+  {
+    // Must follow 'research intelligence', which creates research_outreach. It alters that table,
+    // and it asserts its own backward-compatibility promise rather than trusting the DDL ran:
+    // it fails if UNIQUE (study_id, contact_id) is missing afterwards, because two live writers
+    // target it by name and would fail 42P10 without it.
+    name: 'outreach without a clinical study',
+    required: true,
+    run: (q) => require('./research/non-study-outreach').migrate(q),
+  },
 
   {
     name: 'notifications',

@@ -119,18 +119,18 @@ const clinicalApi = {
 
 ${evidence}
 
-We supply APIs and intermediates for clinical programmes — the quantities a trial needs rather than commercial scale, with CoA, and DMF-backed where the filing requires it.
+We help clinical programmes source APIs and intermediates in the quantities a trial needs rather than commercial scale. What documentation comes with a material (CoA, DMF access) depends on its manufacturer, and we confirm it per quotation rather than promise it up front.
 
-The part worth knowing: we will tell you in 48 hours whether we can hit your date, including when the answer is no. A supplier who says yes and then slips is more expensive to a clinical programme than one who declines in week one, and most of the pain we hear about comes from exactly that.
+The part worth knowing: we will tell you plainly whether we can meet your date, including when the answer is no. A supplier who says yes and then slips is more expensive to a clinical programme than one who declines in week one, and most of the pain we hear about comes from exactly that.
 
-If you have material on the critical path right now, send me the molecule, the grade and the date you need it. I will come back with a real answer.
+If you have material on the critical path right now, send me the molecule, the grade and the date you need it. I will check sourcing and come back with what we can confirm.
 ${sig}`,
       html: ({ greeting, evidence }) => wrap([
         p(`${greeting},`),
         p(evidence),
-        p('We supply APIs and intermediates for clinical programmes — the quantities a trial needs rather than commercial scale, with CoA, and DMF-backed where the filing requires it.'),
-        p('The part worth knowing: <strong>we will tell you in 48 hours whether we can hit your date, including when the answer is no.</strong> A supplier who says yes and then slips is more expensive to a clinical programme than one who declines in week one, and most of the pain we hear about comes from exactly that.'),
-        p('If you have material on the critical path right now, send me the molecule, the grade and the date you need it. I will come back with a real answer.'),
+        p('We help clinical programmes source APIs and intermediates in the quantities a trial needs rather than commercial scale. What documentation comes with a material (CoA, DMF access) depends on its manufacturer, and we confirm it per quotation rather than promise it up front.'),
+        p('The part worth knowing: <strong>we will tell you plainly whether we can meet your date, including when the answer is no.</strong> A supplier who says yes and then slips is more expensive to a clinical programme than one who declines in week one, and most of the pain we hear about comes from exactly that.'),
+        p('If you have material on the critical path right now, send me the molecule, the grade and the date you need it. I will check sourcing and come back with what we can confirm.'),
       ].join('\n')),
     },
     {
@@ -212,20 +212,17 @@ const catalogueApi = {
     {
       step: 1,
       delayDays: 0,
-      subject: ({ topic }) => `${topic} — price and lead time`,
+      subject: ({ topic }) => `${topic} — a sourcing question`,
       text: ({ greeting, evidence }) => `${greeting},
 
 ${evidence}
 
-We can source it. Rather than describe our capabilities, here is the specific offer: tell me the quantity and grade and you get a price and a lead time within 48 hours, from a supplier I will name.
-
-No minimum that makes a small order awkward, and a straight no where we are not competitive.
+We may be able to help source it. Rather than describe our capabilities, here is the specific offer: tell me the quantity and grade, and I will check sourcing and come back with what we can confirm — price, documentation and timing — or a straight no where we cannot help.
 ${sig}`,
       html: ({ greeting, evidence }) => wrap([
         p(`${greeting},`),
         p(evidence),
-        p('We can source it. Rather than describe our capabilities, here is the specific offer: <strong>tell me the quantity and grade and you get a price and a lead time within 48 hours</strong>, from a supplier I will name.'),
-        p('No minimum that makes a small order awkward, and a straight no where we are not competitive.'),
+        p('We may be able to help source it. Rather than describe our capabilities, here is the specific offer: <strong>tell me the quantity and grade, and I will check sourcing and come back with what we can confirm</strong> — price, documentation and timing — or a straight no where we cannot help.'),
       ].join('\n')),
     },
     {
@@ -274,18 +271,18 @@ const referenceStandard = {
 
 ${evidence}
 
-We are not writing about the API — you locked that years ago. What we supply is the material around it: reference standards, known and unknown impurities, and comparators, in the quantities assay validation and stability work actually consume.
+We are not writing about the API — you locked that years ago. What we can help source is the material around it: reference standards, known and unknown impurities, and comparators, in the quantities assay validation and stability work actually consume.
 
 That is usually the annoying part. The main compound is easy to buy and a specific impurity at 50 mg is not, and it is what holds up a method validation.
 
-If there is a standard or an impurity you are waiting on, send me the name and I will come back within 48 hours with a price and a lead time, or tell you we cannot get it.${link ? `\n\nOur current listings: ${link}` : ''}
+If there is a standard or an impurity you are waiting on, send me the name and I will check whether we can source it and reply with what we can confirm, or tell you we cannot get it.${link ? `\n\nOur current listings: ${link}` : ''}
 ${sig}`,
       html: ({ greeting, evidence, link }) => wrap([
         p(`${greeting},`),
         p(evidence),
-        p('We are not writing about the API — you locked that years ago. What we supply is the material <em>around</em> it: <strong>reference standards, known and unknown impurities, and comparators</strong>, in the quantities assay validation and stability work actually consume.'),
+        p('We are not writing about the API — you locked that years ago. What we can help source is the material <em>around</em> it: <strong>reference standards, known and unknown impurities, and comparators</strong>, in the quantities assay validation and stability work actually consume.'),
         p('That is usually the annoying part. The main compound is easy to buy and a specific impurity at 50 mg is not, and it is what holds up a method validation.'),
-        p('If there is a standard or an impurity you are waiting on, send me the name and I will come back within 48 hours with a price and a lead time, or tell you we cannot get it.'),
+        p('If there is a standard or an impurity you are waiting on, send me the name and I will check whether we can source it and reply with what we can confirm, or tell you we cannot get it.'),
         link ? p(`Our current listings: <a href="${link}">${link}</a>`) : '',
       ].filter(Boolean).join('\n')),
     },

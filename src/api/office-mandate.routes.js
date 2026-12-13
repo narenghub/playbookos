@@ -119,6 +119,50 @@ const actorOf = (req) => (req.user && (req.user.email || req.user.id)) || null;
 
 // ── OBJECTIVES ──────────────────────────────────────────────────────────────
 
+// ── THE ONE FOUNDER ACTION THAT PERSISTS THE FIRST-20 PROSPECTS ─────────────
+//
+// Owner directive 2026-12-13: "Provide one simple authenticated founder action to initiate the
+// import. Verify persistence and idempotency."
+//
+//   POST /api/office/commercial/import-first20      (authenticated, admin)
+//
+// No request body. The dataset is committed code, so there is nothing to paste and nothing to get
+// wrong, and what gets written is reviewable in git rather than in a payload.
+//
+// It answers with per-table created-vs-existing counts rather than a success flag, which is what
+// makes idempotency checkable from the response alone: run it twice and the second answer must
+// report zero created and the same totals. `sent` is in the response and is always 0 — this path
+// holds no transport, and saying so in the response is cheaper than someone wondering.
+router.post('/office/commercial/import-first20', authMiddleware, adminOnly, async (req, res) => {
+  const objectiveId = (req.body && req.body.objectiveId) || null;
+  if (!objectiveId) return res.status(400).json({ error: 'objective_required' });
+  try {
+    // The run is how the kernel learns which company it is acting for: beginObjectiveRun derives
+    // the company from the STORED objective and nowhere else, and returns the frozen context
+    // claimProspect requires. The import cannot and does not choose a company.
+    const run = await RUNS.beginObjectiveRun({
+      objectiveId,
+      trigger: 'founder_action',
+      triggerDetail: 'first20 prospect import',
+      workflow: 'first20-import',
+      agent: 'first20-import',
+    });
+    // beginObjectiveRun answers { duplicate, runId, rootRunId, context }. The frozen context is
+    // under `context`; reading `ctx` here silently yielded undefined until a real run was run.
+    const ctx = run && run.context;
+    if (!ctx || !ctx.companyId) {
+      return res.status(409).json({ error: 'no_company_context', detail: 'the objective resolved to no company context' });
+    }
+    const counts = await require('../lib/research/first20-import').importFirst20({ ctx, query });
+    res.json({ ok: true, actor: actorOf(req), duplicateRun: !!(run && run.duplicate), ...counts });
+  } catch (e) {
+    // A missing or unresolvable objective is the caller's to fix, so it is a 409 rather than a 500
+    // — a 500 would read as a bug in the import when it is a bad input.
+    const refusal = /objective|context/i.test(e.message);
+    res.status(refusal ? 409 : 500).json({ error: e.message });
+  }
+});
+
 router.post('/office/mandate/objectives', authMiddleware, adminOnly, async (req, res) => {
   if (rejectForbidden(req, res)) return;
   const b = req.body || {};
