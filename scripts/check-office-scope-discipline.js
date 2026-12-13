@@ -87,6 +87,17 @@ const EXEMPT = new Set([
   // whether a workflow-scoped stop refuses the legacy buyer path. Fixture, not subject; it
   // asserts nothing about approvals and never runs against production.
   path.join('scripts', 'check-legacy-email-containment-db.js'),
+  // Same category, and the ordering is what forces it. This file must hand the import a FROZEN
+  // company context, which only comes from a run on an ACTIVE objective — resolveObjectiveContext
+  // refuses anything else, on the reasoning that "an objective that is not active is not a licence
+  // to execute". But scope.setObjectiveStatus itself requires a context, so activating an objective
+  // through the accessor needs the very thing the objective is being activated to produce. A
+  // fixture cannot bootstrap out of that circle, so the active objective is INSERTed directly in a
+  // disposable cluster. Fixture, not subject: the file asserts nothing about objectives, and the
+  // ownership rows it checks are written by scope.claimProspect through the accessor, which is the
+  // behaviour under test. It never runs against production — it builds and destroys its own
+  // cluster, and sets DATABASE_URL to that socket before anything is required.
+  path.join('scripts', 'check-first20-import-db.js'),
   // Same category again. It builds office_exceptions BY HAND in a DISPOSABLE cluster, mirroring
   // src/lib/office/schema.js, so that the worklist's six readers can be run against the real
   // column types. The kernel rows are the fixture, not the subject: the file asserts nothing about

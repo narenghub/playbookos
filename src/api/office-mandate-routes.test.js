@@ -200,13 +200,21 @@ const GOOD_CAMPAIGN = {
 
 test('every mandate route is behind authMiddleware and adminOnly', () => {
   const routes = ROUTER.stack.filter((l) => l.route).map((l) => l.route);
-  // Six: two creates, two activations, one objective STATUS change, one read. The status route
-  // was added because pausing an objective was not reachable from the application at all —
-  // ceoSetObjectiveStatus accepts the whole CEO vocabulary and only 'active' was exposed, so
-  // the founder could start autonomous work and could not stop it. Counted rather than listed
-  // loosely, so a seventh door cannot appear without this line changing.
-  assert.equal(routes.length, 6,
-    'six routes: two creates, two activations, one status change, one read');
+  // Seven: two creates, two activations, one objective STATUS change, one read, and the
+  // first-20 prospect IMPORT. The status route was added because pausing an objective was not
+  // reachable from the application at all — ceoSetObjectiveStatus accepts the whole CEO
+  // vocabulary and only 'active' was exposed, so the founder could start autonomous work and
+  // could not stop it.
+  //
+  // THE SEVENTH DOOR, named because this line is what forces naming it. The import persists the
+  // researched prospects, contacts and drafts under one authenticated founder action. It writes
+  // kernel ownership rows, so it is adminOnly like the rest, and it takes its company from a run
+  // on the stored objective rather than from its caller — it cannot choose a company. It holds no
+  // transport and sends nothing.
+  //
+  // Counted rather than listed loosely, so an eighth door cannot appear without this line changing.
+  assert.equal(routes.length, 7,
+    'seven routes: two creates, two activations, one status change, one read, one import');
   for (const r of routes) {
     const names = r.stack.map((s) => s.handle.name);
     assert.ok(names.length >= 3,

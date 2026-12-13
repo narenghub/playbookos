@@ -231,6 +231,7 @@ const INTERNAL = [
   // workforce, not a product feature. It was added because nothing exposed any CEO status except
   // 'active', so autonomous work could be started through the application and not stopped.
   'POST /api/office/mandate/objectives/:id/status',
+  'POST /api/office/commercial/import-first20',
   'POST /api/office/mandate/campaigns', 'POST /api/office/mandate/campaigns/:id/activate',
   'GET /api/office/mandate',
   // The operating-policy surface is 'internal' for exactly the reasons above, and one more. An

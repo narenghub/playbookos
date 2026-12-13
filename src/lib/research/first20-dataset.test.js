@@ -1,0 +1,108 @@
+'use strict';
+
+// The drafts are outbound commercial content under an explicit owner directive: 70–100 words, one
+// commercial question, the approved sourcing positioning, and none of the claims the capability
+// registry cannot support. Every one of those is asserted here rather than trusted, because the
+// first version of these drafts claimed "we synthesise it to order", "we make it" and "we also run
+// analytical testing" — and read perfectly well while doing it.
+
+const test = require('node:test');
+const assert = require('node:assert');
+const D = require('./first20-dataset');
+
+const words = (s) => s.trim().split(/\s+/).length;
+
+// Substring matching would fire on "isotopically" for "iso" and "Dear" for "dea", which is how the
+// first scan of these drafts produced three false positives. Word boundaries, and phrases where the
+// single word is legitimate in the recipient's own context.
+const FORBIDDEN = [
+  /\bavailable\b/i, /\bin stock\b/i, /\binventory\b/i, /\bmanufactur/i, /\bGMP\b/i,
+  /\baccredited\b/i, /\bISO\b/, /\bturnaround\b/i, /\bguarantee/i, /\bper kg\b/i,
+  /\b99%/, /\bpurity\b/i, /\bwe carry\b/i, /\bwe hold\b/i, /\bwe stock\b/i,
+  /\bdiscount\b/i, /\bbelow market\b/i, /\bminimum order\b/i,
+];
+
+test('every draft body is 70–100 words', () => {
+  for (const o of D.sendable()) {
+    const n = words(o.draft.body);
+    assert.ok(n >= 70 && n <= 100, `${o.key}: ${n} words, outside 70–100`);
+  }
+});
+
+test('every draft asks exactly one question', () => {
+  for (const o of D.sendable()) {
+    const n = (o.draft.body.match(/\?/g) || []).length;
+    assert.strictEqual(n, 1, `${o.key}: ${n} question marks, expected exactly 1`);
+  }
+});
+
+test('no draft makes a claim the capability registry cannot support', () => {
+  for (const o of D.sendable()) {
+    for (const re of FORBIDDEN) {
+      assert.ok(!re.test(o.draft.body), `${o.key}: draft matches forbidden claim ${re}`);
+    }
+  }
+});
+
+test('every draft carries the approved sourcing positioning and the Director signature', () => {
+  for (const o of D.sendable()) {
+    assert.match(o.draft.body, /US-based scientific sourcing/, `${o.key}: missing the approved positioning`);
+    assert.match(o.draft.body, /Naren B, Director, Abiozen LLC/, `${o.key}: missing the Director signature`);
+  }
+});
+
+test('the footer carries the Chicago address, the website and a permanent opt-out', () => {
+  // Chicago, not Buffalo Grove: Buffalo Grove is the laboratory in development, and putting it on
+  // outbound mail implies an operational facility.
+  assert.match(D.FOOTER, /155 N Michigan Ave, Suite 334, Chicago, IL 60601/);
+  assert.match(D.FOOTER, /abiozen\.com/);
+  assert.match(D.FOOTER, /Reply STOP/);
+  assert.ok(!/Buffalo Grove/.test(D.FOOTER), 'the footer names Buffalo Grove, which reads as an operational laboratory');
+});
+
+test('the campaign cannot exceed the authorized attempt limit', () => {
+  const attempts = D.sendable().length * D.CAMPAIGN.maxTouchesPerRecipient;
+  assert.ok(attempts <= D.CAMPAIGN.maxTotal,
+    `${D.sendable().length} recipients × ${D.CAMPAIGN.maxTouchesPerRecipient} touches = ${attempts}, over the cap of ${D.CAMPAIGN.maxTotal}`);
+});
+
+test('a held organisation has no address and no draft', () => {
+  // The institution did not publish these addresses; they were only obtainable by decoding an
+  // obfuscated link. Seeding one would make it indistinguishable from the fourteen that were
+  // published in plain text, which is the small untruth that later reads as a verified contact.
+  for (const o of D.heldOrgs()) {
+    assert.ok(!o.draft, `${o.key}: a held organisation must not carry a draft`);
+    for (const c of o.contacts) {
+      assert.strictEqual(c.email, null, `${o.key}: a held organisation must not carry an address`);
+      assert.strictEqual(c.sendable, false, `${o.key}: a held contact must not be sendable`);
+    }
+  }
+});
+
+test('every sendable organisation has exactly one sendable contact, and the draft goes to it', () => {
+  // Two sendable contacts at one organisation would mean two of the twenty attempts spent on the
+  // same institution without that being a decision anybody made.
+  for (const o of D.sendable()) {
+    const s = o.contacts.filter((c) => c.sendable);
+    assert.strictEqual(s.length, 1, `${o.key}: ${s.length} sendable contacts, expected 1`);
+    assert.strictEqual(o.draft.to, s[0].email, `${o.key}: the draft is addressed to someone other than the sendable contact`);
+  }
+});
+
+test('every organisation carries its source URL and a requirement basis', () => {
+  const BASES = ['stated_on_source_page', 'inferred_from_published_services', 'segment_fit_only'];
+  for (const o of D.ORGS) {
+    assert.match(o.source, /^https:\/\//, `${o.key}: no source URL`);
+    assert.ok(BASES.includes(o.basis), `${o.key}: unknown requirement basis ${o.basis}`);
+    assert.ok(o.relevance && o.relevance.length > 40, `${o.key}: no commercial relevance recorded`);
+  }
+});
+
+test('a contact is sendable only if the institution published its address in plain text', () => {
+  for (const o of D.ORGS) {
+    for (const c of o.contacts) {
+      if (!c.sendable) continue;
+      assert.match(c.how, /^published_plaintext/, `${o.key}: ${c.email} is sendable but its address was ${c.how}`);
+    }
+  }
+});
