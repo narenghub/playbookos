@@ -205,8 +205,10 @@ test('every mandate route is behind authMiddleware and adminOnly', () => {
   // ceoSetObjectiveStatus accepts the whole CEO vocabulary and only 'active' was exposed, so
   // the founder could start autonomous work and could not stop it. Counted rather than listed
   // loosely, so a seventh door cannot appear without this line changing.
-  assert.equal(routes.length, 6,
-    'six routes: two creates, two activations, one status change, one read');
+  // The seventh (2026-12-13 §6): the supplier-letter surface, which PREPARES a supplier_email
+  // approval and holds no transport (asserted in supplier-letters-route.test.js).
+  assert.equal(routes.length, 7,
+    'seven routes: two creates, two activations, one status change, one supplier-letter prepare, one read');
   for (const r of routes) {
     const names = r.stack.map((s) => s.handle.name);
     assert.ok(names.length >= 3,

@@ -527,6 +527,97 @@ router.post('/office/mandate/campaigns/:id/activate', authMiddleware, adminOnly,
 //
 // A mandate the founder cannot read back is a mandate he cannot audit. This reports the enacted
 // state from the records themselves rather than echoing what was requested.
+// ── A SUPPLIER OR LABORATORY LETTER, PREPARED FOR APPROVAL ───────────────────
+//
+// Founder directive 2026-12-13 §6: "The minimal supplier-letter interface is approved ... Reuse
+// the existing governed supplier_email approval kind and execution safeguards."
+//
+// Until now a supplier letter reached the Approvals queue only through a one-off script run in
+// production (scripts/prepare-spectrum-approval.js). This route is that script's procedure, behind
+// the same admin session as the rest of this surface, and nothing more:
+//
+//   objective (must be ACTIVE)  →  beginObjectiveRun  →  prepareSupplierEmail  →  pending approval
+//
+// It adds no approval kind, no executor and no transport. prepareSupplierEmail freezes the letter,
+// records the signatory, and computes the transport digest; release stays where it was — the
+// approvals release route, which refuses under the HOLD and under a workflow stop. The signatory is
+// the authenticated admin, never a field in the request, because a letter signed in someone else's
+// name is the thing a frozen signatory exists to prevent. The objective is REQUIRED: every external
+// letter traces to the commercial objective it serves (directive 2026-12-12 §2).
+const SUPPLIER_LETTER_EMAIL = /^[^\s@<>"]+@[^\s@<>"]+\.[a-z]{2,}$/i;
+function letterHtml(text) {
+  const esc = (v) => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return '<div style="font-family:Helvetica,Arial,sans-serif;font-size:14px;line-height:1.55;color:#111">'
+    + String(text).split(/\n{2,}/).map((p) => `<p>${esc(p.trim()).replace(/\n/g, '<br>')}</p>`).join('\n')
+    + '</div>';
+}
+router.post('/office/mandate/supplier-letters', authMiddleware, adminOnly, async (req, res) => {
+  try {
+    if (rejectForbidden(req, res)) return undefined;
+    const b = req.body || {};
+    const objectiveId = String(b.objective_id || '').trim();
+    const supplierName = String(b.supplier_name || '').trim();
+    const supplierCompany = String(b.supplier_company || supplierName).trim();
+    const to = String(b.to || '').trim().toLowerCase();
+    const subject = String(b.subject || '').trim();
+    const body = String(b.body || '').replace(/\r\n/g, '\n').trim();
+    const problems = [];
+    if (!objectiveId) problems.push('objective_id is required — the letter must serve a stated objective');
+    if (!supplierName) problems.push('supplier_name is required');
+    if (!SUPPLIER_LETTER_EMAIL.test(to)) problems.push('to must be a single email address');
+    if (subject.length < 3 || subject.length > 200) problems.push('subject must be 3-200 characters');
+    if (body.length < 80) problems.push('body must be at least 80 characters — the full letter as the recipient reads it');
+    if (problems.length) return res.status(400).json({ ok: false, code: 'invalid_letter', detail: problems });
+    const user = req.user || {};
+    if (!user.id || !user.email) {
+      return res.status(403).json({ ok: false, code: 'no_signatory',
+        detail: 'the signatory is the authenticated user, and this session has none' });
+    }
+    const signer = { id: user.id, email: user.email, name: user.name || user.email };
+    const intentKey = 'supplier-letter:' + crypto.createHash('sha256')
+      .update(`${to}\n${subject}\n${body}`).digest('hex').slice(0, 16);
+    let run;
+    try {
+      run = await RUNS.beginObjectiveRun({
+        objectiveId, trigger: 'manual',
+        triggerDetail: { surface: 'supplier-letters', prepared_by: actorOf(req), supplier: supplierName },
+        workflow: 'supplier-development', agent: 'supplier-letter-surface', product: 'office', intentKey,
+      }, { query });
+    } catch (e) {
+      return res.status(409).json({ ok: false, code: 'objective_not_usable', detail: e.message });
+    }
+    if (run.duplicate) {
+      return res.status(409).json({ ok: false, code: 'already_prepared',
+        detail: 'this exact letter already has a run; find its approval on the Approvals page' });
+    }
+    const SUP = require('../lib/agents/supplier-email-approval');
+    const prep = await SUP.prepareSupplierEmail(run.context, {
+      supplier: { id: null, name: supplierName, company: supplierCompany },
+      to,
+      from: `${signer.name} · Abiozen LLC <${signer.email}>`,
+      replyTo: signer.email,
+      subject, body, html: letterHtml(body),
+      displayName: signer.name,
+      signatory: signer,
+      reason: String(b.reason || '').trim().slice(0, 300)
+        || `Supplier letter to ${supplierName}, prepared through the supplier-letter surface`,
+      ownerUserId: signer.id,
+    });
+    if (!prep.prepared) {
+      return res.status(422).json({ ok: false, code: prep.reason, detail: prep.detail || null });
+    }
+    return res.status(202).json({
+      ok: true, prepared: true, sent: false,
+      approval_id: prep.approvalId, already_pending: !!prep.alreadyPending,
+      transport_digest: prep.transportDigest || null,
+      objective_id: run.context.objectiveId, run_id: run.runId,
+      outcome: 'Prepared and waiting for a decision on the Approvals page. Nothing was sent.',
+    });
+  } catch (e) {
+    return res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
 router.get('/office/mandate', authMiddleware, adminOnly, async (req, res) => {
   const companyId = await resolveCompany(res);
   if (!companyId) return;
