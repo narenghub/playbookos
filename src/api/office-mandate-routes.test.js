@@ -200,21 +200,23 @@ const GOOD_CAMPAIGN = {
 
 test('every mandate route is behind authMiddleware and adminOnly', () => {
   const routes = ROUTER.stack.filter((l) => l.route).map((l) => l.route);
-  // Seven: two creates, two activations, one objective STATUS change, one read, and the
-  // first-20 prospect IMPORT. The status route was added because pausing an objective was not
-  // reachable from the application at all — ceoSetObjectiveStatus accepts the whole CEO
-  // vocabulary and only 'active' was exposed, so the founder could start autonomous work and
-  // could not stop it.
+  // Eight: two creates, two activations, one objective STATUS change, one read, the first-20
+  // prospect IMPORT, and the supplier-letter PREPARE. The status route was added because pausing an
+  // objective was not reachable from the application at all — ceoSetObjectiveStatus accepts the
+  // whole CEO vocabulary and only 'active' was exposed, so the founder could start autonomous work
+  // and could not stop it.
   //
-  // THE SEVENTH DOOR, named because this line is what forces naming it. The import persists the
-  // researched prospects, contacts and drafts under one authenticated founder action. It writes
-  // kernel ownership rows, so it is adminOnly like the rest, and it takes its company from a run
-  // on the stored objective rather than from its caller — it cannot choose a company. It holds no
-  // transport and sends nothing.
+  // THE SEVENTH DOOR. The import persists the researched prospects, contacts and drafts under one
+  // authenticated founder action. It writes kernel ownership rows, so it is adminOnly like the rest,
+  // and it takes its company from a run on the stored objective rather than from its caller — it
+  // cannot choose a company. It holds no transport and sends nothing.
   //
-  // Counted rather than listed loosely, so an eighth door cannot appear without this line changing.
-  assert.equal(routes.length, 7,
-    'seven routes: two creates, two activations, one status change, one read, one import');
+  // THE EIGHTH DOOR (2026-12-13 §6): the supplier-letter surface, which PREPARES a supplier_email
+  // approval and holds no transport (asserted in supplier-letters-route.test.js).
+  //
+  // Counted rather than listed loosely, so a ninth door cannot appear without this line changing.
+  assert.equal(routes.length, 8,
+    'eight routes: two creates, two activations, one status change, one read, one import, one supplier-letter prepare');
   for (const r of routes) {
     const names = r.stack.map((s) => s.handle.name);
     assert.ok(names.length >= 3,

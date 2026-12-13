@@ -233,6 +233,7 @@ const INTERNAL = [
   'POST /api/office/mandate/objectives/:id/status',
   'POST /api/office/commercial/import-first20',
   'POST /api/office/mandate/campaigns', 'POST /api/office/mandate/campaigns/:id/activate',
+  'POST /api/office/mandate/supplier-letters',
   'GET /api/office/mandate',
   // The operating-policy surface is 'internal' for exactly the reasons above, and one more. An
   // autonomy policy authorizes a CLASS of action across every product — a supplier RFQ, a buyer

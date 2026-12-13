@@ -102,7 +102,15 @@ function at(v) {
   // fractional seconds, space-separated with no offset, ISO with Z, ISO with a bare offset, ISO
   // with +05:30, and a compact +0530 — this single expression returns the same instant the longer
   // ladder did, for every one of them.
-  const d = new Date(s.replace(/([+-]\d{2})$/, '$1:00'));
+  //
+  // AND ONE EXPLICIT ZONE. A timestamp that carries no offset and no Z ('2026-11-20 10:00:00') is
+  // read by V8 as the MACHINE's local time — so the same row was 10:00Z on a UTC server and 16:00Z
+  // on a laptop in Chicago, and the gate passed or failed by where it ran. These columns are
+  // written by Postgres NOW() in a UTC session, so an offset-less value is UTC, and says so here
+  // rather than inheriting whatever TZ the process happens to have.
+  let norm = s.replace(/([+-]\d{2})$/, '$1:00');
+  if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(norm)) norm = norm.replace(' ', 'T') + 'Z';
+  const d = new Date(norm);
   return Number.isNaN(d.getTime()) ? null : d;
 }
 

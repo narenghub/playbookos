@@ -89,6 +89,23 @@ test('at reads every timestamp form these tables actually hold', () => {
   }
 });
 
+test('an offset-less timestamp is UTC whatever timezone the process runs in', () => {
+  // The gate failed on a machine set to America/Chicago because V8 read '2026-11-20 10:00:00' as
+  // local time. Node honours a runtime change to process.env.TZ, so the zone is set here, not left
+  // to wherever the suite happens to run.
+  const was = process.env.TZ;
+  try {
+    for (const tz of ['UTC', 'America/Chicago', 'Asia/Kolkata', 'Pacific/Auckland']) {
+      process.env.TZ = tz;
+      assert.strictEqual(W.at('2026-11-20 10:00:00').toISOString(), '2026-11-20T10:00:00.000Z', tz);
+      assert.strictEqual(W.at('2026-11-20T10:00:00').toISOString(), '2026-11-20T10:00:00.000Z', tz);
+      assert.strictEqual(W.at('2026-11-20 10:00:00+05:30').toISOString(), '2026-11-20T04:30:00.000Z', tz);
+    }
+  } finally {
+    if (was === undefined) delete process.env.TZ; else process.env.TZ = was;
+  }
+});
+
 test('at passes a Date through, and refuses an Invalid Date instance', () => {
   const d = new Date('2026-11-20T10:00:00Z');
   assert.strictEqual(W.at(d), d);
