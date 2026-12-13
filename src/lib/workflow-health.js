@@ -86,6 +86,14 @@ const EXPECTED_INTERVAL_MINUTES = Object.freeze({
   'grants-gov-harvest-6h': 360,                   // 40 1,7,13,19 * * *
   'biz-hours-2h-gemini-notes': 3840,              // 0 9,11,13,15,17 * * 1-5 — Fri 17:00 → Mon 09:00
   // ── daily, every day ──
+  // Commercial prospect discovery, 10 5 * * *. Once a day is forced rather than chosen: the derived
+  // intent key is a UTC day slot, so a second firing the same day declines as a duplicate.
+  //
+  // A cadence matters more here than for the harvests above, not less. Most firings of this worker
+  // correctly do nothing — it reads only when the undrafted pipeline falls below its threshold — so
+  // "it has not done anything" is its NORMAL state and cannot distinguish a healthy quiet worker
+  // from one that stopped firing in October. Without this line that distinction does not exist.
+  'commercial-discovery-daily': 1440,
   'daily-0utc-metrics-snapshot': 1440,
   'daily-12cst-product-shadow-read': 1440,
   'daily-130cst-dev-seo-ist-briefing': 1440,

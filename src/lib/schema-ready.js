@@ -165,6 +165,15 @@ const ADVISORY_ROWS = Object.freeze([
       + 'cost attribution — and says so in one log line nobody reads.',
     remedy: 'node scripts/seed-federal-objective.js --apply',
   },
+  {
+    table: 'objectives',
+    where: "id = 'obj-abiozen-commercial-pipeline'",
+    because: 'the commercial discovery worker opens its agent_run against it. Unlike the federal '
+      + 'harvests, discovery-run.js does NOT catch that refusal — it reads no pages at all without '
+      + 'a run — so the absence costs availability rather than accounting. Reported here because '
+      + 'a worker that is silently doing nothing looks exactly like one with nothing to do.',
+    remedy: 'node scripts/seed-commercial-objective.js --apply',
+  },
 ]);
 
 /**

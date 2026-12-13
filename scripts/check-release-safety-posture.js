@@ -53,11 +53,19 @@ else {
 // pass while the gate was removed, and the gate alone would pass while a fourth source switched
 // itself on.
 const active = CONNECTOR_SEED.filter((c) => c.activated === true).map((c) => c.source_key).sort();
-if (JSON.stringify(active) === JSON.stringify(['grants_gov', 'sam_sgs', 'usaspending'])) {
-  ok('exactly the three authorized connectors are seeded active (sam_sgs authorized 2026-12-01)');
+// institutional_cores joins the list on 2026-12-13 and does NOT weaken the reasoning above, which
+// is specifically about a source that can produce a SOLICITATION and therefore reach a bid. It is
+// kind='research': it reads public institutional pages and writes discovery_candidates, a review
+// queue. It cannot produce a solicitation, an opportunity or a biddable record of any kind, and the
+// is_biddable gate asserted below is untouched by it. The list is still asserted EXACTLY, because
+// that is what stops a fourth procurement source switching itself on behind this reasoning.
+if (JSON.stringify(active)
+    === JSON.stringify(['grants_gov', 'institutional_cores', 'sam_sgs', 'usaspending'])) {
+  ok('exactly the four authorized connectors are seeded active (sam_sgs 2026-12-01, '
+    + 'institutional_cores 2026-12-13, research-kind and solicitation-incapable)');
 } else {
   bad(`connectors seeded active: ${active.join(', ')}`,
-    'expected exactly grants_gov, sam_sgs, usaspending');
+    'expected exactly grants_gov, institutional_cores, sam_sgs, usaspending');
 }
 
 // The control that now carries the weight: is_biddable is a GENERATED column and one of its

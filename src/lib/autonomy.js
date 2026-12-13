@@ -481,6 +481,16 @@ const CRON_SCOPES = {
   // funding_opportunities rows for ONE company, so halting Abiozen must halt it. agent null —
   // it reads a public API and files what it finds, decides nothing, and sends nothing.
   'grants-gov-harvest-6h':                   { company: 'abiozen', agent: null },
+  // Commercial prospect discovery. Company-scoped, so halting Abiozen halts it; and agent-scoped,
+  // UNLIKE the two harvests above, because this one acts for a named employee rather than filing
+  // public records — an operator stopping that employee must stop its discovery too, and the module
+  // declares the same agent key through registerScopes at load so the stop is nameable before the
+  // cron first fires.
+  //
+  // Registered here because an unregistered name is not a smaller stop, it is NO stop:
+  // validate()/K8 refuses a scope_key outside this vocabulary on the grounds that it "matches
+  // nothing, so this stop would protect nothing". The cron-alerts test is what caught the omission.
+  'commercial-discovery-daily':              { company: 'abiozen', agent: 'abiozen-commercial-discovery' },
   // Inquiry triage. company-scoped so halting Abiozen halts it; agent 'inquiry-agent' so the
   // existing per-agent stop reaches it too. It drafts and never sends, but a stop on the inquiry
   // agent should still silence everything that writes into that mailbox.

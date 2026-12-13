@@ -113,12 +113,25 @@ test('a MISSING advisory row is REPORTED and does NOT block the boot', async () 
   // unconsidered decision the control exists to prevent.
   const r = await SR.check(fakeQuery({ rowPresent: false }));
   assert.strictEqual(r.ready, true, 'an advisory row blocked the boot');
-  assert.strictEqual(r.advisories.length, 1);
-  assert.match(r.advisories[0], /obj-abiozen-federal-contracts/);
+  // Two objectives are referenced by literal id by unattended work: the federal harvests and, from
+  // 2026-12-13, the commercial discovery worker. Counted exactly, because "at least one" would let
+  // a third be added and never reported.
+  assert.strictEqual(r.advisories.length, 2);
+
+  const federal = r.advisories.find((a) => /obj-abiozen-federal-contracts/.test(a));
+  assert.ok(federal, 'the federal objective advisory is gone');
   // The remedy travels with it: a missing ROW is fixed by a seed script and a missing TABLE by a
   // migration, and calling it "missing table" would send the next person to the wrong command.
-  assert.match(r.advisories[0], /seed-federal-objective\.js --apply/);
-  assert.match(r.advisories[0], /kill switch/);
+  assert.match(federal, /seed-federal-objective\.js --apply/);
+  assert.match(federal, /kill switch/);
+
+  const commercial = r.advisories.find((a) => /obj-abiozen-commercial-pipeline/.test(a));
+  assert.ok(commercial, 'the commercial objective advisory is gone');
+  assert.match(commercial, /seed-commercial-objective\.js --apply/);
+  // The two differ in CONSEQUENCE and the advisory must say so: the federal harvests ran anyway
+  // without their run, where discovery-run.js reads nothing at all. A worker silently doing
+  // nothing looks exactly like one with nothing to do, which is why it is reported here.
+  assert.match(commercial, /reads no pages at all/);
 });
 
 test('the hard refusal lives in the harvest, not in the boot', async () => {

@@ -1055,6 +1055,20 @@ pf_step "non-study drafts persist, deduplicate, and the clinical-study path is u
 pf_step "the first-20 import persists, is idempotent, invents no study and sends nothing" \
   node scripts/check-first20-import-db.js
 
+# ── THE COMMERCIAL DISCOVERY WORKER ─────────────────────────────────────────
+#
+# Every claim worth making about this worker is a claim about what it does NOT do, and this
+# repository has already shipped one harvest whose refusal read correctly in source and was caught
+# and ignored at runtime — five unattended SAM.gov runs, zero accounting rows, one log line per run
+# saying "sync record: NOT OPENED". So the checker's fetcher is instrumented, and every refusal is
+# asserted together with a page counter that must still be zero: "it refused" and "it refused and
+# then read the internet anyway" are otherwise indistinguishable.
+#
+# It also pins the honesty boundary — a regex match on a public page must not become an
+# organisation, a contact or an owned prospect — and the accounting the federal failure lacked.
+pf_step "discovery is metered, bounded to one hop, files for review only, and reads nothing when it cannot be recorded" \
+  node scripts/check-discovery-run-db.js
+
 # One approved signature across the renderer, the authorization row and the one-pager. The
 # one-pager's title was changed to "Director" on 12 Oct 2026 and the renderer went on signing
 # "Chief Executive Officer" for nearly two months — two independently typed strings in one email,

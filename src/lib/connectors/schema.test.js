@@ -154,7 +154,26 @@ test('exactly the two authorized sources are seeded active — SAM.gov and the p
   // activation at the next authorized deployment, subject to applicable SAM.gov access and usage
   // restrictions." The list stays asserted EXACTLY, which is the whole value of it — "at least
   // these" would let the next source switch itself on unnoticed.
-  assert.deepEqual(active, ['grants_gov', 'sam_sgs', 'usaspending']);
+  // institutional_cores joins the list on 2026-12-13, by the owner's explicit words: "Implement
+  // public-source autonomous prospect discovery and continuous pipeline replenishment within
+  // existing expenditure limits." Same discipline as sam_sgs — the list stays asserted EXACTLY, and
+  // the activation must carry its authorization on the record, asserted below.
+  assert.deepEqual(active, ['grants_gov', 'institutional_cores', 'sam_sgs', 'usaspending']);
+
+  // The discovery source reads public pages with no credential, and the flag must not be the thing
+  // that starts it: the schedule is separately gated, so activation records authorization only.
+  const cores = CONNECTOR_SEED.find((c) => c.source_key === 'institutional_cores');
+  assert.ok(cores, 'institutional_cores must be seeded — reserveCalls REFUSES an absent connector, '
+    + 'so without the row discovery would be unmetered or would not run at all');
+  assert.match(cores.notes, /ACTIVATED 2026-12-13 by owner authorization/,
+    'activation must carry its authorization on the record, not only in a commit message');
+  assert.strictEqual(cores.auth_mode, 'none', 'no credential is sent to a public page');
+  assert.strictEqual(cores.kind, 'research');
+  assert.ok(Number.isInteger(cores.daily_call_ceiling) && cores.daily_call_ceiling > 0,
+    'a page reader without a finite ceiling is unbounded by construction, and the runner refuses '
+    + 'to read anything when this is NULL');
+  assert.match(cores.notes, /COMMERCIAL_DISCOVERY_ACTIVATED/,
+    'the record must say what actually starts the schedule, or the flag reads as the start switch');
 
   // sam_sgs — the undocumented web backend the solicitation harvest actually runs on — is seeded
   // but NOT active, on purpose. Adding the source was an engineering change; declaring it authorized

@@ -541,6 +541,49 @@ cron.schedule('40 1,7,13,19 * * *', withAlerts('grants-gov-harvest-6h', async (f
     + `forecasts_excluded=${r.stats.forecastsExcluded} errors=${r.stats.errors.length}`);
 }));
 
+// ── THE PERSISTENT COMMERCIAL WORKER ────────────────────────────────────────
+//
+// Owner directive 2026-12-13: "Activate the persistent commercial worker independently of Claude
+// Code sessions."
+//
+// Gated OFF by default, like the SAM.gov harvest above and for a sharper reason: server.js runs in
+// BOTH environments, so an ungated cron.schedule here would start reading pages in production the
+// moment it deployed. The owner's standing partition keeps production configuration out of routine
+// work, so the flag is how staging gets a worker without production acquiring one by deployment.
+//
+// What the flag does NOT do is make the pass safe — that is discovery-run.js's job, and it refuses
+// without an active objective, without an activated connector, and without a finite ceiling.
+const COMMERCIAL_DISCOVERY_ACTIVATED = process.env.COMMERCIAL_DISCOVERY_ACTIVATED === '1';
+if (!COMMERCIAL_DISCOVERY_ACTIVATED) {
+  console.log('[CRON] commercial discovery NOT SCHEDULED — set COMMERCIAL_DISCOVERY_ACTIVATED=1 to '
+    + 'authorize it. It also needs obj-abiozen-commercial-pipeline active '
+    + '(node scripts/seed-commercial-objective.js --apply then --activate); the worker refuses to '
+    + 'read anything without a run to read inside.');
+} else {
+  console.log('[CRON] commercial discovery ACTIVE — once daily at 05:10 UTC.');
+  // ONCE a day, and the frequency is forced rather than chosen. beginObjectiveRun's derived intent
+  // key is a UTC DAY slot, so a second firing on the same day DECLINES as a duplicate — this was
+  // first written as '10 5,17 * * *' and the 17:10 firing would have declined every day while
+  // logging a line that reads like a normal outcome. A schedule that silently does nothing half
+  // the time is worse than an honest one.
+  //
+  // Once a day is also sufficient: replenishment is only needed when the undrafted count falls
+  // below the threshold, and most firings will correctly read nothing and say so.
+  cron.schedule('10 5 * * *', withAlerts('commercial-discovery-daily', async () => {
+    const { runDiscovery } = require('./src/lib/research/discovery-run');
+    console.log('[CRON] commercial discovery starting...');
+    const r = await runDiscovery(query, { log: (s) => console.log(`[CRON]${s}`) });
+    // A refusal is reported, not thrown: "the pipeline is deep enough" and "today's budget is
+    // spent" are correct outcomes, and raising them would alert the owner about the worker working.
+    if (!r.ok) throw new Error(r.error || r.because);
+    if (!r.ran) { console.log(`[CRON] commercial discovery did not run — ${r.because}`); return; }
+    const s = r.stats;
+    console.log(`[CRON] commercial discovery done — pages=${s.pagesRead} calls=${s.callsCharged} `
+      + `requirement=${s.requirementFound} use=${s.useFound} new=${s.candidatesNew} `
+      + `updated=${s.candidatesUpdated} fetch_failures=${s.fetchFailures} sent=${r.sent}`);
+  }));
+}
+
 // Weekdays 7:00 AM CST: Command Center briefing to admin.
 cron.schedule('0 7 * * 1-5', withAlerts('daily-7cst-command-center-briefing', async () => {
   console.log('[CRON] Daily briefing starting...');

@@ -90,12 +90,46 @@ test('every sendable organisation has exactly one sendable contact, and the draf
 });
 
 test('every organisation carries its source URL and a requirement basis', () => {
-  const BASES = ['stated_on_source_page', 'inferred_from_published_services', 'segment_fit_only'];
   for (const o of D.ORGS) {
     assert.match(o.source, /^https:\/\//, `${o.key}: no source URL`);
     assert.ok(BASES.includes(o.basis), `${o.key}: unknown requirement basis ${o.basis}`);
     assert.ok(o.relevance && o.relevance.length > 40, `${o.key}: no commercial relevance recorded`);
   }
+});
+
+// `stated_on_source_page` used to cover both of the first two codes below, which let five rows
+// whose pages merely state that standards are USED carry the same label as four whose pages state
+// the customer supplies them. Re-checking the live pages found it. The codes are now distinct and
+// this test stops them merging back.
+const BASES = [
+  'requirement_stated_on_page',        // the page states the CUSTOMER supplies or pays
+  'standards_use_stated_on_page',      // the page states standards are USED; who buys is inferred
+  'inferred_from_published_services',
+  'segment_fit_only',
+];
+
+test('the strongest basis is claimed only where the recorded evidence is about SUPPLY', () => {
+  // The guard against the exact drift that was just corrected: a row may claim a published
+  // requirement only if its own relevance text says somebody provides, supplies or purchases.
+  // A relevance that only says standards are "used" cannot carry this code.
+  const SUPPLY = /\b(?:provide[ds]?|providing|suppl(?:y|ies|ied)|purchas(?:e|ed|ing)|must supply|bring)\b/i;
+  for (const o of D.ORGS) {
+    if (o.basis !== 'requirement_stated_on_page') continue;
+    assert.match(o.relevance, SUPPLY,
+      `${o.key}: claims a published requirement but its evidence does not mention supply`);
+  }
+});
+
+test('the counts in the header are the counts in the data', () => {
+  // A summary line drifting from the rows underneath it is how the original overclaim survived.
+  const n = {};
+  for (const o of D.ORGS) n[o.basis] = (n[o.basis] || 0) + 1;
+  assert.deepEqual(n, {
+    requirement_stated_on_page: 4,
+    standards_use_stated_on_page: 5,
+    inferred_from_published_services: 4,
+    segment_fit_only: 1,
+  });
 });
 
 test('a contact is sendable only if the institution published its address in plain text', () => {

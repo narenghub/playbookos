@@ -29,6 +29,7 @@ const AUTONOMY = require.resolve(path.join(__dirname, '../lib/autonomy'));
 // assert WHAT was prepared, not merely that the route returned 201.
 const RUNS = require.resolve(path.join(__dirname, '../lib/office/run'));
 const APPROVAL = require.resolve(path.join(__dirname, '../lib/office/approval'));
+const FIRST20 = require.resolve(path.join(__dirname, '../lib/research/first20-import'));
 
 const state = {};
 function reset(over = {}) {
@@ -52,11 +53,24 @@ function reset(over = {}) {
     exceptions: [],
     workforceThrows: null,
     objective: { id: 'ob-1', status: 'active', approval_policy: 'founder_approves_external' },
-    beginRun: { duplicate: false, runId: 'run-1', rootRunId: 'run-1' },
+    // beginObjectiveRun returns the frozen company context under `context`, and a caller that
+    // writes needs it. The default carried runId and rootRunId only, which predates the import
+    // route — every success case failed with no_company_context against a route that was right.
+    // The no-context shape is still exercised, by the one case that is about it.
+    beginRun: { duplicate: false, runId: 'run-1', rootRunId: 'run-1',
+      context: Object.freeze({ companyId: 'co-1' }) },
     beginRunThrows: null,
     prepared: { id: 'ap-camp-1' },
     prepareThrows: null,
     campaignRow: null,
+    // The first-20 import. `activeObjectives` drives the objective resolution the route does when
+    // the founder sends no body: zero refuses, two refuses, one proceeds.
+    activeObjectives: [{ id: 'ob-1', objective: 'Acquire pharmaceutical API customers' }],
+    activeObjectivesThrow: null,
+    importCounts: { organizations: { created: 14, existing: 0 }, contacts: { created: 16, existing: 0 },
+      drafts: { created: 10, existing: 0 }, prospects: { created: 16, existing: 0 }, sent: 0 },
+    importThrows: null,
+    importCalls: [],
   }, over);
 }
 
@@ -95,6 +109,11 @@ install(SCOPE, {
   listAssignmentAttention: async () => { state.calls.push({ fn: 'listAssignmentAttention' }); return state.attention; },
   listOpenExceptions: async () => { state.calls.push({ fn: 'listOpenExceptions' }); return state.exceptions; },
   getObjective: async (ctx, id) => { state.calls.push({ fn: 'getObjective', id }); return state.objective; },
+  activeObjectivesForApproval: async (ctx) => {
+    state.calls.push({ fn: 'activeObjectivesForApproval', ctx });
+    if (state.activeObjectivesThrow) throw state.activeObjectivesThrow;
+    return state.activeObjectives;
+  },
   approvalReleaseState: async (ctx, id) => {
     state.calls.push({ fn: 'approvalReleaseState', id });
     if (state.approvalThrows) throw state.approvalThrows;
@@ -145,6 +164,18 @@ install(RUNS, {
     state.calls.push({ fn: 'beginObjectiveRun', spec });
     if (state.beginRunThrows) throw state.beginRunThrows;
     return state.beginRun;
+  },
+});
+
+// Stubbed because this file drives handlers against a stubbed `query`: the real importer would
+// issue real SQL and read `{ rows: state.rows }` back as though it had written something. What is
+// under test here is WHICH context the route hands it, not what it writes — check-first20-import-db.js
+// runs the real importer against a real cluster for that.
+install(FIRST20, {
+  importFirst20: async ({ ctx }) => {
+    state.importCalls.push({ ctx });
+    if (state.importThrows) throw state.importThrows;
+    return state.importCounts;
   },
 });
 
@@ -997,4 +1028,105 @@ test('an objective in another company is a 404, not a silent no-op', async () =>
     { user: FOUNDER, params: { id: 'ob-elsewhere' }, body: { status: 'paused' } });
   assert.equal(r.statusCode, 404);
   assert.equal(r.body.code, 'no_such_objective');
+});
+
+// ── THE ONE FOUNDER ACTION THAT PERSISTS THE FIRST-20 PROSPECTS ─────────────
+//
+// Owner directive 2026-12-13: "Provide one simple authenticated founder action to initiate the
+// import. Verify persistence and idempotency." Persistence and idempotency are verified against a
+// real cluster by check-first20-import-db.js. What is verified HERE is the thing that file cannot
+// see: which objective the route acts under, and whose company the write is authorized by.
+//
+// The first version of this route required { objectiveId } in the body, which made the founder
+// action two actions — one of them "go and find a UUID". These cases pin the resolution that
+// replaced it, including both of its refusals, because a resolution that quietly picks the
+// earliest active objective would attach a Director's import to whichever row sorted first.
+
+test('no body at all: the route resolves the sole active objective and imports', async () => {
+  reset();
+  const r = await call('post', '/office/commercial/import-first20', { user: FOUNDER });
+  assert.equal(r.statusCode, 200);
+  assert.equal(r.body.ok, true);
+  // The run was begun against the objective the route found, not one the caller named.
+  const run = state.calls.find((c) => c.fn === 'beginObjectiveRun');
+  assert.ok(run, 'no run was begun');
+  assert.equal(run.spec.objectiveId, 'ob-1');
+  assert.equal(run.spec.trigger, 'founder_action');
+  assert.equal(run.spec.workflow, 'first20-import');
+  assert.equal(state.importCalls.length, 1);
+});
+
+test('counts come back per table, so running it twice is checkable from the answer', async () => {
+  reset();
+  const first = await call('post', '/office/commercial/import-first20', { user: FOUNDER });
+  assert.equal(first.body.organizations.created, 14);
+  // A second run reports zero created and the same totals. A route answering {ok:true} both times
+  // would be indistinguishable from one duplicating everything.
+  reset({ importCounts: { organizations: { created: 0, existing: 14 }, contacts: { created: 0, existing: 16 },
+    drafts: { created: 0, existing: 10 }, prospects: { created: 0, existing: 16 }, sent: 0 } });
+  const second = await call('post', '/office/commercial/import-first20', { user: FOUNDER });
+  assert.equal(second.body.organizations.created, 0);
+  assert.equal(second.body.organizations.existing, 14);
+});
+
+test('this path reports that it sent nothing, because it holds no transport', async () => {
+  reset();
+  const r = await call('post', '/office/commercial/import-first20', { user: FOUNDER });
+  assert.equal(r.body.sent, 0);
+});
+
+test('no active objective is a refusal that names the remedy, and imports nothing', async () => {
+  reset({ activeObjectives: [] });
+  const r = await call('post', '/office/commercial/import-first20', { user: FOUNDER });
+  assert.equal(r.statusCode, 409);
+  assert.equal(r.body.error, 'no_active_objective');
+  assert.match(r.body.detail, /objectives/);
+  assert.equal(state.importCalls.length, 0, 'refused and imported anyway');
+  assert.ok(!state.calls.some((c) => c.fn === 'beginObjectiveRun'), 'began a run after refusing');
+});
+
+test('two active objectives REFUSE and name them rather than picking the earliest', async () => {
+  reset({ activeObjectives: [
+    { id: 'ob-1', objective: 'Acquire pharmaceutical API customers' },
+    { id: 'ob-2', objective: 'Federal contracting' },
+  ] });
+  const r = await call('post', '/office/commercial/import-first20', { user: FOUNDER });
+  assert.equal(r.statusCode, 409);
+  assert.equal(r.body.error, 'ambiguous_objective');
+  assert.equal(r.body.objectives.length, 2);
+  assert.equal(state.importCalls.length, 0);
+});
+
+test('an explicit objectiveId is the way through the ambiguous case', async () => {
+  reset({ activeObjectives: [
+    { id: 'ob-1', objective: 'Acquire pharmaceutical API customers' },
+    { id: 'ob-2', objective: 'Federal contracting' },
+  ] });
+  const r = await call('post', '/office/commercial/import-first20', { user: FOUNDER, body: { objectiveId: 'ob-2' } });
+  assert.equal(r.statusCode, 200);
+  const run = state.calls.find((c) => c.fn === 'beginObjectiveRun');
+  assert.equal(run.spec.objectiveId, 'ob-2');
+  // Given one, the route does not go looking — the lookup is for the case with no answer supplied.
+  assert.ok(!state.calls.some((c) => c.fn === 'activeObjectivesForApproval'),
+    'resolved an objective it was already given');
+});
+
+test('the import is authorized by the RUN context, never by a company in the body', async () => {
+  reset({ beginRun: { duplicate: false, runId: 'run-1', rootRunId: 'run-1',
+    context: Object.freeze({ companyId: 'co-from-run' }) } });
+  const r = await call('post', '/office/commercial/import-first20', {
+    user: FOUNDER, body: { companyId: 'co-attacker', organizationId: 'co-attacker' } });
+  assert.equal(r.statusCode, 200);
+  assert.equal(state.importCalls.length, 1);
+  assert.equal(state.importCalls[0].ctx.companyId, 'co-from-run');
+});
+
+test('a run that yields no company context refuses instead of importing', async () => {
+  // beginObjectiveRun answers { duplicate, runId, rootRunId, context }; reading `ctx` instead of
+  // `context` yielded undefined here until a real run was run, which is why this is pinned.
+  reset({ beginRun: { duplicate: false, runId: 'run-1', rootRunId: 'run-1' } });
+  const r = await call('post', '/office/commercial/import-first20', { user: FOUNDER });
+  assert.equal(r.statusCode, 409);
+  assert.equal(r.body.error, 'no_company_context');
+  assert.equal(state.importCalls.length, 0);
 });

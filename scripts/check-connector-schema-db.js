@@ -699,10 +699,11 @@ const made = { companies: [], runs: [], syncs: [], awards: [], opps: [], vers: [
 
     const active = seeded.filter((r) => r.activated).map((r) => r.source_key);
     // Ruling 2 authorized PR-4 ahead of PR-3, so grants_gov joined usaspending; sam_sgs was
-    // authorized by the owner on 2026-12-01. Asserted exactly: "at least these" would let a future
-    // source switch itself on unnoticed, which is the entire purpose of the activated flag.
-    if (active.sort().join(',') === 'grants_gov,sam_sgs,usaspending') {
-      ok('C7 exactly the three authorized sources are seeded active');
+    // authorized by the owner on 2026-12-01; institutional_cores by the directive of 2026-12-13
+    // ("Implement public-source autonomous prospect discovery"). Asserted exactly: "at least these"
+    // would let a future source switch itself on unnoticed, which is the entire purpose of the flag.
+    if (active.sort().join(',') === 'grants_gov,institutional_cores,sam_sgs,usaspending') {
+      ok('C7 exactly the four authorized sources are seeded active');
     } else bad('C7 exactly the authorized sources are active', `active = ${active.join(', ')}`);
 
     // ── THE SEED DECLARES INTENT; THE DATABASE HOLDS STATE ─────────────────

@@ -3,9 +3,33 @@
 // ── THE FIRST-20 INSTITUTIONAL PROSPECTS ────────────────────────────────────
 //
 // Fourteen US institutional research core facilities and cancer-centre analytical cores, found on
-// 2026-12-13 by reading each institution's own published pages. Nine state a standards-supply
-// requirement on the page itself; four are inferred from the published service list; one is segment
-// fit only and is labelled as the first to drop.
+// 2026-12-13 by reading each institution's own published pages.
+//
+// ── THE REQUIREMENT BASIS, CORRECTED 2026-12-13 ─────────────────────────────
+//
+// This said "Nine state a standards-supply requirement on the page itself", and nine rows carried
+// one code, `stated_on_source_page`. Re-checking the live pages while building the automated
+// detector showed that code was covering two different claims of different strength:
+//
+//   requirement_stated_on_page (4) — the page states the CUSTOMER supplies or pays for standards.
+//     UMass Chan: "require our customers to provide standards". Van Andel: researchers must supply
+//     their own. Mount Sinai: method development uses researcher-provided standards. Michigan:
+//     extra charges may be necessary for purchasing project-specific labelled internal standards.
+//     This is a published purchasing requirement and is the thesis the sweep was built on.
+//
+//   standards_use_stated_on_page (5) — the page states standards are USED in its methods, and says
+//     nothing about who supplies them. UNC: "heavy labeled metabolites/lipids are used as internal
+//     standards for normalization and/or quantification". Iowa, Penn, Columbia, WashU are the same
+//     shape. A core that consumes labelled standards is commercially relevant — it is buying them
+//     from somebody — but that is an inference about procurement, not a published requirement.
+//
+// Both are real signals. Only one is a published requirement, and the stronger label had been
+// applied to both. The per-organisation `relevance` text was accurate throughout and nothing
+// outbound ever misrepresented a page; what was wrong was the summary and the code, which is
+// exactly the kind of overclaim that survives because the detail underneath it is right.
+//
+// Four are inferred from the published service list; one is segment fit only and is labelled as the
+// first to drop.
 //
 // Every organisation carries the URL it came from, the day it was read, how each address was
 // obtained, the requirement basis and the commercial relevance. A prospect whose source nobody can
@@ -49,7 +73,7 @@ const ORGS = [
     domain: 'umassmed.edu',
     city: 'Worcester, MA',
     source: 'https://www.umassmed.edu/metabolomics/services-and-rates/',
-    basis: 'stated_on_source_page',
+    basis: 'requirement_stated_on_page',
     relevance: 'Rate page requires customers to provide standards and states additional isotopically labelled internal standards are also required. Serves for-profit companies as well as academics.',
     tier: 'A',
     contacts: [
@@ -72,7 +96,7 @@ Naren B, Director, Abiozen LLC`,
     domain: 'mssm.edu',
     city: 'New York, NY',
     source: 'https://icahn.mssm.edu/research/resources/deans-cores/metabolomics',
-    basis: 'stated_on_source_page',
+    basis: 'requirement_stated_on_page',
     relevance: 'Page states absolute quantitation requires isotopically labelled internal standards, and that method development uses researcher-provided standards.',
     tier: 'A',
     contacts: [
@@ -97,7 +121,7 @@ Naren B, Director, Abiozen LLC`,
     domain: 'upenn.edu',
     city: 'Philadelphia, PA',
     source: 'https://www.med.upenn.edu/cvi/metabolomics-core.html',
-    basis: 'stated_on_source_page',
+    basis: 'standards_use_stated_on_page',
     relevance: 'Runs 13C isotopic tracing and targeted quantitation by addition of isotopically labelled internal standards; sells custom LC/MS method development in three tiers.',
     tier: 'A',
     contacts: [
@@ -122,7 +146,7 @@ Naren B, Director, Abiozen LLC`,
     domain: 'wustl.edu',
     city: 'St. Louis, MO',
     source: 'https://diabetesresearchcenter.wustl.edu/items/mass-spectrometry-core/',
-    basis: 'stated_on_source_page',
+    basis: 'standards_use_stated_on_page',
     relevance: 'Lists validated assay development including FDA-compliant assays, and stable isotope-labelled tracers for flux analysis. The page itself directs metabolomics enquiries to Dr Jiang by name.',
     tier: 'A',
     contacts: [
@@ -147,7 +171,7 @@ Naren B, Director, Abiozen LLC`,
     domain: 'columbia.edu',
     city: 'New York, NY',
     source: 'https://irvinginstitute.columbia.edu/services/targeted-metabolomics',
-    basis: 'stated_on_source_page',
+    basis: 'standards_use_stated_on_page',
     relevance: 'Page states quantitation uses stable isotope labelled internal standards (13C, 2H) and external reference standards, and offers custom method development and validation.',
     tier: 'A',
     contacts: [
@@ -245,7 +269,7 @@ Naren B, Director, Abiozen LLC`,
     domain: 'unc.edu',
     city: 'Chapel Hill, NC',
     source: 'https://www.med.unc.edu/corefacilities/find-a-core-facility/metabolomics-and-proteomics/',
-    basis: 'stated_on_source_page',
+    basis: 'standards_use_stated_on_page',
     relevance: 'MAP Core states heavy-labelled metabolites and lipids are used as internal standards for normalisation and quantification. Generic inbox only; no named staff published on that page.',
     tier: 'C',
     contacts: [
@@ -295,7 +319,7 @@ Naren B, Director, Abiozen LLC`,
     domain: 'vai.org',
     city: 'Grand Rapids, MI',
     source: 'https://massspec.vai.org/',
-    basis: 'stated_on_source_page',
+    basis: 'requirement_stated_on_page',
     relevance: 'Strongest evidence in the whole sweep: the page states that for targeted absolute quantitation, researchers MUST SUPPLY the neat chemical standards and the isotopically labelled internal standards. Held only because the address is not published in readable text.',
     tier: 'HELD',
     contacts: [
@@ -321,7 +345,7 @@ Naren B, Director, Abiozen LLC`,
     domain: 'uiowa.edu',
     city: 'Iowa City, IA',
     source: 'https://diabetes.medicine.uiowa.edu/research/metabolomics-core-facility',
-    basis: 'stated_on_source_page',
+    basis: 'standards_use_stated_on_page',
     relevance: 'Runs LC-MS isotope tracing and states the core uses isotopically labelled standards during extraction. Addresses available only decoded from obfuscated links.',
     tier: 'HELD',
     contacts: [
@@ -334,7 +358,7 @@ Naren B, Director, Abiozen LLC`,
     domain: 'umich.edu',
     city: 'Ann Arbor, MI',
     source: 'https://medresearch.umich.edu/office-research/about-office-research/biomedical-research-core-facilities/metabolomics-core',
-    basis: 'stated_on_source_page',
+    basis: 'requirement_stated_on_page',
     relevance: 'Page states extra charges may be necessary for purchasing project-specific isotope-labelled internal standards, and runs 13C isotope flux analysis. No readable address published at all.',
     tier: 'HELD',
     contacts: [

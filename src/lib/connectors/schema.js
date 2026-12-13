@@ -924,6 +924,55 @@ const DDL = [
 // none, because it would look like knowledge.
 const CONNECTOR_SEED = Object.freeze([
   {
+    source_key: 'institutional_cores',
+    display_name: 'Institutional core-facility pages — commercial prospect discovery',
+    base_url: 'https://',
+    kind: 'research',
+    // `api` in this vocabulary means "a machine can retrieve it unattended", which public HTTPS
+    // pages are. `manual_assisted` means a person must log into a portal and export, and beginSync
+    // refuses that outright — so putting public pages there would refuse a source that needs no
+    // credential at all. Recorded here because the word reads like a claim about JSON and is not.
+    auth_mode: 'none',
+    access_mode: 'api',
+    // ── THE ONE CEILING IN THIS SEED THAT IS NOT NULL, AND WHY ─────────────
+    //
+    // Every other row here is NULL because the limit belongs to the far end and is unpublished,
+    // and this file's own rule is that an invented number looks like knowledge. This source is the
+    // opposite case: there is no far-end quota to discover, so the only limit is the one WE choose.
+    // A number we chose is a fact about our own policy and belongs in the row.
+    //
+    // 60 pages a day: five directory indexes plus one hop, read twice a day, with headroom. The
+    // runner REFUSES to read anything if this is ever set back to NULL — an unbounded page reader
+    // is the shape of the problem rather than an unknown quantity.
+    daily_call_ceiling: 60,
+    // Activated by owner directive 2026-12-13, which authorizes public-source discovery and
+    // continuous replenishment. Activation records the authorization; it starts nothing on its own,
+    // because the schedule is separately gated by COMMERCIAL_DISCOVERY_ACTIVATED.
+    activated: true,
+    notes: 'ACTIVATED 2026-12-13 by owner authorization: "Implement public-source autonomous '
+         + 'prospect discovery and continuous pipeline replenishment within existing expenditure '
+         + 'limits." Activation records the authorization; the schedule is separately gated by '
+         + 'COMMERCIAL_DISCOVERY_ACTIVATED, so the flag starts nothing on its own. '
+         + 'SELF-IMPOSED CEILING of 60 page reads per day. There is no far-end quota to copy: these '
+         + 'are public pages served without a key, so the only limit is the one we choose, and an '
+         + 'unlabelled number here would read as knowledge about somebody else. '
+         + 'Basis, measured from the code rather than estimated: 5 committed directory indexes, one '
+         + 'hop each, MAX_PAGES_PER_RUN = 12 pages per firing (discovery.js), at ONE firing a day — the '
+         + 'intent key is a UTC day slot, so a second firing declines — = 12 pages. 60 leaves headroom '
+         + 'for deliberate manual re-runs and for fetch retries without ever '
+         + 'approaching a volume a university would notice. The runner REFUSES to read anything if '
+         + 'this is set back to NULL — an unbounded page reader is the shape of the problem, not an '
+         + 'unknown quantity. '
+         + 'Public institutional core-facility pages. No key, no account, no far-end quota. Reads '
+         + 'ONE hop from a committed list of core-facility index pages, same host only, and files '
+         + 'findings into discovery_candidates for human review — never into research_organizations. '
+         + 'The detector (src/lib/research/discovery.js) requires a standards noun, an obligation on '
+         + 'the REQUESTER, and the absence of a facility-provides phrase in the SAME sentence, '
+         + 'because "we provide internal standards" and "you must provide your own internal '
+         + 'standards" share every keyword and mean opposite things. Two basis strengths are kept '
+         + 'distinct: a published supply requirement, and standards merely stated as used.',
+  },
+  {
     source_key: 'usaspending',
     display_name: 'USAspending — federal award history',
     base_url: 'https://api.usaspending.gov/api/v2/',

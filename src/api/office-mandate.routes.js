@@ -126,16 +126,61 @@ const actorOf = (req) => (req.user && (req.user.email || req.user.id)) || null;
 //
 //   POST /api/office/commercial/import-first20      (authenticated, admin)
 //
-// No request body. The dataset is committed code, so there is nothing to paste and nothing to get
-// wrong, and what gets written is reviewable in git rather than in a payload.
+// The dataset is committed code, so there is nothing to paste and nothing to get wrong, and what
+// gets written is reviewable in git rather than in a payload.
+//
+// ── WHY THE BODY IS OPTIONAL, HAVING FIRST BEEN MANDATORY ───────────────────
+//
+// This required { objectiveId } and the comment above it still said "No request body" — written
+// before I learned the write path needs a run-derived context, and then left contradicting the
+// code. Both were wrong in the same direction. A founder action whose first step is "open another
+// endpoint and find a UUID" is not one action, and one action is what was asked for.
+//
+// The route now resolves the objective itself when the answer is unambiguous, using the accessor
+// that already exists for this exact question and already returns at most two rows so that a
+// caller cannot silently pick the earliest of several. Zero refuses, two refuses and names them,
+// one proceeds. An explicit objectiveId is still accepted and is the way through the ambiguous
+// case, so a second objective does not need a second route.
+//
+// This does NOT let the caller choose a company. The lookup is scoped by
+// resolveSoleCompanyForAgent, which takes no company argument, and the context that authorizes
+// every WRITE is still the frozen one from beginObjectiveRun, derived from the stored objective.
 //
 // It answers with per-table created-vs-existing counts rather than a success flag, which is what
 // makes idempotency checkable from the response alone: run it twice and the second answer must
 // report zero created and the same totals. `sent` is in the response and is always 0 — this path
 // holds no transport, and saying so in the response is cheaper than someone wondering.
 router.post('/office/commercial/import-first20', authMiddleware, adminOnly, async (req, res) => {
-  const objectiveId = (req.body && req.body.objectiveId) || null;
-  if (!objectiveId) return res.status(400).json({ error: 'objective_required' });
+  let objectiveId = (req.body && req.body.objectiveId) || null;
+
+  if (!objectiveId) {
+    const companyId = await resolveCompany(res);
+    if (!companyId) return; // resolveCompany has already answered 409 with the refusal
+    let actives;
+    try {
+      actives = await scope.activeObjectivesForApproval(Object.freeze({ companyId }), { query });
+    } catch (e) {
+      return res.status(409).json({ error: 'objectives_unreadable', detail: e.message });
+    }
+    if (actives.length === 0) {
+      return res.status(409).json({
+        error: 'no_active_objective',
+        detail: 'the import writes under an objective and this company has none active. '
+          + 'POST /api/office/mandate/objectives then activate it, or pass an explicit objectiveId.',
+      });
+    }
+    if (actives.length > 1) {
+      // Naming them is the point: the founder picks, this route does not.
+      return res.status(409).json({
+        error: 'ambiguous_objective',
+        objectives: actives,
+        detail: 'more than one objective is active, so pass objectiveId to say which one the '
+          + 'import belongs to.',
+      });
+    }
+    objectiveId = actives[0].id;
+  }
+
   try {
     // The run is how the kernel learns which company it is acting for: beginObjectiveRun derives
     // the company from the STORED objective and nowhere else, and returns the frozen context

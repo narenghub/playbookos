@@ -67,7 +67,7 @@ railway ssh --service Postgres --environment staging \
 and in this project that is Postgres — which is right here by accident and wrong everywhere else.
 
 **Do not skip this stage because the migration is additive.** "It is additive" is a property of the
-migration, not of the run: 73 steps against a database nobody has a copy of is a decision with no
+migration, not of the run: 74 steps against a database nobody has a copy of is a decision with no
 undo.
 
 ---

@@ -1262,6 +1262,41 @@ async function releaseProspect(ctx, { contactId, releasedBy } = {}, deps = {}) {
   return { released: (res.rows || []).length > 0 };
 }
 
+// ── HOW DEEP THE PIPELINE IS, WHICH IS WHAT DECIDES WHETHER TO REPLENISH ────
+//
+// Owner directive 2026-12-13: "continuous pipeline replenishment within existing expenditure
+// limits." A replenishment trigger needs a number, and the number has to mean something specific.
+//
+// `live` is every prospect this company currently owns. It is NOT the replenishment measure: a
+// prospect that has already been written to is worked, and counting it would keep the pipeline
+// looking full while there was nothing left at the top of it.
+//
+// `undrafted` is the measure — owned, and no draft authored for that contact by this company yet.
+// When it falls, there is genuinely nothing to work and discovery should run.
+//
+// The draft join carries `ro.company_id = rp.company_id` for the same reason listOwnedProspects
+// does: without it, one company's draft would mark another company's prospect as worked.
+async function pipelineDepth(ctx, deps = {}) {
+  assertContext(ctx);
+  const res = await q(deps)(
+    `SELECT COUNT(*)::int AS live,
+            COUNT(*) FILTER (WHERE ro.id IS NOT NULL)::int AS drafted,
+            COUNT(*) FILTER (WHERE ro.id IS NULL)::int     AS undrafted
+       FROM research_prospects rp
+       LEFT JOIN LATERAL (
+         SELECT ro.id FROM research_outreach ro
+          WHERE ro.contact_id = rp.contact_id
+            AND ro.company_id = rp.company_id
+          LIMIT 1
+       ) ro ON TRUE
+      WHERE rp.company_id = $1
+        AND rp.released_at IS NULL`,
+    [ctx.companyId]
+  );
+  const r = res.rows[0] || { live: 0, drafted: 0, undrafted: 0 };
+  return { live: r.live, drafted: r.drafted, undrafted: r.undrafted };
+}
+
 /**
  * This company's discovered prospects, joined to the directory and to any draft it authored.
  *
@@ -1502,6 +1537,7 @@ module.exports = {
   listOpenAppointments, scheduleAppointment, setAppointmentStatus,
   listPreparedOutreachKeys,
   claimProspect, releaseProspect, listOwnedProspects, countOwnedDrafts, listUnownedContacts,
+  pipelineDepth,
   backfillProspectOwnership, countProspectsByBasis, unownedContactIds,
   listWorkforce, workloadByUser, upsertWorkforceMember,
   acknowledgeAssignment, completeAssignment, listAssignmentsForOwner,

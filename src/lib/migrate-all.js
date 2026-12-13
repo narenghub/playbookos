@@ -193,6 +193,14 @@ const SCHEMA_STEPS = [
     required: true,
     run: (q) => require('./research/non-study-outreach').migrate(q),
   },
+  {
+    // The review queue public-source discovery writes into. Deliberately NOT research_organizations:
+    // a regex match on a public page is a candidate for a person to accept, not a prospect, and the
+    // sendable directory is what the hand-qualified fourteen earned by being read.
+    name: 'discovery candidate review queue',
+    required: true,
+    run: (q) => require('./research/discovery-candidates').migrate(q),
+  },
 
   {
     name: 'notifications',
