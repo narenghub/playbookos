@@ -1038,6 +1038,14 @@ pf_step "the federal chain connects end to end through the real application" \
 pf_step "the Cloud Office refuses every prohibited send at the real boundary" \
   node scripts/acceptance-cloud-office.js
 
+# Making research_outreach.study_id nullable silently destroys the deduplication it appears to
+# preserve: Postgres treats NULLs as DISTINCT in a unique index, so UNIQUE (study_id, contact_id)
+# constrains nothing once study_id may be NULL. Source review cannot see that — the constraint is
+# still listed and still checked. Only an insert proves it, so this runs the real migration on a
+# real cluster, tries the duplicate, and inverts the assertion with the index dropped.
+pf_step "non-study drafts persist, deduplicate, and the clinical-study path is untouched" \
+  node scripts/check-non-study-outreach-db.js
+
 # One approved signature across the renderer, the authorization row and the one-pager. The
 # one-pager's title was changed to "Director" on 12 Oct 2026 and the renderer went on signing
 # "Chief Executive Officer" for nearly two months — two independently typed strings in one email,

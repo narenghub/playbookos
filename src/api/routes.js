@@ -3345,21 +3345,85 @@ router.post('/apollo/find-buyers', authMiddleware, requireTier('sales'), async (
   } catch(e) { res.status(500).json({ error: e.message }); }
 });
 
+// ── THE LEGACY COMMERCIAL SENDER, CORRECTED ───────────────────────────
+//
+// Owner directive 2026-12-13 item 1: "Correct the template... Remove all unsupported
+// manufacturing, inventory, analytical capability and turnaround claims. Use the approved Abiozen
+// positioning and verified business postal address. Route Cloud Office commercial communications
+// through the existing governed communication controls, with a registered workflow scope enforced
+// at the actual transport boundary. Do not create another ungoverned sending path."
+//
+// WHAT THIS ROUTE WAS. A bulk sender over up to fifty contacts whose template asserted, in one
+// message: the molecule was AVAILABLE, a Certificate of Analysis from an ACCREDITED lab, GMP-GRADE
+// documentation, FAST US DELIVERY 7-14 DAYS, a price per kg, and a purity that DEFAULTED TO "99%+"
+// when the caller supplied none. Abiozen holds no ISO/IEC 17025 accreditation and no GMP
+// registration, and its analytical laboratory is in development — so four of those are claims the
+// capability registry cannot support, and the purity default fabricated a specification outright.
+// Its postal footer gave the Buffalo Grove laboratory, which reads as an operational facility.
+//
+// THREE THINGS WERE WRONG AND ONLY ONE WAS THE WORDING.
+//
+// 1. It declared NO capability, NO workflow and NO agent, so mailer.js defaulted it to
+//    `email.send` with a null workflow. The two Cloud Office workflow stops could never bind it:
+//    only a capability-wide or global stop could, and both of those also halt invitations,
+//    reminders and briefings. It sat outside the HOLD by construction.
+// 2. The workflow it needs did not exist in the registered vocabulary, so even once declared, a
+//    stop naming it would have been REFUSED at the point of writing — the same defect found in the
+//    prospect path, where autonomy.validate rejects a scope key matching nothing on the reasoning
+//    that a stop protecting nothing is worse than no stop at all.
+// 3. sendEmail(...) WAS NOT AWAITED. The preflight inside the mailer ran and its refusal was
+//    discarded: `sent` incremented for every contact whether or not anything was sent, and a
+//    stopped_by_policy outcome was invisible to the caller. Declaring a workflow while throwing
+//    the result away would be a guard that reads as protection and delivers none.
+//
+// So the correction is the wording AND the scope AND the await. Any one alone leaves it ungoverned.
+//
+// The discount, price and purity inputs are no longer rendered. Reinstating any of them is a
+// commercial decision needing evidence in the capability registry, not a template edit: a catalog
+// listing is explicitly indicative, and a supplier quotation satisfies neither a capability nor a
+// certification requirement (src/lib/office/capability-kinds.js).
+const LEGACY_OFFER_WORKFLOW = 'legacy-commercial-offer-email';
+const LEGACY_OFFER_AGENT = 'legacy-commercial-offer';
+require('../lib/autonomy').registerScopes({
+  workflows: [LEGACY_OFFER_WORKFLOW],
+  agents: [LEGACY_OFFER_AGENT],
+});
+
 router.post('/apollo/send-outreach', authMiddleware, requireTier('sales'), async (req, res) => {
   try {
-    const { contacts, molecule_name, discount_pct, price_per_kg, purity } = req.body;
-    const { sendEmail } = require('../lib/mailer');
+    const { contacts, molecule_name } = req.body;
+    // sendEmailDetailed, NOT sendEmail. sendEmail returns a BOOLEAN, so `result.ok !== true`
+    // against it is `undefined !== true` and refuses every message. The mailer's own comment
+    // records what ignoring that boolean cost once: 1,113 emails lost over eight weeks, with the
+    // post-mortem line "every layer did the right local thing and the aggregate was silence".
+    // The detailed form carries ok, error and phase, which is what the refusal list needs.
+    const { sendEmailDetailed } = require('../lib/mailer');
     const crypto = require('crypto');
     let sent = 0;
+    const refused = [];
     for (const contact of (contacts||[]).slice(0,50)) {
       if (!contact.email) continue;
-      sendEmail({ to: contact.email, subject: `${discount_pct}% off ${molecule_name} — Limited offer from Abiozen LLC`,
-        html: `<div style="font-family:Arial;max-width:600px"><div style="background:#1B3A6B;padding:20px;border-radius:8px 8px 0 0"><h2 style="color:#fff;margin:0">Abiozen LLC</h2><p style="color:#9FE1CB;margin:4px 0 0">Premium Pharmaceutical APIs & Research Molecules</p></div><div style="padding:24px;border:1px solid #e2e8f0;border-radius:0 0 8px 8px"><p>Dear ${contact.name||'Purchasing Manager'},</p><p>We have <strong>${molecule_name}</strong> available at <strong>${discount_pct}% below market rate</strong> for a limited time.</p><div style="background:#f0fdf4;border:1px solid #86efac;border-radius:8px;padding:16px;margin:16px 0"><div style="font-size:20px;font-weight:700;color:#166534">${discount_pct}% Discount — This Week Only</div><div style="color:#15803d;margin-top:4px">$${price_per_kg}/kg · ${purity||'99%+'} purity · COA & SDS available</div></div><ul><li>Certificate of Analysis from accredited lab</li><li>Safety Data Sheet included</li><li>GMP-grade documentation</li><li>Fast US delivery 7-14 days</li><li>Minimum order: 1kg</li></ul><a href="https://abiozen.com" style="background:#0D7377;color:#fff;padding:12px 24px;border-radius:6px;text-decoration:none;display:inline-block">Request Quote Now</a><p style="color:#666;font-size:11px;margin-top:16px">Abiozen LLC · 1333 Barclay Blvd Suite 1333, Buffalo Grove IL 60089 · To unsubscribe reply STOP</p></div></div>` });
+      const result = await sendEmailDetailed({
+        to: contact.email,
+        subject: `Sourcing enquiry regarding ${molecule_name} — Abiozen LLC`,
+        html: `<div style="font-family:Arial;max-width:600px"><div style="background:#1B3A6B;padding:20px;border-radius:8px 8px 0 0"><h2 style="color:#fff;margin:0">Abiozen LLC</h2><p style="color:#9FE1CB;margin:4px 0 0">US-based scientific sourcing, research chemicals and custom synthesis solutions</p></div><div style="padding:24px;border:1px solid #e2e8f0;border-radius:0 0 8px 8px"><p>Dear ${contact.name||'Purchasing Manager'},</p><p>Abiozen is a US-based scientific sourcing and custom synthesis solutions provider working across research chemicals, building blocks, intermediates and stable isotope-labelled compounds.</p><p>I am writing about <strong>${molecule_name}</strong>. Rather than send a specification you did not ask for, one question: is sourcing this a current requirement for your group, and if so in what quantity and grade?</p><p>If it is not, saying so is a useful answer and we will not write again.</p><a href="https://abiozen.com" style="background:#0D7377;color:#fff;padding:12px 24px;border-radius:6px;text-decoration:none;display:inline-block">abiozen.com</a><p style="color:#666;font-size:11px;margin-top:16px">Abiozen LLC · 155 N Michigan Ave, Suite 334, Chicago, IL 60601 · abiozen.com<br>Reply STOP and we will remove you; that suppression is permanent and applies to every future campaign.</p></div></div>`,
+        // DECLARED TO THE TRANSPORT, not merely to a preflight. This is what lets a
+        // workflow:legacy-commercial-offer-email stop hold this sender without touching
+        // invitations, reminders, briefings or any other caller sharing email.send.
+        capability: 'email.send',
+        workflow: LEGACY_OFFER_WORKFLOW,
+        agent: LEGACY_OFFER_AGENT,
+      });
+      // The result is READ. A refusal is reported, never counted as a send.
+      if (!result || result.ok !== true) {
+        refused.push({ to: contact.email, reason: (result && (result.error || result.phase)) || 'unknown' });
+        continue;
+      }
       await query(`INSERT INTO activity_logs (id,user_id,log_date,metric,value,notes,source) VALUES ($1,$2,$3,'emails_sent',1,$4,'apollo')`,
         [crypto.randomUUID(), req.user.id, new Date().toISOString().slice(0,10), `Apollo outreach: ${contact.email} — ${molecule_name}`]);
       sent++;
     }
-    res.json({ success: true, sent, molecule: molecule_name });
+    res.json({ success: true, sent, refused, molecule: molecule_name });
   } catch(e) { res.status(500).json({ error: e.message }); }
 });
 
