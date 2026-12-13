@@ -2185,6 +2185,10 @@ async function publishCampaignRow(c, userEmail) {
   ];
 
   const result = await publishSequenceToApollo(payload, apolloKey);
+  if (result.refused) {
+    // The sending gate said no. Nothing reached Apollo; there is no partial sequence to clean up.
+    return { ok: false, refused: true, error: `Publishing refused by the sending controls: ${result.detail}` };
+  }
   if (!result.ok) {
     // Record any partial sequence id so a retry doesn't create a duplicate.
     if (result.sequenceId) await query(`UPDATE email_campaigns SET apollo_sequence_id=$1 WHERE id=$2`, [result.sequenceId, c.id]);
@@ -2229,15 +2233,17 @@ router.put('/email-engine/campaigns/:id', authMiddleware, adminOnly, async (req,
       return res.json({ success: true, id: req.params.id, status: 'rejected', published: false });
     }
 
-    // Approved → mark approved, then immediately auto-publish to Apollo.
+    // Approved → mark approved. NOTHING IS PUBLISHED HERE.
+    //
+    // This used to auto-publish to Apollo in the same request, which made approving the COPY the
+    // same act as authorizing Apollo to email the segment — and that send reached Apollo without
+    // the sending hold or the external-recipient approval rule. Approval of content and
+    // authorization to transmit are separate decisions; publishing is POST /:id/publish, and every
+    // Apollo write now goes through email-gate first (email-engine.js:authorizeApolloSend).
     await query(`UPDATE email_campaigns SET status='approved', approved_at=NOW(), approved_by=$1 WHERE id=$2`, [req.user.email, req.params.id]);
-    const pub = await publishCampaignRow({ ...c, status: 'approved' }, req.user.email);
-    if (!pub.ok) {
-      // Approval stands; publish failed → status stays 'approved' so the UI can retry.
-      logAgentActivity({ agent_name: 'email-engine', action_type: 'email_campaign_review', reasoning: `${req.user.email} approved campaign ${req.params.id}; Apollo auto-publish failed: ${pub.error}`, output_summary: `campaign_id=${req.params.id} -> approved (publish failed)` }).catch(() => {});
-      return res.json({ success: true, id: req.params.id, status: 'approved', published: false, error: pub.error, apollo_sequence_id: pub.apollo_sequence_id || null, apollo_response: pub.apollo_response, hint: pub.hint, payload: pub.payload });
-    }
-    return res.json({ success: true, id: req.params.id, status: 'sent', published: true, apollo_sequence_id: pub.apollo_sequence_id, steps_created: pub.steps_created, contacts: pub.contacts });
+    logAgentActivity({ agent_name: 'email-engine', action_type: 'email_campaign_review', reasoning: `${req.user.email} approved campaign ${req.params.id} (content only; not published)`, output_summary: `campaign_id=${req.params.id} -> approved` }).catch(() => {});
+    return res.json({ success: true, id: req.params.id, status: 'approved', published: false,
+      note: 'Content approved. Publishing to Apollo is a separate step and requires sending authorization.' });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -2248,6 +2254,7 @@ router.post('/email-engine/campaigns/:id/publish', authMiddleware, adminOnly, as
     if (!c) return res.status(404).json({ error: 'Campaign not found' });
     if (c.status !== 'approved') return res.status(409).json({ error: `Campaign is '${c.status}' — approve it before publishing to Apollo` });
     const pub = await publishCampaignRow(c, req.user.email);
+    if (pub.refused) return res.status(403).json({ error: pub.error, code: 'send_not_authorized' });
     if (!pub.ok) {
       return res.status(502).json({ error: pub.error, apollo_response: pub.apollo_response, apollo_sequence_id: pub.apollo_sequence_id || null, steps_created: pub.steps_created || [], hint: pub.hint, payload: pub.payload });
     }
