@@ -2417,6 +2417,23 @@ router.get('/inquiry/:id', authMiddleware, requireAnyTier('sales', 'revenue'), a
 });
 
 // Manually add a buyer's inbound reply → triggers the AI response.
+// A reply a person wrote, prepared for approval exactly as an agent reply is. PREPARES; NEVER SENDS.
+// 202 with `sent: false`, for the same reason the quote route below gives one.
+router.post('/inquiry/:id/prepare-reply', authMiddleware, requireAnyTier('sales', 'revenue'), async (req, res) => {
+  try {
+    const { prepareReviewedReply } = require('../lib/agents/inquiry-agent');
+    const r = await prepareReviewedReply(req.params.id, {
+      subject: req.body?.subject, body: req.body?.body,
+      preparedBy: (req.user && (req.user.email || req.user.id)) || null,
+    });
+    if (!r.ok) return res.status(r.status || 400).json({ error: r.error });
+    return res.status(202).json({
+      prepared: true, sent: false, approval_id: r.approvalId, already_pending: r.alreadyPending,
+      outcome: 'Prepared and waiting for a decision on the Approvals page. Nothing was sent.',
+    });
+  } catch (e) { return res.status(500).json({ error: e.message }); }
+});
+
 router.post('/inquiry/:id/reply', authMiddleware, requireAnyTier('sales', 'revenue'), async (req, res) => {
   try {
     if (!req.body?.email_text) return res.status(400).json({ error: 'email_text required' });

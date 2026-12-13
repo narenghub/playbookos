@@ -243,10 +243,16 @@ async function logMessage(inquiryId, m) {
     [crypto.randomUUID(), inquiryId, m.direction, m.sender_name || null, m.sender_email || null, m.subject || null, m.body_text || null, m.body_html || null]);
 }
 // ── Professional email template ───────────────────────────────────────────────
-const productTypeLabelFor = (pricing, molecule) => (productType(pricing, molecule) === 'research_chemical' ? 'Research Chemical' : 'GMP API');
+// The label prints in the buyer's email, so it may only say GMP when a staff-entered pricing row
+// says gmp_certified. productType() FALLS BACK to 'gmp_api' for any unpriced molecule, which is a
+// tone choice, not evidence: on 2026-12-12 that fallback printed "GMP API" for a molecule nobody
+// had sourced (founder directive 2026-12-12 §3).
+const labelFor = (pricing, isResearch) => (isResearch ? 'Research Chemical'
+  : (pricing && pricing.gmp_certified ? 'GMP API' : 'Pharmaceutical API'));
+const productTypeLabelFor = (pricing, molecule) => labelFor(pricing, productType(pricing, molecule) === 'research_chemical');
 // Shared persona + voice for all AI-written inquiry emails.
 const VOICE = `You are writing on behalf of the Abiozen LLC sales team. Write as the company ("we", "Abiozen"), not as a named individual, and never invent an employee name, title or signature. Do not claim to be a person, and do not deny being automated: if the buyer asks whether they are dealing with a person or a system, say plainly that this is Abiozen's automated sales assistant and that a colleague can pick the conversation up.
-Voice: confident, specific, and value-focused — executive pharma, never generic, hedging, or fluffy. Where it reads naturally (never forced), draw on Abiozen's real proof points: ISO 9001 & ISO 27001 certification, rigorous US-based quality control, and an established APAC manufacturing/sourcing network. Never fabricate specifics, and never claim a product is FDA-approved unless explicitly told it is.
+Voice: confident, specific, and value-focused — executive pharma, never generic, hedging, or fluffy. Make NO claim about certifications or accreditations (ISO, GMP, 17025 or any other), quality-control or laboratory capability, or a sourcing network. Make no claim about availability, stock, grade, documentation (COA, DMF, CEP), price, lead time or samples unless it appears in a VERIFIED FACTS line of this prompt; anything not there is "to be confirmed". Never claim a product is FDA-approved.
 End with a brief warm sign-off from "${REP_NAME}" (the team, not a person) — do NOT invent a personal name, and do NOT append a postal address, phone, or bank block; the email footer carries the company details.`;
 
 // AI plain-text body → styled HTML paragraphs for the {EMAIL_BODY_HTML} slot.
@@ -302,6 +308,21 @@ function authoritativeCas(value) {
   return validCas(v) ? v : null;
 }
 
+// ── WHAT THE FOOTER MAY SAY ABOUT THE COMPANY ───────────────────────────────
+//
+// Founder directive 2026-12-12 §3: the Chicago corporate office and the Buffalo Grove facility are
+// different places and must be labelled as such, and a certification prints only after its
+// certificate (legal entity, scope, validity) has been checked. So the certification list is EMPTY
+// by default and is filled from ABZ_VERIFIED_CERTIFICATIONS, a deliberate configuration act by the
+// person who checked the certificate — not a constant somebody forgot was here.
+// e.g. ABZ_VERIFIED_CERTIFICATIONS="ISO 9001:2015 (cert. 300626010114)"
+const COMPANY = Object.freeze({
+  corporateOffice: process.env.ABZ_CORPORATE_OFFICE || '155 N Michigan Ave, Suite 334, Chicago, IL 60601',
+  usFacility: process.env.ABZ_US_FACILITY || '1333 Barclay Blvd, Suite 1333, Buffalo Grove, IL 60089',
+  verifiedCertifications: String(process.env.ABZ_VERIFIED_CERTIFICATIONS || '')
+    .split('|').map((x) => x.trim()).filter(Boolean),
+});
+
 // World-class responsive email shell. `bodyHtml` is the message body; `specsTable`
 // is an optional full <tr>…</tr> spec block (quotes only).
 function renderEmail({ moleculeName, cas: filedCas, productTypeLabel, bodyHtml, specsTable = '', controlled = false, ctaLabel = 'Reply to Continue &rarr;', ctaUrl = 'mailto:sales@abiozen.com' }) {
@@ -317,8 +338,8 @@ function renderEmail({ moleculeName, cas: filedCas, productTypeLabel, bodyHtml, 
 <tr>
 <td><p style="margin:0;font-size:11px;color:#64748b;text-transform:uppercase;letter-spacing:0.5px">Inquiry Reference</p>
 <p style="margin:4px 0 0;font-size:20px;font-weight:700;color:#1B3A6B">${esc(moleculeName)}</p>
-<p style="margin:4px 0 0;font-size:13px;color:#64748b">CAS: ${esc(cas || 'To be confirmed')} &nbsp;|&nbsp; ${esc(productTypeLabel || 'GMP API')}</p></td>
-<td align="right"><span style="background:#E8F5F0;color:#0D7377;padding:6px 14px;border-radius:20px;font-size:12px;font-weight:600">&#10003; Available</span></td>
+<p style="margin:4px 0 0;font-size:13px;color:#64748b">CAS: ${esc(cas || 'To be confirmed')} &nbsp;|&nbsp; ${esc(productTypeLabel || 'Pharmaceutical API')}</p></td>
+<td align="right"><span style="background:#EEF2F7;color:#1B3A6B;padding:6px 14px;border-radius:20px;font-size:12px;font-weight:600">Enquiry received</span></td>
 </tr></table>
 </td></tr>` : '';
   return `<!DOCTYPE html>
@@ -350,12 +371,11 @@ ${specsTable}${ruo}
 <table width="100%" cellpadding="0" cellspacing="0">
 <tr>
 <td><p style="margin:0;font-size:13px;font-weight:600;color:#1B3A6B">Abiozen LLC</p>
-<p style="margin:4px 0 0;font-size:12px;color:#64748b">1333 Barclay Blvd, Suite 1333, Buffalo Grove, IL 60089</p>
+<p style="margin:4px 0 0;font-size:12px;color:#64748b">Corporate office: ${esc(COMPANY.corporateOffice)}</p>
+<p style="margin:2px 0 0;font-size:12px;color:#64748b">US warehouse: ${esc(COMPANY.usFacility)}</p>
 <p style="margin:4px 0 0;font-size:12px;color:#64748b">sales@abiozen.com | abiozen.com</p></td>
-<td align="right">
-<p style="margin:0;font-size:11px;color:#94a3b8">ISO 9001 Certified</p>
-<p style="margin:2px 0 0;font-size:11px;color:#94a3b8">ISO 27001 Certified</p>
-</td>
+${COMPANY.verifiedCertifications.length ? `<td align="right">${COMPANY.verifiedCertifications
+    .map((c) => `<p style="margin:0 0 2px;font-size:11px;color:#94a3b8">${esc(c)}</p>`).join('')}</td>` : ''}
 </tr></table>
 <p style="margin:16px 0 0;font-size:11px;color:#94a3b8;line-height:1.5">Abiozen LLC operates in compliance with US export regulations. All sales subject to applicable laws.</p>
 </td></tr>
@@ -672,55 +692,80 @@ async function receiveInquiry(data) {
 }
 
 // ── Function 2 — first response ───────────────────────────────────────────────
+// ── A REPLY A PERSON WROTE, THROUGH THE SAME DOOR AS ONE THE AGENT WROTE ─────
+//
+// Founder directive 2026-12-12 §2: owner-written email must not become a side channel. Until now
+// the only way into a buyer_email approval was text the agent generated, so a corrected reply had
+// to be sent by hand from a mailbox, outside the approval record and the inquiry thread.
+//
+// This is not a second sender. It calls sendAndLog — the same prepare step every agent reply
+// uses — so the letter is frozen, digested, queued in office_approvals for a decision, logged on
+// the inquiry as outbound_pending, and still refused at transmission by the external-email HOLD.
+// The only difference is where the words came from, and the approval reason says so.
+const REVIEWED_REFUSED_STATUSES = new Set(['spam', 'test_data']);
+async function prepareReviewedReply(inquiryId, { subject, body, preparedBy } = {}) {
+  const inq = (await query('SELECT * FROM inquiries WHERE id=$1', [inquiryId])).rows[0];
+  if (!inq) return { ok: false, status: 404, error: 'inquiry not found' };
+  if (REVIEWED_REFUSED_STATUSES.has(inq.status)) {
+    return { ok: false, status: 409, error: `inquiry is marked ${inq.status}; nothing is prepared for it` };
+  }
+  const subj = String(subject || '').trim() || inquirySubject(inq);
+  const text = String(body || '').trim();
+  if (subj.length > 200) return { ok: false, status: 400, error: 'subject is longer than 200 characters' };
+  if (text.length < 40) return { ok: false, status: 400, error: 'the reply must be at least 40 characters' };
+  const pricing = await findPricing(inq.molecule_name, inq.cas_number);
+  const isResearch = productType(pricing, inq.molecule_name) === 'research_chemical';
+  const prep = await sendAndLog(inq, {
+    subject: subj, body: text, productTypeLabel: labelFor(pricing, isResearch),
+    reason: `reviewed reply prepared by ${preparedBy || 'unknown'} for inquiry ${inq.id} (${inq.buyer_email})`,
+  });
+  if (!prep || !prep.prepared) {
+    return { ok: false, status: 422, error: (prep && (prep.detail || prep.reason)) || 'not prepared' };
+  }
+  return { ok: true, approvalId: prep.approvalId, alreadyPending: !!prep.alreadyPending, sent: false };
+}
+
 async function sendFirstResponse(inquiryId) {
   const inq = (await query('SELECT * FROM inquiries WHERE id=$1', [inquiryId])).rows[0];
   if (!inq) return { error: 'inquiry not found' };
   if (inq.status === 'spam') return { skipped: 'spam' };
   const pricing = await findPricing(inq.molecule_name, inq.cas_number);
-  const stock = await findStock(inq.molecule_name);
-  const demand = await findDemand(inq.molecule_name, inq.cas_number);
   const type = productType(pricing, inq.molecule_name);
   const isResearch = type === 'research_chemical';
-  const purity = pricing?.purity || '98%+';
-  const priceLine = pricing ? `${pricing.price_per_kg_usd >= 1000 ? '$' + Number(pricing.price_per_kg_usd).toLocaleString() : '$' + pricing.price_per_kg_usd}/kg` : 'available on request';
-  const lead = pricing?.lead_time_days || (isResearch ? 10 : 30);
-  const stockLine = stock && stock.units_in_stock > 0
-    ? `Stock: we currently hold ${stock.units_in_stock} unit(s) on hand — delivery can be faster than the standard lead time.`
-    : `Stock: this is sourced/produced to order — the standard lead time applies.`;
-  const demandLine = demand
-    ? `Internal demand signal (context only, not for the buyer's eyes): this molecule appeared in ${demand.appearances} recent market-intelligence scan(s)${demand.best_rank ? `, best rank ${demand.best_rank}` : ''}${demand.therapeutic_area ? `, area ${demand.therapeutic_area}` : ''}. Demand is active — you MAY convey a sense that quality supply is in demand, but do NOT fabricate specific scarcity figures or deadlines.`
-    : `Internal demand signal: none tracked for this molecule.`;
-  const productLine = isResearch
-    ? `Product type: RESEARCH CHEMICAL (research/analytical use only, non-GMP). We supply it at ${purity} purity with COA and SDS.`
-    : `Product type: GMP / generic pharmaceutical API. We supply it GMP-grade${pricing ? `, ${pricing.dmf_available ? 'DMF available' : 'DMF/CEP on request'}` : ''}, with COA and GMP documentation.`;
+  // ── THE FIRST REPLY QUALIFIES; IT DOES NOT SELL ─────────────────────────────
+  //
+  // This prompt used to tell the model to "confirm availability and the grade we supply (GMP grade,
+  // with COA + GMP documentation)", to quote a "starting at" price and a lead time, and to offer a
+  // 1-5 g sample — for EVERY enquiry, including molecules nobody had sourced, because productType()
+  // falls back to 'gmp_api'. On 2026-12-12 that produced a draft to a generic manufacturer claiming
+  // GMP availability, documentation, a 30-day lead time and a free sample, none of it true.
+  //
+  // A first reply now asks the questions that make a quotation possible and states nothing that
+  // would have to be true. Facts enter the conversation later, through generateQuote, from a
+  // pricing row a person entered — and that quotation is itself held for approval.
   const askBlock = isResearch
-    ? `research application; required purity and whether a COA + SDS suffice; quantity and delivery timeline; destination country; whether they'd like a small evaluation quantity first`
-    : `intended use (compounding/research/manufacturing); required documentation (USP/EP grade, GMP cert, DMF/CEP, COA format, ICH stability data); delivery timeline; destination country (export compliance); whether they need a 1-5 g evaluation sample first`;
-  const toneLine = isResearch
-    ? `Tone: efficient, technical, collegial — an academic/R&D audience. Do NOT mention GMP, DMF, CEP or regulatory filings (this is research-use-only). Small quantities (mg-g scale) are welcome and turnaround is quick.`
-    : `Tone: formal, professional pharma — a regulatory/procurement audience. Referencing GMP, DMF/CEP and ICH compliance is appropriate.`;
-  const prompt = `Write a professional first-response email for a chemical/API inquiry from Abiozen LLC.
+    ? `organisation name, address and website; their role and research application; required purity and documentation (COA, NMR, HPLC); quantity and pack size; delivery country; timeline`
+    : `the company's legal name, address and website, and the end user and manufacturing site if different; intended use (research / development / commercial manufacturing); required specification and pharmacopoeial grade (USP / EP / other); documentation needed (COA, DMF or CEP access, other); quantity and whether this is a one-off or recurring; delivery country and any import-licence requirement; timeline`;
+  const prompt = `Write a professional first-response email for a chemical/API enquiry received by Abiozen LLC.
 
 Buyer: ${inq.buyer_name || 'there'} at ${inq.buyer_company || 'your organization'}
 Molecule: ${moleculeLabel(inq.molecule_name) || 'NOT STATED — the buyer never named a product; ask which molecule and quantity they need, and do not invent one'} (CAS: ${inq.cas_number || 'to confirm'})
 Quantity requested: ${inq.quantity_requested ? inq.quantity_requested + inq.quantity_unit : 'to confirm'}
-${productLine}
-Pricing starts at ${priceLine}. Standard lead time ${lead} days.
-${stockLine}
-${demandLine}
+VERIFIED FACTS: none. Availability, stock, grade, GMP status, documentation, price, lead time and samples are ALL unconfirmed at this stage.
 
 Write an email that:
-1. Acknowledges their inquiry warmly and professionally
-2. Confirms availability and the grade we supply (${isResearch ? `research grade, ${purity}, with COA + SDS` : 'GMP grade, with COA + GMP documentation'})
-3. Asks these qualifying questions naturally: ${askBlock}
-4. Sets delivery expectations from the Stock line above (faster if in stock, otherwise the standard lead time of ${lead} days) — state it honestly, do not promise stock we don't have
-5. ${toneLine} Under 200 words.
+1. Thanks them for the enquiry and restates what they asked for (molecule, quantity, stated use).
+2. Says that Abiozen supplies registered businesses and research institutions, and that before confirming sourcing or quoting we need a few details.
+3. Asks for, as a short numbered list: ${askBlock}.
+4. Says that once we have these we will check sourcing and documentation and send a formal quotation, and that we do not confirm availability, grade or lead time before then.
+5. Does NOT state or imply availability, stock, GMP status, certification, documentation, price, lead time or samples. No "available", no "GMP-grade", no "we supply", no sample offer.
+6. ${isResearch ? 'Tone: efficient and technical, for an academic/R&D reader.' : 'Tone: formal and professional, for a pharma procurement or regulatory reader.'} Under 180 words.
 ${VOICE}
-Do not commit to a specific final price or a documentation guarantee you cannot verify — keep pricing as "starting at". Return ONLY the email body as plain text.`;
+Return ONLY the email body as plain text.`;
   const { text, error } = await callClaude(prompt, { maxTokens: 900 });
   if (!text) return { error: error || 'no body' };
   const subject = inquirySubject(inq);
-  await sendAndLog(inq, { subject, body: text, productTypeLabel: isResearch ? 'Research Chemical' : 'GMP API' });
+  await sendAndLog(inq, { subject, body: text, productTypeLabel: labelFor(pricing, isResearch) });
   await query(`UPDATE inquiries SET status='in_conversation', updated_at=NOW() WHERE id=$1 AND status='new'`, [inquiryId]);
   return { sent: true };
 }
@@ -828,11 +873,13 @@ async function processInboundReply(inquiryId, emailText, { dryRun = false, messa
     }).join('\n');
   const pricing = await findPricing(inq.molecule_name, inq.cas_number);
   const isResearch = productType(pricing, inq.molecule_name) === 'research_chemical';
-  const ptl = isResearch ? 'Research Chemical' : 'GMP API';
+  const ptl = labelFor(pricing, isResearch);
   const kybDone = inq.kyb_status === 'passed';
   const supplyLine = isResearch
     ? `We supply this as a RESEARCH CHEMICAL (research-use-only, non-GMP)${pricing ? `, ${pricing.purity || '98%+'} purity, COA + SDS, price starting ~$${pricing.price_per_kg_usd}/kg, lead ${pricing.lead_time_days}d` : ', COA + SDS available'}. Do NOT reference GMP/DMF/CEP for this product.`
-    : `We supply this GMP-grade${pricing ? `, price starting ~$${pricing.price_per_kg_usd}/kg, lead ${pricing.lead_time_days}d, DMF ${pricing.dmf_available ? 'available' : 'on request'}` : ''}.`;
+    : (pricing
+      ? `VERIFIED FACTS (staff-entered pricing): ${pricing.gmp_certified ? 'GMP grade' : 'grade to be confirmed — do not say GMP'}, price starting ~$${pricing.price_per_kg_usd}/kg, lead ${pricing.lead_time_days}d, DMF ${pricing.dmf_available ? 'available' : 'on request'}.`
+      : 'VERIFIED FACTS: none. Sourcing, grade, GMP status, documentation, price and lead time are NOT confirmed — do not state any of them; say they will be confirmed with the formal quotation.');
   const { data } = await callClaude(
     `You are ${REP_NAME}, ${REP_TITLE} at Abiozen, handling an email inquiry for ${moleculeLabel(inq.molecule_name) || 'an unnamed API (the buyer never said which molecule)'} with a ${isResearch ? 'research/academic' : 'pharma procurement'} buyer. Decide the next step from the thread and their latest reply.
 
@@ -1722,9 +1769,9 @@ module.exports = {
   // Exported for the malformed-CAS safety proof, so the check exercises the SHIPPED render
   // boundaries rather than a copy of them. A test that reimplements what it tests proves nothing:
   // on 30 Oct a test of the territory grant passed by grepping the source for its own query text.
-  authoritativeCas, renderEmail, buildSpecsTable,
+  authoritativeCas, renderEmail, buildSpecsTable, productTypeLabelFor,
   // S2: the approval boundary. sendAndLog PREPARES and returns { ok:false, prepared:true };
   // releaseQuote and sendApprovedBuyerEmail are the only functions here that can reach a buyer.
-  sendAndLog, buildBuyerEmail, sendApprovedBuyerEmail, releaseQuote,
+  sendAndLog, buildBuyerEmail, sendApprovedBuyerEmail, releaseQuote, prepareReviewedReply,
   recordDeliveredBuyerEmail, buyerEmailContext, accountableSignatory,
 };
