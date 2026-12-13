@@ -67,8 +67,8 @@ async function main() {
   // disposable cluster that is destroyed at the end of this run — not credentials, and never a real
   // account. The same shape the Cloud Office acceptance uses.
   process.env.ADMIN_EMAIL = process.env.ADMIN_EMAIL || 'first20-check@localhost.invalid';
-  process.env.ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || `disposable-${Math.random().toString(36).slice(2)}`;
-  process.env.JWT_SECRET = process.env.JWT_SECRET || 'first20-check';
+  process.env.ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || `REPLACE_ME-disposable-${Math.random().toString(36).slice(2)}`;
+  process.env.JWT_SECRET = process.env.JWT_SECRET || 'REPLACE_ME-first20-import-check-only';
 
   const { Client } = require('pg');
   const client = new Client({ connectionString: url });
