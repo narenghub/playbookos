@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ── CAN WE SEND AS naren@abiozen.com THROUGH GOOGLE WORKSPACE? ────────────────
 //
-//   railway ssh 'node scripts/check-gmail-send.js'
-//   railway ssh 'node scripts/check-gmail-send.js --as=sales@abiozen.com'
+//   railway ssh --service playbookos 'node /app/scripts/check-gmail-send.js'
+//   railway ssh --service playbookos 'node /app/scripts/check-gmail-send.js --as=sales@abiozen.com'
 //
 // READ ONLY. Mints a token, asks Gmail who it is, and reads the mailbox profile. **It sends
 // nothing** — there is no draft, no test message, no email to anybody.

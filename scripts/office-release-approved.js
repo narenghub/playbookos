@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── THE SECOND HUMAN ACT: RELEASE AN APPROVED SUPPLIER ACTION ───────────────
 //
-//   railway ssh 'node scripts/office-release-approved.js --approval=<id> --i-authorize-release'
+//   railway ssh --service playbookos 'node /app/scripts/office-release-approved.js --approval=<id> --i-authorize-release'
 //
 // THIS SENDS A REAL EMAIL TO A REAL SUPPLIER. It is the only script in the repository that can.
 //
@@ -60,7 +60,7 @@ const stop = (why, detail) => {
 
     if (!APPROVAL_ID) {
       stop('--approval=<id> is required.',
-        "Pending approvals:\n  railway ssh 'node scripts/office-pending-approvals.js'");
+        "Pending approvals:\n  railway ssh --service playbookos 'node /app/scripts/office-pending-approvals.js'");
     }
 
     const row = (await query(
@@ -102,7 +102,7 @@ const stop = (why, detail) => {
       stop(`this action is "${row.status}", not approved.`,
         row.status === 'pending'
           ? 'Approve it first — approval and release are separate acts:\n\n'
-            + `  railway ssh 'node scripts/office-decide-approval.js --approval=${APPROVAL_ID} `
+            + `  railway ssh --service playbookos 'node /app/scripts/office-decide-approval.js --approval=${APPROVAL_ID} `
             + '--approve --reason="..."\''
           : null);
     }
@@ -116,7 +116,7 @@ const stop = (why, detail) => {
     if (!AUTHORIZED) {
       stop('this would send a real email to a real supplier, so it needs explicit authorization.',
         'Read the communication above. If it is exactly what should go out, authorize it by name:\n\n'
-        + `  railway ssh 'node scripts/office-release-approved.js --approval=${APPROVAL_ID} `
+        + `  railway ssh --service playbookos 'node /app/scripts/office-release-approved.js --approval=${APPROVAL_ID} `
         + "--i-authorize-release'");
     }
 

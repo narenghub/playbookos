@@ -9,7 +9,7 @@
 // the resolver answers before the route middleware, so a passing run shows the resolver closed AND the
 // middleware behind it — which is what "in the resolver, not by hiding buttons" asked for.
 //
-// Run:  railway ssh 'node scripts/verify-user-management-lock.js'
+// Run:  railway ssh --service playbookos 'node /app/scripts/verify-user-management-lock.js'
 
 // Live verification of the lockdown against the running container, using tokens for the REAL accounts.
 // Read-only where it can be: every write is aimed at a target that makes the call refuse before it acts.

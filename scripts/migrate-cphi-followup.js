@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── STATE FOR THE POST-CPHI FOLLOW-UP SEQUENCES ───────────────────────────────
 //
-//   railway ssh 'node scripts/migrate-cphi-followup.js'
+//   railway ssh --service playbookos 'node /app/scripts/migrate-cphi-followup.js'
 //
 // Re-runnable: CREATE TABLE IF NOT EXISTS / ADD COLUMN IF NOT EXISTS throughout.
 //

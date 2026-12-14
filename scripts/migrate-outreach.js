@@ -14,7 +14,7 @@
 // THE EVENTS TABLE IS THE POINT. Current status tells you 50 rows say 'contacted'. It cannot tell you
 // Vinitha contacted 50 companies last week. The log gives who, when, and what changed.
 //
-// Run:  railway ssh 'node scripts/migrate-outreach.js'
+// Run:  railway ssh --service playbookos 'node /app/scripts/migrate-outreach.js'
 
 const { query } = require('../src/lib/db');
 const { STATUSES } = require('../src/lib/outreach/registry');

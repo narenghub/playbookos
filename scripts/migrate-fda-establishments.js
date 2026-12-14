@@ -47,7 +47,7 @@
 //
 // Standalone on purpose: nothing imports it, so it does NOT run on boot. Run manually:
 //   node scripts/migrate-fda-establishments.js
-//   railway ssh 'node scripts/migrate-fda-establishments.js'
+//   railway ssh --service playbookos 'node /app/scripts/migrate-fda-establishments.js'
 //
 // Manual rollback:
 //   DROP TABLE IF EXISTS dmf_establishment_matches;

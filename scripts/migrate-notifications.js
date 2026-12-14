@@ -11,7 +11,7 @@
 //
 // Standalone on purpose: nothing imports it, so it does NOT run on boot. Run manually:
 //   node scripts/migrate-notifications.js
-//   railway ssh 'node scripts/migrate-notifications.js'
+//   railway ssh --service playbookos 'node /app/scripts/migrate-notifications.js'
 //
 // Manual rollback:
 //   DROP TABLE IF EXISTS notifications;

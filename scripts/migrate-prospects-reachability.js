@@ -12,7 +12,7 @@
 //
 // Standalone on purpose: nothing imports it, so it does NOT run on boot. Run manually:
 //   node scripts/migrate-prospects-reachability.js
-//   railway ssh 'node scripts/migrate-prospects-reachability.js'
+//   railway ssh --service playbookos 'node /app/scripts/migrate-prospects-reachability.js'
 //
 // Manual rollback:
 //   ALTER TABLE prospects DROP COLUMN IF EXISTS reachable, DROP COLUMN IF EXISTS unreachable_reason;

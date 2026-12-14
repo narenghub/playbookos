@@ -25,7 +25,7 @@
 //   DROP TABLE IF EXISTS sitenex_contract_sends;
 //   ALTER TABLE sitenex_contracts DROP COLUMN IF EXISTS sent_at;
 //
-// Run:  railway ssh 'node scripts/migrate-sitenex-contract-sends.js'
+// Run:  railway ssh --service playbookos 'node /app/scripts/migrate-sitenex-contract-sends.js'
 
 const { query } = require('../src/lib/db');
 

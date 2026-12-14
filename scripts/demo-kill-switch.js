@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── LIVE STOP / RESUME DEMONSTRATION, AGAINST THE RUNNING SYSTEM ─────────────
 //
-//   railway ssh 'node scripts/demo-kill-switch.js'
+//   railway ssh --service playbookos 'node /app/scripts/demo-kill-switch.js'
 //
 // Proves on PRODUCTION what the tests prove in a fixture: a stop takes effect with no redeploy, a
 // real outbound primitive refuses, a separate process sees it, a resume restores execution, and the
@@ -66,12 +66,12 @@ if (!PG && !argv.includes(LIVE_ACK)) {
       node scripts/demo-kill-switch.js --pg=<throwaway cluster url>
 
   Deployed-mechanism proof against production:
-      railway ssh 'node scripts/validate-k8-deployed.js'
+      railway ssh --service playbookos 'node /app/scripts/validate-k8-deployed.js'
 
   If a human genuinely intends to halt production autonomy for a few seconds to rehearse the
   break-glass sequence, and is watching it, that is a deliberate operational act and can be
   asked for by name:
-      railway ssh 'node scripts/demo-kill-switch.js ${LIVE_ACK}'
+      railway ssh --service playbookos 'node /app/scripts/demo-kill-switch.js ${LIVE_ACK}'
 `);
   process.exit(2);
 }

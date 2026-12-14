@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── P0 · OUTCOME GROUND TRUTH ────────────────────────────────────────────────
 //
-//   railway ssh 'node scripts/migrate-lead-outcomes.js'
+//   railway ssh --service playbookos 'node /app/scripts/migrate-lead-outcomes.js'
 //
 // Safe to re-run. Creates nothing that exists; writes no data.
 //

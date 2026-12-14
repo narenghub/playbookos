@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ── FILE EVERY CPHI THREAD ALREADY SENT INTO ITS FOLDER ───────────────────────
 //
-//   railway ssh 'node scripts/label-cphi-threads.js'            → what would be filed, nothing done
-//   railway ssh 'node scripts/label-cphi-threads.js --execute'  → applies the labels
+//   railway ssh --service playbookos 'node /app/scripts/label-cphi-threads.js'            → what would be filed, nothing done
+//   railway ssh --service playbookos 'node /app/scripts/label-cphi-threads.js --execute'  → applies the labels
 //
 // The runner now labels each thread as it sends. This is for the ones that went out before it did,
 // and as the repair for any thread that sent successfully while labelling was refused — the runner

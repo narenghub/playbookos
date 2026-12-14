@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ── THE PEOPLE WHO ARE ACTUALLY IN THE ROOM AT SCOPE. ─────────────────────────
 //
-//   railway ssh 'node scripts/seed-scope-delegates.js'            # dry run
-//   railway ssh 'node scripts/seed-scope-delegates.js --execute'  # writes
+//   railway ssh --service playbookos 'node /app/scripts/seed-scope-delegates.js'            # dry run
+//   railway ssh --service playbookos 'node /app/scripts/seed-scope-delegates.js --execute'  # writes
 //
 // WHY THIS EXISTS, AND IT IS NARESH'S OBSERVATION NOT MINE:
 //

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ── WHAT ACTUALLY HAPPENED TO EVERY CPHI MESSAGE ──────────────────────────────
 //
-//   railway ssh 'node scripts/audit-cphi-delivery.js'            → the audit, read-only
-//   railway ssh 'node scripts/audit-cphi-delivery.js --no-dns'    → skip the MX checks
+//   railway ssh --service playbookos 'node /app/scripts/audit-cphi-delivery.js'            → the audit, read-only
+//   railway ssh --service playbookos 'node /app/scripts/audit-cphi-delivery.js --no-dns'    → skip the MX checks
 //
 // Read-only. Sends nothing, writes nothing.
 //

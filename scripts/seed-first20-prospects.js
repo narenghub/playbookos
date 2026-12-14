@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ── THE FIRST-20 INSTITUTIONAL PROSPECTS, PERSISTED INTO PLAYNEXA ONE ────────
 //
-//   railway ssh --service playbookos 'node scripts/seed-first20-prospects.js'            → dry run
-//   railway ssh --service playbookos 'node scripts/seed-first20-prospects.js --execute'  → writes
+//   railway ssh --service playbookos 'node /app/scripts/seed-first20-prospects.js'            → dry run
+//   railway ssh --service playbookos 'node /app/scripts/seed-first20-prospects.js --execute'  → writes
 //
 // Owner directive 2026-12-13 item 9: "Persist all prospects, qualification evidence, personalized
 // drafts and campaign records inside PlayNexa One. Do not limit commercial output to documents or

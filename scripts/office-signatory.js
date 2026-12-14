@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── WHO WOULD SIGN A GOVERNED RFQ RIGHT NOW ─────────────────────────────────
 //
-//   railway ssh 'node scripts/office-signatory.js'
+//   railway ssh --service playbookos 'node /app/scripts/office-signatory.js'
 //
 // READ-ONLY. No INSERT, UPDATE or DELETE, no AI call.
 //

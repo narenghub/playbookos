@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── WHAT THE SUPPLIERS ACTUALLY SENT ──────────────────────────────────────────
 //
-//   railway ssh 'node scripts/cphi-catalogue-inventory.js'
+//   railway ssh --service playbookos 'node /app/scripts/cphi-catalogue-inventory.js'
 //
 // Read-only. Downloads nothing, writes nothing. It lists every attachment sitting in the replied
 // threads, with its type and size, and says which ones a parser could read.

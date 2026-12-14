@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── THE BEFORE PICTURE. READ-ONLY. ───────────────────────────────────────────
 //
-//   railway ssh 'node scripts/e1-snapshot.js'
+//   railway ssh --service playbookos 'node /app/scripts/e1-snapshot.js'
 //
 // Exit 0 = the snapshot was taken. No INSERT, UPDATE, DELETE, CREATE, ALTER or TRUNCATE.
 //

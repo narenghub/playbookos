@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── §15: PREPARE EXACTLY ONE REAL GOVERNED SUPPLIER RFQ, THEN STOP ──────────
 //
-//   railway ssh 'node scripts/office-prepare-first-rfq.js --rfq=<id> --supplier=<id>'
+//   railway ssh --service playbookos 'node /app/scripts/office-prepare-first-rfq.js --rfq=<id> --supplier=<id>'
 //
 // IT DOES NOT SEND. The governed path has no send capability at all — no mailer, WhatsApp,
 // outreach or supplier-claim module is reachable from it, which validate-k7-k9-deployed.js asserts
@@ -77,7 +77,7 @@ async function abiozenCompanyId(query) {
       stop('--rfq=<id> and --supplier=<id> are both required.',
         'The molecule and the supplier are a commercial and scientific decision, so this script\n'
         + 'does not choose either. To see the candidates and what the identity guard would say:\n\n'
-        + "  railway ssh 'node scripts/office-rfq-candidates.js'");
+        + "  railway ssh --service playbookos 'node /app/scripts/office-rfq-candidates.js'");
     }
 
     // ══ 1. THE OBJECTIVE MUST BE ACTIVE AND STILL THE APPROVED ONE ═════════
@@ -90,7 +90,7 @@ async function abiozenCompanyId(query) {
     if (obj.status !== 'active') {
       stop(`the objective is "${obj.status}", not active.`,
         'Activate it first, as its own deliberate command:\n\n'
-        + "  railway ssh 'node scripts/office-activate-objective.js'");
+        + "  railway ssh --service playbookos 'node /app/scripts/office-activate-objective.js'");
     }
     if (obj.kpi_metric !== 'qualified_supplier_quotes_received' || Number(obj.budget_usd) !== 10) {
       stop('the objective no longer matches the approved proposal.',
@@ -140,7 +140,7 @@ async function abiozenCompanyId(query) {
           + 'communication to a supplier who already has the first. The identity guard has no\n'
           + 'opinion about that, because nothing about the identity is wrong.\n\n'
           + 'If a deliberate follow-up IS what you want, say so explicitly:\n\n'
-          + `  railway ssh 'node scripts/office-prepare-first-rfq.js --rfq=${RFQ_ID} `
+          + `  railway ssh --service playbookos 'node /app/scripts/office-prepare-first-rfq.js --rfq=${RFQ_ID} `
           + `--supplier=${SUPPLIER_ID} --allow-duplicate'`);
       }
       note(`--allow-duplicate given: ${sup.name} already holds an RFQ for this molecule, and this `
@@ -193,7 +193,7 @@ async function abiozenCompanyId(query) {
         + 'the ordinary case, so it is confirmed rather than assumed. If the procurement roles\n'
         + 'should be filled instead, do that in Team Management first.\n\n'
         + 'To proceed with this signatory deliberately, add --signatory-ok:\n\n'
-        + `  railway ssh 'node scripts/office-prepare-first-rfq.js --rfq=${RFQ_ID} `
+        + `  railway ssh --service playbookos 'node /app/scripts/office-prepare-first-rfq.js --rfq=${RFQ_ID} `
         + `--supplier=${SUPPLIER_ID} --signatory-ok'`);
     }
 

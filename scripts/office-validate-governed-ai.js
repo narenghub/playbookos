@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── §7 + §8: READ THE DURABLE OBJECTIVE, THEN ONE GOVERNED AI CALL ──────────
 //
-//   railway ssh 'node scripts/office-validate-governed-ai.js'
+//   railway ssh --service playbookos 'node /app/scripts/office-validate-governed-ai.js'
 //
 // Part A verifies the stored Abiozen company and objective against the approved proposal and
 // STOPS on any material difference, before anything else happens and before any money is spent.

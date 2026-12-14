@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ── WHAT CONTACT DATA DOES THE REGISTRY ITSELF GIVE US? ───────────────────────
 //
-//   railway ssh 'node scripts/inspect-study-contacts.js'
-//   railway ssh 'node scripts/inspect-study-contacts.js --nct=NCT06676579'
+//   railway ssh --service playbookos 'node /app/scripts/inspect-study-contacts.js'
+//   railway ssh --service playbookos 'node /app/scripts/inspect-study-contacts.js --nct=NCT06676579'
 //
 // Read-only. Reports structure and counts; prints no personal data.
 //

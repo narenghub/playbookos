@@ -7,7 +7,7 @@
 // Also asserts `lead` is still listed by the overview (the API supports it) while having no control on the
 // page — the deliberate gap, so "unwired" cannot silently become "unsupported".
 //
-// Run:  railway ssh 'node scripts/verify-outreach-newlists-live.js'
+// Run:  railway ssh --service playbookos 'node /app/scripts/verify-outreach-newlists-live.js'
 
 const jwt=require('jsonwebtoken');
 const {query}=require('../src/lib/db');

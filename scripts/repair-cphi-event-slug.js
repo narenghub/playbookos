@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ── MOVE THE ROWS WRITTEN UNDER A SLUG THAT IS NOT AN EVENT ───────────────────
 //
-//   railway ssh 'node scripts/repair-cphi-event-slug.js'            → dry run
-//   railway ssh 'node scripts/repair-cphi-event-slug.js --execute'  → moves them
+//   railway ssh --service playbookos 'node /app/scripts/repair-cphi-event-slug.js'            → dry run
+//   railway ssh --service playbookos 'node /app/scripts/repair-cphi-event-slug.js --execute'  → moves them
 //
 // ── WHAT HAPPENED ────────────────────────────────────────────────────────────
 //

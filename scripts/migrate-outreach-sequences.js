@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── STATE FOR NEED-BASED OUTREACH ────────────────────────────────────────────
 //
-//   railway ssh 'node scripts/migrate-outreach-sequences.js'
+//   railway ssh --service playbookos 'node /app/scripts/migrate-outreach-sequences.js'
 //
 // Safe to re-run. Creates nothing that exists; writes no data.
 //

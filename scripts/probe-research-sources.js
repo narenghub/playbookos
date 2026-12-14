@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ── WHAT THE CONTACT SOURCES ACTUALLY RETURN ─────────────────────────────────
 //
-//   railway ssh 'node scripts/probe-research-sources.js'
-//   railway ssh 'node scripts/probe-research-sources.js --topic="GLP-1 receptor agonist"'
+//   railway ssh --service playbookos 'node /app/scripts/probe-research-sources.js'
+//   railway ssh --service playbookos 'node /app/scripts/probe-research-sources.js --topic="GLP-1 receptor agonist"'
 //
 // Read-only. Writes no rows, sends nothing, stores no addresses.
 //

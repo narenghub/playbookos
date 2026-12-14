@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── WOULD CANONICAL SUPPLIER MATCHING HAVE HELPED REAL PROCUREMENT? ──────────
 //
-//   railway ssh 'node scripts/gate2-supplier-overlap.js'
+//   railway ssh --service playbookos 'node /app/scripts/gate2-supplier-overlap.js'
 //
 // READS ONLY. No INSERT, no UPDATE, no DELETE, no DDL, no supplier-matching change, and no email.
 //

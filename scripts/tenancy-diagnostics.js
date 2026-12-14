@@ -24,7 +24,7 @@
 // cleanup to get wrong — the safest possible state for a script pointed at production.
 //
 // Usage:
-//   railway ssh 'node scripts/tenancy-diagnostics.js'
+//   railway ssh --service playbookos 'node /app/scripts/tenancy-diagnostics.js'
 //   echo $?
 //
 // Exit: 0 report produced · 1 could not produce it

@@ -2,18 +2,18 @@
 // ── RECORD WHAT WE GAVE, AND WHAT HAPPENED ───────────────────────────────────
 //
 //   # funnel by source — the question the whole platform exists to answer
-//   railway ssh 'node scripts/lead-outcome.js --report'
-//   railway ssh 'node scripts/lead-outcome.js --report --customer=mural-health'
+//   railway ssh --service playbookos 'node /app/scripts/lead-outcome.js --report'
+//   railway ssh --service playbookos 'node /app/scripts/lead-outcome.js --report --customer=mural-health'
 //
 //   # record a delivery (reason is required)
-//   railway ssh 'node scripts/lead-outcome.js --deliver --customer=mural-health \
+//   railway ssh --service playbookos 'node /app/scripts/lead-outcome.js --deliver --customer=mural-health \
 //      --type=clinical_study --ref=NCT01234567 --source=trial-feed \
 //      --reason="recruiting, 1,200 participants, EU, changed 3 days ago" --execute'
 //
 //   # record what happened (append-only; correcting means appending, not editing)
-//   railway ssh 'node scripts/lead-outcome.js --outcome=responded --delivery=42 --execute'
-//   railway ssh 'node scripts/lead-outcome.js --outcome=won --delivery=42 --revenue=8500 --execute'
-//   railway ssh 'node scripts/lead-outcome.js --outcome=wrong_contact --delivery=43 \
+//   railway ssh --service playbookos 'node /app/scripts/lead-outcome.js --outcome=responded --delivery=42 --execute'
+//   railway ssh --service playbookos 'node /app/scripts/lead-outcome.js --outcome=won --delivery=42 --revenue=8500 --execute'
+//   railway ssh --service playbookos 'node /app/scripts/lead-outcome.js --outcome=wrong_contact --delivery=43 \
 //      --reason="person left the company" --execute'
 //
 // Dry run unless --execute.

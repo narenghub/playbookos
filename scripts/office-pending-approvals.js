@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── WHAT IS WAITING FOR A HUMAN ─────────────────────────────────────────────
 //
-//   railway ssh 'node scripts/office-pending-approvals.js'
+//   railway ssh --service playbookos 'node /app/scripts/office-pending-approvals.js'
 //
 // READ-ONLY. An approval boundary nobody is told about becomes either a rubber stamp or a
 // bottleneck, and until R4 gives this a real surface, this script is the surface.
@@ -50,12 +50,12 @@ const crypto = require('crypto');
     console.log(`  ${pending.length} awaiting a decision · ${approvedUnsent.length} approved and not yet released\n`);
     for (const r of pending) {
       console.log(`  to decide ${r.id}:`);
-      console.log(`    railway ssh 'node scripts/office-decide-approval.js --approval=${r.id} --approve --reason="..."'`);
-      console.log(`    railway ssh 'node scripts/office-decide-approval.js --approval=${r.id} --reject --reason="..."'\n`);
+      console.log(`    railway ssh --service playbookos 'node /app/scripts/office-decide-approval.js --approval=${r.id} --approve --reason="..."'`);
+      console.log(`    railway ssh --service playbookos 'node /app/scripts/office-decide-approval.js --approval=${r.id} --reject --reason="..."'\n`);
     }
     for (const r of approvedUnsent) {
       console.log(`  approved, awaiting RELEASE — this sends a real email:`);
-      console.log(`    railway ssh 'node scripts/office-release-approved.js --approval=${r.id} --i-authorize-release'\n`);
+      console.log(`    railway ssh --service playbookos 'node /app/scripts/office-release-approved.js --approval=${r.id} --i-authorize-release'\n`);
     }
     process.exit(0);
   } catch (e) {

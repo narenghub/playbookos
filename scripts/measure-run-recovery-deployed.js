@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── K4: WHAT WOULD THE REAPER CHANGE? (READ ONLY) ───────────────────────────
 //
-//   railway ssh 'node scripts/measure-run-recovery-deployed.js'
+//   railway ssh --service playbookos 'node /app/scripts/measure-run-recovery-deployed.js'
 //
 // Answers K4 Definition of Done items 3, 4 and 14 against production, and CHANGES NOTHING.
 //

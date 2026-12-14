@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── DID EVERY SUPPLIER RFQ SEND HAVE AN IDENTITY DECISION BEHIND IT? ────────
 //
-//   railway ssh 'node scripts/rfq-identity-reconcile.js'
+//   railway ssh --service playbookos 'node /app/scripts/rfq-identity-reconcile.js'
 //
 // READS ONLY. Performs no migration, no backfill, no send. A verification that performs the work it
 // verifies grades its own homework — proof 10 re-ran the molecule migration, took 23 minutes and

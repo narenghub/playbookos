@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // ── ONE INSTITUTION, AND WHO IT ACTUALLY WORKS WITH ───────────────────────────
 //
-//   railway ssh 'node scripts/institution-profile.js --name=Oxford'
-//   railway ssh 'node scripts/institution-profile.js --name=Oxford --ta=Oncology'
-//   railway ssh 'node scripts/institution-profile.js --country=GB --top=20'   → the country list
+//   railway ssh --service playbookos 'node /app/scripts/institution-profile.js --name=Oxford'
+//   railway ssh --service playbookos 'node /app/scripts/institution-profile.js --name=Oxford --ta=Oncology'
+//   railway ssh --service playbookos 'node /app/scripts/institution-profile.js --country=GB --top=20'   → the country list
 //
 // Read-only.
 //

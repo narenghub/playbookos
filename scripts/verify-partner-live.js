@@ -9,7 +9,7 @@
 // Worth doing before a real person gets this account, because the unit tests cannot see the ORDER the
 // middleware runs in, and the three layers 403 with different bodies.
 //
-// Run:  railway ssh 'node scripts/verify-partner-live.js'
+// Run:  railway ssh --service playbookos 'node /app/scripts/verify-partner-live.js'
 
 const jwt = require('jsonwebtoken');
 const { query } = require('../src/lib/db');

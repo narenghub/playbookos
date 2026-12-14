@@ -1,6 +1,6 @@
 // ── LABCONNECT SCHEMA ─────────────────────────────────────────────────────────
 //
-//   railway ssh 'node scripts/migrate-labconnect.js'
+//   railway ssh --service playbookos 'node /app/scripts/migrate-labconnect.js'
 //
 // Three tables for the LabConnect directory: the labs, a canonical test catalogue, and what each
 // lab charges for each test.

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── STEPS 1–3: CREATE Abiozen AND THE FIRST CEO OBJECTIVE ───────────────────
 //
-//   railway ssh 'node scripts/office-create-first-objective.js'
+//   railway ssh --service playbookos 'node /app/scripts/office-create-first-objective.js'
 //
 // Creates exactly one company and one objective, verifies both, and STOPS. It does NOT activate
 // the objective: "Do not activate the objective in the same transaction or command."

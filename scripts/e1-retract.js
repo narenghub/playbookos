@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ── RETRACT THE 72 MOLECULES THE 29 OCT MIGRATION SHOULD NOT HAVE CREATED ────
 //
-//   railway ssh 'node scripts/e1-retract.js'              # dry run, writes nothing
-//   railway ssh 'node scripts/e1-retract.js --execute'
+//   railway ssh --service playbookos 'node /app/scripts/e1-retract.js'              # dry run, writes nothing
+//   railway ssh --service playbookos 'node /app/scripts/e1-retract.js --execute'
 //
 // Exit 0 = the run completed and every id was accounted for. Non-zero = something did not match and
 // nothing was retracted for that id.

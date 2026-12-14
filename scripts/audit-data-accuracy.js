@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ── HOW ACCURATE IS OUR DATA, MEASURED RATHER THAN ASSERTED ──────────────────
 //
-//   railway ssh 'node scripts/audit-data-accuracy.js'
-//   railway ssh 'node scripts/audit-data-accuracy.js --source=labs'
+//   railway ssh --service playbookos 'node /app/scripts/audit-data-accuracy.js'
+//   railway ssh --service playbookos 'node /app/scripts/audit-data-accuracy.js --source=labs'
 //
 // Read-only.
 //

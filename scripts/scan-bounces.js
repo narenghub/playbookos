@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // ── FIND THE DELIVERY FAILURES AND RECORD THEM, BY HAND ──────────────────────
 //
-//   railway ssh 'node scripts/scan-bounces.js'              # dry run
-//   railway ssh 'node scripts/scan-bounces.js --execute'
-//   railway ssh 'node scripts/scan-bounces.js --days=30 --execute'
+//   railway ssh --service playbookos 'node /app/scripts/scan-bounces.js'              # dry run
+//   railway ssh --service playbookos 'node /app/scripts/scan-bounces.js --execute'
+//   railway ssh --service playbookos 'node /app/scripts/scan-bounces.js --days=30 --execute'
 //
 // ── THIS IS A WRAPPER ────────────────────────────────────────────────────────
 //

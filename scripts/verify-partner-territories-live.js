@@ -11,7 +11,7 @@
 // Two fixture partners, because "sees their own" is satisfied by a query returning everything when there is
 // only one partner's data to return. Cleanup is BY EXPLICIT ID and asserts only that its own rows are gone.
 //
-// Run:  railway ssh 'node scripts/verify-partner-territories-live.js'
+// Run:  railway ssh --service playbookos 'node /app/scripts/verify-partner-territories-live.js'
 
 const jwt = require('jsonwebtoken');
 const { query } = require('../src/lib/db');

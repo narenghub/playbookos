@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── IS IT SAFE TO MAKE abiozen.com SENDING-CAPABLE? READ-ONLY. ──────────────
 //
-//   railway ssh 'node scripts/confirm-legacy-email-state.js'
+//   railway ssh --service playbookos 'node /app/scripts/confirm-legacy-email-state.js'
 //
 // WRITES NOTHING and SENDS NOTHING. No INSERT, UPDATE or DELETE, no provider call, no refusal
 // probe. It answers the six questions that decide whether verifying the Resend domain would arm

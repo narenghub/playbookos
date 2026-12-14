@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // ── SPOT-CHECK EVERY ADDRESS AGAINST THE PAPER IT CAME FROM ──────────────────
 //
-//   railway ssh 'node scripts/review-research-contacts.js'
-//   railway ssh 'node scripts/review-research-contacts.js --unverified'
-//   railway ssh 'node scripts/review-research-contacts.js --suppress=x@y.edu --reason=objection'
+//   railway ssh --service playbookos 'node /app/scripts/review-research-contacts.js'
+//   railway ssh --service playbookos 'node /app/scripts/review-research-contacts.js --unverified'
+//   railway ssh --service playbookos 'node /app/scripts/review-research-contacts.js --suppress=x@y.edu --reason=objection'
 //
 // Read-only unless --suppress is given.
 //

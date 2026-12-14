@@ -7,7 +7,7 @@
 // ready, e.g.:
 //   node scripts/migrate-shadow-log.js
 // or in the Railway container (no psql):
-//   railway ssh 'node scripts/migrate-shadow-log.js'
+//   railway ssh --service playbookos 'node /app/scripts/migrate-shadow-log.js'
 //
 // Manual rollback:
 //   DROP TABLE IF EXISTS permission_shadow_log;

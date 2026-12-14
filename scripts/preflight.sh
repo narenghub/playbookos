@@ -808,6 +808,40 @@ pf_step "CPHI reconciliation is auditable, repeatable and recoverable" node scri
 # `git status` was run for an unrelated reason. .gitignore stops only the `git add -A` accident; this
 # is the half that holds against `git add -f` and cannot be forgotten.
 pf_step "no database dump is sitting in the working tree" node scripts/check-no-database-dumps.js
+
+# ── A COMMAND THAT LANDS IN THE WRONG CONTAINER ─────────────────────────────
+#
+# `--service` is not optional: the CLI's linked service here is POSTGRES, so a bare `railway ssh`
+# opens a shell in the DATABASE container, where there is no `node` and no `/app`. The error reads
+# as a broken deploy and is nothing of the kind; it cost a round of debugging on 2026-11-10.
+#
+# That trap was written down in EIGHT documents as prose, and was still present in 254
+# copy-pasteable commands across 152 files on 2026-12-14 — including RELEASE.md's own migration
+# step and three commands in the credential-rotation procedure. A warning next to a wrong command
+# loses to the command, because the command is what gets pasted. So it is a check now.
+#
+# It flags STEPS, not sentences: the two places that record the 2026-11-06 incident in prose stay
+# unflagged, because a checker that trades an incident record for a green tick is worse than none.
+pf_step "every railway-ssh command names its service and uses an absolute path" \
+  node scripts/check-railway-ssh-commands.js
+
+# ── THE MOST DANGEROUS CODE IN THE REPO, IN ITS OWN WORDS ───────────────────
+#
+# CLAUDE.md calls the cleanup in the live verification scripts "the most dangerous code in the repo,
+# because it is the part nobody reads." They run against PRODUCTION.
+#
+# On 2026-09-30 verify-outreach-ui-live.js cleaned up with
+# `DELETE FROM sitenex_deals WHERE created_at > NOW() - INTERVAL '10 minutes'` — which deletes a deal
+# somebody just closed. Nothing was lost only because no real deals existed yet, and it silently
+# swept a leak in a sibling script, so one bug hid the other.
+#
+# Every script currently OBEYS the rule that came out of that. This makes obedience checkable rather
+# than habitual: a DELETE must be scoped by an explicit identifier, and a time window or pattern may
+# narrow it but never select on its own. It deliberately does not claim the id was one the script
+# created — that is not decidable from the text, and claiming it would be a guard that reads as
+# protection and delivers nothing.
+pf_step "no production-reaching verification can delete a row it did not name" \
+  node scripts/check-verification-cleanup-safety.js
 pf_step "the migration runs in the release path, not on deploy and not at startup" node scripts/check-deploy-ordering.js
 pf_step "the production reconciliation gate cannot be talked past" node scripts/check-cphi-production-path.js
 pf_step "database TLS verification refuses the wrong certificate" node scripts/check-db-tls-verification.js

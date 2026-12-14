@@ -40,7 +40,7 @@
 //   ALTER TABLE prospects DROP COLUMN IF EXISTS source_partner_id, DROP COLUMN IF EXISTS country;
 //   ALTER TABLE sitenex_contracts DROP COLUMN IF EXISTS region;
 //
-// Run:  railway ssh 'node scripts/migrate-partner-book-country-region.js'
+// Run:  railway ssh --service playbookos 'node /app/scripts/migrate-partner-book-country-region.js'
 
 const { query } = require('../src/lib/db');
 

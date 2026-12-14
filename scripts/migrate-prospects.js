@@ -7,7 +7,7 @@
 //
 // Standalone on purpose: nothing imports it, so it does NOT run on boot. Run manually:
 //   node scripts/migrate-prospects.js
-//   railway ssh 'node scripts/migrate-prospects.js'
+//   railway ssh --service playbookos 'node /app/scripts/migrate-prospects.js'
 //
 // Manual rollback:
 //   DROP TABLE IF EXISTS prospects;

@@ -1,6 +1,6 @@
 // ── TOKENISED CLIENT INTAKE, END TO END, AGAINST THE LIVE CONTAINER ────────────
 //
-//   railway ssh 'node scripts/verify-intake-link-live.js'
+//   railway ssh --service playbookos 'node /app/scripts/verify-intake-link-live.js'
 //
 // Every other check of this feature is a unit test against code I also wrote. This one issues a REAL
 // token through the real route, then makes real unauthenticated HTTP requests at the real middleware

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ── PROVE THE BOUNCE DETECTOR BY CAUSING A BOUNCE ────────────────────────────
 //
-//   railway ssh 'node scripts/verify-bounce-detection.js'            # dry run: explains, sends nothing
-//   railway ssh 'node scripts/verify-bounce-detection.js --execute'
+//   railway ssh --service playbookos 'node /app/scripts/verify-bounce-detection.js'            # dry run: explains, sends nothing
+//   railway ssh --service playbookos 'node /app/scripts/verify-bounce-detection.js --execute'
 //
 // Exit 0 = a real delivery failure was produced and scan-bounces found it.
 //

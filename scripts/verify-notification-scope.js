@@ -1,4 +1,4 @@
-// Run:  railway ssh 'node scripts/verify-notification-scope.js'
+// Run:  railway ssh --service playbookos 'node /app/scripts/verify-notification-scope.js'
 // Self-cleaning prod check of the notification product scope against the REAL table.
 // The table was empty when this was written, so nothing could be observed from live data: insert one
 // row per product, prove the scope narrows correctly against the REAL column type and collation, then

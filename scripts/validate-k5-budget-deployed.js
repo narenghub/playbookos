@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── §11: BUDGET ACTIVATION, VALIDATED AGAINST PRODUCTION ────────────────────
 //
-//   railway ssh 'node scripts/validate-k5-budget-deployed.js'
+//   railway ssh --service playbookos 'node /app/scripts/validate-k5-budget-deployed.js'
 //
 // READ-ONLY. It issues no INSERT, UPDATE or DELETE and makes no AI call.
 //

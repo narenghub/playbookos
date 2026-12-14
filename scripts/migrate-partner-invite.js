@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── AN INVITE HAS TO SAY WHICH PARTNER THE ACCOUNT BELONGS TO. ────────────────
 //
-//   railway ssh 'node scripts/migrate-partner-invite.js'
+//   railway ssh --service playbookos 'node /app/scripts/migrate-partner-invite.js'
 //
 // users.invited_partner_id — chosen when the invite is SENT, copied to users.partner_id when it is
 // ACCEPTED, and cleared. The same rule the product grants follow, and for the same reason: an

@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // ── APPROVE OR REJECT EXTRACTED PRODUCTS, IN BULK ────────────────────────────
 //
-//   railway ssh 'node scripts/review-supplier-products.js'                                  → what is waiting
-//   railway ssh 'node scripts/review-supplier-products.js --approve --use=commercial --suggested=list'
-//   railway ssh 'node scripts/review-supplier-products.js --approve --supplier=Egis --execute'
-//   railway ssh 'node scripts/review-supplier-products.js --reject --suggested=reject --execute'
-//   railway ssh 'node scripts/review-supplier-products.js --hold --suggested=hold --execute'
+//   railway ssh --service playbookos 'node /app/scripts/review-supplier-products.js'                                  → what is waiting
+//   railway ssh --service playbookos 'node /app/scripts/review-supplier-products.js --approve --use=commercial --suggested=list'
+//   railway ssh --service playbookos 'node /app/scripts/review-supplier-products.js --approve --supplier=Egis --execute'
+//   railway ssh --service playbookos 'node /app/scripts/review-supplier-products.js --reject --suggested=reject --execute'
+//   railway ssh --service playbookos 'node /app/scripts/review-supplier-products.js --hold --suggested=hold --execute'
 //
 // Dry run unless --execute. Always prints what it is about to change, and how many.
 //

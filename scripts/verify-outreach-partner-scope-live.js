@@ -7,7 +7,7 @@
 // ONE prospect while still refusing two staff rows, and that every HTTP route returns the scoped answer — a
 // module test cannot see a route that forgets to pass the scope.
 //
-// Run:  railway ssh 'node scripts/verify-outreach-partner-scope-live.js'
+// Run:  railway ssh --service playbookos 'node /app/scripts/verify-outreach-partner-scope-live.js'
 
 const jwt = require('jsonwebtoken');
 const { query } = require('../src/lib/db');

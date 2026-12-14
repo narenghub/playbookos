@@ -35,7 +35,7 @@
 //
 // Usage:
 //   DATABASE_URL=<read-only> node scripts/capability-evidence-inventory.js
-//   railway ssh 'node scripts/capability-evidence-inventory.js'
+//   railway ssh --service playbookos 'node /app/scripts/capability-evidence-inventory.js'
 //
 // Exit: 0 inventory produced. 1 could not produce it.
 

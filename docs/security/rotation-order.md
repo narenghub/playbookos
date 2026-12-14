@@ -20,8 +20,14 @@ The order is not a preference. It is forced by two facts in this codebase:
 ## Step 0 — before anything: snapshot
 
 ```sh
-railway ssh 'node scripts/verify-rotation.js --snapshot'
+railway ssh --service playbookos 'node /app/scripts/verify-rotation.js --snapshot'
 ```
+
+> **`--service` is not optional, and neither is the absolute path.** The CLI's linked service in
+> this project is **Postgres**, so a bare `railway ssh` opens a shell in the *database* container —
+> no `node`, no `/app`, and the error (`node: command not found`) reads as a broken deploy when
+> nothing is broken. The `verify-*` scripts also resolve `require('../src/lib/…')` relative to
+> themselves, so they are invoked by absolute path. Both apply to every `railway ssh` in this file.
 
 Records a salted fingerprint of each credential **as the running process currently holds it**, in a
 Postgres row. It never takes a secret as input and never prints anything derived from one. Without
@@ -120,7 +126,7 @@ actually happened by checking the commit in `/health`.
 ## Step 5 — prove it rotated
 
 ```sh
-railway ssh 'node scripts/verify-rotation.js --compare'
+railway ssh --service playbookos 'node /app/scripts/verify-rotation.js --compare'
 echo $?
 ```
 
@@ -136,7 +142,7 @@ the source — which is why step 1 is verified at GitHub.
 ## Step 6 — post-rotation health
 
 ```sh
-railway ssh 'node scripts/verify-rotation.js --health'
+railway ssh --service playbookos 'node /app/scripts/verify-rotation.js --health'
 echo $?
 ```
 

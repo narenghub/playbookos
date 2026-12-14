@@ -265,7 +265,12 @@ echo $?
 
 # ── CHECKPOINT 3 — the 76-step migration, as the migrator, app still serving the OLD release.
 #    Safe in this order because the schema is additive: the old release runs against it unchanged.
-railway ssh 'node scripts/migrate.js'
+#    ⚠ --service IS NOT OPTIONAL, and the absolute path is not decoration. The CLI's linked
+#      service in this project is POSTGRES, so a bare `railway ssh` opens a shell in the DATABASE
+#      container — where there is no `node` and no `/app`. The error is `node: command not found`,
+#      which reads as a broken deploy and is nothing of the kind. It cost a round of debugging on
+#      2026-11-10 before the PATH (/usr/lib/postgresql/18/bin, no /app) gave it away.
+railway ssh --service playbookos 'node /app/scripts/migrate.js'
 echo $?                            # must be 0, or stop — do NOT merge on a failed migration
 #    ROLLBACK POINT: restore checkpoint 0's dump. Past here, rollback is redeploy-only.
 

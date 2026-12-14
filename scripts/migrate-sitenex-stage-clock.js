@@ -19,7 +19,7 @@
 //
 // Manual rollback:  ALTER TABLE sitenex_deals DROP COLUMN IF EXISTS status_changed_at;
 //
-// Run:  railway ssh 'node scripts/migrate-sitenex-stage-clock.js'
+// Run:  railway ssh --service playbookos 'node /app/scripts/migrate-sitenex-stage-clock.js'
 
 const { query } = require('../src/lib/db');
 

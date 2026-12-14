@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ── SUPPLIER IF THE COMPANY IS IN OUR SUPPLIER DATA, OTHERWISE BUYER ──────────
 //
-//   railway ssh 'node scripts/classify-by-supplier-list.js --emails=a@b.com,c@d.com'
-//   railway ssh 'node scripts/classify-by-supplier-list.js --emails=a@b.com --execute'
+//   railway ssh --service playbookos 'node /app/scripts/classify-by-supplier-list.js --emails=a@b.com,c@d.com'
+//   railway ssh --service playbookos 'node /app/scripts/classify-by-supplier-list.js --emails=a@b.com --execute'
 //
 // Naren's rule, 12 Oct: "Granules and GP Pharm, those are suppliers. And just cross check are
 // their supplier name in a supplier list or not. If not, add them as a buyer."

@@ -6,7 +6,7 @@
 // Standalone on purpose: nothing imports it, so it does NOT run on boot. Run manually:
 //   node scripts/migrate-events.js
 // or in the Railway container:
-//   railway ssh 'node scripts/migrate-events.js'
+//   railway ssh --service playbookos 'node /app/scripts/migrate-events.js'
 //
 // Touches no existing table and no existing route. Manual rollback:
 //   DROP TABLE IF EXISTS ingested_events;

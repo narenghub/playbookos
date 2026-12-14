@@ -1,6 +1,6 @@
 // ── LABCONNECT ORDERS ─────────────────────────────────────────────────────────
 //
-//   railway ssh 'node scripts/migrate-lab-orders.js'
+//   railway ssh --service playbookos 'node /app/scripts/migrate-lab-orders.js'
 //
 // An order is a client asking for a named test, and a routing decision placing it with one lab.
 // Two tables, because those are two different things with two different lifetimes.

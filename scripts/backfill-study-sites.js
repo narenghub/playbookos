@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // ── PARSE THE SITES OUT OF raw_json INTO study_sites ──────────────────────────
 //
-//   railway ssh 'node scripts/backfill-study-sites.js'              → what it would write
-//   railway ssh 'node scripts/backfill-study-sites.js --execute'
-//   railway ssh 'node scripts/backfill-study-sites.js --execute --since=2026-09-01'
+//   railway ssh --service playbookos 'node /app/scripts/backfill-study-sites.js'              → what it would write
+//   railway ssh --service playbookos 'node /app/scripts/backfill-study-sites.js --execute'
+//   railway ssh --service playbookos 'node /app/scripts/backfill-study-sites.js --execute --since=2026-09-01'
 //
 // Reads only clinical_studies.raw_json, already stored. Fetches nothing from ClinicalTrials.gov.
 //

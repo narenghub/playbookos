@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── E1 PREFLIGHT: WHAT IS THE MOLECULE IDENTITY DATA ACTUALLY LIKE? ──────────
 //
-//   railway ssh 'node scripts/molecule-identity-census.js'
+//   railway ssh --service playbookos 'node /app/scripts/molecule-identity-census.js'
 //
 // READ-ONLY. No INSERT, no UPDATE, no DELETE, no CREATE anywhere in this file. It runs before any
 // part of the canonical-molecule migration is designed, because the migration's shape depends on

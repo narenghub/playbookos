@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ── HOW MUCH BIGGER DOES THE PICTURE GET IF WE PARSE THE SITES? ───────────────
 //
-//   railway ssh 'node scripts/check-study-sites.js --name=Oxford'
-//   railway ssh 'node scripts/check-study-sites.js --country=United Kingdom --top=25'
+//   railway ssh --service playbookos 'node /app/scripts/check-study-sites.js --name=Oxford'
+//   railway ssh --service playbookos 'node /app/scripts/check-study-sites.js --country=United Kingdom --top=25'
 //
 // Read-only. Parses what is already stored; fetches nothing and writes nothing.
 //

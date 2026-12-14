@@ -10,7 +10,7 @@
 // and it was kept out of the score precisely so a human could weigh it here.
 //
 // Run (output is prospect contact data — write it somewhere, do not commit it):
-//   railway ssh 'node scripts/sitenex-call-sheet.js' > docs/sitenex-call-sheet-$(date +%F).md
+//   railway ssh --service playbookos 'node /app/scripts/sitenex-call-sheet.js' > docs/sitenex-call-sheet-$(date +%F).md
 //   node scripts/sitenex-call-sheet.js --subtype funeral --limit 20
 //
 // Flags: --subtype <key> (default machine_shop) · --limit <n> (default 15) · --package <P1|P2>

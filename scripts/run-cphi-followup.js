@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // ── SEND THE POST-CPHI FOLLOW-UPS, BY HAND ────────────────────────────────────
 //
-//   railway ssh 'node scripts/run-cphi-followup.js'                      → what WOULD go, now
-//   railway ssh 'node scripts/run-cphi-followup.js --to=naren@abiozen.com --execute --max=1'
-//   railway ssh 'node scripts/run-cphi-followup.js --execute --max=5'
+//   railway ssh --service playbookos 'node /app/scripts/run-cphi-followup.js'                      → what WOULD go, now
+//   railway ssh --service playbookos 'node /app/scripts/run-cphi-followup.js --to=naren@abiozen.com --execute --max=1'
+//   railway ssh --service playbookos 'node /app/scripts/run-cphi-followup.js --execute --max=5'
 //
 // ── THIS IS A FRONT END, NOT THE CAMPAIGN ────────────────────────────────────
 //

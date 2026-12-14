@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── WHY ZERO OF TEN FUNDED CHEMISTS HAD A PUBLISHED ADDRESS ──────────────────
 //
-//   railway ssh 'node scripts/probe-pi-email.js'
+//   railway ssh --service playbookos 'node /app/scripts/probe-pi-email.js'
 //
 // Read-only. Stores nothing, sends nothing.
 //

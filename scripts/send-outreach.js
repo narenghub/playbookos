@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // ── SEND THE NEED-BASED SEQUENCES, BY HAND ───────────────────────────────────
 //
-//   railway ssh 'node scripts/send-outreach.js'                         # dry run
-//   railway ssh 'node scripts/send-outreach.js --to=naren@abiozen.com --execute --max=1'
-//   railway ssh 'node scripts/send-outreach.js --execute --max=8'
+//   railway ssh --service playbookos 'node /app/scripts/send-outreach.js'                         # dry run
+//   railway ssh --service playbookos 'node /app/scripts/send-outreach.js --to=naren@abiozen.com --execute --max=1'
+//   railway ssh --service playbookos 'node /app/scripts/send-outreach.js --execute --max=8'
 //
 // Dry run unless --execute.
 //

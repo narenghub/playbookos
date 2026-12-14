@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ── LINKABLE AT SCOPE: THE TAB THAT SHOWED ZERO ───────────────────────────────
 //
-//   railway ssh 'node scripts/seed-scope-linkable.js'            → dry run
-//   railway ssh 'node scripts/seed-scope-linkable.js --execute'  → writes
+//   railway ssh --service playbookos 'node /app/scripts/seed-scope-linkable.js'            → dry run
+//   railway ssh --service playbookos 'node /app/scripts/seed-scope-linkable.js --execute'  → writes
 //
 // The LinkAble tab read "0 companies, 0 exhibiting" and said so confidently: all 61 published SCOPE
 // sponsors were checked and not one places people into jobs. That finding is correct and stands —

@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 // ── SUPPLIER ATTACHMENTS → REVIEWABLE PRODUCT ROWS ───────────────────────────
 //
-//   railway ssh 'node scripts/cphi-catalogue-extract.js'                    → dry run
-//   railway ssh 'node scripts/cphi-catalogue-extract.js --execute'          → writes
-//   railway ssh 'node scripts/cphi-catalogue-extract.js --supplier=Egis'    → one supplier
-//   railway ssh 'node scripts/cphi-catalogue-extract.js --show=20'          → print sample rows
+//   railway ssh --service playbookos 'node /app/scripts/cphi-catalogue-extract.js'                    → dry run
+//   railway ssh --service playbookos 'node /app/scripts/cphi-catalogue-extract.js --execute'          → writes
+//   railway ssh --service playbookos 'node /app/scripts/cphi-catalogue-extract.js --supplier=Egis'    → one supplier
+//   railway ssh --service playbookos 'node /app/scripts/cphi-catalogue-extract.js --show=20'          → print sample rows
 //
 // Reads the product lists the CPHI suppliers attached, extracts the molecules, classifies each
 // one, and writes them to supplier_products as `pending`.
@@ -185,7 +185,7 @@ async function main() {
     try { await query(`SELECT 1 FROM supplier_products LIMIT 1`); }
     catch (_) {
       say('✗ supplier_products does not exist. Run this first:');
-      say("     railway ssh 'node scripts/migrate-supplier-products.js'\n");
+      say("     railway ssh --service playbookos 'node /app/scripts/migrate-supplier-products.js'\n");
       process.exit(1);
     }
   }

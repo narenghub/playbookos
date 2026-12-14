@@ -2,11 +2,11 @@
 // ── PROVE THE CREDENTIALS CHANGED, WITHOUT HANDLING EITHER VALUE ─────────────
 //
 //   BEFORE rotating, on the server:
-//     railway ssh 'node scripts/verify-rotation.js --snapshot'
+//     railway ssh --service playbookos 'node /app/scripts/verify-rotation.js --snapshot'
 //
 //   AFTER rotating and redeploying:
-//     railway ssh 'node scripts/verify-rotation.js --compare'
-//     railway ssh 'node scripts/verify-rotation.js --health'
+//     railway ssh --service playbookos 'node /app/scripts/verify-rotation.js --compare'
+//     railway ssh --service playbookos 'node /app/scripts/verify-rotation.js --health'
 //
 //   The snapshot is a row in Postgres, because a redeploy — which is REQUIRED for the new values to
 //   take effect — replaces the container and would delete a file in /tmp. --snapshot=<path> and
@@ -185,7 +185,7 @@ async function snapshotDb() {
   say('     destroyed a file-based snapshot at exactly the wrong moment.');
   say('     No secret and no fingerprint is printed, and the row holds salted digests only.');
   say('\n   Now rotate, redeploy, then:');
-  say(`     railway ssh 'node scripts/verify-rotation.js --compare'`);
+  say(`     railway ssh --service playbookos 'node /app/scripts/verify-rotation.js --compare'`);
   say('\n   The row is deleted automatically once the comparison passes.\n');
 }
 
@@ -195,7 +195,7 @@ async function compareDb() {
   if (!before) {
     say(`\n   ✗ no snapshot labelled "${LABEL}".`);
     say('     Take one BEFORE rotating — there is nothing to compare against otherwise:');
-    say(`       railway ssh 'node scripts/verify-rotation.js --snapshot'\n`);
+    say(`       railway ssh --service playbookos 'node /app/scripts/verify-rotation.js --snapshot'\n`);
     process.exit(2);
   }
   const fail = report(before, `label "${LABEL}", taken ${before.takenAt} on commit ${before.commit || '?'}`);
@@ -219,7 +219,7 @@ function snapshot() {
   say(`\n   ✓ recorded ${set} credential fingerprint(s) → ${SNAPSHOT}`);
   say('     No secret and no fingerprint is printed. The file is readable only by this user.');
   say('\n   Now rotate, redeploy, then:');
-  say(`     railway ssh 'node scripts/verify-rotation.js --compare=${SNAPSHOT}'`);
+  say(`     railway ssh --service playbookos 'node /app/scripts/verify-rotation.js --compare=${SNAPSHOT}'`);
   say(`\n   Delete the snapshot when you are done:  rm -P ${SNAPSHOT}\n`);
 }
 

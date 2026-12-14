@@ -34,7 +34,7 @@
 //   DROP TABLE IF EXISTS sitenex_lead_registrations;
 //   DROP TABLE IF EXISTS partner_territories;
 //
-// Run:  railway ssh 'node scripts/migrate-partner-territories.js'
+// Run:  railway ssh --service playbookos 'node /app/scripts/migrate-partner-territories.js'
 
 const { query } = require('../src/lib/db');
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── CAN WE ACTUALLY SEND AS THE ADDRESSES THE CODE SENDS AS? ──────────────────
 //
-//   railway ssh 'node scripts/check-mail-senders.js'      → exit 0 = every sender is authorized
+//   railway ssh --service playbookos 'node /app/scripts/check-mail-senders.js'      → exit 0 = every sender is authorized
 //
 // READ ONLY. Lists the domains the Resend key is authorized for and compares them against every
 // From address in the codebase. No email is sent.

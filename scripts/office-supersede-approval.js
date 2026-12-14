@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── SUPERSEDE AN APPROVED ACTION THAT CAN NO LONGER BE EXECUTED AS PREPARED ──
 //
-//   railway ssh 'node scripts/office-supersede-approval.js --approval=<id> --reason="..." [--apply]'
+//   railway ssh --service playbookos 'node /app/scripts/office-supersede-approval.js --approval=<id> --reason="..." [--apply]'
 //
 // WITHOUT --apply IT IS A DRY RUN: it reads the approval, shows what would change, and writes
 // NOTHING. `--apply` performs the single authorized transition.

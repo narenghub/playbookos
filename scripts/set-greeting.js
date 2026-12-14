@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // ── THE NAME THE EMAIL WILL SAY, FOR A NAME THAT CANNOT BE SPLIT ──────────────
 //
-//   railway ssh 'node scripts/set-greeting.js'                          → who is held, and why
-//   railway ssh 'node scripts/set-greeting.js --set=201:Jiang --execute'
-//   railway ssh 'node scripts/set-greeting.js --set=201:Jiang,15:Minnan,103:Yijun --execute'
+//   railway ssh --service playbookos 'node /app/scripts/set-greeting.js'                          → who is held, and why
+//   railway ssh --service playbookos 'node /app/scripts/set-greeting.js --set=201:Jiang --execute'
+//   railway ssh --service playbookos 'node /app/scripts/set-greeting.js --set=201:Jiang,15:Minnan,103:Yijun --execute'
 //
 // Seven CPHI contacts are held out of every run because `splitName()` cannot say which token is the
 // given name. The sender refuses to render without one — "Hi ," to somebody who shook your hand six

@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // ── LINK AN ACCOUNT THAT ACCEPTED BEFORE THE INVITE COULD CARRY A PARTNER. ────
 //
-//   railway ssh 'node scripts/migrate-partner-invite.js'                      # adds the column
-//   railway ssh 'node scripts/repair-partner-link.js'                         # dry run, shows candidates
-//   railway ssh 'node scripts/repair-partner-link.js --email a@b.com --partner-id 1 --execute'
+//   railway ssh --service playbookos 'node /app/scripts/migrate-partner-invite.js'                      # adds the column
+//   railway ssh --service playbookos 'node /app/scripts/repair-partner-link.js'                         # dry run, shows candidates
+//   railway ssh --service playbookos 'node /app/scripts/repair-partner-link.js --email a@b.com --partner-id 1 --execute'
 //
 // The ACBM Partners account accepted its invite, set a password, and saw nothing — because
 // /auth/accept-invite never wrote users.partner_id, so partnerScopeSql returned FALSE for it. That

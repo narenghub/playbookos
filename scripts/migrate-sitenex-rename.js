@@ -19,7 +19,7 @@
 //
 // Idempotent: every step is guarded, so a re-run is a no-op rather than an error.
 //
-// Run:  railway ssh 'node scripts/migrate-sitenex-rename.js'
+// Run:  railway ssh --service playbookos 'node /app/scripts/migrate-sitenex-rename.js'
 
 const { query } = require('../src/lib/db');
 

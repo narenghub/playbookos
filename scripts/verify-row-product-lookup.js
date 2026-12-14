@@ -14,7 +14,7 @@
 // uses, assert each returns its own product, and assert a missing id resolves UNRESOLVED rather than
 // permitted. Rows are deleted in a finally, and their place_ids are prefixed so a leak is obvious.
 //
-// Run:  railway ssh 'node scripts/verify-row-product-lookup.js'
+// Run:  railway ssh --service playbookos 'node /app/scripts/verify-row-product-lookup.js'
 
 const { query } = require('../src/lib/db');
 const { resolveProduct } = require('../src/lib/products/resolve-product');

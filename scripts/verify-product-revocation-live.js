@@ -8,7 +8,7 @@
 // through the real admin route, and re-use THE SAME TOKEN. If the 403 appears without a new login, the
 // boundary is reading the table and not the token.
 //
-// Run:  railway ssh 'node scripts/verify-product-revocation-live.js'
+// Run:  railway ssh --service playbookos 'node /app/scripts/verify-product-revocation-live.js'
 
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');

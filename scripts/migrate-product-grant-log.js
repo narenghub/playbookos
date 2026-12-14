@@ -15,7 +15,7 @@
 // granted. user_email is denormalised for the same reason — the log has to stay readable after the row
 // it refers to is gone.
 //
-// Run:  railway ssh 'node scripts/migrate-product-grant-log.js'
+// Run:  railway ssh --service playbookos 'node /app/scripts/migrate-product-grant-log.js'
 
 const { query } = require('../src/lib/db');
 

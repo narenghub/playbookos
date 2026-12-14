@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── SUPPLIER-SELECTION EVIDENCE FOR ONE RFQ ─────────────────────────────────
 //
-//   railway ssh 'node scripts/office-supplier-evidence.js --rfq=<rfq id>'
+//   railway ssh --service playbookos 'node /app/scripts/office-supplier-evidence.js --rfq=<rfq id>'
 //
 // READ-ONLY. It issues no INSERT, UPDATE or DELETE and writes nothing anywhere — not even an
 // identity decision row (see below).

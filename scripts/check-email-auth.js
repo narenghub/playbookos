@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ── IS abiozen.com ACTUALLY AUTHORISED TO SEND MAIL? ──────────────────────────
 //
-//   railway ssh 'node scripts/check-email-auth.js'
-//   railway ssh 'node scripts/check-email-auth.js --domain=abiozen.com'
+//   railway ssh --service playbookos 'node /app/scripts/check-email-auth.js'
+//   railway ssh --service playbookos 'node /app/scripts/check-email-auth.js --domain=abiozen.com'
 //
 // Read-only: DNS lookups and nothing else. Sends no mail, writes no rows.
 //

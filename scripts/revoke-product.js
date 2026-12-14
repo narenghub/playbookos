@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ── TAKE A PRODUCT OFF ONE ACCOUNT, BY NAME, WITH AN AUDIT TRAIL. ─────────────
 //
-//   railway ssh 'node scripts/revoke-product.js'                                  # dry run: who holds what they should not
-//   railway ssh 'node scripts/revoke-product.js --email a@b.com --product internal --execute'
+//   railway ssh --service playbookos 'node /app/scripts/revoke-product.js'                                  # dry run: who holds what they should not
+//   railway ssh --service playbookos 'node /app/scripts/revoke-product.js --email a@b.com --product internal --execute'
 //
 // WHY THIS EXISTS: repairing the ACBM Partners account printed its grants, and they read
 // `internal, sitenex`. `internal` is the pseudo-product covering the user list, user and role

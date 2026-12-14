@@ -34,7 +34,7 @@
 //   ALTER TABLE outreach ADD CONSTRAINT outreach_entity_type_entity_id_key UNIQUE (entity_type, entity_id);
 //   ALTER TABLE outreach DROP COLUMN IF EXISTS partner_id;
 //
-// Run:  railway ssh 'node scripts/migrate-outreach-partner-scope.js'
+// Run:  railway ssh --service playbookos 'node /app/scripts/migrate-outreach-partner-scope.js'
 
 const { query, withTransaction } = require('../src/lib/db');
 

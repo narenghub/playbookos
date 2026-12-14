@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 // ── THE HANDOVER FILE FOR THE MARKETPLACE PROJECT ────────────────────────────
 //
-//   railway ssh 'node scripts/export-supplier-products.js'                  → summary + JSON
-//   railway ssh 'node scripts/export-supplier-products.js --format=csv'     → CSV
-//   railway ssh 'node scripts/export-supplier-products.js --status=approved' → only what a human approved
-//   railway ssh 'node scripts/export-supplier-products.js --use=commercial'  → only commercially supplyable
+//   railway ssh --service playbookos 'node /app/scripts/export-supplier-products.js'                  → summary + JSON
+//   railway ssh --service playbookos 'node /app/scripts/export-supplier-products.js --format=csv'     → CSV
+//   railway ssh --service playbookos 'node /app/scripts/export-supplier-products.js --status=approved' → only what a human approved
+//   railway ssh --service playbookos 'node /app/scripts/export-supplier-products.js --use=commercial'  → only commercially supplyable
 //
 // Read-only. This is the boundary between PlaybookOS and the marketplace: PlaybookOS extracts,
 // classifies and holds the review state; the marketplace project reads this and does the listing.

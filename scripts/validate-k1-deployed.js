@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── K1 PRODUCTION VALIDATION ─────────────────────────────────────────────────
 //
-//   railway ssh 'node scripts/validate-k1-deployed.js'   → exit 0 = K1 holds on production
+//   railway ssh --service playbookos 'node /app/scripts/validate-k1-deployed.js'   → exit 0 = K1 holds on production
 //
 // Answers Rulings 3, 5, 6, 7 and 9 of the K1 production ruling, against the real production
 // schema and the real production constraints.

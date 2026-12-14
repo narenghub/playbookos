@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // ── GIVE A CONTACT THE ROLE THAT DECIDES WHICH EMAIL THEY GET ─────────────────
 //
-//   railway ssh 'node scripts/set-contact-role.js'                          → list who has no role
-//   railway ssh 'node scripts/set-contact-role.js --email=a@b.com --role=supplier'
-//   railway ssh 'node scripts/set-contact-role.js --email=a@b.com --role=supplier --execute'
+//   railway ssh --service playbookos 'node /app/scripts/set-contact-role.js'                          → list who has no role
+//   railway ssh --service playbookos 'node /app/scripts/set-contact-role.js --email=a@b.com --role=supplier'
+//   railway ssh --service playbookos 'node /app/scripts/set-contact-role.js --email=a@b.com --role=supplier --execute'
 //
 // After the slug repair, cphi-milan-2026 held 79 contacts and TWENTY of them had no role. Three
 // were the day-3 cards deliberately left for a human. The other seventeen came from days 1 and 2

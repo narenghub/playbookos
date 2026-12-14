@@ -6,7 +6,7 @@
 //
 // Everything written here is deleted in the finally, with a leak check.
 //
-// Run:  railway ssh 'node scripts/verify-outreach-live.js'
+// Run:  railway ssh --service playbookos 'node /app/scripts/verify-outreach-live.js'
 
 const { query } = require('../src/lib/db');
 const outreach = require('../src/lib/outreach');

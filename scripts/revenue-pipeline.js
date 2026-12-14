@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── WHERE IS THE MONEY, AND WHERE DOES IT STOP? ──────────────────────────────
 //
-//   railway ssh 'node scripts/revenue-pipeline.js'
+//   railway ssh --service playbookos 'node /app/scripts/revenue-pipeline.js'
 //
 // Read-only.
 //

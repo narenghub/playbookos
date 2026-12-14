@@ -12,8 +12,8 @@
 //     skipped. The parts that need a send are covered by src/api/sitenex-phase3.test.js, where the mailer
 //     IS in the same process and really is substituted.
 //
-//   railway ssh 'node scripts/verify-sitenex-contract-send-live.js'               # no email is sent
-//   railway ssh 'node scripts/verify-sitenex-contract-send-live.js --send <addr>' # ONE real email
+//   railway ssh --service playbookos 'node /app/scripts/verify-sitenex-contract-send-live.js'               # no email is sent
+//   railway ssh --service playbookos 'node /app/scripts/verify-sitenex-contract-send-live.js --send <addr>' # ONE real email
 //
 // The --send form sends exactly one real email, to an address given on the command line, and refuses a bare
 // --send. There is no default recipient on purpose: a verification script with a hardcoded address is one

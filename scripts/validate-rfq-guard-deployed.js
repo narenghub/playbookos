@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── IS THE RFQ IDENTITY GUARD REALLY LIVE, AND COMPATIBLE WITH PRODUCTION? ──
 //
-//   railway ssh 'node scripts/validate-rfq-guard-deployed.js'
+//   railway ssh --service playbookos 'node /app/scripts/validate-rfq-guard-deployed.js'
 //
 // THE VERDICT IS THE EXIT CODE. 0 = every required proof held.
 //

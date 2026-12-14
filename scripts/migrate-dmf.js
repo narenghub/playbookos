@@ -19,7 +19,7 @@
 //
 // Standalone on purpose: nothing imports it, so it does NOT run on boot. Run manually:
 //   node scripts/migrate-dmf.js
-//   railway ssh 'node scripts/migrate-dmf.js'
+//   railway ssh --service playbookos 'node /app/scripts/migrate-dmf.js'
 //
 // Manual rollback:
 //   DROP TABLE IF EXISTS molecule_dmf_matches; DROP TABLE IF EXISTS dmf_holders;

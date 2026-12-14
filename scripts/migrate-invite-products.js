@@ -11,7 +11,7 @@
 // Nullable with no default, so an existing row and a legacy invite are indistinguishable from
 // "nothing chosen", which correctly grants nothing. Idempotent — safe to re-run.
 //
-// Run:  railway ssh 'node scripts/migrate-invite-products.js'
+// Run:  railway ssh --service playbookos 'node /app/scripts/migrate-invite-products.js'
 
 const { query } = require('../src/lib/db');
 
