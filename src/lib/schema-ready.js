@@ -60,6 +60,71 @@ const REQUIRED_TABLES = Object.freeze([
   // adds a table without opening this file. The same note sits above outreach.partner_id, one
   // release earlier, for the same reason.
   'opportunity_assignments', 'opportunity_verification_tasks',
+  // The commercial lifecycle's money tables, added 2026-12-14 — and added because the paragraph
+  // above happened again, to the person who wrote it. Steps 76 and 77 created all five, the tree
+  // was gate-clean at 163/163, staging deployed the merge, /health answered 200 with
+  // schema:"ready" — and "ready" was true of a list that had never heard of them.
+  //
+  // What makes these five different from "a table used by one optional agent", the exclusion this
+  // list opens with: without them the application cannot record that money moved. recordPayment
+  // has nowhere to write; openReconciliationTask, whose entire purpose is to make a bookkeeping
+  // failure durable, fails at the same absent table and so loses the very record of the loss. The
+  // chain does fail closed — fulfillmentAllowed refuses when it cannot evaluate, so nothing ships
+  // unpaid — but "nothing ships, and nobody is told why" is not an operational deploy, and the
+  // founder's standing instruction is that silent financial record loss is not permitted.
+  //
+  // Consequence, stated plainly because it is the point and not a side effect: a build carrying
+  // this code will REFUSE TO BOOT against a database where the migration has not run, and the
+  // previous deploy keeps serving. That is the designed behaviour — the alternative is the green
+  // /health above.
+  'invoices', 'payments', 'commercial_fulfillments',
+  'agent_company_assignments', 'financial_reconciliation_tasks',
+]);
+
+// Tables an office migration creates that boot does NOT require — the other half of the decision.
+//
+// REQUIRED_TABLES opens by saying it is "deliberately not every table", which is right, but left
+// the exclusion unwritten: an omitted table and an excluded one looked identical, and that is how
+// the v6 pair and then the commercial five went missing with a green /health. This list is what
+// makes them different. scripts/check-schema-ready-enumeration.js fails if a table an office
+// migration creates appears in neither list, so a new table now forces a choice instead of
+// defaulting to silence.
+//
+// Scoped to src/lib/office — the office kernel and commercial schema. Repo-wide the same scan finds
+// 191 tables; enumerating those belongs with whoever owns them.
+const NOT_REQUIRED_TABLES = Object.freeze([
+  // The office kernel beyond companies/objectives. SEVERAL OF THESE ARE ARGUABLY REQUIRED —
+  // office_cost_ledger carries the spend ceiling and office_approvals the approval gate, and a
+  // database without either runs an agent whose expenditure cannot be recorded. They are excluded
+  // here only because every write to them already fails closed (reserveCalls raises rather than
+  // spending unmetered), and because promoting a table to "boot refuses without it" should follow a
+  // verified check that the table is present on both databases, not an assumption made inside a
+  // release candidate. That check is a release-coordinator decision, and this comment is the
+  // record that it is outstanding.
+  'office_cost_ledger', 'office_approvals', 'office_exceptions', 'office_outcomes',
+  'office_assignments', 'office_appointments', 'office_workforce', 'research_prospects',
+  // Agent coordination. A missing claim table stops work being claimed; it does not stop the
+  // server answering, and the shell does not read it on page load.
+  'office_agent_sessions', 'office_work_claims', 'office_work_events',
+  // Autonomy policy. The stop controls read these, and their absence is reported by the advisory
+  // rows rather than by refusing to boot — deliberately: a server that will not start cannot be
+  // told to stop, so the kill switch must not depend on its own table being present.
+  'office_autonomy_policies', 'office_autonomy_policy_events', 'office_autonomy_policy_usage',
+  // Campaign machinery. External communication is held, so these are inert by design; when they
+  // are activated the send path checks them itself.
+  'office_campaigns', 'office_campaign_sends', 'office_campaign_events',
+  'office_campaign_suppressions',
+  // The lifecycle link table. commercial-lifecycle.js refuses a stage whose records are absent,
+  // which is the same protection stated at the stage rather than at boot.
+  'office_commercial_links',
+  // Federal intake, quotation and RFQ-letter schema — one workflow each, none on the page-load
+  // path, each refusing at its own entry point.
+  'intake_documents', 'intake_audit', 'document_download_grants', 'document_scan_results',
+  'solicitation_requirements', 'requirement_matches', 'fulfillment_authorizations',
+  'federal_supplier_quotations', 'federal_rfq_letters', 'federal_rfq_letter_events',
+  'company_signatories',
+  // Opportunity tables past the required set: written only once a proposal or submission exists.
+  'opportunity_documents', 'opportunity_proposals', 'opportunity_submissions',
 ]);
 
 // Columns whose absence means a migration applied only partly — the case a table-existence check
@@ -368,5 +433,5 @@ async function assertReadyOrExit(q, { log = console.log, err = console.error, ex
   return r;
 }
 
-module.exports = { check, assertReadyOrExit, REQUIRED_TABLES, REQUIRED_COLUMNS,
+module.exports = { check, assertReadyOrExit, REQUIRED_TABLES, NOT_REQUIRED_TABLES, REQUIRED_COLUMNS,
   REQUIRED_CHECK_VALUES, REQUIRED_TRIGGERS, ADVISORY_ROWS };
