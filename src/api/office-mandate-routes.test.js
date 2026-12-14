@@ -260,14 +260,8 @@ test('every mandate route is behind authMiddleware and adminOnly', () => {
   // DevTools, SQL or SSH" rules out. It is a GET on purpose: issuing an invoice and recording a
   // payment are financial acts, and bundling a write path into the route that makes the records
   // VISIBLE would be taking an authorization that was not given.
-  //
-  // THE TWELFTH DOOR is GET /office/commercial/commissioning — what is blocking commercial
-  // execution, answered by CALLING the guards rather than describing them. It exists because the
-  // founder's "communication HOLD versus internal discovery conflict" was, at root, that an idle
-  // worker and a held worker looked identical from outside: the only signal was a JSON advisory on
-  // /health. Also a GET, for the same reason as the finance read — it reports, it does not hold.
-  assert.equal(routes.length, 12,
-    'twelve routes: two creates, two activations, one status change, four reads, one import, '
+  assert.equal(routes.length, 11,
+    'eleven routes: two creates, two activations, one status change, three reads, one import, '
     + 'one supplier-letter prepare, one discovery run-now');
   for (const r of routes) {
     const names = r.stack.map((s) => s.handle.name);

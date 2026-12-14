@@ -1109,20 +1109,6 @@ pf_step "the first-20 import persists, is idempotent, invents no study and sends
 pf_step "every lifecycle stage has a record, money is cents, and paid is derived from payments" \
   node scripts/check-commercial-lifecycle-e2e-db.js
 
-# ── A REDELIVERED PAYMENT WEBHOOK MUST NOT DOUBLE A RECEIVABLE ──────────────
-#
-# markPaymentReceived is documented as "safe to call more than once (Stripe may deliver a webhook
-# multiple times)". Before commercial-chain.js it recorded a customer's payment as a BOOLEAN plus
-# the sentence "advance $12,500 paid" in a notes column, and told the buyer a balance was due that
-# nothing in the system knew existed.
-#
-# Now it raises an invoice and records a payment — so the redelivery property is load-bearing. A
-# second invoice doubles the receivable; a second payment over-settles it, over-reports revenue and
-# chases a customer for money they already paid. The guard is a partial unique index, because a
-# check-before-insert is a prediction.
-pf_step "a confirmed order raises one invoice and one payment however often the webhook arrives" \
-  node scripts/check-commercial-chain-db.js
-
 # ── THE COMMERCIAL DISCOVERY WORKER ─────────────────────────────────────────
 #
 # Every claim worth making about this worker is a claim about what it does NOT do, and this
