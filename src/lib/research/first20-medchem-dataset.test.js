@@ -1,0 +1,113 @@
+'use strict';
+
+// The medicinal-chemistry First-20 (founder directive 2026-12-13 §1, §4). Same draft discipline as
+// first20-dataset.test.js, plus the rules this directive added: one touch, business days only, no
+// automatic follow-up, twenty individually written drafts, program and purchasing contacts kept apart,
+// and nothing sendable whose address was not re-read on the institution's own page.
+
+const test = require('node:test');
+const assert = require('node:assert');
+const D = require('./first20-medchem-dataset');
+const M = require('./first20-dataset');
+
+const words = (s) => s.trim().split(/\s+/).length;
+const allDrafts = () => D.ORGS.map((o) => [o, o.draft || o.pendingDraft]).filter(([, d]) => d);
+
+const FORBIDDEN = [
+  /\bavailable\b/i, /\bin stock\b/i, /\binventory\b/i, /\bmanufactur/i, /\bGMP\b/i,
+  /\baccredited\b/i, /\bISO\b/, /\bturnaround\b/i, /\bguarantee/i, /\bper kg\b/i,
+  /\b99%/, /\bpurity\b/i, /\bwe carry\b/i, /\bwe hold\b/i, /\bwe stock\b/i,
+  /\bdiscount\b/i, /\bbelow market\b/i, /\bminimum order\b/i,
+];
+
+test('twenty organisations, twenty drafts, and no two drafts share a body', () => {
+  assert.strictEqual(D.ORGS.length, 20);
+  const drafts = allDrafts();
+  assert.strictEqual(drafts.length, 20, 'every organisation, held or not, has a written draft');
+  assert.strictEqual(new Set(drafts.map(([, d]) => d.body)).size, 20, 'drafts must be individual, not one template');
+});
+
+test('every draft is 70–100 words and asks exactly one question', () => {
+  for (const [o, d] of allDrafts()) {
+    const n = words(d.body);
+    assert.ok(n >= 70 && n <= 100, `${o.key}: ${n} words`);
+    assert.strictEqual((d.body.match(/\?/g) || []).length, 1, `${o.key}: expected exactly one question`);
+  }
+});
+
+test('no draft makes a claim the capability registry cannot support', () => {
+  for (const [o, d] of allDrafts()) {
+    for (const re of FORBIDDEN) assert.ok(!re.test(d.body), `${o.key}: matches ${re}`);
+  }
+});
+
+test('every draft carries the approved positioning and the preferred signatory', () => {
+  for (const [o, d] of allDrafts()) {
+    assert.match(d.body, /US-based scientific sourcing/, `${o.key}: positioning missing`);
+    assert.ok(d.body.includes('Naren Boda, CEO, Abiozen LLC'), `${o.key}: signatory missing`);
+  }
+});
+
+test('the footer is the shared one: Chicago address and a permanent opt-out, no Buffalo Grove', () => {
+  assert.strictEqual(D.FOOTER, M.FOOTER);
+  assert.match(D.FOOTER, /Reply STOP/);
+  assert.ok(!/Buffalo Grove/.test(D.FOOTER));
+});
+
+test('the campaign is one touch, five a day on business days, no automatic follow-up, fourteen days', () => {
+  assert.strictEqual(D.CAMPAIGN.maxTouchesPerRecipient, 1);
+  assert.strictEqual(D.CAMPAIGN.maxPerDay, 5);
+  assert.strictEqual(D.CAMPAIGN.maxTotal, 20);
+  assert.strictEqual(D.CAMPAIGN.durationDays, 14);
+  assert.strictEqual(D.CAMPAIGN.businessDaysOnly, true);
+  assert.strictEqual(D.CAMPAIGN.automaticFollowup, false);
+  assert.ok(D.sendable().length * D.CAMPAIGN.maxTouchesPerRecipient <= D.CAMPAIGN.maxTotal);
+});
+
+test('the preserved metabolomics campaign is corrected to one touch as well', () => {
+  assert.strictEqual(M.CAMPAIGN.maxTouchesPerRecipient, 1);
+});
+
+test('only an address re-read on the institution page on READ_ON is sendable', () => {
+  for (const o of D.ORGS) {
+    for (const c of o.contacts) {
+      if (c.sendable) {
+        assert.strictEqual(c.how, 'published_plaintext', `${o.key}: ${c.email} sendable without a published source`);
+        assert.ok(c.email, `${o.key}: sendable contact with no address`);
+      }
+    }
+  }
+});
+
+test('a held organisation is never imported as a draft, and says why it is held', () => {
+  for (const o of D.heldOrgs()) {
+    assert.strictEqual(o.draft, undefined, `${o.key}: held but carries an importable draft`);
+    assert.ok(o.pendingDraft, `${o.key}: held with no written draft`);
+    assert.ok(o.held_reason, `${o.key}: held with no reason`);
+    assert.ok(o.contacts.every((c) => !c.sendable), `${o.key}: held but has a sendable contact`);
+  }
+});
+
+test('every sendable organisation has exactly one sendable contact, and the draft goes to it', () => {
+  for (const o of D.sendable()) {
+    const s = o.contacts.filter((c) => c.sendable);
+    assert.strictEqual(s.length, 1, `${o.key}: ${s.length} sendable contacts`);
+    assert.strictEqual(o.draft.to, s[0].email);
+  }
+});
+
+test('program and purchasing contacts are classified apart, with roles the schema accepts', () => {
+  const allowed = new Set(['procurement', 'rd_cmc', 'other']);
+  const purchasing = [];
+  for (const o of D.ORGS) {
+    for (const c of o.contacts) {
+      assert.ok(allowed.has(c.role), `${o.key}: role ${c.role} not in research_contacts CHECK`);
+      if (c.role === 'procurement') purchasing.push(o.key);
+    }
+  }
+  assert.deepStrictEqual(purchasing, ['uiuc-scs-storeroom'], 'only the SCS Storeroom is a purchasing contact');
+});
+
+test('every organisation carries a source URL', () => {
+  for (const o of D.ORGS) assert.match(o.source, /^https:\/\//, `${o.key}: no source`);
+});

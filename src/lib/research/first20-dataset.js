@@ -412,7 +412,8 @@ const CAMPAIGN = Object.freeze({
   name: 'Abiozen First-20 institutional outreach pilot',
   maxTotal: 20,
   maxPerDay: 5,
-  maxTouchesPerRecipient: 2,
+  // One touch per recipient, no automatic follow-up (founder directive 2026-12-13 §4). This said 2.
+  maxTouchesPerRecipient: 1,
   durationDays: 14,
   senderName: 'Naren B',
   senderTitle: 'Director',
