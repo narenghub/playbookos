@@ -394,10 +394,78 @@ async function revenueRecognised(ctx, { since = null } = {}, deps = {}) {
   };
 }
 
+// ── THE THREE LISTS A FOUNDER READS ─────────────────────────────────────────
+//
+// These live HERE rather than inline in the route for one reason: a query copied into a route and
+// then re-copied into a checker is TWO copies, and a checker that tests its own copy proves nothing
+// about the one that runs. One definition, called by both, so the thing verified is the thing
+// served.
+//
+// Each is company-scoped from a resolved context and takes its limit as a bounded integer. Amounts
+// come back as stored — integer cents — because formatting is the page's job and the first division
+// by 100 is where a float enters a money path.
+
+/** The company's invoices, newest first. */
+async function listInvoices(ctx, { limit = 100 } = {}, deps = {}) {
+  assertContext(ctx);
+  const n = boundedLimit(limit);
+  const res = await q(deps)(
+    `SELECT id, invoice_number, customer_name, status, subtotal_cents, tax_cents, total_cents,
+            issued_at, due_at, created_at
+       FROM invoices WHERE company_id = $1 ORDER BY created_at DESC LIMIT ${n}`,
+    [ctx.companyId]
+  );
+  return res.rows;
+}
+
+/**
+ * The company's payments, newest first, each carrying its invoice number.
+ *
+ * The join is on BOTH id and company_id. Joining on id alone would be correct today only because
+ * every payment's company already matches its invoice's — a property enforced by a constraint
+ * elsewhere, which is exactly the kind of thing that should not be silently depended on in a second
+ * place. A LEFT join, so a payment is never hidden by a missing invoice: a payment nobody can see
+ * is worse than one whose invoice number renders empty.
+ */
+async function listPayments(ctx, { limit = 100 } = {}, deps = {}) {
+  assertContext(ctx);
+  const n = boundedLimit(limit);
+  const res = await q(deps)(
+    `SELECT p.id, p.invoice_id, i.invoice_number, p.amount_cents, p.method, p.reference,
+            p.received_at
+       FROM payments p LEFT JOIN invoices i ON i.id = p.invoice_id AND i.company_id = p.company_id
+      WHERE p.company_id = $1 ORDER BY p.received_at DESC LIMIT ${n}`,
+    [ctx.companyId]
+  );
+  return res.rows;
+}
+
+/** The company's fulfillments, newest first. */
+async function listFulfillments(ctx, { limit = 100 } = {}, deps = {}) {
+  assertContext(ctx);
+  const n = boundedLimit(limit);
+  const res = await q(deps)(
+    `SELECT id, order_ref, invoice_id, description, quantity, unit, carrier, tracking_number,
+            status, shipped_at, delivered_at
+       FROM commercial_fulfillments WHERE company_id = $1 ORDER BY created_at DESC LIMIT ${n}`,
+    [ctx.companyId]
+  );
+  return res.rows;
+}
+
+// Interpolated after an integer coercion, the rule the prospect and candidate readers already
+// state: a non-integer here is an injection SHAPE rather than a bad parameter, so it is clamped to
+// a safe default rather than passed through to be argued with.
+function boundedLimit(v) {
+  const n = Number(v);
+  return Number.isInteger(n) && n > 0 && n <= 500 ? n : 100;
+}
+
 module.exports = {
   migrateCommercialRecords,
   createInvoice, issueInvoice, recordPayment, settleInvoice,
   createFulfillment, markDelivered,
   outstandingInvoices, revenueRecognised,
+  listInvoices, listPayments, listFulfillments, boundedLimit,
   INVOICE_STATUSES, PAYMENT_METHODS, FULFILLMENT_STATUSES, DDL,
 };

@@ -284,6 +284,54 @@ async function main() {
     } else bad(`collections row reads ${JSON.stringify(row)}`);
   }
 
+  // ── 7b. THE THREE LISTS THE FOUNDER'S PAGE READS ─────────────────────────
+  //
+  // These are the ONLY reads on the finance surface that no accessor test covers, so a typo in one
+  // would 500 the card and nothing else would notice. Asserted here against the SAME functions the
+  // route calls — not a copy of their SQL, because a checker that tests its own copy proves nothing
+  // about the query that actually serves.
+  {
+    const inv = await REC.listInvoices(ctx, {}, deps);
+    if (Array.isArray(inv) && inv.length >= 2 && inv[0].invoice_number) {
+      ok(`listInvoices returns ${inv.length} invoice(s) with their numbers and statuses`);
+    } else bad(`listInvoices returned ${JSON.stringify(inv).slice(0, 120)}`);
+    if (inv.every((r) => r.total_cents !== undefined && r.status !== undefined)) {
+      ok('every invoice row carries a total and a status');
+    } else bad('an invoice row is missing a total or a status');
+
+    const pay = await REC.listPayments(ctx, {}, deps);
+    // The join is the part worth proving: a payment must arrive carrying its invoice NUMBER, not
+    // just an opaque invoice id a founder cannot match to anything.
+    if (Array.isArray(pay) && pay.length >= 2 && pay[0].invoice_number) {
+      ok(`listPayments returns ${pay.length} payment(s), each carrying its invoice number`);
+    } else bad(`listPayments returned ${JSON.stringify(pay).slice(0, 120)}`);
+    if (pay.every((r) => Number(r.amount_cents) > 0 && r.method)) {
+      ok('every payment row carries a positive amount and a method');
+    } else bad('a payment row is missing its amount or method');
+
+    const ful = await REC.listFulfillments(ctx, {}, deps);
+    if (Array.isArray(ful) && ful.length >= 1 && ful[0].status) {
+      ok(`listFulfillments returns ${ful.length} fulfillment(s) with carrier and status`);
+    } else bad(`listFulfillments returned ${JSON.stringify(ful).slice(0, 120)}`);
+
+    // CROSS-TENANT, on the reads as well as the writes. A read that ignored the context would be a
+    // quieter leak than a write and is the one nobody would see happen.
+    const other = Object.freeze({ companyId: 'co-e2e-other' });
+    const leaked = [
+      ['listInvoices', await REC.listInvoices(other, {}, deps)],
+      ['listPayments', await REC.listPayments(other, {}, deps)],
+      ['listFulfillments', await REC.listFulfillments(other, {}, deps)],
+    ].filter(([, rows]) => Array.isArray(rows) && rows.length);
+    if (!leaked.length) ok('CROSS-TENANT: all three lists return nothing for another company');
+    else bad(`another company can read: ${leaked.map(([n]) => n).join(', ')}`);
+
+    // A hostile limit is clamped rather than interpolated, because it IS interpolated.
+    if (REC.boundedLimit('1; DROP TABLE invoices') === 100 && REC.boundedLimit(-5) === 100
+        && REC.boundedLimit(10000) === 100 && REC.boundedLimit(25) === 25) {
+      ok('a non-integer, negative or oversized limit is clamped before interpolation');
+    } else bad('boundedLimit let a bad value through');
+  }
+
   // ── 8. ONE THREAD, FOLLOWED THROUGH EVERY STAGE THAT HAS A RECORD ────────
   //
   // The directive's own sentence, executed: objective → … → invoicing → collections → retention,

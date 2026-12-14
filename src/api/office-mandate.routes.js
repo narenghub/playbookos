@@ -1071,22 +1071,11 @@ router.get('/office/commercial/finance', authMiddleware, adminOnly, async (req, 
 
   await read('revenue', () => REC.revenueRecognised(ctx, {}, { query }));
   await read('outstanding', () => REC.outstandingInvoices(ctx, { limit: 100 }, { query }));
-  await read('invoices', async () => (await query(
-    `SELECT id, invoice_number, customer_name, status, subtotal_cents, tax_cents, total_cents,
-            issued_at, due_at, created_at
-       FROM invoices WHERE company_id = $1 ORDER BY created_at DESC LIMIT 100`,
-    [companyId])).rows);
-  await read('payments', async () => (await query(
-    `SELECT p.id, p.invoice_id, i.invoice_number, p.amount_cents, p.method, p.reference,
-            p.received_at
-       FROM payments p LEFT JOIN invoices i ON i.id = p.invoice_id AND i.company_id = p.company_id
-      WHERE p.company_id = $1 ORDER BY p.received_at DESC LIMIT 100`,
-    [companyId])).rows);
-  await read('fulfillments', async () => (await query(
-    `SELECT id, order_ref, invoice_id, description, quantity, unit, carrier, tracking_number,
-            status, shipped_at, delivered_at
-       FROM commercial_fulfillments WHERE company_id = $1 ORDER BY created_at DESC LIMIT 100`,
-    [companyId])).rows);
+  // Through the accessors, not inline SQL. A query written here and re-copied into a checker is two
+  // copies, and the checker then proves nothing about the one that serves this route.
+  await read('invoices', () => REC.listInvoices(ctx, {}, { query }));
+  await read('payments', () => REC.listPayments(ctx, {}, { query }));
+  await read('fulfillments', () => REC.listFulfillments(ctx, {}, { query }));
 
   // Stated rather than implied: a founder reading a revenue figure should be told what it counts.
   out.basis = {
