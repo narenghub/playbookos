@@ -318,7 +318,7 @@ function authoritativeCas(value) {
 // e.g. ABZ_VERIFIED_CERTIFICATIONS="ISO 9001:2015 (cert. 300626010114)"
 const COMPANY = Object.freeze({
   corporateOffice: process.env.ABZ_CORPORATE_OFFICE || '155 N Michigan Ave, Suite 334, Chicago, IL 60601',
-  usFacility: process.env.ABZ_US_FACILITY || '1333 Barclay Blvd, Suite 1333, Buffalo Grove, IL 60089',
+  usFacility: process.env.ABZ_US_FACILITY || '1333 Barclay Blvd, Buffalo Grove, IL 60089',
   verifiedCertifications: String(process.env.ABZ_VERIFIED_CERTIFICATIONS || '')
     .split('|').map((x) => x.trim()).filter(Boolean),
 });

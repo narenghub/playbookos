@@ -6286,6 +6286,10 @@ router.post('/events/cphi/contacts/:id/email', authMiddleware, adminOnly, async 
       from: process.env.RESEND_FROM || undefined,
       replyTo: req.user && req.user.email ? req.user.email : undefined,
       attachments,
+      // Declared to the transport so workflow:legacy-cphi-contact-email holds this sender alone,
+      // without capability:email.send silencing invitations and every other business.
+      capability: 'email.send',
+      workflow: 'legacy-cphi-contact-email',
     });
     if (!out.ok) return res.status(502).json({ error: out.error || 'send failed' });
 

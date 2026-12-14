@@ -46,7 +46,7 @@ const ROWS = Object.freeze([
     kind: 'capability',
     code: 'on_site_laboratory',
     name: 'Buffalo Grove QC and analytical laboratory',
-    notes: 'IN DEVELOPMENT at 1333 Barclay Blvd, Suite 1333, Buffalo Grove, IL 60089. Recorded as '
+    notes: 'IN DEVELOPMENT at 1333 Barclay Blvd, Buffalo Grove, IL 60089. Recorded as '
       + 'planned so the board reports it as in progress rather than absent. NOT operational and '
       + 'NOT accredited. No federal proposal may assert laboratory capability from this row.',
   },
