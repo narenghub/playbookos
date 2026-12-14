@@ -363,6 +363,121 @@ async function main() {
     await q(`DELETE FROM inquiries WHERE id = $1`, [INQ]);
   }
 
+  // ── 10. FINANCIAL OWNERSHIP: MAPPING, DURABLE TASKS, BLOCKED FULFILLMENT ──
+  //
+  // Founder authorization 2026-12-14 item 5. Three properties, each answering a defect that was
+  // real in this codebase this morning:
+  //
+  //   mapping    a second active company made every money path refuse with `ambiguous_company`
+  //   durable    the failure was a console line, so the books stopped silently while orders ran
+  //   blocked    nothing stopped the shipment, so goods left against an unrecorded payment
+  {
+    const FO = require('../src/lib/office/financial-ownership');
+    const AGENT = 'abiozen-inquiry-agent';
+
+    // A. with one active company and no mapping, the sole-company rule still answers — a
+    //    single-company deployment must keep working untouched.
+    const sole = await FO.resolveCompanyForAgent(AGENT, deps);
+    if (sole.companyId === companyId && sole.basis === 'sole_active_company') {
+      ok('an unmapped agent resolves by the sole-company rule, and says that is the basis');
+    } else bad(`unmapped resolve returned ${JSON.stringify(sole)}`);
+
+    // B. activate a second company: the sole rule must now REFUSE rather than pick.
+    await q(`UPDATE companies SET status='active' WHERE id='co-chain-other'`);
+    const ambiguous = await FO.resolveCompanyForAgent(AGENT, deps);
+    if (ambiguous.refusal === 'ambiguous_company') {
+      ok('with two active companies an UNMAPPED agent is refused, not assigned to a guess');
+    } else bad(`expected ambiguous_company, got ${JSON.stringify(ambiguous)}`);
+    if (ambiguous.detail && /agent_company_assignments/.test(ambiguous.detail)) {
+      ok('and the refusal names the fix rather than only the problem');
+    } else bad('the refusal does not say how to resolve it');
+
+    // C. an explicit mapping resolves it — THE POINT OF ITEM 5.
+    await FO.assignAgentToCompany(ctx, { agentName: AGENT, assignedBy: 'check', note: 'acceptance' }, deps);
+    const mapped = await FO.resolveCompanyForAgent(AGENT, deps);
+    if (mapped.companyId === companyId && mapped.basis === 'explicit_mapping') {
+      ok('a MAPPED agent resolves correctly even with two active companies');
+    } else bad(`mapped resolve returned ${JSON.stringify(mapped)}`);
+
+    // D. the mapping is idempotent and re-assignable.
+    const again = await FO.assignAgentToCompany(ctx, { agentName: AGENT, assignedBy: 'check2' }, deps);
+    const count = await q(`SELECT COUNT(*)::int n FROM agent_company_assignments WHERE agent_name=$1`, [AGENT]);
+    if (again && count.rows[0].n === 1) ok('re-assigning an agent updates its one row rather than adding another');
+    else bad(`assignment rows: ${count.rows[0].n}`);
+
+    // E. a money failure becomes a DURABLE task.
+    const t1 = await FO.openReconciliationTask(ctx, {
+      orderRef: 'ABZ-Q-2026-0500', inquiryId: 'inq-500', stage: 'payment',
+      amountCents: 500000, error: 'company unresolved: ambiguous_company',
+    }, deps);
+    if (t1.ok && t1.task && t1.task.attempts === 1) ok('a financial failure opens a durable reconciliation task');
+    else bad(`task open returned ${JSON.stringify(t1)}`);
+
+    // F. a REPEATED failure raises attempts on the same task — a hundred copies of one problem
+    //    reads as noise and gets ignored.
+    const t2 = await FO.openReconciliationTask(ctx, {
+      orderRef: 'ABZ-Q-2026-0500', inquiryId: 'inq-500', stage: 'payment',
+      amountCents: 500000, error: 'company unresolved: ambiguous_company',
+    }, deps);
+    const tCount = await q(
+      `SELECT COUNT(*)::int n FROM financial_reconciliation_tasks
+        WHERE company_id=$1 AND order_ref='ABZ-Q-2026-0500' AND status='open'`, [companyId]);
+    if (t2.ok && t2.task.attempts === 2 && tCount.rows[0].n === 1) {
+      ok('a repeated failure raises attempts to 2 on ONE task, not a queue of duplicates');
+    } else bad(`repeat: attempts=${t2.task && t2.task.attempts} open=${tCount.rows[0].n}`);
+
+    // G. FULFILLMENT IS BLOCKED while that task is open. The expensive direction.
+    const blocked = await FO.fulfillmentAllowed(ctx, { orderRef: 'ABZ-Q-2026-0500' }, deps);
+    if (!blocked.allowed && blocked.reason === 'open_reconciliation_task') {
+      ok('fulfillment is BLOCKED while a financial record is unresolved');
+    } else bad(`fulfillmentAllowed returned ${JSON.stringify(blocked)}`);
+
+    // H. an order with no invoice at all is also blocked — nothing records what is owed.
+    const noInv = await FO.fulfillmentAllowed(ctx, { orderRef: 'ABZ-Q-2026-0600' }, deps);
+    if (!noInv.allowed && noInv.reason === 'no_invoice') ok('an order with NO invoice cannot ship');
+    else bad(`no-invoice case returned ${JSON.stringify(noInv)}`);
+
+    // I. resolving the task unblocks it — but the order still needs an invoice, which is the
+    //    correct remaining objection rather than a blanket allow.
+    const open = await FO.openReconciliationTasks(ctx, {}, deps);
+    if (open.length >= 1) ok(`the founder's queue lists ${open.length} open task(s)`);
+    else bad('the open-task queue is empty after opening one');
+    const closed = await FO.resolveReconciliationTask(ctx, {
+      id: t1.task.id, resolvedBy: 'check', resolution: 'recorded by hand',
+    }, deps);
+    const after = await FO.fulfillmentAllowed(ctx, { orderRef: 'ABZ-Q-2026-0500' }, deps);
+    if (closed && closed.status === 'resolved' && !after.allowed && after.reason === 'no_invoice') {
+      ok('resolving the task clears THAT objection and the missing invoice still blocks — no blanket allow');
+    } else bad(`after resolve: ${JSON.stringify({ closed, after })}`);
+
+    // J. a fully-booked order ships.
+    const fine = await FO.fulfillmentAllowed(ctx, { orderRef: 'ABZ-Q-2026-0042' }, deps);
+    if (fine.allowed) ok('an order whose money is recorded is allowed to ship');
+    else bad(`a correctly booked order was blocked: ${JSON.stringify(fine)}`);
+
+    // K. CROSS-TENANT on the task queue and on closing.
+    const otherCtx = Object.freeze({ companyId: 'co-chain-other' });
+    const theirs = await FO.openReconciliationTasks(otherCtx, {}, deps);
+    const steal = await FO.resolveReconciliationTask(otherCtx, {
+      id: t2.task.id, resolvedBy: 'attacker', resolution: 'x',
+    }, deps);
+    if (theirs.length === 0 && steal === null) {
+      ok('CROSS-TENANT: another company sees no tasks and cannot close one by guessing its id');
+    } else bad(`cross-tenant: saw ${theirs.length}, steal=${JSON.stringify(steal)}`);
+
+    // L. FAILS CLOSED. An unevaluable check must refuse, not permit.
+    const brokenDeps = { query: () => { throw new Error('database unreachable'); } };
+    const failClosed = await FO.fulfillmentAllowed(ctx, { orderRef: 'ABZ-Q-2026-0042' }, brokenDeps);
+    if (!failClosed.allowed && failClosed.reason === 'check_failed') {
+      ok('FAILS CLOSED: a check that cannot be evaluated refuses the shipment');
+    } else bad(`fail-closed returned ${JSON.stringify(failClosed)}`);
+
+    // Stand the fixture company down again and remove exactly the rows this block created, by id.
+    await q(`UPDATE companies SET status='archived' WHERE id='co-chain-other'`);
+    await q(`DELETE FROM financial_reconciliation_tasks WHERE id = ANY($1)`, [[t1.task.id, t2.task.id]]);
+    await q(`DELETE FROM agent_company_assignments WHERE agent_name = $1`, [AGENT]);
+  }
+
   await client.end();
   stopCluster();
   if (fail) { console.log(`\nFAIL  ${fail} assertion(s) failed`); process.exit(1); }

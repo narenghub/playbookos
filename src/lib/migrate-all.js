@@ -631,6 +631,14 @@ const SCHEMA_STEPS = [
     run: (q) => require('./office/commercial-records').migrateCommercialRecords(q),
   },
   {
+    name: 'office financial ownership (agent mapping, reconciliation tasks)',
+    required: true,
+    // AFTER the commercial records, because fulfillmentAllowed() asks commercial-chain for an
+    // order's balance, and before anything that would ship: a reconciliation task is what stops
+    // goods leaving against an order whose money was never recorded.
+    run: (q) => require('./office/financial-ownership').migrateFinancialOwnership(q),
+  },
+  {
     name: 'office commercial lifecycle links',
     required: true,
     run: (q) => require('./office/commercial-lifecycle').migrateCommercialLifecycle({ query: q }),

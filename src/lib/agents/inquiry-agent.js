@@ -1682,16 +1682,19 @@ async function markPaymentReceived(inquiryId, { amount } = {}) {
   // unique index on (company_id, invoice_id, reference) is what stops a redelivery from doubling
   // the receivable and chasing a customer for money they already paid.
   let moneyRecord = { ok: false, error: 'not attempted' };
+  let moneyCtx = null;
   try {
-    const CM = require('../office/commercial-manager');
-    const co = await CM.resolveSoleCompanyForAgent({ query });
+    // Through the EXPLICIT MAPPING first, falling back to the sole-company rule only for an
+    // unmapped agent. Before this, a second active company made every money path refuse with
+    // `ambiguous_company` while orders carried on — correct refusal, silent books.
+    const FO = require('../office/financial-ownership');
+    const co = await FO.resolveCompanyForAgent(AGENT, { query });
     if (co.refusal) {
-      moneyRecord = { ok: false, error: `company unresolved: ${co.refusal}` };
+      moneyRecord = { ok: false, error: `company unresolved: ${co.refusal}`, detail: co.detail };
     } else {
       const CHAIN = require('../office/commercial-chain');
-      // resolveSoleCompanyForAgent returns { companyId }. Named exactly, with no fallback: a
-      // fallback here would silently build a context around an undefined company.
       const ctx = Object.freeze({ companyId: co.companyId });
+      moneyCtx = ctx;
       moneyRecord = await CHAIN.recordConfirmedOrderMoney(ctx, {
         orderRef: inq.quote_ref || orderId,
         customerName: inq.buyer_company || inq.buyer_name || inq.buyer_email || 'Customer',
@@ -1708,9 +1711,24 @@ async function markPaymentReceived(inquiryId, { amount } = {}) {
   }
   if (!moneyRecord.ok) {
     console.error('[inquiry] money record failed for', inquiryId, '—', moneyRecord.error);
+    // A DURABLE TASK, not just a log line. A console error and an activity row are where a
+    // financial failure goes to be forgotten; this one sits in a queue until somebody closes it,
+    // AND it blocks shipment, so goods cannot leave against an order whose money was never written.
+    if (moneyCtx) {
+      const FO = require('../office/financial-ownership');
+      const t = await FO.openReconciliationTask(moneyCtx, {
+        orderRef: inq.quote_ref || orderId, inquiryId, stage: 'payment',
+        amountCents: Math.round((amount || advance) * 100),
+        error: moneyRecord.error || 'unknown',
+      }, { query });
+      if (!t.ok) console.error('[inquiry] reconciliation task ALSO failed:', t.error);
+    } else {
+      console.error('[inquiry] no company context, so no reconciliation task could be opened for',
+        inquiryId, '— this payment is recorded NOWHERE but in this log');
+    }
     await logAgentActivity({ agent_name: AGENT, action_type: 'money_record_failed',
       reasoning: `Payment for ${inquiryId} was taken but no invoice/payment record was written: `
-        + `${moneyRecord.error}. The order proceeded; the books did not.`,
+        + `${moneyRecord.error}. A reconciliation task was opened and fulfillment is blocked.`,
       source_kpi: 'kpi-sg-sales', output_summary: `inquiry=${inquiryId} order=${orderId}` }).catch(() => {});
   }
 
@@ -1774,11 +1792,32 @@ async function markShipped(inquiryId, { carrier = null, trackingNumber = null, s
   const qtyStr = `${inq.quantity_requested || ''}${inq.quantity_unit || ''}`;
   const orderRef = inq.quote_ref || inq.order_id;
 
+  // ── THE BOOKS MUST HAVE CLOSED BEFORE THE GOODS LEAVE ────────────────────
+  //
+  // A shipment is irreversible. Sending goods against an order whose payment was never recorded
+  // means the only record that anything is owed is the one that failed — so this refuses on an open
+  // reconciliation task or a missing invoice, and FAILS CLOSED if the check cannot be evaluated.
+  const FO = require('../office/financial-ownership');
+  const gate = await (async () => {
+    const co = await FO.resolveCompanyForAgent(AGENT, { query });
+    if (co.refusal) {
+      return { allowed: false, reason: co.refusal,
+        detail: `company unresolved (${co.refusal}), so whether this order is paid cannot be `
+          + 'established. Refusing to ship rather than assuming.' };
+    }
+    return FO.fulfillmentAllowed(Object.freeze({ companyId: co.companyId }), { orderRef }, { query });
+  })();
+  if (!gate.allowed) {
+    await logAgentActivity({ agent_name: AGENT, action_type: 'shipment_blocked',
+      reasoning: `Shipment of ${orderRef} BLOCKED: ${gate.reason}. ${gate.detail || ''}`,
+      source_kpi: 'kpi-sg-sales', output_summary: `inquiry=${inquiryId} reason=${gate.reason}` }).catch(() => {});
+    return { ok: false, refused: gate.reason, detail: gate.detail, blocked_by_finance: true };
+  }
+
   let record = { ok: false, error: 'not attempted' };
   let balance = null;
   try {
-    const CM = require('../office/commercial-manager');
-    const co = await CM.resolveSoleCompanyForAgent({ query });
+    const co = await FO.resolveCompanyForAgent(AGENT, { query });
     if (co.refusal) record = { ok: false, error: `company unresolved: ${co.refusal}` };
     else {
       const CHAIN = require('../office/commercial-chain');
@@ -1834,8 +1873,8 @@ async function markDelivered(inquiryId, { deliveredAt = null } = {}) {
 
   let record = { ok: false, error: 'not attempted' };
   try {
-    const CM = require('../office/commercial-manager');
-    const co = await CM.resolveSoleCompanyForAgent({ query });
+    const FO = require('../office/financial-ownership');
+    const co = await FO.resolveCompanyForAgent(AGENT, { query });
     if (co.refusal) record = { ok: false, error: `company unresolved: ${co.refusal}` };
     else {
       const REC = require('../office/commercial-records');
@@ -1875,8 +1914,8 @@ async function recordBalancePayment(inquiryId, { amount = null, method = 'other'
   const total = Math.round(inq.order_value_usd || 0);
 
   try {
-    const CM = require('../office/commercial-manager');
-    const co = await CM.resolveSoleCompanyForAgent({ query });
+    const FO = require('../office/financial-ownership');
+    const co = await FO.resolveCompanyForAgent(AGENT, { query });
     if (co.refusal) return { ok: false, error: `company unresolved: ${co.refusal}` };
     const CHAIN = require('../office/commercial-chain');
     const ctx = Object.freeze({ companyId: co.companyId });
