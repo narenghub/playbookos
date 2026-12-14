@@ -11,7 +11,8 @@ const { reviewValuation, unadjustedIndication } = require('./valuation');
 const { blankScope } = require('./renovation');
 const { scoreOpportunity, DEFAULT_WEIGHTS } = require('./scoring');
 const { compareStrategies } = require('./strategies');
-const { SCREENING_ASSUMPTIONS, ILLINOIS_ASSESSMENT_LEVEL } = require('./pilot');
+const { SCREENING_ASSUMPTIONS } = require('./pilot');
+const { assessorImpliedValue } = require('./assessment');
 const POLICY = require('./policy');
 const { miles } = require('./connectors/lake-tax-parcels');
 
@@ -222,7 +223,9 @@ async function dossierCore(q, propertyId, { today, availableCapitalCents = null 
   const reno = renovationFor(d);
   const gates = gatesFor(d);
   const S = SCREENING_ASSUMPTIONS;
-  const assessed = d.facts.assessed_value ? Math.round(d.facts.assessed_value / ILLINOIS_ASSESSMENT_LEVEL) : null;
+  // County- and class-specific (Cook classifies at 10%/25%, the rest of Illinois at ⅓); null when it cannot be derived.
+  const assessed = assessorImpliedValue({ state: d.p.state, county: d.p.county, propertyClass: d.facts.property_class,
+    value: d.facts.assessed_value, valueKind: 'assessed' }).value;
   const strategies = compareStrategies({ valuation: arv, as_is_value_cents: asIs.scenarios ? asIs.scenarios.conservative * 100 : (assessed ? assessed * 100 : null),
     renovation: reno, min_profit_cents: S.min_profit_cents, available_capital_cents: availableCapitalCents, assignment_permitted: false, rental: null,
     costs: { holding_months: S.holding_months, holding_cost_monthly_cents: S.holding_cost_monthly_cents, financing_cost_cents: S.financing_cost_cents,

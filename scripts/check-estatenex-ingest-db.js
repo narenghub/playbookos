@@ -183,6 +183,44 @@ async function main() {
     const kept = (await q(`SELECT raw_content FROM estatenex_external_reports WHERE id=$1`, [rep.report_id])).rows[0].raw_content;
     if (rep.claims === 1 && before === after && /synthetic/.test(kept)) ok('an AI report is kept verbatim; its address becomes 1 unverified claim and NO property');
     else bad(`report: ${JSON.stringify(rep)} properties ${before}→${after}`);
+
+    // ── 6. Cook lis pendens manual import — SYNTHETIC rows only (fixture PINs, 99… document numbers) ──
+    const cx_CLERK = 'https://cookcountyclerkil.gov/recordings/fx';
+    const cx_lp = 'source_url,observed_on,document_number,recorded_on,pin,address,city,zip,case_number,filed_on,plaintiff,mortgage_documents,property_class,living_sqft,year_built,assessed_value,assessment_year\n'
+      + `${cx_CLERK},2026-12-09,9933400001,2026-11-30,99-99-999-001-0000,1 Fixture Ave,Chicago,60601,2099CH00001,2026-11-17,Fixture Bank NA,9921400001;9921400002,203,1100,1955,22000,2026\n`
+      + `${cx_CLERK},2026-12-09,9933400002,2026-11-30,99-99-999-002-0000,2 Fixture Ave,Chicago,60601,,,Fixture Servicer LLC,,,,,,\n`;
+    let lpRefused = false;
+    try { await imports.importLisPendensCsv(q, { csvText: cx_lp, filename: 'fx-cx_lp.csv', importedBy: user }); } catch (e) { lpRefused = /pending_review/.test(e.message); }
+    if (lpRefused && await n(`SELECT COUNT(*)::int n FROM estatenex_distress_signals`) === 0) ok('Cook lis pendens: refused while the Clerk source is pending review — nothing stored');
+    else bad('a lis pendens import was accepted before the Clerk permission');
+    await q(`UPDATE estatenex_sources SET access_status='manual_only' WHERE key='il_cook_clerk_recordings'`);
+    const cx_l1 = await imports.importLisPendensCsv(q, { csvText: cx_lp, filename: 'fx-cx_lp.csv', importedBy: user });
+    const cx_lpProp = (await q(`SELECT p.id, p.county, p.identity_status FROM estatenex_properties p JOIN estatenex_source_records r ON r.property_id = p.id
+                             WHERE r.external_id = 'LP|9933400001'`)).rows[0];
+    if (cx_l1.imported === 2 && cx_l1.properties_created === 2 && cx_l1.signals_created === 2 && cx_lpProp && cx_lpProp.county === 'Cook')
+      ok('Cook lis pendens: 2 synthetic rows → 2 Cook properties, 2 lis_pendens signals'); else bad(`lis pendens import: ${JSON.stringify(cx_l1)}`);
+    const cx_fc = (await q(`SELECT case_number, filed_on::text, lis_pendens_recorded_on::text, verification_status FROM estatenex_foreclosure_cases WHERE case_number='2099CH00001'`)).rows[0];
+    if (cx_fc && cx_fc.filed_on === '2026-11-17' && cx_fc.lis_pendens_recorded_on === '2026-11-30' && cx_fc.verification_status === 'unverified' && cx_l1.cases_recorded === 1)
+      ok('the foreclosure case keeps filing and recording dates, unverified; a row with no case number creates no case'); else bad(`case: ${JSON.stringify(cx_fc)}`);
+    const cx_sigDate = (await q(`SELECT signal_date::text d, details FROM estatenex_distress_signals WHERE source_ref='9933400001'`)).rows[0];
+    if (cx_sigDate && cx_sigDate.d === '2026-11-30' && cx_sigDate.details.plaintiff_statement_only === true) ok('the signal is dated the RECORDING date and marks the plaintiff text as a statement'); else bad(`signal: ${JSON.stringify(cx_sigDate)}`);
+    const cx_mfacts = await q(`SELECT field, value_text, verification_status, note FROM estatenex_property_facts WHERE property_id=$1 AND field LIKE 'recorded_mortgage%' ORDER BY field`, [cx_lpProp.id]);
+    const cx_noAmount = await n(`SELECT COUNT(*)::int n FROM estatenex_property_facts WHERE property_id=$1 AND field='recorded_mortgage_amount'`, [cx_lpProp.id]);
+    if (cx_mfacts.rows.length === 2 && cx_mfacts.rows.every((f) => f.verification_status === 'unverified' && /not an amount/.test(f.note)) && cx_noAmount === 0)
+      ok('mortgage documents are stored as references, never as an amount or balance'); else bad(`mortgage facts: ${JSON.stringify(cx_mfacts.rows)}`);
+    const cx_tasks = await n(`SELECT COUNT(*)::int n FROM estatenex_research_tasks WHERE property_id=$1 AND task_type IN ('ownership_research','sale_and_listing_check')`, [cx_lpProp.id]);
+    const cx_ownerRows = await n(`SELECT COUNT(*)::int n FROM estatenex_ownership_records WHERE property_id=$1`, [cx_lpProp.id]);
+    if (cx_tasks === 2 && cx_ownerRows === 0 && cx_lpProp.identity_status === 'provisional') ok('two research tasks are opened; no ownership record and no verified identity are created'); else bad(`cx_tasks ${cx_tasks}, owners ${cx_ownerRows}, identity ${cx_lpProp.identity_status}`);
+    const cx_lpAgain = await imports.importLisPendensCsv(q, { csvText: cx_lp, filename: 'fx-cx_lp.csv', importedBy: user });
+    const cx_lp2 = cx_lp.replace('fx-lp', 'fx-cx_lp2').replace('2026-12-09,9933400002', '2026-12-10,9933400002');
+    const cx_l2 = await imports.importLisPendensCsv(q, { csvText: cx_lp2, filename: 'fx-cx_lp2.csv', importedBy: user });
+    const cx_sigs = await n(`SELECT COUNT(*)::int n FROM estatenex_distress_signals`);
+    const cx_tasks2 = await n(`SELECT COUNT(*)::int n FROM estatenex_research_tasks WHERE task_type IN ('ownership_research','sale_and_listing_check')`);
+    if (cx_lpAgain.duplicate && cx_l2.properties_created === 0 && cx_sigs === 2 && cx_tasks2 === 4) ok('re-import: identical file refused; a later file for the same documents adds no property, signal or task');
+    else bad(`re-import: dup ${cx_lpAgain.duplicate} created ${cx_l2.properties_created} signals ${cx_sigs} cx_tasks ${cx_tasks2}`);
+    const cx_badLp = await imports.importLisPendensCsv(q, { csvText: cx_lp.split('\n')[0] + '\nhttps://aggregator.example/x,2026-12-09,12,2026-12-20,nope,,Chicago\n', filename: 'fx-bad-cx_lp.csv', importedBy: user });
+    if (cx_badLp.imported === 0 && /must be on/.test(JSON.stringify(cx_badLp.errors)) && /recorded_on is after/.test(JSON.stringify(cx_badLp.errors))) ok('a row from the wrong host, with a bad document number or a future recording, is rejected');
+    else bad(`bad cx_lp: ${JSON.stringify(cx_badLp.errors)}`);
   } finally { await pool.end(); }
 }
 

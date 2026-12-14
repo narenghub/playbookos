@@ -26,6 +26,7 @@ const SCREENING_ASSUMPTIONS = Object.freeze({
   financing_cost_cents: 0, financing_note: 'cash purchase assumed; no lender terms exist',
   acquisition_closing_cents: 300000, resale_cost_bps: 700, min_profit_cents: 3000000, min_profit_note: 'Master Plan minimum projected flip profit',
 });
+const { assessorImpliedValue } = require('./assessment');
 const ILLINOIS_ASSESSMENT_LEVEL = 1 / 3;   // 35 ILCS 200/9-145: non-farm property assessed at 33⅓% of fair cash value
 
 async function researchQueue(q, { today, size = 10 }) {
@@ -112,12 +113,14 @@ async function researchProperty(q, { client, propertyId, pin, today, by, runId }
   out.steps.push({ step: 'preliminary_indication', result: ind ? `$${ind.indication.toLocaleString('en-US')} (range $${ind.low.toLocaleString('en-US')}–$${ind.high.toLocaleString('en-US')})` : 'not possible — fewer than three comparables or size unknown' });
 
   // Preliminary underwriting: every input labelled. Seller obligations are UNKNOWN (null), never zero.
-  const assessorImplied = parcel.assess_total_taxyr ? Math.round(parcel.assess_total_taxyr / ILLINOIS_ASSESSMENT_LEVEL) : null;
+  const implied = assessorImpliedValue({ state: 'IL', county: 'Lake', propertyClass: parcel.class_desc_pardat || parcel.prop_class_pardat,
+    value: parcel.assess_total_taxyr, valueKind: 'assessed' });
+  const assessorImplied = implied.value;
   const S = SCREENING_ASSUMPTIONS;
   const inputs = {
     strategy: 'fix_and_flip',
     ...(ind ? { arv: { cents: ind.indication * 100, basis: 'preliminary', source: `comparable-sales indication (${ind.comps_used} recorded sales, unadjusted)` } } : {}),
-    ...(assessorImplied ? { as_is_value: { cents: assessorImplied * 100, basis: 'preliminary', source: 'assessor-implied fair cash value (assessed ÷ ⅓) — an assessment, not a market value' } } : {}),
+    ...(assessorImplied ? { as_is_value: { cents: assessorImplied * 100, basis: 'preliminary', source: `${implied.label}: ${implied.basis}` } } : {}),
     renovation: { cents: S.renovation_cents, basis: 'estimate', source: S.renovation_note },
     contingency_bps: S.contingency_bps, holding_months: S.holding_months, holding_cost_monthly_cents: S.holding_cost_monthly_cents,
     financing_cost_cents: S.financing_cost_cents, acquisition_closing_cents: S.acquisition_closing_cents, resale_cost_bps: S.resale_cost_bps,
