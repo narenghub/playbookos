@@ -720,6 +720,9 @@ pf_step "a run records what it saw, and an abandoned run closes without losing a
 pf_step "the engine APPROVES a real package and still refuses a fixture one" node scripts/check-approval-positive-path-db.js
 # ENG-003: boot no longer applies DDL, so the app must start and work as a restricted role.
 pf_step "the app starts and works with no superuser and no DDL (ENG-003)" node scripts/check-startup-without-ddl.js
+# The boot readiness list is only ever as good as its enumeration — twice now a migrated table was
+# missing from it and /health called that database ready. A new office table must now be a decision.
+pf_step "boot readiness names every office table it was given, or says why not" node scripts/check-schema-ready-enumeration.js
 # The product, end to end over HTTP: import, documents, feasibility, deadline, decision, export.
 pf_step "PRPA runs end to end over HTTP on real SAM.gov records" node scripts/prpa-e2e-demo.js
 # A page that throws on load still photographs; this asserts what rendered.
