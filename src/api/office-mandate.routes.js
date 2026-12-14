@@ -1091,4 +1091,138 @@ router.get('/office/commercial/finance', authMiddleware, adminOnly, async (req, 
   res.json(out);
 });
 
+// ── WHAT IS STOPPING COMMERCIAL EXECUTION, ANSWERED BY ASKING THE GUARDS ────
+//
+// Founder directive 2026-12-14 item 4: "Resolve the communication HOLD versus internal discovery
+// conflict." The separation already exists in code — internal discovery runs under the workflow
+// `commercial-discovery` while outreach runs under `governed-rfq-release`, `demand-pipeline` and
+// `legacy-commercial-offer-email`, so a hold on outreach does not touch discovery.
+//
+// What did NOT exist is any way for the founder to SEE that, which is the whole conflict: the only
+// signal that discovery was idle was a JSON advisory on /health that nobody reads, so an idle
+// worker and a held worker looked identical from the outside.
+//
+// This route answers the question by CALLING THE REAL GUARDS rather than describing them:
+// checkStopped for each capability's own scope, the objective row the worker actually opens its run
+// against, the connector the meter actually reads. A description of a guard is the defect class this
+// codebase keeps correcting; an answer from the guard is a measurement.
+//
+//   GET /office/commercial/commissioning     (authenticated, admin)
+//
+// READ ONLY. It changes nothing and holds nothing — it reports.
+router.get('/office/commercial/commissioning', authMiddleware, adminOnly, async (req, res) => {
+  const companyId = await resolveCompany(res);
+  if (!companyId) return;
+
+  const AUT = require('../lib/autonomy');
+  const deps = { query };
+  const out = { ok: true, company_id: companyId, capabilities: [], blockers: [], stops: [] };
+
+  const ask = async (label, scopes, consequential, note) => {
+    try {
+      const r = await AUT.checkStopped(scopes, { consequential, deps });
+      return { capability: label, stopped: !!(r && r.stopped),
+        because: (r && (r.reason || r.because)) || null, scopes, note };
+    } catch (e) {
+      // A guard that cannot be evaluated is reported as unknown, never as permitted. Treating an
+      // unreadable guard as "fine" is how a hold stops being a hold.
+      return { capability: label, stopped: null, because: `could not evaluate: ${e.message}`, scopes, note };
+    }
+  };
+
+  // The two halves of the founder's question, asked separately and on their own scopes.
+  out.capabilities.push(await ask('Internal discovery — reading public pages, no contact made',
+    { company: 'abiozen', workflow: 'commercial-discovery', agent: 'abiozen-commercial-discovery' },
+    true, 'Internal research. Sends nothing. Metered against a self-imposed daily ceiling.'));
+  out.capabilities.push(await ask('External commercial communication — email to a prospect',
+    { company: 'abiozen', workflow: 'governed-rfq-release', capability: 'email.send' },
+    true, 'HELD until authenticated founder activation. Nothing sends while this reads stopped.'));
+  out.capabilities.push(await ask('Commercial record keeping — invoices, payments, fulfillment',
+    { company: 'abiozen', workflow: 'commercial-records' },
+    true, 'Bookkeeping for orders already placed. Sends nothing.'));
+
+  try { out.stops = await AUT.listStops({ deps }); }
+  catch (e) { out.stops = { state: 'unreadable', error: e.message }; }
+
+  // ── THE BLOCKERS, EACH WITH THE ONE ACTION THAT CLEARS IT ────────────────
+  const blocker = (what, why, remedy, whose) => out.blockers.push({ what, why, remedy, whose });
+
+  // 1. The objective. The worker opens its agent_run against this row, and an objective that is not
+  //    active is deliberately not a licence to execute — so this is an authority gap, not a bug.
+  try {
+    // Through the kernel accessor, not inline SQL. check-office-scope-discipline.js caught the
+    // direct read and was right to: kernel SQL in a route is how scoping rules drift out of the one
+    // module that owns them. bootstrapObjectiveForContext is the existing deliberately-unscoped read.
+    const SCOPE = require('../lib/office/scope');
+    const row = await SCOPE.bootstrapObjectiveForContext('obj-abiozen-commercial-pipeline', deps);
+    const o = { rows: row ? [row] : [] };
+    if (!o.rows.length) {
+      blocker('The commercial objective does not exist',
+        'The discovery worker opens its run against obj-abiozen-commercial-pipeline. Without the '
+        + 'row it reads nothing — it is scheduled, metered, and idle.',
+        'Create it on this page, then activate it.', 'founder');
+    } else if (o.rows[0].status !== 'active') {
+      blocker(`The commercial objective is ${o.rows[0].status}, not active`,
+        'An objective that is not active is not a licence to execute. This is the authority gate '
+        + 'working, not a fault.',
+        'Activate it on this page.', 'founder');
+    }
+  } catch (e) { blocker('The objective could not be read', e.message, 'Check the database.', 'engineering'); }
+
+  // 2. The connector. reserveCalls refuses an unmetered source outright, so discovery cannot read a
+  //    page without it — by design.
+  try {
+    const c = await query(
+      `SELECT source_key, activated, daily_call_ceiling FROM source_connectors
+        WHERE source_key = 'institutional_cores'`);
+    if (!c.rows.length) {
+      blocker('The discovery connector is not registered',
+        'An unmetered source is refused outright — a read that cannot be accounted for does not happen.',
+        'Deploy the connector seed.', 'engineering');
+    } else if (!c.rows[0].activated) {
+      blocker('The discovery connector is registered but not activated',
+        'beginSync refuses an unactivated connector.',
+        'Activate it.', 'founder');
+    }
+  } catch (e) { blocker('The connector could not be read', e.message, 'Check the database.', 'engineering'); }
+
+  // 3. The commercial records. An ABSENT table and NO records are different facts, and reporting an
+  //    un-migrated environment as a company with no revenue is the error worth avoiding here.
+  for (const t of ['invoices', 'payments', 'commercial_fulfillments']) {
+    try {
+      const r = await query(`SELECT to_regclass($1) IS NOT NULL AS present`, [`public.${t}`]);
+      if (!r.rows[0] || r.rows[0].present !== true) {
+        blocker(`The ${t} table has not been migrated into this environment`,
+          'Migrations run in the release path, not on deploy, so code can be deployed while its '
+          + 'tables are not. This is NOT the same as having no records.',
+          "railway ssh --service playbookos 'node /app/scripts/migrate.js'", 'founder');
+      }
+    } catch (e) { blocker(`${t} could not be checked`, e.message, 'Check the database.', 'engineering'); }
+  }
+
+  // 4. Whether any prospect work has actually been persisted. Zero is a legitimate state before
+  //    commissioning and is reported as a fact rather than as a failure.
+  try {
+    // pipelineDepth is the existing accessor and gives more than a count: live, drafted and
+    // undrafted, which is what decides whether the pipeline needs replenishing.
+    const SCOPE = require('../lib/office/scope');
+    const depth = await SCOPE.pipelineDepth(Object.freeze({ companyId }), deps);
+    const total = (depth.live || 0);
+    out.persisted_prospects = total;
+    out.pipeline_depth = depth;
+    const p = { rows: [{ n: total }] };
+    if (p.rows[0].n === 0) {
+      blocker('No commercial prospects are persisted yet',
+        'The first-20 import has not been run, so the pipeline has nothing in it.',
+        'Run the import on this page, then Run Now.', 'founder');
+    }
+  } catch (e) { out.persisted_prospects = { state: 'unreadable', error: e.message }; }
+
+  out.summary = out.blockers.length === 0
+    ? 'Nothing is blocking autonomous commercial execution.'
+    : `${out.blockers.length} thing(s) block autonomous commercial execution; `
+      + `${out.blockers.filter((b) => b.whose === 'founder').length} need the founder.`;
+  res.json(out);
+});
+
 module.exports = router;

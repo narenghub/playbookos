@@ -1665,6 +1665,55 @@ async function markPaymentReceived(inquiryId, { amount } = {}) {
   }
   await query(`UPDATE inquiries SET status='in_production', payment_received_at=NOW(), order_id=$2, updated_at=NOW() WHERE id=$1`, [inquiryId, orderId]);
 
+  // ── THE MONEY BECOMES A RECORD, BEFORE ANYONE IS TOLD A BALANCE EXISTS ────
+  //
+  // Until 2026-12-14 this function recorded a customer's payment as `payment_confirmed = 1` — a
+  // boolean with no amount, date, method or reference — plus the sentence "advance $12,500 paid" in
+  // a notes column. The email below then told the buyer "the remaining 50% balance is due before
+  // shipment", and NOTHING IN THE SYSTEM KNEW THAT BALANCE EXISTED. Collections had nothing to
+  // collect from, and revenue — which counts money collected — read zero while cash had arrived.
+  //
+  // Placed BEFORE the buyer confirmation deliberately: if the record is going to exist, it exists
+  // before the customer is told what they owe. Non-fatal, because a paid order and its confirmation
+  // must not fail because bookkeeping did — a failure is logged for a human instead of thrown.
+  //
+  // The reference is the idempotency key. markPaymentReceived is documented as safe to call more
+  // than once because Stripe may redeliver, so a stable per-advance reference plus the partial
+  // unique index on (company_id, invoice_id, reference) is what stops a redelivery from doubling
+  // the receivable and chasing a customer for money they already paid.
+  let moneyRecord = { ok: false, error: 'not attempted' };
+  try {
+    const CM = require('../office/commercial-manager');
+    const co = await CM.resolveSoleCompanyForAgent({ query });
+    if (co.refusal) {
+      moneyRecord = { ok: false, error: `company unresolved: ${co.refusal}` };
+    } else {
+      const CHAIN = require('../office/commercial-chain');
+      // resolveSoleCompanyForAgent returns { companyId }. Named exactly, with no fallback: a
+      // fallback here would silently build a context around an undefined company.
+      const ctx = Object.freeze({ companyId: co.companyId });
+      moneyRecord = await CHAIN.recordConfirmedOrderMoney(ctx, {
+        orderRef: inq.quote_ref || orderId,
+        customerName: inq.buyer_company || inq.buyer_name || inq.buyer_email || 'Customer',
+        customerEmail: inq.buyer_email || null,
+        orderTotalCents: Math.round(total * 100),
+        amountCents: Math.round((amount || advance) * 100),
+        method: 'other',
+        reference: `inquiry:${inquiryId}:advance`,
+        recordedBy: AGENT,
+      }, { query });
+    }
+  } catch (e) {
+    moneyRecord = { ok: false, error: e && e.message ? e.message : String(e) };
+  }
+  if (!moneyRecord.ok) {
+    console.error('[inquiry] money record failed for', inquiryId, '—', moneyRecord.error);
+    await logAgentActivity({ agent_name: AGENT, action_type: 'money_record_failed',
+      reasoning: `Payment for ${inquiryId} was taken but no invoice/payment record was written: `
+        + `${moneyRecord.error}. The order proceeded; the books did not.`,
+      source_kpi: 'kpi-sg-sales', output_summary: `inquiry=${inquiryId} order=${orderId}` }).catch(() => {});
+  }
+
   // Buyer confirmation.
   await sendAndLog(inq, {
     subject: `Payment Confirmed — Order ${inq.quote_ref || ''} | Abiozen LLC`,
@@ -1689,6 +1738,179 @@ async function markPaymentReceived(inquiryId, { amount } = {}) {
 
   await logAgentActivity({ agent_name: AGENT, action_type: 'payment_received', reasoning: `Payment received for ${inquiryId} (${inq.quote_ref}) — order ${orderId} in production.`, source_kpi: 'kpi-sg-sales', output_summary: `inquiry=${inquiryId} order=${orderId} status=in_production amount=${amount || advance}` }).catch(() => {});
   return { ok: true, status: 'in_production', order_id: orderId, eta };
+}
+
+// ── SHIPMENT, DELIVERY AND THE BALANCE ──────────────────────────────────────
+//
+// `shipped` and `completed` have been in the inquiry status vocabulary, in OPEN_STATUSES and in the
+// funnel map since this agent was written — and NOTHING EVER SET THEM. Production was a dead end: an
+// order reached `in_production` and stopped there, so a buyer was told "estimated delivery is
+// <date>" by an agent that had no way to record that anything had shipped.
+//
+// These three close it. Each is idempotent on the inquiry's own status, because a courier webhook
+// and a human clicking the same button are the same event twice.
+//
+// NONE of them introduces a send path. Buyer notification goes through `sendAndLog`, the same gated
+// route every other buyer email uses, so external communication stays HELD until authenticated
+// founder activation and the records are written either way.
+
+/**
+ * Goods have left. Records the fulfillment, moves the inquiry to `shipped`, and tells the buyer the
+ * balance is due — which is now a real outstanding amount rather than a sentence in an email.
+ */
+async function markShipped(inquiryId, { carrier = null, trackingNumber = null, shippedAt = null } = {}) {
+  const inq = (await query('SELECT * FROM inquiries WHERE id=$1', [inquiryId])).rows[0];
+  if (!inq) return { error: 'inquiry not found' };
+  if (['shipped', 'completed'].includes(inq.status)) {
+    return { ok: true, already: true, status: inq.status };
+  }
+  if (!['payment_received', 'in_production'].includes(inq.status)) {
+    // Refused rather than forced: shipping something that was never paid for or produced is a
+    // business error, and recording it would make the books agree with the mistake.
+    return { ok: false, refused: 'not_in_production',
+      detail: `inquiry ${inquiryId} is ${inq.status}; only a paid or in-production order can ship` };
+  }
+  const when = shippedAt || new Date().toISOString();
+  const qtyStr = `${inq.quantity_requested || ''}${inq.quantity_unit || ''}`;
+  const orderRef = inq.quote_ref || inq.order_id;
+
+  let record = { ok: false, error: 'not attempted' };
+  let balance = null;
+  try {
+    const CM = require('../office/commercial-manager');
+    const co = await CM.resolveSoleCompanyForAgent({ query });
+    if (co.refusal) record = { ok: false, error: `company unresolved: ${co.refusal}` };
+    else {
+      const CHAIN = require('../office/commercial-chain');
+      const ctx = Object.freeze({ companyId: co.companyId });
+      const f = await CHAIN.openFulfillmentForOrder(ctx, {
+        orderRef,
+        description: `${inq.molecule_name || 'order'} ${qtyStr}`.trim(),
+        quantity: inq.quantity_requested ? Number(inq.quantity_requested) : null,
+        unit: inq.quantity_unit || null,
+        carrier, trackingNumber, status: 'shipped', shippedAt: when, createdBy: AGENT,
+      }, { query });
+      balance = await CHAIN.orderBalance(ctx, { orderRef }, { query });
+      record = { ok: true, fulfillment_id: f.fulfillment && f.fulfillment.id, created: f.created };
+    }
+  } catch (e) { record = { ok: false, error: e && e.message ? e.message : String(e) }; }
+  if (!record.ok) console.error('[inquiry] fulfillment record failed for', inquiryId, '—', record.error);
+
+  await query(`UPDATE orders SET status='shipped' WHERE id=$1`, [inq.order_id]).catch(() => {});
+  await query(`UPDATE inquiries SET status='shipped', updated_at=NOW() WHERE id=$1`, [inquiryId]);
+
+  const owed = balance && balance.balanceCents > 0
+    ? `$${(balance.balanceCents / 100).toLocaleString()}`
+    : null;
+  await sendAndLog(inq, {
+    subject: `Shipped — ${inq.quote_ref || ''} | Abiozen LLC`,
+    body: `Dear ${inq.buyer_name || 'Customer'},\n\nYour order has shipped`
+      + (carrier ? ` via ${carrier}` : '')
+      + (trackingNumber ? ` (tracking ${trackingNumber})` : '') + '.'
+      + (owed ? `\n\nThe remaining balance of ${owed} is now due.` : '')
+      + `\n\nThank you for your trust in Abiozen.\n\nWarm regards,\n${REP_NAME}\n${REP_TITLE}, Abiozen LLC`,
+  }).catch(() => {});
+
+  await logAgentActivity({ agent_name: AGENT, action_type: 'shipped',
+    reasoning: `Order ${orderRef} shipped${carrier ? ` via ${carrier}` : ''}.`
+      + (owed ? ` Balance ${owed} outstanding.` : ' Nothing outstanding.')
+      + (record.ok ? '' : ` Fulfillment record FAILED: ${record.error}`),
+    source_kpi: 'kpi-sg-sales',
+    output_summary: `inquiry=${inquiryId} order=${inq.order_id} status=shipped` }).catch(() => {});
+
+  return { ok: true, status: 'shipped', order_id: inq.order_id, balance, record };
+}
+
+/** Delivered. Closes the fulfillment and the inquiry. */
+async function markDelivered(inquiryId, { deliveredAt = null } = {}) {
+  const inq = (await query('SELECT * FROM inquiries WHERE id=$1', [inquiryId])).rows[0];
+  if (!inq) return { error: 'inquiry not found' };
+  if (inq.status === 'completed') return { ok: true, already: true, status: 'completed' };
+  if (inq.status !== 'shipped') {
+    return { ok: false, refused: 'not_shipped',
+      detail: `inquiry ${inquiryId} is ${inq.status}; delivery follows shipment` };
+  }
+  const orderRef = inq.quote_ref || inq.order_id;
+
+  let record = { ok: false, error: 'not attempted' };
+  try {
+    const CM = require('../office/commercial-manager');
+    const co = await CM.resolveSoleCompanyForAgent({ query });
+    if (co.refusal) record = { ok: false, error: `company unresolved: ${co.refusal}` };
+    else {
+      const REC = require('../office/commercial-records');
+      const ctx = Object.freeze({ companyId: co.companyId });
+      const f = (await query(
+        `SELECT id FROM commercial_fulfillments WHERE company_id=$1 AND order_ref=$2 ORDER BY created_at LIMIT 1`,
+        [co.companyId, String(orderRef)])).rows[0];
+      if (!f) record = { ok: false, error: 'no fulfillment to mark delivered' };
+      else {
+        await REC.markDelivered(ctx, { fulfillmentId: f.id, deliveredAt }, { query });
+        record = { ok: true, fulfillment_id: f.id };
+      }
+    }
+  } catch (e) { record = { ok: false, error: e && e.message ? e.message : String(e) }; }
+  if (!record.ok) console.error('[inquiry] delivery record failed for', inquiryId, '—', record.error);
+
+  await query(`UPDATE orders SET status='completed' WHERE id=$1`, [inq.order_id]).catch(() => {});
+  await query(`UPDATE inquiries SET status='completed', updated_at=NOW() WHERE id=$1`, [inquiryId]);
+  await logAgentActivity({ agent_name: AGENT, action_type: 'delivered',
+    reasoning: `Order ${orderRef} delivered.` + (record.ok ? '' : ` Record FAILED: ${record.error}`),
+    source_kpi: 'kpi-sg-sales',
+    output_summary: `inquiry=${inquiryId} order=${inq.order_id} status=completed` }).catch(() => {});
+  return { ok: true, status: 'completed', order_id: inq.order_id, record };
+}
+
+/**
+ * The balance arrived. This is the half of the money the quotation email has always promised and
+ * that nothing recorded until now.
+ *
+ * The reference is per-inquiry and distinct from the advance's, so the advance and the balance are
+ * two real payments while a redelivery of either is still one.
+ */
+async function recordBalancePayment(inquiryId, { amount = null, method = 'other', reference = null } = {}) {
+  const inq = (await query('SELECT * FROM inquiries WHERE id=$1', [inquiryId])).rows[0];
+  if (!inq) return { error: 'inquiry not found' };
+  const orderRef = inq.quote_ref || inq.order_id;
+  const total = Math.round(inq.order_value_usd || 0);
+
+  try {
+    const CM = require('../office/commercial-manager');
+    const co = await CM.resolveSoleCompanyForAgent({ query });
+    if (co.refusal) return { ok: false, error: `company unresolved: ${co.refusal}` };
+    const CHAIN = require('../office/commercial-chain');
+    const ctx = Object.freeze({ companyId: co.companyId });
+
+    const before = await CHAIN.orderBalance(ctx, { orderRef }, { query });
+    if (!before) return { ok: false, error: `no invoice exists for ${orderRef}` };
+    // Default to settling exactly what is outstanding, so a caller that knows only "they paid the
+    // balance" cannot overpay the invoice by guessing.
+    const cents = amount === null ? before.balanceCents : Math.round(amount * 100);
+    if (cents <= 0) return { ok: true, already: true, balance: before };
+
+    const paid = await CHAIN.recordOrderPayment(ctx, {
+      orderRef,
+      customerName: inq.buyer_company || inq.buyer_name || inq.buyer_email || 'Customer',
+      customerEmail: inq.buyer_email || null,
+      orderTotalCents: Math.round(total * 100),
+      amountCents: cents,
+      method,
+      reference: reference || `inquiry:${inquiryId}:balance`,
+      recordedBy: AGENT,
+    }, { query });
+    const after = await CHAIN.orderBalance(ctx, { orderRef }, { query });
+
+    await logAgentActivity({ agent_name: AGENT, action_type: 'balance_received',
+      reasoning: `Balance for ${orderRef}: invoice is now ${paid.invoice && paid.invoice.status}.`
+        + (paid.duplicate ? ' (duplicate reference — nothing recorded twice)' : ''),
+      source_kpi: 'kpi-sg-sales',
+      output_summary: `inquiry=${inquiryId} balance_cents=${after && after.balanceCents}` }).catch(() => {});
+
+    return { ok: true, duplicate: paid.duplicate, invoice_status: paid.invoice && paid.invoice.status,
+      balance: after };
+  } catch (e) {
+    return { ok: false, error: e && e.message ? e.message : String(e) };
+  }
 }
 
 // Map a verified Stripe event to a payment confirmation. Returns a small summary.
@@ -1764,6 +1986,7 @@ module.exports = {
   receiveInquiry, sendFirstResponse, processInboundReply, generateQuote, escalateToHuman,
   handleFollowUp, runInquiryAgent, seedMoleculePricing, findPricing, classifyBuyer,
   pollSalesEmailbox, findStock, findDemand, handleAcceptance, markPaymentReceived, getPipeline,
+  markShipped, markDelivered, recordBalancePayment,
   handleStripeEvent, createStripePaymentLink,
   moleculeLabel, inquirySubject, moleculePhrase,
   // Exported for the malformed-CAS safety proof, so the check exercises the SHIPPED render
