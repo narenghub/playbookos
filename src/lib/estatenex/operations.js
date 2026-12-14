@@ -228,7 +228,7 @@ async function approveBudget(q, projectId, { by }) {
 }
 async function setProjectStatus(q, projectId, { status, date }) {
   const p = await projectRow(q, projectId);
-  const allowed = { budget_approved: ['in_progress', 'cancelled'], in_progress: ['complete'], planning: ['cancelled'] };
+  const allowed = { budget_approved: ['active', 'cancelled'], active: ['complete'], planning: ['cancelled'] };
   if (!(allowed[p.status] || []).includes(status)) throw new OpError(`${p.status} → ${status} is not permitted`);
   if (status === 'complete') {
     const ev = (await q(`SELECT kind, result FROM estatenex_renovation_events WHERE project_id = $1`, [projectId])).rows;
@@ -240,7 +240,7 @@ async function setProjectStatus(q, projectId, { status, date }) {
     if (missing.length) throw new OpError(`cannot complete the renovation: ${missing.join('; ')}`);
   }
   const d = date ? needDate(date, 'date') : null;
-  return (await q(`UPDATE estatenex_renovation_projects SET status = $2, started_on = CASE WHEN $2 = 'in_progress' THEN COALESCE($3::date, (NOW() AT TIME ZONE 'America/Chicago')::date) ELSE started_on END,
+  return (await q(`UPDATE estatenex_renovation_projects SET status = $2, started_on = CASE WHEN $2 = 'active' THEN COALESCE($3::date, (NOW() AT TIME ZONE 'America/Chicago')::date) ELSE started_on END,
       completed_on = CASE WHEN $2 = 'complete' THEN COALESCE($3::date, (NOW() AT TIME ZONE 'America/Chicago')::date) ELSE completed_on END, updated_at = NOW() WHERE id = $1 RETURNING *`,
   [projectId, status, d])).rows[0];
 }
@@ -256,7 +256,7 @@ async function recordRenovationEvent(q, projectId, { kind, title, result, eviden
 }
 async function requestChangeOrder(q, projectId, { lineId, newLineCategory, description, reason, amountCents, evidenceDocumentId, by }) {
   const p = await projectRow(q, projectId);
-  if (!['budget_approved', 'in_progress'].includes(p.status)) throw new OpError(`change orders apply after budget approval; the project is ${p.status}`);
+  if (!['budget_approved', 'active'].includes(p.status)) throw new OpError(`change orders apply after budget approval; the project is ${p.status}`);
   if (!Number.isSafeInteger(amountCents) || amountCents === 0) throw new OpError('amount_cents must be a non-zero integer', 400);
   if (lineId) {
     const l = await one(q, `SELECT budget_cents FROM estatenex_renovation_lines WHERE id = $1 AND project_id = $2`, [lineId, projectId]);
@@ -323,7 +323,7 @@ async function recordEntry(q, { propertyId, dealId, holdingId, category, amountC
     if (!Number.isSafeInteger(renovationLineId)) throw new OpError('a renovation expense names its budget line', 400);
     const l = await one(q, `SELECT l.budget_cents, l.status AS line_status, p.status, p.holding_id FROM estatenex_renovation_lines l JOIN estatenex_renovation_projects p ON p.id = l.project_id WHERE l.id = $1 FOR UPDATE OF l`, [renovationLineId]);
     if (!l || Number(l.holding_id) !== Number(holdingId)) throw new OpError('that budget line is not on this holding\'s renovation');
-    if (!['budget_approved', 'in_progress'].includes(l.status)) throw new OpError(`renovation spending needs an approved budget; the project is ${l.status}`);
+    if (!['budget_approved', 'active'].includes(l.status)) throw new OpError(`renovation spending needs an approved budget; the project is ${l.status}`);
     const spent = Number((await one(q, `SELECT COALESCE(SUM(CASE WHEN reverses_id IS NULL THEN amount_cents ELSE -amount_cents END),0)::bigint s FROM estatenex_ledger_entries WHERE renovation_line_id = $1`, [renovationLineId])).s);
     if (spent + amountCents > Number(l.budget_cents)) {
       throw new OpError(`over budget: this line has $${((Number(l.budget_cents) - spent) / 100).toFixed(2)} left; an approved change order must raise it first`);

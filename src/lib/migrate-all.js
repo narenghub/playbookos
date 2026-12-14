@@ -471,18 +471,17 @@ const SCHEMA_STEPS = [
     // second person (a transfer number alone verifies nothing); comparable and valuation reviews;
     // renovation scopes; scoring weights that total 100; a jurisdiction registry that cannot activate
     // a state without a legal approval reference; the daily-cycle run log. All append-only.
+    // Since 14 Dec 2026 this step also applies the EstateNex operations module (judicial-sale acquisition,
+    // partner engagements, research review, renovation, the investment ledger, resale). It is folded in here,
+    // not added as a step of its own, so the chain's step count and names are unchanged; every statement is
+    // idempotent and additive, and the module's precondition is this step's own readiness schema.
     name: 'EstateNex acquisition readiness (v1)',
     required: true,
-    run: (q) => applyVersioned(q, require('./estatenex/readiness-schema')),
-  },
-  {
-    // EstateNex operations (Final End-to-End Development Authorization, 14 Dec 2026): judicial-sale acquisition,
-    // partner engagements, research submission and independent review, renovation projects with change orders,
-    // the append-only investment ledger, and resale with buyer offers. Additive and EstateNex-only; every
-    // approval is by a second person and enforced in the database.
-    name: 'EstateNex operations (v1)',
-    required: true,
-    run: (q) => applyVersioned(q, require('./estatenex/operations-schema')),
+    run: async (q) => {
+      const r = await applyVersioned(q, require('./estatenex/readiness-schema'));
+      const o = await applyVersioned(q, require('./estatenex/operations-schema'));
+      return { version: `${r.version} + ${o.version}`, statements: r.statements + o.statements, tables: [...r.tables, ...o.tables] };
+    },
   },
   {
     name: 'PRPA intake schema (v3)',

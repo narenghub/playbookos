@@ -235,7 +235,7 @@ async function exercise(query) {
   expect('D21 flooring $8,000 exactly at budget', await spend(flooring, 8000, '2027-02-20'), 200);
   expect('D22 an inspection without its report is refused', await post(`/renovation/${pr.id}/events`, { kind: 'inspection', title: 'FX final', result: 'pass' }), 400);
   expect('D23 a before photo with the photo', await post(`/renovation/${pr.id}/events`, { kind: 'before_photo', title: 'FX kitchen before', evidence_document_id: await up(P1, 'photo') }), 200);
-  expect('D24 start work', await post(`/renovation/${pr.id}/status`, { status: 'in_progress' }), 200);
+  expect('D24 start work', await post(`/renovation/${pr.id}/status`, { status: 'active' }), 200);
   expect('D25 completing without inspection or after photos is refused', await post(`/renovation/${pr.id}/status`, { status: 'complete' }), 409);
   expect('D26 the sale cannot be prepared while the renovation is open', await post(`/holdings/${H1}/disposition`, {}), 409);
   await post(`/renovation/${pr.id}/events`, { kind: 'inspection', title: 'FX final inspection', result: 'fail', evidence_document_id: await up(P1, 'inspection_report') });

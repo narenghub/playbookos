@@ -42,7 +42,7 @@ const AUCTION_GRAPH = Object.freeze({
 });
 const ASSIGNMENT_STATUSES = ['proposed', 'approved', 'engaged', 'released', 'rejected'];
 const REVIEW_STATUSES = ['submitted', 'approved', 'returned'];
-const PROJECT_STATUSES = ['planning', 'budget_approved', 'in_progress', 'complete', 'cancelled'];
+const PROJECT_STATUSES = ['planning', 'budget_approved', 'active', 'complete', 'cancelled'];
 const LINE_STATUSES = ['planned', 'in_progress', 'done', 'cancelled'];
 const CHANGE_ORDER_STATUSES = ['requested', 'approved', 'rejected'];
 const RENOVATION_EVENT_KINDS = ['milestone', 'inspection', 'progress', 'before_photo', 'after_photo', 'material', 'note'];
