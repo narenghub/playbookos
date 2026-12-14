@@ -1009,6 +1009,11 @@ const NAV_SECTIONS = [
     // the same authority seen from the other end - one decides a single action, the other a
     // class of them. Admin-only, like its sibling.
     {id:'autonomy', label:'Operating Policies', icon:'🛡️'},
+    // Commissioning and running the commercial workforce: the objective it works under, the
+    // communication HOLD, the import, Run Now, and what it has found. Placed after Operating
+    // Policies because it is the same authority seen from the operating end, and NOT first for
+    // the reason stated at the top of this section — firstNavPage() would move where admins land.
+    {id:'commercial-workforce', label:'Commercial Workforce', icon:'🏭'},
     {id:'spend', label:'AI Spend', icon:'💵'},
     {id:'performance', label:'Performance', icon:'🏆'},
   ]},
@@ -1199,7 +1204,10 @@ function passesPageReads(pageId, role, tiers) {
   // door that 403s, and a nav rule that let them THROUGH would be a disclosure change dressed as
   // a sidebar entry. Named here rather than given tier requirements because tiers describe
   // product reads, and this page is not a product's.
-  if (['decisions', 'spend', 'approvals', 'autonomy', 'workforce'].indexOf(pageId) !== -1) return role === 'admin' || role === 'super_admin';
+  // 'commercial-workforce' joins them because EVERY route it calls is adminOnly server-side —
+  // the mandate surface, the import, the Run Now action and the stop routes. A nav entry for a
+  // director would be a door whose only possible outcome is a 403.
+  if (['decisions', 'spend', 'approvals', 'autonomy', 'workforce', 'commercial-workforce'].indexOf(pageId) !== -1) return role === 'admin' || role === 'super_admin';
   // 'my-work' is for our own people. A PARTNER is not an employee and can never hold a row in the
   // workforce directory, so the server refuses them by design — and a nav entry whose only
   // possible outcome is a refusal is the thing the paragraph above exists to avoid. Hidden from
@@ -1232,7 +1240,7 @@ function passesPageReads(pageId, role, tiers) {
 // platform + me are NOT products: they render to the right of the product tabs, separated.
 const PRODUCTS = [
   { key:'abiozen',  label:'Abiozen',  icon:'🧪', kind:'product',
-    pages:['command-center','dashboard','workforce','decisions','approvals','autonomy','spend','performance','revenue','sales-pipeline','reorder-agent','inquiry-agent','apollo-outreach','email-engine','market-intelligence','procurement-agent','meet-agent','research-agent','clinical-demand-intelligence','research-institutions','lab-connect','lab-connect-agent','seo-intelligence','seo-content','linkedin-content','cphi-milan','scope-europe','prpa-command','prpa-tracker','federal-workflow'] },
+    pages:['command-center','dashboard','workforce','decisions','approvals','autonomy','spend','performance','revenue','sales-pipeline','reorder-agent','inquiry-agent','apollo-outreach','email-engine','market-intelligence','procurement-agent','meet-agent','research-agent','clinical-demand-intelligence','research-institutions','lab-connect','lab-connect-agent','seo-intelligence','seo-content','linkedin-content','cphi-milan','scope-europe','prpa-command','prpa-tracker','federal-workflow','commercial-workforce'] },
   { key:'golfnex',  label:'GolfNex',  icon:'⛳', kind:'product', pages:['content-studio','prospects'] },
   { key:'favly',    label:'Favly',    icon:'💇', kind:'product', pages:['prospects'] },
   { key:'linkabl',  label:'Linkabl',  icon:'🧑‍💼', kind:'product', pages:['prospects'] },
@@ -1992,7 +2000,7 @@ function navigate(page) {
   document.querySelectorAll('#nav-links a').forEach(a => a.classList.remove('active'));
   const el = document.getElementById('nav-'+page);
   if (el) el.classList.add('active');
-  const titles = {decisions:'Decision Queue',approvals:'Approvals',autonomy:'Operating Policies',spend:'AI Spend',dashboard:'Dashboard','command-center':'Command Center',workforce:'Workforce','agent-control':'Agent Control','ai-insights':'AI Insights','seo-intelligence':'SEO Intelligence','seo-content':'SEO Content','linkedin-content':'LinkedIn Content','my-work':'My Work','my-tasks':'My Tasks','performance':'Performance','my-performance':'My Performance','my-kpis':'My KPIs','my-activity':'My Activity',outreach:'Outreach',playbook:'Playbook',milestones:'Milestones',revenue:'Revenue & Orders','sales-pipeline':'Sales Pipeline','reorder-agent':'Reorder Agent','inquiry-agent':'Inquiry Agent','apollo-outreach':'Apollo Outreach',prospects:'Prospects','market-intelligence':'Market Intelligence','procurement-agent':'Procurement Agent','meet-agent':'Google Meet Agent','research-agent':'Research Agent','clinical-demand-intelligence':'Clinical Demand Intelligence','research-institutions':'Research Institutions','lab-connect':'LabConnect','lab-connect-agent':'LabConnect Agent','content-studio':'Content Studio','prpa-command':'Federal Pipeline','prpa-tracker':'Federal Contracts','federal-workflow':'Federal Workflow','cphi-milan':'CPHI Milan 2026','scope-europe':'SCOPE Europe 2026','aros-establishments':'FDA Establishments','sitenex-prospects':'SiteNex Prospects','sitenex-deals':'SiteNex Deals','sitenex-contracts':'SiteNex Contracts','sitenex-partners':'SiteNex Partners','sitenex-packages':'SiteNex Packages','estatenex-command':'EstateNex Command Center','estatenex-find':'Find Properties','estatenex-early':'Early Acquisition','estatenex-sources':'Sources and Approvals','estatenex-runs':'Collection History','estatenex-import':'Imports','email-engine':'Email Engine',team:'Team Management','decision-engine':'Automation Rules','employee-activity':'Employee Activity','sku-economics':'SKU Economics','data-pipeline':'Data Pipeline','execution-graph':'Execution Graph',settings:'Settings'};
+  const titles = {decisions:'Decision Queue',approvals:'Approvals',autonomy:'Operating Policies','commercial-workforce':'Commercial Workforce',spend:'AI Spend',dashboard:'Dashboard','command-center':'Command Center',workforce:'Workforce','agent-control':'Agent Control','ai-insights':'AI Insights','seo-intelligence':'SEO Intelligence','seo-content':'SEO Content','linkedin-content':'LinkedIn Content','my-work':'My Work','my-tasks':'My Tasks','performance':'Performance','my-performance':'My Performance','my-kpis':'My KPIs','my-activity':'My Activity',outreach:'Outreach',playbook:'Playbook',milestones:'Milestones',revenue:'Revenue & Orders','sales-pipeline':'Sales Pipeline','reorder-agent':'Reorder Agent','inquiry-agent':'Inquiry Agent','apollo-outreach':'Apollo Outreach',prospects:'Prospects','market-intelligence':'Market Intelligence','procurement-agent':'Procurement Agent','meet-agent':'Google Meet Agent','research-agent':'Research Agent','clinical-demand-intelligence':'Clinical Demand Intelligence','research-institutions':'Research Institutions','lab-connect':'LabConnect','lab-connect-agent':'LabConnect Agent','content-studio':'Content Studio','prpa-command':'Federal Pipeline','prpa-tracker':'Federal Contracts','federal-workflow':'Federal Workflow','cphi-milan':'CPHI Milan 2026','scope-europe':'SCOPE Europe 2026','aros-establishments':'FDA Establishments','sitenex-prospects':'SiteNex Prospects','sitenex-deals':'SiteNex Deals','sitenex-contracts':'SiteNex Contracts','sitenex-partners':'SiteNex Partners','sitenex-packages':'SiteNex Packages','estatenex-command':'EstateNex Command Center','estatenex-find':'Find Properties','estatenex-early':'Early Acquisition','estatenex-sources':'Sources and Approvals','estatenex-runs':'Collection History','estatenex-import':'Imports','email-engine':'Email Engine',team:'Team Management','decision-engine':'Automation Rules','employee-activity':'Employee Activity','sku-economics':'SKU Economics','data-pipeline':'Data Pipeline','execution-graph':'Execution Graph',settings:'Settings'};
   document.getElementById('page-title').textContent = titles[page] || page;
   if (productNavEnabled()) updateBreadcrumb(page);   // presentation-only chrome hook; no-op when flag OFF
   // keep the help panel's facts true rather than stale
@@ -2621,6 +2629,287 @@ window.prpaCommandPage = async function prpaCommandPage() {
 //
 // All of these are declared BEFORE `const pages = {` and attached with pages['...'] after it,
 // because a function declaration inside an object literal is a syntax error that kills the SPA.
+
+
+// ── COMMERCIAL WORKFORCE — THE FOUNDER COMMISSIONING SURFACE ────────────────
+//
+// Owner directive 2026-12-13 item 2: "I should not need DevTools Console, JavaScript commands, SQL
+// queries or SSH to operate my company. Expose the existing authenticated routes through the
+// existing Command Center or administration interface. Reuse existing routes and components. Do not
+// redesign the application."
+//
+// So this page ADDS NO ROUTE. Every button calls something that already existed and was already
+// behind authMiddleware + adminOnly:
+//
+//   GET  /api/office/mandate                              objective, campaigns, effective ceiling
+//   POST /api/office/mandate/objectives                   create the commercial objective
+//   POST /api/office/mandate/objectives/:id/activate      activate it
+//   POST /api/office/commercial/import-first20            the prospect import
+//   POST /api/office/commercial/discovery/run             Run Now
+//   GET  /api/autonomy/stops  ·  POST  ·  DELETE          the communication HOLD
+//
+// The procedure document gave these as fetch() calls to paste into a console. That was an honest
+// answer to "what are the exact calls" and a poor answer to "let me run my company", and the owner
+// is right that the second question is the one that matters.
+//
+// EVERY FUNCTION REACHED FROM AN onclick IS ASSIGNED TO window, as an async function EXPRESSION.
+// Annex B hoists a plain `function` out of a block but NOT an `async function`, so a block-scoped
+// async handler throws ReferenceError on click and does nothing visible — which has broken this
+// page's siblings before. Declared BEFORE `const pages = {` and attached with pages['...'] after it,
+// because a function declaration inside that object literal is a syntax error that kills the SPA.
+
+window._cwState = { mandate: null, stops: null, candidates: null, runs: null, busy: null, last: null };
+
+window.cwEsc = function cwEsc(v) {
+  if (v === null || v === undefined) return '';
+  return String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+};
+
+// The three scope keys the owner authorized on 2026-12-13. `demand-pipeline` is EXTERNAL
+// communication; it is deliberately NOT the discovery worker's scope, which is
+// `commercial-discovery` — the separation is proven by execution in check-discovery-run-db.js.
+window.CW_HOLD_SCOPES = ['governed-rfq-release', 'demand-pipeline', 'legacy-commercial-offer-email'];
+
+// ── API DOES NOT THROW ON A NON-2xx, AND THAT DECIDES THIS WHOLE FILE ───────
+//
+// `const API = (path, opts) => fetch('/api' + path, ...).then(r => r.json())`. A 401, a 409 or a
+// 500 arrives as a NORMAL RESOLVED VALUE carrying `{ error, code }`. The first version of this page
+// wrapped every call in try/catch and reported success from the resolved value — so a 409
+// `objective_exists` would have rendered as "done", and an expired session as a healthy office.
+//
+// This is the exact failure recorded above window.dqEsc in this same file: the Decision Queue
+// assumed a throw, production answered 503, and the error body flowed into the renderer. The
+// payload is therefore CHECKED, and catch is kept only for a genuine network failure.
+window.cwFailed = function cwFailed(r) {
+  if (!r || typeof r !== 'object') return 'no response body';
+  if (r.error) return String(r.error);
+  if (r.code && r.ok === false) return String(r.code) + (r.detail ? ' — ' + r.detail : '');
+  if (r.ok === false) return r.refusal || r.because || 'refused';
+  return null;
+};
+
+window.cwLoad = async function cwLoad() {
+  const out = {};
+  // Each read is independent and a failure is REPORTED, not swallowed: a surface that renders an
+  // empty section for an unreadable one tells the founder his office is idle when it is unreadable.
+  const read = async (path) => {
+    try {
+      const r = await API(path);
+      const bad = window.cwFailed(r);
+      return bad ? { unreadable: bad } : r;
+    } catch (e) {
+      return { unreadable: e.message };      // a genuine network failure, which API does throw on
+    }
+  };
+  out.mandate = await read('/office/mandate');
+  out.stops = await read('/autonomy/stops');
+  out.candidates = await read('/office/commercial/discovery/candidates?limit=25');
+  window._cwState.mandate = out.mandate;
+  window._cwState.stops = out.stops;
+  window._cwState.candidates = out.candidates;
+  return out;
+};
+
+window.cwAct = async function cwAct(what, fn) {
+  window._cwState.busy = what;
+  window.cwRender();
+  try {
+    const r = await fn();
+    const bad = window.cwFailed(r);
+    window._cwState.last = { what: what, ok: !bad, detail: bad ? { refused: bad, body: r } : r };
+  } catch (e) {
+    window._cwState.last = { what: what, ok: false, detail: { error: e.message } };
+  }
+  window._cwState.busy = null;
+  await window.cwLoad();
+  window.cwRender();
+};
+
+window.cwCreateObjective = async function cwCreateObjective() {
+  await window.cwAct('create the commercial objective', function () {
+    return API('/office/mandate/objectives', { method: 'POST', body: JSON.stringify({
+      id: 'obj-abiozen-commercial-pipeline',
+      objective: 'Discover, qualify and replenish commercial prospects for Abiozen LLC from public '
+        + 'sources, read-only, filing every finding for human review, with all external '
+        + 'communication held.',
+      priority: 'P1',
+      autonomyTier: 'supervised',
+      approvalPolicy: 'all_consequential',
+    }) });
+  });
+};
+
+window.cwActivateObjective = async function cwActivateObjective() {
+  await window.cwAct('activate the commercial objective', function () {
+    return API('/office/mandate/objectives/obj-abiozen-commercial-pipeline/activate', { method: 'POST' });
+  });
+};
+
+window.cwImport = async function cwImport() {
+  await window.cwAct('import the first-20 prospects', function () {
+    return API('/office/commercial/import-first20', { method: 'POST' });
+  });
+};
+
+window.cwRunNow = async function cwRunNow() {
+  await window.cwAct('run discovery now', function () {
+    return API('/office/commercial/discovery/run', { method: 'POST' });
+  });
+};
+
+window.cwHold = async function cwHold(scopeKey, on) {
+  const reason = on
+    ? 'External commercial communication remains on HOLD per founder directive 2026-12-13.'
+    : 'Founder lifted the hold from the Commercial Workforce surface.';
+  await window.cwAct((on ? 'hold ' : 'release ') + scopeKey, function () {
+    return API('/autonomy/stops', {
+      method: on ? 'POST' : 'DELETE',
+      body: JSON.stringify({ scope_type: 'workflow', scope_key: scopeKey, reason: reason }),
+    });
+  });
+};
+
+window.cwRender = function cwRender() {
+  const host = document.getElementById('page-content');
+  if (!host) return;
+  const st = window._cwState;
+  const E = window.cwEsc;
+  const m = st.mandate || {};
+  const TH = 'style="text-align:left;padding:6px 10px;border-bottom:1px solid var(--line);font-size:11px;color:var(--gray);text-transform:uppercase"';
+  const TD = 'style="padding:6px 10px;border-bottom:1px solid var(--line);font-size:13px"';
+
+  function card(title, inner) {
+    return '<div style="border:1px solid var(--line);border-radius:8px;padding:14px;margin-bottom:14px">'
+      + '<div style="font-size:12px;color:var(--gray);text-transform:uppercase;margin-bottom:10px">' + E(title) + '</div>'
+      + inner + '</div>';
+  }
+  function btn(label, call, disabled) {
+    return '<button onclick="' + call + ';return false"' + (disabled ? ' disabled' : '')
+      + ' style="padding:7px 12px;margin-right:8px;border:1px solid var(--line);border-radius:6px;'
+      + 'background:' + (disabled ? 'var(--line)' : '#fff') + ';cursor:' + (disabled ? 'default' : 'pointer')
+      + ';font-size:13px">' + E(label) + '</button>';
+  }
+  function unreadable(o) {
+    return o && o.unreadable
+      ? '<div style="color:#9A2B2A;font-size:13px">unreadable — ' + E(o.unreadable) + '</div>'
+      : null;
+  }
+
+  // ── 1. THE OBJECTIVE ─────────────────────────────────────────────────────
+  var objHtml = unreadable(m);
+  if (!objHtml) {
+    var objs = (m.objectives && Array.isArray(m.objectives)) ? m.objectives : [];
+    var commercial = objs.filter(function (o) { return o.id === 'obj-abiozen-commercial-pipeline'; })[0];
+    if (!commercial) {
+      objHtml = '<p style="font-size:13px;margin:0 0 10px">No commercial objective exists. The worker '
+        + 'opens every run against it and <b>reads nothing at all</b> without one — correctly, but '
+        + 'silently.</p>' + btn('Create objective', 'window.cwCreateObjective()', st.busy);
+    } else if (commercial.status !== 'active') {
+      objHtml = '<p style="font-size:13px;margin:0 0 10px">Objective exists as <b>' + E(commercial.status)
+        + '</b>. A draft grants nothing — resolveObjectiveContext refuses any objective that is not '
+        + 'active, so the worker keeps refusing.</p>'
+        + btn('Activate objective', 'window.cwActivateObjective()', st.busy);
+    } else {
+      objHtml = '<p style="font-size:13px;margin:0">Active · autonomy <b>' + E(commercial.autonomy_tier)
+        + '</b> · approvals <b>' + E(commercial.approval_policy) + '</b>. Every consequential action '
+        + 'still stops for you.</p>';
+    }
+  }
+
+  // ── 2. THE COMMUNICATION HOLD ────────────────────────────────────────────
+  var holdHtml = unreadable(st.stops);
+  if (!holdHtml) {
+    var stops = (st.stops && Array.isArray(st.stops.stops)) ? st.stops.stops
+      : (Array.isArray(st.stops) ? st.stops : []);
+    var held = {};
+    stops.forEach(function (s) { if (s.scope_type === 'workflow') held[s.scope_key] = s; });
+    holdHtml = '<table style="width:100%;border-collapse:collapse"><tr><th ' + TH + '>scope</th><th '
+      + TH + '>state</th><th ' + TH + '>action</th></tr>'
+      + window.CW_HOLD_SCOPES.map(function (k) {
+        var on = !!held[k];
+        return '<tr><td ' + TD + '><code>' + E(k) + '</code></td><td ' + TD + '>'
+          + (on ? '<b style="color:#9A2B2A">HELD</b>' : '<span style="color:var(--gray)">not held</span>')
+          + '</td><td ' + TD + '>'
+          + btn(on ? 'Release' : 'Hold', "window.cwHold('" + k + "'," + (on ? 'false' : 'true') + ')', st.busy)
+          + '</td></tr>';
+      }).join('')
+      + '</table>'
+      + '<p style="color:var(--gray);font-size:11px;margin:10px 0 0">These three are EXTERNAL '
+      + 'communication. Discovery runs under <code>commercial-discovery</code> and is stopped '
+      + 'separately — holding outreach does not halt research, and that is proven by execution, not '
+      + 'by this sentence.</p>';
+  }
+
+  // ── 3. EXPENDITURE, AS THE FIGURE THAT BINDS ─────────────────────────────
+  var spendHtml = unreadable(m);
+  if (!spendHtml) {
+    var x = m.expenditure || {};
+    spendHtml = '<p style="font-size:13px;margin:0">Effective daily AI ceiling: <b>$'
+      + E(x.aggregate_daily_usd) + '</b> (' + E(x.aggregate_source) + ')'
+      + (x.ceiling_configured === false
+        ? ' — <b style="color:#9A2B2A">not configured in this environment</b>' : '')
+      + '</p>'
+      + (x.ceiling_note ? '<p style="color:var(--gray);font-size:11px;margin:6px 0 0">' + E(x.ceiling_note) + '</p>' : '')
+      + '<p style="color:var(--gray);font-size:11px;margin:6px 0 0">Apollo credits: '
+      + E((x.apollo_credits && x.apollo_credits.state) || 'unknown') + '</p>';
+  }
+
+  // ── 4. WHAT THE WORKER HAS FOUND ─────────────────────────────────────────
+  var candHtml = unreadable(st.candidates);
+  if (!candHtml) {
+    var c = (st.candidates && st.candidates.candidates) || [];
+    var runs = (st.candidates && st.candidates.runs) || [];
+    candHtml = btn('Run discovery now', 'window.cwRunNow()', st.busy)
+      + btn('Import first-20 prospects', 'window.cwImport()', st.busy)
+      + '<p style="color:var(--gray);font-size:11px;margin:10px 0">Run Now does not bypass the kill '
+      + 'switch, the objective requirement, the daily ceiling or the reservation. Two clicks in the '
+      + 'same minute are one intent; the second declines.</p>'
+      + (runs.length
+        ? '<table style="width:100%;border-collapse:collapse;margin-bottom:12px"><tr><th ' + TH
+          + '>started</th><th ' + TH + '>status</th><th ' + TH + '>pages</th><th ' + TH + '>filed</th></tr>'
+          + runs.map(function (r) {
+            return '<tr><td ' + TD + '>' + E(r.started_at) + '</td><td ' + TD + '>' + E(r.status)
+              + '</td><td ' + TD + '>' + E(r.records_seen) + '</td><td ' + TD + '>' + E(r.records_upserted) + '</td></tr>';
+          }).join('') + '</table>'
+        : '<div style="color:var(--gray);font-size:13px;margin-bottom:12px">No discovery run has been recorded yet.</div>')
+      + (c.length
+        ? '<table style="width:100%;border-collapse:collapse"><tr><th ' + TH + '>page</th><th ' + TH
+          + '>basis</th><th ' + TH + '>status</th><th ' + TH + '>seen</th><th ' + TH + '>evidence</th></tr>'
+          + c.map(function (r) {
+            return '<tr><td ' + TD + '><a href="' + E(r.url) + '" target="_blank" rel="noopener">'
+              + E(String(r.url).slice(0, 56)) + '</a></td><td ' + TD + '>'
+              + (r.basis === 'requirement_stated_on_page'
+                ? '<b>published requirement</b>' : 'consumption signal')
+              + '</td><td ' + TD + '>' + E(r.status) + '</td><td ' + TD + '>' + E(r.times_seen)
+              + '</td><td ' + TD + '><span style="color:var(--gray)">' + E(String(r.evidence || '').slice(0, 110)) + '</span></td></tr>';
+          }).join('') + '</table>'
+        : '<div style="color:var(--gray);font-size:13px">No candidates filed yet.</div>');
+  }
+
+  var last = st.last
+    ? '<div style="border:1px solid ' + (st.last.ok ? 'var(--line)' : '#9A2B2A')
+      + ';border-radius:6px;padding:10px;margin-bottom:14px;font-size:12px">'
+      + '<b>' + E(st.last.what) + '</b> — ' + (st.last.ok ? 'done' : 'failed') + '<br>'
+      + '<code style="font-size:11px;color:var(--gray)">' + E(JSON.stringify(st.last.detail).slice(0, 600)) + '</code></div>'
+    : '';
+
+  host.innerHTML = '<h2 style="margin:0 0 4px">Commercial Workforce</h2>'
+    + '<p style="color:var(--gray);font-size:13px;margin:0 0 16px">Commissioning and operating the '
+    + 'autonomous commercial workforce. Every control here calls a route that already existed.</p>'
+    + (st.busy ? '<div style="font-size:13px;margin-bottom:12px">Working: ' + E(st.busy) + '…</div>' : '')
+    + last
+    + card('1 · Commercial objective', objHtml)
+    + card('2 · External communication HOLD', holdHtml)
+    + card('3 · Effective expenditure limits', spendHtml)
+    + card('4 · Workforce execution and findings', candHtml);
+};
+
+window.commercialWorkforcePage = async function commercialWorkforcePage() {
+  const host = document.getElementById('page-content');
+  if (host) host.innerHTML = '<p style="color:var(--gray);font-size:13px">Reading the mandate surface…</p>';
+  await window.cwLoad();
+  window.cwRender();
+};
 
 window._prpaState = { rows: [], dataset: null, filter: 'work', search: '', open: null, caps: null };
 
@@ -6205,6 +6494,9 @@ window.decisionsPage = async function decisionsPage() {
 };
 
 pages['decisions'] = window.decisionsPage;
+// Attached AFTER the literal, like every page above it. The founder commissioning surface:
+// objective, HOLD, import, Run Now, expenditure, findings — all through existing adminOnly routes.
+pages['commercial-workforce'] = window.commercialWorkforcePage;
 
 // ── THE APPROVALS PAGE ────────────────────────────────────────────────────────
 //

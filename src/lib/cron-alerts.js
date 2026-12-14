@@ -47,6 +47,26 @@ const DISCOVERY_JOBS = Object.freeze([
   // SKIPPED_BY_ENVIRONMENT — the employee would never have run there, and a scheduled job that
   // never fires produces no error, which is the failure this file's own header warns about.
   'abiozen-commercial-manager-shift',
+  // ── THE ONE JOB HERE THAT IS AN HTTP CLIENT ON PURPOSE ──────────────────
+  //
+  // Commercial prospect discovery: reads public institutional core-facility pages and files
+  // candidates into discovery_candidates for human review. It sends nothing, pays nothing and
+  // calls no model.
+  //
+  // BUT ITS CLAIM IS NARROWER THAN THE ENTRY ABOVE, AND THE DIFFERENCE MATTERS. The Commercial
+  // Manager's checker fails a bare `fetch(` outright; this job WOULD fail that rule, because
+  // fetching public pages is the entire job. Listing it silently beside a "cannot reach anyone"
+  // claim it does not meet is how a whitelist stops meaning what it says.
+  //
+  // So it has its own checker — scripts/check-discovery-isolation.js — walking the same transitive
+  // require graph with the same forbidden vocabulary MINUS the HTTP rules: no mailer, no SES, no
+  // Resend, no Twilio, no WhatsApp, no email gate, no model client, no LLM budget. 11 files, and
+  // planting a mailer two hops away fails it. The accurate claim is: it reaches PAGES, never PEOPLE.
+  //
+  // Added because staging runs CRON_MODE=discovery_only. Without this line the worker would have
+  // been SKIPPED_BY_ENVIRONMENT there — activated, scheduled, and never once firing, which produces
+  // no error and is exactly the failure this file's header warns about.
+  'commercial-discovery-daily',
   // ── THE ONE JOB HERE THAT SPENDS MONEY ──────────────────────────────────
   //
   // Clinical Demand Intelligence: reads ClinicalTrials.gov (public, free) and classifies studies

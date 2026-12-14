@@ -201,6 +201,14 @@ const SCHEMA_STEPS = [
     required: true,
     run: (q) => require('./research/discovery-candidates').migrate(q),
   },
+  {
+    // The expandable source registry. The five commissioning indexes were a frozen array, which
+    // meant widening the search meant a deploy — the wrong shape for something the owner says is
+    // explicitly not the final operating model.
+    name: 'discovery source registry',
+    required: true,
+    run: (q) => require('./research/discovery-sources').migrate(q),
+  },
 
   {
     name: 'notifications',
@@ -832,6 +840,17 @@ async function runAll(q, opts = {}) {
       const c = await ensureCompany(q);
       steps.push({ name: 'company row', ok: true, result: `${c.company.slug} (${c.created ? 'created' : 'already present'})` });
       log(`  ok    company row — ${c.company.slug} (${c.created ? 'created' : 'already present'})`);
+      // The discovery source registry is PER-TENANT, so it cannot be seeded by a schema step: at
+      // that point no company exists, which is the comment directly above this block. Seeded here,
+      // beside the company row it depends on, and the count is reported rather than assumed.
+      try {
+        const ds = await require('./research/discovery-sources').seedForCompany(q, c.company.id);
+        steps.push({ name: 'discovery sources seeded', ok: true, result: `${ds.inserted} new, ${ds.total} total` });
+        log(`  ok    discovery sources seeded — ${ds.inserted} new, ${ds.total} total`);
+      } catch (e) {
+        failed.push({ name: 'discovery sources seeded', error: e.message });
+        log(`  FAIL  discovery sources seeded\n        ${e.message}`);
+      }
     } catch (e) {
       failed.push({ name: 'company row', error: e.message });
       log(`  FAIL  company row\n        ${e.message}`);

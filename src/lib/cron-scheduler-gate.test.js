@@ -102,6 +102,23 @@ const JUSTIFIED = Object.freeze({
   // credits are the vendor's currency and llm_budget_day knows nothing about them — so its
   // bound is the per-run fuse, and the fuse is only worth citing because a mutant that moves
   // it off by one study is caught rather than reviewed.
+  // The one whitelisted job that is an HTTP CLIENT ON PURPOSE, which is why its justification
+  // cannot be the one above it. Reading public institutional pages is the entire job, so the
+  // Commercial Manager's checker — which fails a bare fetch( outright — would either pass this
+  // falsely or have to lose its fetch rule for everybody.
+  //
+  // So the claim is narrower and each half is enforced: it reaches PAGES, never PEOPLE.
+  'commercial-discovery-daily':
+    'it reads public institutional core-facility pages and writes discovery_candidates, a human '
+    + 'review queue, plus its own source_sync_runs accounting. It sends nothing, pays nothing and '
+    + 'calls no model. Both halves are proven rather than reviewed: '
+    + 'scripts/check-discovery-isolation.js walks the transitive require graph and fails if a '
+    + 'mailer, SES, Resend, Twilio, WhatsApp, the email gate, a model client or the LLM budget '
+    + 'becomes reachable — planting a mailer two hops away fails it — and '
+    + 'scripts/check-discovery-run-db.js proves against a real database that it files for review '
+    + 'only, never into the sendable directory, that every page read is charged and the day is '
+    + 'reserved before reading, and that a stop on its workflow, its agent or a global stop halts '
+    + 'it with ZERO pages read',
   'abiozen-demand-pipeline':
     'it reads discovered studies plus a data vendor and writes our own tables, sending nothing — '
     + 'no module in its graph holds a transport and no sender reads research_outreach. It spends '

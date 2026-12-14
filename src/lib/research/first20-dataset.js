@@ -44,6 +44,38 @@
 // from the fourteen that were published in plain text. So those rows carry `sendable: false` and no
 // draft, and the reason travels with them.
 //
+// ── THE CONTACT COUNT, AND THE THREE I CANNOT ACCOUNT FOR ───────────────────
+//
+// Owner directive 2026-12-13 item 3: "Explain the disposition of the remaining seven previously
+// identified contacts."
+//
+// My own discovery report said 23. This file holds 20, and they divide as:
+//
+//   16  WRITTEN by the import — the institution published the address in plain text on the page
+//   10  of those 16 are the campaign recipients, one per sendable organisation
+//    4  WITHHELD and not written — no published address:
+//         Van Andel Institute        decoded_from_obfuscated_link_NOT_SEEDED
+//         University of Colorado Anschutz, University of Iowa, University of Michigan
+//                                    not_published_no_readable_address
+//    3  UNRECONCILED
+//
+// The four are the interesting ones and they are a deliberate loss. Van Andel states outright that
+// researchers must supply their own neat chemical standards and isotopically labelled internal
+// standards — the clearest statement of the need in the entire sweep — and its address is obtainable
+// only by decoding an obfuscated link. A decoded address is a good guess, not something the
+// institution published. Seeding it would make it indistinguishable from the sixteen that were
+// published in plain text, and the distinction is the only thing that makes any of them defensible.
+//
+// The three are an honest gap. The working file that produced the figure 23 is gone from the
+// scratchpad, so I cannot reconstruct which contacts they were or why they fell out. The likeliest
+// explanation is that they were dropped for having no published address, which would make them four
+// more of the withheld kind — but that is a reconstruction, not a record, and three contacts are not
+// worth inventing to make a total agree. They are recorded here as unreconciled rather than
+// quietly absorbed into the arithmetic.
+//
+// first20-dataset.test.js asserts this division, so the numbers in this comment cannot drift from
+// the rows beneath it — which is exactly how the basis overclaim below survived as long as it did.
+
 // ── POSITIONING ─────────────────────────────────────────────────────────────
 //
 // Every draft positions Abiozen as a US-based scientific sourcing, research chemical and custom
@@ -380,7 +412,8 @@ const CAMPAIGN = Object.freeze({
   name: 'Abiozen First-20 institutional outreach pilot',
   maxTotal: 20,
   maxPerDay: 5,
-  maxTouchesPerRecipient: 2,
+  // One touch per recipient, no automatic follow-up (founder directive 2026-12-13 §4). This said 2.
+  maxTouchesPerRecipient: 1,
   durationDays: 14,
   senderName: 'Naren B',
   senderTitle: 'Director',
