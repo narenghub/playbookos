@@ -417,8 +417,19 @@ const DDL = [
     'estatenex_change_orders', 'estatenex_dispositions', 'estatenex_buyer_offers'].flatMap(audited),
 ];
 
+const EXTRA_TRANSITIONS = Object.freeze([['compliance_review', 'closed', 'normal']]);
+const SEED_SOURCE_KEYS = Object.freeze(['company_transaction_records']);
+// Run AFTER this module's tables are dropped and BEFORE the older modules' tables: its columns on research tasks
+// reference evidence documents, and its rules sit on older tables.
 const ROLLBACK_EXTRA_DDL = Object.freeze([
   `DELETE FROM estatenex_deal_transitions WHERE from_stage = 'compliance_review' AND to_stage = 'closed'`,
+  `DELETE FROM estatenex_sources WHERE key = 'company_transaction_records'
+     AND NOT EXISTS (SELECT 1 FROM estatenex_evidence_documents d JOIN estatenex_sources s ON s.id = d.source_id WHERE s.key = 'company_transaction_records')`,
+  ...['estatenex_task_review_status', 'estatenex_task_review_independent', 'estatenex_task_review_complete', 'estatenex_task_submission_complete']
+    .map((c) => `ALTER TABLE estatenex_research_tasks DROP CONSTRAINT IF EXISTS ${c}`),
+  ...['submitted_by', 'submitted_at', 'submission_note', 'evidence_document_id', 'review_status', 'reviewed_by', 'reviewed_at', 'review_note']
+    .map((c) => `ALTER TABLE estatenex_research_tasks DROP COLUMN IF EXISTS ${c}`),
+  'ALTER TABLE estatenex_property_holdings DROP COLUMN IF EXISTS disposition_id',
   'DROP FUNCTION IF EXISTS estatenex_deals_judicial_close() CASCADE',
   'DROP FUNCTION IF EXISTS estatenex_auction_acquisitions_gate() CASCADE',
   'DROP FUNCTION IF EXISTS estatenex_renovation_lines_guard() CASCADE',
@@ -435,7 +446,7 @@ const REQUIRED_OBJECTS = Object.freeze([
 ]);
 
 module.exports = {
-  VERSION, CREATED_TABLES, ROLLBACK_ORDER, PRECONDITIONS, ROLLBACK_EXTRA_DDL, REQUIRED_OBJECTS, DDL,
+  VERSION, CREATED_TABLES, ROLLBACK_ORDER, PRECONDITIONS, ROLLBACK_EXTRA_DDL, REQUIRED_OBJECTS, DDL, EXTRA_TRANSITIONS, SEED_SOURCE_KEYS,
   DOC_KINDS, PARTNER_CATEGORIES, AUCTION_STATUSES, AUCTION_GRAPH, ASSIGNMENT_STATUSES, REVIEW_STATUSES, PROJECT_STATUSES, LINE_STATUSES,
   CHANGE_ORDER_STATUSES, RENOVATION_EVENT_KINDS, LEDGER_CATEGORIES, DISPOSITION_STATUSES, BUYER_OFFER_STATUSES, BUYER_FINANCING,
 };

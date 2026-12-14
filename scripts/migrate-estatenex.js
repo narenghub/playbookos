@@ -22,7 +22,7 @@ const readiness = require('../src/lib/estatenex/readiness-schema');
 const operations = require('../src/lib/estatenex/operations-schema');
 const MODULES = [schema, acquisition, pilot, readiness, operations];                     // apply order; rollback runs it reversed
 const ALL_TABLES = MODULES.flatMap((m) => m.CREATED_TABLES);
-const SEED_SOURCE_KEYS = [...schema.SOURCE_REGISTRY_SEED, ...acquisition.ACQUISITION_SOURCE_SEED, ...pilot.PILOT_SOURCE_SEED].map((s) => s.key);
+const SEED_SOURCE_KEYS = [...schema.SOURCE_REGISTRY_SEED, ...acquisition.ACQUISITION_SOURCE_SEED, ...pilot.PILOT_SOURCE_SEED].map((s) => s.key).concat(operations.SEED_SOURCE_KEYS);
 
 const args = new Set(process.argv.slice(2));
 const USAGE = `EstateNex schema ${MODULES.map((m) => m.VERSION).join(' + ')}
@@ -47,7 +47,7 @@ Usage: node scripts/migrate-estatenex.js --check | --apply | --rollback --i-unde
       if (!(await query(sql, [o.table, o.name])).rows.length) missing.push(`${o.kind} ${o.table}.${o.name}`);
     }
     if (missing.length) console.log(`  missing objects: ${missing.filter((m) => m.includes(' ')).join(', ') || 'none'}`);
-    else console.log(`  required objects: ${(readiness.REQUIRED_OBJECTS || []).length} present`);
+    else console.log(`  required objects: ${(readiness.REQUIRED_OBJECTS || []).length + (operations.REQUIRED_OBJECTS || []).length} present`);
     process.exit(missing.length ? 2 : 0);
   }
 
@@ -85,7 +85,10 @@ Usage: node scripts/migrate-estatenex.js --check | --apply | --rollback --i-unde
     console.log('Export it first. To drop it anyway add --even-with-data.');
     process.exit(2);
   }
-  // Newest module first. Readiness: its column on ownership_records goes before its tables.
+  // Newest module first. Operations: its tables, then its columns and rules on older tables.
+  for (const t of operations.ROLLBACK_ORDER) { await query(`DROP TABLE IF EXISTS ${t}`); console.log(`  dropped ${t}`); }
+  for (const stmt of operations.ROLLBACK_EXTRA_DDL) await query(stmt);
+  // Readiness: its column on ownership_records goes before its tables.
   for (const stmt of readiness.ROLLBACK_EXTRA_DDL) await query(stmt);
   for (const t of readiness.ROLLBACK_ORDER) { await query(`DROP TABLE IF EXISTS ${t}`); console.log(`  dropped ${t}`); }
   // The pilot's tables reference users and the acquisition module's world.
