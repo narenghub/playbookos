@@ -86,6 +86,13 @@ const ACTION_KIND = 'send_prospect_outreach_email';
 // at once: it is a stranger's inbox if the guess is wrong, and the bounce it earns counts against
 // the campaign's own bounce threshold, which terminates the campaign for every other recipient.
 const SENDABLE_EMAIL_STATUS = 'verified';
+// A founder attestation (POST /api/office/commercial/attest-first20) that the institution itself
+// published the address on its own page. It is NOT a deliverability check — 'verified' still means
+// a provider verified it — so it is a separate value rather than a second meaning for 'verified'.
+// Founder directive 2026-12-14: the medicinal-chemistry campaign sends to such addresses, with the
+// attestation recorded on the contact (email_attested_by / _at / email_attestation).
+const INSTITUTION_PUBLISHED_STATUS = 'institution_published';
+const SENDABLE_EMAIL_STATUSES = Object.freeze([SENDABLE_EMAIL_STATUS, INSTITUTION_PUBLISHED_STATUS]);
 
 const DEFAULT_MAX_DRAFTS = 25;
 
@@ -160,7 +167,7 @@ const DRAFTS_SQL = `
     FROM research_outreach ro
     JOIN research_contacts rc ON rc.id = ro.contact_id
     JOIN research_organizations rg ON rg.id = rc.organization_id
-    JOIN clinical_studies cs ON cs.id = ro.study_id
+    LEFT JOIN clinical_studies cs ON cs.id = ro.study_id   -- institutional drafts have no study
    WHERE ro.id <> ALL($2::text[])
      AND ro.copied_at IS NULL
      AND ro.company_id = $3
@@ -208,9 +215,9 @@ function judgeDraft(draft, { permittedContent = null } = {}) {
   if (!address) return { fit: false, reason: 'no_recorded_address', detail: `${draft.full_name || 'the contact'} has no email on record` };
   if (!isWellFormed(address)) return { fit: false, reason: 'address_unparseable', detail: `'${draft.email}' is not a single well-formed address` };
 
-  if (draft.email_status !== SENDABLE_EMAIL_STATUS) {
+  if (!SENDABLE_EMAIL_STATUSES.includes(draft.email_status)) {
     return { fit: false, reason: 'email_unverified',
-      detail: `email_status is '${draft.email_status || 'null'}', not '${SENDABLE_EMAIL_STATUS}' — `
+      detail: `email_status is '${draft.email_status || 'null'}', not one of ${SENDABLE_EMAIL_STATUSES.join(' / ')} — `
         + 'a guessed address is a stranger\'s inbox if the guess is wrong, and its bounce counts '
         + 'against the campaign threshold that protects every other recipient' };
   }
@@ -475,7 +482,7 @@ async function prepareOutreachApprovals({
           actionPayload: { ...payload, eligibility_checked_at: new Date(now).toISOString() },
           reason: `Prospect outreach to ${draft.full_name}`
             + `${draft.title ? ` (${draft.title})` : ''} at ${draft.organization_name || draft.lead_sponsor_name}`
-            + `, prompted by trial ${draft.nct_id}`
+            + (draft.nct_id ? `, prompted by trial ${draft.nct_id}` : '')
             + `${draft.therapeutic_area ? ` in ${draft.therapeutic_area}` : ''}.`
             + ' Approving authorizes ONE email to this address under this campaign.',
           ownerUserId,
@@ -509,5 +516,5 @@ async function prepareOutreachApprovals({
 
 module.exports = {
   prepareOutreachApprovals, judgeDraft, freezePayload, renderHtml, loadHeldDrafts,
-  ACTION_KIND, SENDABLE_EMAIL_STATUS, DEFAULT_MAX_DRAFTS, AGENT, WORKFLOW,
+  ACTION_KIND, SENDABLE_EMAIL_STATUS, SENDABLE_EMAIL_STATUSES, INSTITUTION_PUBLISHED_STATUS, DEFAULT_MAX_DRAFTS, AGENT, WORKFLOW,
 };

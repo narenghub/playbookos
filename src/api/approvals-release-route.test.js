@@ -85,6 +85,7 @@ async function run({ id = 'ap-1', body = {}, user = { email: 'naren@abiozen.com'
   executorResult = { ok: true, sent: true }, executorThrows = null } = {}) {
   const calls = [];
   const prospectCalls = [];
+  const supplierCalls = [];
   const execPath = require.resolve('../lib/office/execute');
   const realExec = require.cache[execPath];
   require.cache[execPath] = {
@@ -94,6 +95,12 @@ async function run({ id = 'ap-1', body = {}, user = { email: 'naren@abiozen.com'
     exports: {
       ACTION_KIND: 'send_rfq_email',
       PROSPECT_ACTION_KIND: 'send_prospect_outreach_email',
+      SUPPLIER_EMAIL_KIND: 'supplier_email',
+      executeApprovedSupplierEmail: async (...args) => {
+        supplierCalls.push(args);
+        if (executorThrows) throw new Error(executorThrows);
+        return executorResult;
+      },
       executeApprovedAction: async (...args) => {
         calls.push(args);
         if (executorThrows) throw new Error(executorThrows);
@@ -118,7 +125,7 @@ async function run({ id = 'ap-1', body = {}, user = { email: 'naren@abiozen.com'
     scope.approvalForReview = realReview;
     if (realExec) require.cache[execPath] = realExec; else delete require.cache[execPath];
   }
-  return { ...out, calls, prospectCalls };
+  return { ...out, calls, prospectCalls, supplierCalls };
 }
 
 // ── REGISTRATION AND GATING ─────────────────────────────────────────────────
@@ -348,7 +355,20 @@ test('an approval with no action kind recorded releases nothing', async () => {
     released_at: null } });
   assert.equal(r.code, 409);
   assert.equal(r.body.refusal, 'unsupported_action_kind');
-  assert.equal(r.calls.length + r.prospectCalls.length, 0);
+  assert.equal(r.calls.length + r.prospectCalls.length + r.supplierCalls.length, 0);
+});
+
+test('a supplier-letter approval reaches the supplier-email executor and only that one', async () => {
+  // Staging acceptance 2026-12-14: before this executor existed, this kind answered
+  // unsupported_action_kind, so no supplier or laboratory letter could leave the application.
+  const r = await run({ body: { confirm: 'ap-1' }, row: { id: 'ap-1', status: 'approved', resolved_at: new Date(),
+    released_at: null, action_kind: 'supplier_email',
+    action_payload: { transport_digest: 'sha256:abc', signed_by_email: 'naren@abiozen.com' } } });
+  assert.equal(r.supplierCalls.length, 1);
+  assert.equal(r.calls.length + r.prospectCalls.length, 0, 'no other executor may see this kind');
+  assert.equal(r.supplierCalls[0][0], 'ap-1');
+  assert.deepEqual(Object.keys(r.supplierCalls[0][1]).sort(), ['releasedBy', 'requireExplicitRelease']);
+  assert.equal(r.supplierCalls[0][1].requireExplicitRelease, true);
 });
 
 test('a prospect approval with no digest or signatory is refused before any dispatch', async () => {

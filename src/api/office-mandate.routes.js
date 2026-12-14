@@ -226,6 +226,86 @@ router.post('/office/commercial/import-first20', authMiddleware, adminOnly, asyn
 // Company-scoped through resolveSoleCompanyForAgent, which takes no company from the caller. The
 // evidence sentence is returned because it is the entire point of the row: a candidate without the
 // words that made it one is an assertion, and a reviewer needs to re-check the claim, not trust it.
+// ── FOUNDER ATTESTATION + CAMPAIGN APPROVAL PREPARATION (directive 2026-12-14) ──
+//
+// Staging acceptance found the campaign path unreachable: imported institutional addresses are
+// 'unverified' by design, and the only caller of the campaign bridge was a cron gated by
+// RESEARCH_INTEL_ENABLED (which stays off). These two founder-triggered routes close that, and add
+// no sending: the first records an attestation on the contacts, the second turns held drafts into
+// PENDING approvals under an ACTIVE campaign. Each approval is still decided and released one by one.
+//
+//   POST /api/office/commercial/attest-first20               { dataset, confirm }   (admin)
+//   POST /api/office/mandate/campaigns/:id/prepare-outreach  { maxDrafts? }         (admin)
+router.post('/office/commercial/attest-first20', authMiddleware, adminOnly, async (req, res) => {
+  const actor = actorOf(req);
+  if (!actor) return res.status(401).json({ ok: false, code: 'no_authenticated_actor' });
+  const body = req.body || {};
+  try {
+    const r = await require('../lib/research/first20-attest').attestInstitutionPublished({
+      query, dataset: body.dataset, attestedBy: actor, confirm: body.confirm });
+    if (!r.ok) return res.status(r.refusal === 'attestation_text_required' ? 400 : 409).json(r);
+    return res.json(r);
+  } catch (e) {
+    return res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+router.post('/office/mandate/campaigns/:id/prepare-outreach', authMiddleware, adminOnly, async (req, res) => {
+  const actor = actorOf(req);
+  if (!actor) return res.status(401).json({ ok: false, code: 'no_authenticated_actor' });
+  const companyId = await resolveCompany(res);
+  if (!companyId) return;
+  const rawMax = Number(req.body && req.body.maxDrafts);
+  const bridge = require('../lib/agents/demand-pipeline/campaign-bridge');
+  const maxDrafts = Number.isInteger(rawMax) && rawMax > 0 && rawMax <= 50 ? rawMax : bridge.DEFAULT_MAX_DRAFTS;
+
+  let camp;
+  try {
+    camp = await campaign.getCampaign(Object.freeze({ companyId }), req.params.id, { query });
+  } catch (e) {
+    return res.status(503).json({ ok: false, code: 'campaign_unreadable', error: e.message });
+  }
+  if (!camp) return res.status(404).json({ ok: false, code: 'no_such_campaign' });
+  if (camp.status !== 'active') {
+    return res.status(409).json({ ok: false, code: 'campaign_not_active',
+      detail: `campaign is '${camp.status}' — only an active campaign authorizes preparation` });
+  }
+  if (!camp.objective_id) {
+    return res.status(409).json({ ok: false, code: 'campaign_has_no_objective' });
+  }
+
+  let run;
+  try {
+    run = await RUNS.beginObjectiveRun({
+      objectiveId: camp.objective_id,
+      trigger: 'founder_action',
+      triggerDetail: `prepare outreach approvals for campaign ${camp.id} (by ${actor})`,
+      workflow: bridge.WORKFLOW, agent: bridge.AGENT,
+      maxRuntimeMinutes: 10,
+      intentKey: `prepare-outreach:${camp.id}:${crypto.randomUUID()}`,
+    });
+  } catch (e) {
+    return res.status(409).json({ ok: false, code: 'run_refused', error: e.message });
+  }
+  const ctx = run && run.context;
+  if (!ctx || !ctx.companyId || ctx.companyId !== companyId) {
+    return res.status(409).json({ ok: false, code: 'no_company_context' });
+  }
+  const L = require('../lib/run-ledger').ledger({ query });
+  try {
+    const prep = await bridge.prepareOutreachApprovals({
+      companyId: ctx.companyId, objectiveId: ctx.objectiveId, runId: ctx.runId,
+      campaignId: camp.id, ownerUserId: camp.sender_user_id || null, maxDrafts,
+    });
+    try { await L.finish(ctx.runId, {}); } catch (_) { /* never fatal */ }
+    const code = prep.refusal ? 409 : 200;
+    return res.status(code).json({ ok: !prep.refusal, prepared_by: actor, run_id: ctx.runId, ...prep });
+  } catch (e) {
+    try { await L.finish(ctx.runId, { error: e.message }); } catch (_) { /* never fatal */ }
+    return res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
 router.get('/office/commercial/discovery/candidates', authMiddleware, adminOnly, async (req, res) => {
   const companyId = await resolveCompany(res);
   if (!companyId) return;
