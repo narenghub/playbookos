@@ -133,6 +133,20 @@ const DDL = [
   `CREATE INDEX IF NOT EXISTS idx_payments_invoice ON payments (invoice_id, received_at)`,
   `CREATE INDEX IF NOT EXISTS idx_payments_company ON payments (company_id, received_at DESC)`,
 
+  // ── THE GUARD THAT STOPS A REDELIVERED WEBHOOK DOUBLING A RECEIVABLE ──────
+  //
+  // markPaymentReceived is documented as "safe to call more than once (Stripe may deliver a webhook
+  // multiple times)". Without this index, a redelivery inserts a SECOND payment for the same money:
+  // the invoice over-settles, revenue over-reports, and the customer is chased for an amount they
+  // already paid. A check-before-insert is a prediction; a unique index is a safeguard.
+  //
+  // PARTIAL, on reference IS NOT NULL, because a reference is not always available — a manually
+  // recorded cash payment legitimately has none, and two of those against one invoice are two real
+  // payments rather than a duplicate. So the index constrains exactly the case it can: a payment
+  // that carries an external identifier may appear once per invoice.
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_payments_invoice_reference
+     ON payments (company_id, invoice_id, reference) WHERE reference IS NOT NULL`,
+
   // ── COMMERCIAL FULFILLMENTS ──────────────────────────────────────────────
   //
   // Named `commercial_fulfillments` and not `fulfillments`, because fulfillment_authorizations
@@ -207,6 +221,13 @@ async function migrateCommercialRecords(qq) {
   const uq = await qq(
     `SELECT 1 FROM pg_indexes WHERE schemaname='public' AND indexname='uq_invoices_company_number'`);
   if (!uq.rows.length) throw new Error('uq_invoices_company_number is missing — two invoices could share a number');
+
+  const dupPay = await qq(
+    `SELECT 1 FROM pg_indexes WHERE schemaname='public' AND indexname='uq_payments_invoice_reference'`);
+  if (!dupPay.rows.length) {
+    throw new Error('uq_payments_invoice_reference is missing — a redelivered payment webhook would '
+      + 'insert a second payment for the same money and over-settle the invoice');
+  }
 
   return { tables: 3 };
 }

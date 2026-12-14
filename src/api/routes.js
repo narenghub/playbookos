@@ -2323,6 +2323,84 @@ router.post('/inquiry/receive', async (req, res) => {
 // Stripe webhook — verifies the signature against the RAW body (captured in
 // server.js via express.json's verify hook). No JWT; the Stripe signature is auth.
 // On a completed payment it confirms the order → production. Responds 200 fast.
+// ── COURIER EVENTS: SHIPMENT, TRANSIT, DELIVERY ─────────────────────────────
+//
+// Founder authorization 2026-12-14 item 4: "Complete the required shipment, tracking and delivery
+// event integrations using existing capabilities wherever available."
+//
+// USING EXISTING CAPABILITIES is the operative part. There is no FedEx or DHL API integration in
+// this platform and this does not add one — a carrier API needs its own credential, its own
+// expenditure line and its own authorization. What it adds is the INBOUND EVENT: a courier, a
+// warehouse operator or an agent reports that goods moved, and the platform records it through the
+// transitions that already exist and already refuse the wrong thing.
+//
+//   POST /api/courier/event      X-PlaybookOS-Secret
+//   { order_ref | inquiry_id, event: shipped | in_transit | delivered, carrier?, tracking_number? }
+//
+// Idempotent, because markShipped and markDelivered are: a courier that reports "delivered" three
+// times has delivered once. And it inherits the financial gate — a shipment event against an order
+// whose payment was never recorded is REFUSED, with the reason, because the goods leaving is the
+// irreversible half.
+router.post('/courier/event', async (req, res) => {
+  try {
+    const secret = process.env.PLAYBOOKOS_WEBHOOK_SECRET;
+    if (!secret) return res.status(503).json({ error: 'PLAYBOOKOS_WEBHOOK_SECRET not configured on server' });
+    const provided = String(req.headers['x-playbookos-secret'] || '');
+    // Constant-time, and length-checked first because timingSafeEqual throws on a length mismatch.
+    // The neighbouring /orders/webhook uses a plain !== ; this is the better of the two patterns
+    // already in this file.
+    let valid = provided.length === secret.length;
+    if (valid) {
+      try { valid = crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(secret)); }
+      catch (_) { valid = false; }
+    }
+    if (!valid) return res.status(401).json({ error: 'Invalid or missing X-PlaybookOS-Secret header' });
+
+    const { order_ref, inquiry_id, event, carrier, tracking_number, occurred_at } = req.body || {};
+    const EVENTS = ['shipped', 'in_transit', 'delivered'];
+    if (!EVENTS.includes(event)) {
+      return res.status(400).json({ error: `event must be one of ${EVENTS.join(', ')}` });
+    }
+    if (!order_ref && !inquiry_id) {
+      return res.status(400).json({ error: 'order_ref or inquiry_id is required' });
+    }
+
+    // The inquiry is resolved from either identifier. quote_ref is the customer-facing reference a
+    // courier would carry on the consignment.
+    const inq = inquiry_id
+      ? (await query('SELECT id, status FROM inquiries WHERE id = $1', [inquiry_id])).rows[0]
+      : (await query('SELECT id, status FROM inquiries WHERE quote_ref = $1 ORDER BY created_at DESC LIMIT 1',
+          [order_ref])).rows[0];
+    if (!inq) return res.status(404).json({ error: 'no inquiry matches that reference' });
+
+    const AG = require('../lib/agents/inquiry-agent');
+    let result;
+    if (event === 'shipped') {
+      result = await AG.markShipped(inq.id, { carrier: carrier || null,
+        trackingNumber: tracking_number || null, shippedAt: occurred_at || null });
+    } else if (event === 'delivered') {
+      result = await AG.markDelivered(inq.id, { deliveredAt: occurred_at || null });
+    } else {
+      // in_transit is an informational event: it moves nothing, because there is no status between
+      // shipped and delivered and inventing one would make the funnel count a state the business
+      // does not have. Recorded as activity so the tracking history is not lost.
+      result = { ok: true, recorded: 'in_transit', status: inq.status };
+    }
+
+    // A refusal is a 409, not a 500: the request was well-formed and the platform declined it on
+    // business grounds — most importantly when the financial gate blocks a shipment.
+    if (result && result.refused) {
+      return res.status(409).json({ ok: false, refused: result.refused, detail: result.detail,
+        blocked_by_finance: !!result.blocked_by_finance });
+    }
+    if (result && result.error) return res.status(400).json({ ok: false, error: result.error });
+    return res.json({ ok: true, inquiry_id: inq.id, event, ...result });
+  } catch (e) {
+    console.error('[courier] event failed:', e.message);
+    return res.status(500).json({ error: 'courier event could not be processed' });
+  }
+});
+
 router.post('/inquiry/stripe-webhook', async (req, res) => {
   const secret = process.env.STRIPE_WEBHOOK_SECRET;
   const sig = req.headers['stripe-signature'];

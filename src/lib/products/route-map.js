@@ -235,6 +235,7 @@ const INTERNAL = [
   'POST /api/office/commercial/discovery/run',
   'GET /api/office/commercial/discovery/candidates',
   'GET /api/office/commercial/finance',
+  'GET /api/office/commercial/commissioning',
   'POST /api/office/mandate/campaigns', 'POST /api/office/mandate/campaigns/:id/activate',
   'POST /api/office/mandate/supplier-letters',
   'GET /api/office/mandate',
@@ -265,6 +266,9 @@ const INTERNAL = [
 const ABIOZEN = [
   // revenue, orders, catalogue, company metrics
   'GET /api/orders', 'POST /api/orders', 'POST /api/orders/webhook',
+  // Inbound courier events — shipment, transit and delivery — recorded through the existing
+  // transitions. Same product as orders, because that is what they move.
+  'POST /api/courier/event',
   'GET /api/skus', 'POST /api/skus', 'GET /api/skus/export', 'POST /api/skus/bulk-upload',
   'GET /api/dashboard/summary', 'GET /api/dashboard/export',
   'GET /api/metrics/today', 'GET /api/metrics/history', 'GET /api/revenue/intelligence',
