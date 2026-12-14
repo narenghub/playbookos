@@ -76,8 +76,13 @@ async function seed(query, jwt) {
   for (const s of ['ownership_research', 'owner_verified', 'contact_verification', 'underwriting', 'compliance_review']) need(`move ${s}`, await request('POST', `/api/estatenex/deals/${deal.id}/transition`, A, { to: s }));
   need('compliance', await request('POST', `/api/estatenex/deals/${deal.id}/compliance-reviews`, F, { counsel_ref: 'FX-COUNSEL-1' }));
   need('approval request', await request('POST', `/api/estatenex/deals/${deal.id}/approvals`, A, { action: 'enter:outreach_approved', note: 'FX' }));
-  need('milestone', await request('POST', `/api/estatenex/deals/${deal.id}/milestones`, A, { kind: 'inspection' }));
-  return { u, P: Number(P), dealId: deal.id };
+  need('milestone', await request('POST', `/api/estatenex/deals/${deal.id}/milestones`, A, { kind: 'inspection', assigned_to: u.assoc.id }));
+  // A holding (owned property) for the renovation / ledger / resale screen — inserted directly in this throwaway
+  // database; the operations check proves the API route to it.
+  const ent = (await query(`INSERT INTO estatenex_legal_entities (legal_name, entity_type, formation_state, status, created_by) VALUES ('FX Holdings LLC','llc','IL','active','fx') RETURNING id`)).rows[0].id;
+  const H = (await query(`INSERT INTO estatenex_property_holdings (property_id, entity_id, acquired_on, acquisition_price) VALUES ($1,$2,'2027-01-10',95000) RETURNING id`, [P, ent])).rows[0].id;
+  need('renovation', await request('POST', `/api/estatenex/holdings/${H}/renovation`, A, { lines: [{ category: 'kitchen', description: 'cabinets', budget_cents: 1200000 }, { category: 'paint', description: 'interior', budget_cents: 400000 }] }));
+  return { u, P: Number(P), dealId: deal.id, H: Number(H) };
 }
 
 async function browse(chromium, who, S) {
@@ -95,7 +100,7 @@ async function browse(chromium, who, S) {
   const content = () => page.evaluate(() => (document.getElementById('content') || {}).innerText || '');
   const errorCard = () => page.evaluate(() => !!document.querySelector('#content .ap-error, #content .error-card') || /could not (load|build|read|list)/i.test((document.getElementById('content') || {}).innerText || ''));
 
-  const pagesList = [['estatenex-command', /Deal pipeline/], ['estatenex-find', /./], ['estatenex-early', /./], ['estatenex-sources', /record access review|administrators only/i], ['estatenex-runs', /./], ['estatenex-import', /./]];
+  const pagesList = [['estatenex-command', /Deal pipeline[\s\S]*/], ['estatenex-find', /./], ['estatenex-early', /./], ['estatenex-sources', /record access review|administrators only/i], ['estatenex-runs', /./], ['estatenex-import', /./]];
   for (const [p, want] of pagesList) {
     await page.evaluate((x) => window.navigate(x), p); await settle();
     const text = await content();
@@ -164,6 +169,28 @@ async function browse(chromium, who, S) {
     const why = await content();
     if (blocked && /founder approval of "enter:outreach_approved"/.test(why)) ok('admin: outreach approval is disabled and says it waits for the founder'); else bad(`admin: next step not explained: ${why.slice(0, 300)}`);
   }
+  // Command Center: the work queue for everyone, the portfolio for administrators
+  await page.evaluate(() => window.navigate('estatenex-command')); await settle();
+  await page.waitForFunction(() => /work queue/i.test((document.getElementById('en-queue') || {}).innerText || ''), null, { timeout: 15000 }).catch(() => {});
+  const cc = await content();
+  if (/my work queue/i.test(cc)) ok(`${who}: Command Center shows the work queue`); else bad(`${who}: no work queue`);
+  if (who === 'assoc') { if (/inspection/i.test(await page.evaluate(() => document.getElementById('en-queue').innerText))) ok('assoc: the assigned inspection is in the queue with a submit control'); else bad('assoc: assigned milestone missing from the queue'); }
+  if (who !== 'assoc') {
+    await page.waitForFunction(() => /portfolio and capital/i.test((document.getElementById('en-portfolio') || {}).innerText || ''), null, { timeout: 15000 }).catch(() => {});
+    if (/portfolio and capital/i.test(await content())) ok(`${who}: Command Center shows the portfolio`); else bad(`${who}: no portfolio panel`);
+  } else if (/portfolio and capital/i.test(cc)) bad('assoc: sees the portfolio');
+  await shot('command-center-queue');
+  if (who !== 'assoc') {
+    await page.evaluate((id) => window.enShowHolding(id), S.H); await settle();
+    const ht = await content();
+    for (const sect of ['Profit reconciliation', 'Renovation', 'Investment ledger', 'Resale and closing', 'Professionals on this property', 'Evidence documents']) {
+      if (ht.includes(sect)) ok(`${who}: holding view shows "${sect}"`); else bad(`${who}: holding view lacks "${sect}"`);
+    }
+    const appr = await page.$('button:has-text("Approve the budget")');
+    if (who === 'founder' ? !!appr : !appr) ok(`${who}: "Approve the budget" ${who === 'founder' ? 'offered' : 'not offered'}`); else bad(`${who}: budget approval visibility wrong`);
+    await shot('holding');
+    if (who === 'founder' && appr) { await appr.click(); await settle(); if (/budget.approved/i.test(await content())) ok('founder: budget approved from the holding view'); else bad('founder: budget approval click did not record'); }
+  }
   if (errors.length) bad(`${who}: ${errors.length} browser error(s): ${errors.slice(0, 3).join(' | ')}`); else ok(`${who}: no page or console errors`);
   await browser.close();
 }
@@ -185,7 +212,7 @@ async function main() {
   const app = await startApp(env);
   try {
     const S = await seed(query, require('jsonwebtoken'));
-    ok('seeded through the API: one property, an underwriting, a deal at compliance review with a pending approval');
+    ok('seeded: one property, an underwriting, a deal at compliance review with a pending approval, a milestone assigned to the associate, a holding with a renovation plan');
     for (const who of ['admin', 'assoc', 'founder']) { console.log(`\n── ${who}`); await browse(chromium, who, S); }
   } finally { app.child.kill('SIGTERM'); }
 }

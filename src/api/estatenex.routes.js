@@ -56,8 +56,8 @@ async function requireEstateNexGrant(req, res, next) {
 const gate = [authMiddleware, requireTier('estatenex'), requireEstateNexGrant];
 
 // ── THE ASSOCIATE'S SIX OPERATIONAL WRITES (founder approval, 9 Dec 2026) ──────
-// The EstateNex Team role holds EstateNex READ-only, so `gate` refuses every write it makes. Exactly six
-// routes use `opGate` instead: research tasks (create, update), evidence upload, ownership verification,
+// The EstateNex Team role holds EstateNex READ-only, so `gate` refuses every write it makes. Exactly seven
+// routes use `opGate` instead (the seventh, 14 Dec 2026: submitting their own assigned task for review): research tasks (create, update), evidence upload, ownership verification,
 // comparable review, correspondence drafting, and recording an APPROVED letter as sent. Every other write
 // keeps `gate`, so it stays with admin and super admin.
 //
@@ -671,6 +671,7 @@ const { reviewValuation, ValuationInputError } = require('../lib/estatenex/valua
 const { estimateRenovation, RenovationInputError } = require('../lib/estatenex/renovation');
 const { validateWeights, ScoringInputError } = require('../lib/estatenex/scoring');
 const crypto = require('crypto');
+const OPS_DOC_KINDS = require('../lib/estatenex/operations-schema').DOC_KINDS;
 const DOC_MIME = ['application/pdf', 'image/png', 'image/jpeg', 'image/tiff'];
 const propId = (req) => { const id = Number(req.params.id); return Number.isSafeInteger(id) && id > 0 ? id : null; };
 const userLabel = (req) => String(req.user.id);
@@ -706,7 +707,7 @@ router.post('/estatenex/properties/:id/documents', ...opGate, rawDoc, async (req
     const id = propId(req); if (!id) return res.status(400).json({ error: 'bad property id' });
     const m = req.query || {};
     if (!Buffer.isBuffer(req.body) || !req.body.length) return res.status(400).json({ error: 'send the file as the request body (application/octet-stream)' });
-    if (!readinessSchema.DOC_KINDS.includes(m.kind)) return res.status(400).json({ error: `kind must be one of ${readinessSchema.DOC_KINDS.join(', ')}` });
+    if (!OPS_DOC_KINDS.includes(m.kind)) return res.status(400).json({ error: `kind must be one of ${OPS_DOC_KINDS.join(', ')}` });
     if (!DOC_MIME.includes(m.mime_type)) return res.status(400).json({ error: `mime_type must be one of ${DOC_MIME.join(', ')}` });
     if (!m.source_key || !m.obtained_via || !m.filename) return res.status(400).json({ error: 'source_key, obtained_via and filename are required' });
     const sha = crypto.createHash('sha256').update(req.body).digest('hex');
@@ -1239,6 +1240,127 @@ router.post('/estatenex/legal-entities/:id/activate', ...gate, founderOnly, asyn
     if (!out) return res.status(409).json({ error: 'only a proposed entity can be activated' });
     res.json(out);
   } catch (e) { fail(res, e, 'activate the entity'); }
+});
+
+// ══ OPERATIONS (Final End-to-End Development Authorization, 14 Dec 2026) ═══════════════════════════════
+// B1.1 judicial sale · B2 partner engagement · B3 research review · B5 renovation · B6 ledger · B7 resale.
+// Administrators record; the super admin approves every financial commitment (bid, budget, change order,
+// engagement, list price, accepted buyer offer) and never their own proposal (the database refuses that
+// too). The associate's only new write is submitting their own assigned task for review (founder approval,
+// 14 Dec 2026); they approve nothing, waive nothing and commit nothing.
+const ops = require('../lib/estatenex/operations');
+const opsFail = (res, e, what) => {
+  if (e instanceof ops.OpError || e instanceof deals.DealError) return res.status(e.status).json({ error: e.message });
+  return fail(res, e, what);
+};
+const num = (v) => (v === undefined || v === null || v === '' ? undefined : Number(v));
+const me = (req) => String(req.user.id);
+const opsRoute = (method, path, chain, what, fn) => router[method](path, ...chain, async (req, res) => {
+  try { res.json(await asActor(req, (q) => fn(q, req.body || {}, req))); } catch (e) { opsFail(res, e, what); }
+});
+
+// B1.1 — the sheriff-sale route (bidding stays impossible while the Illinois auction-bid gate is disabled)
+opsRoute('post', '/estatenex/deals/:id/auction', gate, 'plan the auction bid', (q, b, req) =>
+  ops.planAuction(q, intId(req.params.id), { maxBidCents: num(b.max_bid_cents), depositRequiredCents: num(b.deposit_required_cents), by: me(req) }));
+opsRoute('post', '/estatenex/auction-acquisitions/:id/approve', [...gate, founderOnly], 'approve the bid', (q, b, req) => ops.approveBid(q, intId(req.params.id), { by: me(req) }));
+opsRoute('post', '/estatenex/auction-acquisitions/:id/submitted', gate, 'record the bid', (q, b, req) =>
+  ops.recordBidSubmitted(q, intId(req.params.id), { bidCents: num(b.bid_cents), by: me(req) }));
+opsRoute('post', '/estatenex/auction-acquisitions/:id/outcome', gate, 'record the outcome', (q, b, req) =>
+  ops.recordAuctionOutcome(q, intId(req.params.id), { outcome: b.outcome, winningBidCents: num(b.winning_bid_cents), note: b.note }));
+opsRoute('post', '/estatenex/auction-acquisitions/:id/deposit', gate, 'record the deposit', (q, b, req) =>
+  ops.recordDeposit(q, intId(req.params.id), { documentId: num(b.evidence_document_id), amountCents: num(b.amount_cents), occurredOn: b.occurred_on, by: me(req) }));
+opsRoute('post', '/estatenex/auction-acquisitions/:id/confirmation', gate, 'record the confirmation', (q, b, req) =>
+  ops.recordConfirmation(q, intId(req.params.id), { documentId: num(b.evidence_document_id), confirmedOn: b.confirmed_on }));
+opsRoute('post', '/estatenex/auction-acquisitions/:id/deed', gate, 'record the deed', (q, b, req) =>
+  ops.recordAuctionDeed(q, intId(req.params.id), { documentId: num(b.evidence_document_id) }));
+
+// B2 — partner engagement
+opsRoute('post', '/estatenex/partner-assignments', gate, 'propose the engagement', (q, b, req) =>
+  ops.proposeAssignment(q, { partnerId: num(b.partner_id), dealId: num(b.deal_id), holdingId: num(b.holding_id), role: b.role, scope: b.scope, feeTerms: b.fee_terms, by: me(req) }));
+opsRoute('post', '/estatenex/partner-assignments/:id/decide', [...gate, founderOnly], 'decide the engagement', (q, b, req) =>
+  ops.decideAssignment(q, intId(req.params.id), { decision: b.decision, note: b.note, by: me(req) }));
+opsRoute('post', '/estatenex/partner-assignments/:id/status', gate, 'update the engagement', (q, b, req) =>
+  ops.setAssignmentStatus(q, intId(req.params.id), { status: b.status }));
+
+// B3 — research operations. Submitting: the associate's own assigned task. Reviewing: an administrator who did not submit it.
+opsRoute('post', '/estatenex/research-tasks/:id/submit', opGate, 'submit the task', (q, b, req) =>
+  ops.submitTask(q, intId(req.params.id), { evidenceDocumentId: num(b.evidence_document_id), note: b.note, by: me(req), assignedOnly: req.estatenexScope !== 'full' }));
+opsRoute('post', '/estatenex/research-tasks/:id/review', gate, 'review the submission', (q, b, req) =>
+  ops.reviewTask(q, intId(req.params.id), { decision: b.decision, note: b.note, by: me(req) }));
+router.get('/estatenex/work-queue', ...readGate, async (req, res) => {
+  try { res.json(await ops.workQueue((sql, p) => query(sql, p), { userId: me(req), admin: getRoleTier(req.user.role, 'estatenex') === 'rw' })); }
+  catch (e) { opsFail(res, e, 'load the work queue'); }
+});
+router.get('/estatenex/research-ops/metrics', ...gate, fullScopeRead, async (req, res) => {
+  try { res.json(await ops.researchMetrics((sql, p) => query(sql, p))); } catch (e) { opsFail(res, e, 'compute research metrics'); }
+});
+
+// B5 — renovation
+opsRoute('post', '/estatenex/holdings/:id/renovation', gate, 'create the renovation project', (q, b, req) =>
+  ops.createProject(q, { holdingId: intId(req.params.id), scopeId: num(b.scope_id), lines: b.lines, by: me(req) }));
+opsRoute('post', '/estatenex/renovation/:id/lines', gate, 'add the line', (q, b, req) => ops.addLine(q, intId(req.params.id), { ...b, by: me(req) }));
+opsRoute('post', '/estatenex/renovation/:id/approve-budget', [...gate, founderOnly], 'approve the budget', (q, b, req) => ops.approveBudget(q, intId(req.params.id), { by: me(req) }));
+opsRoute('post', '/estatenex/renovation/:id/status', gate, 'change the renovation status', (q, b, req) =>
+  ops.setProjectStatus(q, intId(req.params.id), { status: b.status, date: b.date }));
+opsRoute('post', '/estatenex/renovation/:id/events', gate, 'record the renovation event', (q, b, req) =>
+  ops.recordRenovationEvent(q, intId(req.params.id), { kind: b.kind, title: b.title, result: b.result, evidenceDocumentId: num(b.evidence_document_id), lineId: num(b.line_id), by: me(req) }));
+opsRoute('post', '/estatenex/renovation/:id/change-orders', gate, 'request the change order', (q, b, req) =>
+  ops.requestChangeOrder(q, intId(req.params.id), { lineId: num(b.line_id), newLineCategory: b.new_line_category, description: b.description, reason: b.reason,
+    amountCents: num(b.amount_cents), evidenceDocumentId: num(b.evidence_document_id), by: me(req) }));
+opsRoute('post', '/estatenex/change-orders/:id/decide', [...gate, founderOnly], 'decide the change order', (q, b, req) =>
+  ops.decideChangeOrder(q, intId(req.params.id), { decision: b.decision, note: b.note, by: me(req) }));
+
+// B6 — ledger and portfolio
+opsRoute('post', '/estatenex/ledger', gate, 'record the ledger entry', (q, b, req) =>
+  ops.recordEntry(q, { propertyId: num(b.property_id), dealId: num(b.deal_id), holdingId: num(b.holding_id), category: b.category, amountCents: num(b.amount_cents),
+    occurredOn: b.occurred_on, description: b.description, renovationLineId: num(b.renovation_line_id), evidenceDocumentId: num(b.evidence_document_id), by: me(req) }));
+opsRoute('post', '/estatenex/ledger/:id/reverse', gate, 'reverse the entry', (q, b, req) => ops.reverseEntry(q, intId(req.params.id), { reason: b.reason, by: me(req) }));
+router.get('/estatenex/portfolio', ...gate, fullScopeRead, async (req, res) => {
+  try { res.json(await ops.portfolio((sql, p) => query(sql, p))); } catch (e) { opsFail(res, e, 'build the portfolio'); }
+});
+router.get('/estatenex/holdings/:id', ...gate, fullScopeRead, async (req, res) => {
+  try { res.json(await ops.holdingView((sql, p) => query(sql, p), intId(req.params.id))); } catch (e) { opsFail(res, e, 'read the holding'); }
+});
+
+// B7 — resale and closing
+opsRoute('post', '/estatenex/holdings/:id/disposition', gate, 'prepare the sale', (q, b, req) => ops.createDisposition(q, intId(req.params.id), { by: me(req) }));
+opsRoute('post', '/estatenex/dispositions/:id/list-price', gate, 'propose the list price', (q, b, req) =>
+  ops.proposeListPrice(q, intId(req.params.id), { listPriceCents: num(b.list_price_cents), by: me(req) }));
+opsRoute('post', '/estatenex/dispositions/:id/approve-list-price', [...gate, founderOnly], 'approve the list price', (q, b, req) => ops.approveListPrice(q, intId(req.params.id), { by: me(req) }));
+opsRoute('post', '/estatenex/dispositions/:id/listed', gate, 'record the listing', (q, b, req) =>
+  ops.markListed(q, intId(req.params.id), { brokerPartnerId: num(b.broker_partner_id), listedOn: b.listed_on, listingDocumentId: num(b.listing_document_id) }));
+opsRoute('post', '/estatenex/dispositions/:id/offers', gate, 'record the buyer offer', (q, b, req) =>
+  ops.recordBuyerOffer(q, intId(req.params.id), { buyerLabel: b.buyer_label, amountCents: num(b.amount_cents), earnestMoneyCents: num(b.earnest_money_cents),
+    financing: b.financing, contingencies: b.contingencies, receivedOn: b.received_on, by: me(req) }));
+opsRoute('post', '/estatenex/buyer-offers/:id/decide', [...gate, founderOnly], 'decide the buyer offer', (q, b, req) =>
+  ops.decideBuyerOffer(q, intId(req.params.id), { decision: b.decision, note: b.note, by: me(req) }));
+opsRoute('post', '/estatenex/buyer-offers/:id/fell-through', gate, 'record the failed contract', (q, b, req) =>
+  ops.buyerOfferFellThrough(q, intId(req.params.id), { note: b.note }));
+opsRoute('post', '/estatenex/dispositions/:id/close', gate, 'close the sale', (q, b, req) =>
+  ops.closeSale(q, intId(req.params.id), { closingDocumentId: num(b.closing_document_id), closedOn: b.closed_on, grossSaleCents: num(b.gross_sale_cents),
+    sellingCostsCents: num(b.selling_costs_cents), loanPayoffCents: num(b.loan_payoff_cents), by: me(req) }));
+
+// Merge a duplicate property (an import that missed an existing record) into the record it duplicates.
+opsRoute('post', '/estatenex/properties/:id/merge-into', gate, 'merge the duplicate', async (q, b, req) => {
+  const from = intId(req.params.id); const into = num(b.into_id);
+  if (!from || !Number.isSafeInteger(into) || from === into) throw new ops.OpError('name the property this one duplicates', 400);
+  if (!b.reason || String(b.reason).trim().length < 15) throw new ops.OpError('state why they are the same property (at least 15 characters)', 400);
+  const [a, t] = [(await q(`SELECT * FROM estatenex_properties WHERE id=$1 FOR UPDATE`, [from])).rows[0], (await q(`SELECT * FROM estatenex_properties WHERE id=$1 FOR UPDATE`, [into])).rows[0]];
+  if (!a || !t) throw new ops.OpError('property not found', 404);
+  if (a.identity_status === 'merged' || t.identity_status === 'merged') throw new ops.OpError('one of them is already merged');
+  if (a.parcel_id && t.parcel_id && a.parcel_id !== t.parcel_id) throw new ops.OpError('different parcel numbers: these are different properties');
+  if (a.state !== t.state || a.county !== t.county) throw new ops.OpError('different county: these are different properties');
+  for (const tbl of ['estatenex_deals', 'estatenex_property_holdings', 'estatenex_evidence_documents']) {
+    if ((await q(`SELECT 1 FROM ${tbl} WHERE property_id=$1 LIMIT 1`, [from])).rows.length) throw new ops.OpError(`the duplicate already has ${tbl.replace('estatenex_', '').replace(/_/g, ' ')}; it cannot be merged automatically`);
+  }
+  await q(`UPDATE estatenex_source_records SET property_id=$2 WHERE property_id=$1`, [from, into]);
+  await q(`UPDATE estatenex_auctions SET property_id=$2 WHERE property_id=$1`, [from, into]);
+  const pin = a.parcel_id && !t.parcel_id ? a : null;
+  await q(`UPDATE estatenex_properties SET identity_status='merged', merged_into_id=$2, parcel_id=NULL, parcel_id_display=NULL, updated_at=NOW() WHERE id=$1`, [from, into]);
+  if (pin) await q(`UPDATE estatenex_properties SET parcel_id=$2, parcel_id_display=$3, updated_at=NOW() WHERE id=$1`, [into, pin.parcel_id, pin.parcel_id_display]);
+  await q(`INSERT INTO estatenex_property_events (property_id, event_type, detail, recorded_by) VALUES ($1,'merged',$2,$3)`,
+    [into, JSON.stringify({ merged_from: from, reason: String(b.reason).slice(0, 500) }), me(req)]);
+  return { merged: from, into, parcel_moved: !!pin };
 });
 
 module.exports = router;

@@ -476,6 +476,15 @@ const SCHEMA_STEPS = [
     run: (q) => applyVersioned(q, require('./estatenex/readiness-schema')),
   },
   {
+    // EstateNex operations (Final End-to-End Development Authorization, 14 Dec 2026): judicial-sale acquisition,
+    // partner engagements, research submission and independent review, renovation projects with change orders,
+    // the append-only investment ledger, and resale with buyer offers. Additive and EstateNex-only; every
+    // approval is by a second person and enforced in the database.
+    name: 'EstateNex operations (v1)',
+    required: true,
+    run: (q) => applyVersioned(q, require('./estatenex/operations-schema')),
+  },
+  {
     name: 'PRPA intake schema (v3)',
     required: true,
     run: (q) => applyVersioned(q, require('./office/intake-schema')),

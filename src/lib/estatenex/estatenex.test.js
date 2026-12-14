@@ -74,6 +74,17 @@ const REVIEWED_WRITES = [
   'post /estatenex/approvals/:id/decide', 'post /estatenex/deals/:id/milestones', 'post /estatenex/deals/:id/milestones/:tid/complete',
   'post /estatenex/deals/:id/seller-responses', 'post /estatenex/legal-entities', 'post /estatenex/legal-entities/:id/activate',
   'post /estatenex/deals/:id/compliance-reviews',
+  // Final End-to-End Development Authorization, 14 Dec 2026 — B1.1, B2, B3, B5, B6, B7 and the duplicate merge.
+  'post /estatenex/deals/:id/auction', 'post /estatenex/auction-acquisitions/:id/approve', 'post /estatenex/auction-acquisitions/:id/submitted',
+  'post /estatenex/auction-acquisitions/:id/outcome', 'post /estatenex/auction-acquisitions/:id/deposit', 'post /estatenex/auction-acquisitions/:id/confirmation',
+  'post /estatenex/auction-acquisitions/:id/deed', 'post /estatenex/partner-assignments', 'post /estatenex/partner-assignments/:id/decide',
+  'post /estatenex/partner-assignments/:id/status', 'post /estatenex/research-tasks/:id/submit', 'post /estatenex/research-tasks/:id/review',
+  'post /estatenex/holdings/:id/renovation', 'post /estatenex/renovation/:id/lines', 'post /estatenex/renovation/:id/approve-budget',
+  'post /estatenex/renovation/:id/status', 'post /estatenex/renovation/:id/events', 'post /estatenex/renovation/:id/change-orders',
+  'post /estatenex/change-orders/:id/decide', 'post /estatenex/ledger', 'post /estatenex/ledger/:id/reverse', 'post /estatenex/holdings/:id/disposition',
+  'post /estatenex/dispositions/:id/list-price', 'post /estatenex/dispositions/:id/approve-list-price', 'post /estatenex/dispositions/:id/listed',
+  'post /estatenex/dispositions/:id/offers', 'post /estatenex/buyer-offers/:id/decide', 'post /estatenex/buyer-offers/:id/fell-through',
+  'post /estatenex/dispositions/:id/close', 'post /estatenex/properties/:id/merge-into',
 ];
 
 test('contact access is decided by an active grant, not by role; every access and refusal is logged', async () => {
@@ -107,7 +118,9 @@ test('the grant query only accepts unrevoked, unexpired grants', () => {
 test('approval decisions and entity activation are the super admin\'s; deal writes are administrator writes', () => {
   const router = require('../../api/estatenex.routes');
   const names = (p, m) => { const l = router.stack.find((x) => x.route && x.route.path === p && x.route.methods[m]); return l.route.stack.map((s) => s.handle.name); };
-  for (const [p, m] of [['/estatenex/approvals/:id/decide', 'post'], ['/estatenex/legal-entities/:id/activate', 'post'], ['/estatenex/deals/:id/compliance-reviews', 'post']])
+  for (const [p, m] of [['/estatenex/approvals/:id/decide', 'post'], ['/estatenex/legal-entities/:id/activate', 'post'], ['/estatenex/deals/:id/compliance-reviews', 'post'],
+    ['/estatenex/auction-acquisitions/:id/approve', 'post'], ['/estatenex/partner-assignments/:id/decide', 'post'], ['/estatenex/renovation/:id/approve-budget', 'post'],
+    ['/estatenex/change-orders/:id/decide', 'post'], ['/estatenex/dispositions/:id/approve-list-price', 'post'], ['/estatenex/buyer-offers/:id/decide', 'post']])
     assert.ok(names(p, m).includes('founderOnly'), `${m} ${p} is not super-admin only`);
   for (const [p, m] of [['/estatenex/deals', 'post'], ['/estatenex/deals/:id/terms', 'put'], ['/estatenex/deals/:id/transition', 'post'],
     ['/estatenex/deals/:id/approvals', 'post'], ['/estatenex/deals/:id/milestones', 'post'], ['/estatenex/deals/:id/milestones/:tid/complete', 'post'],
@@ -145,7 +158,8 @@ test('the EstateNex router writes only through the reviewed list', () => {
 
 // The associate's operational writes (founder approval, 9 Dec 2026). Exactly these, scoped in the router to
 // properties with an open task assigned to them; associate-workspace.test.js proves the scoping.
-const OPERATIONAL_WRITES = ['estatenex.research_tasks.create', 'estatenex.research_tasks.update', 'estatenex.documents.upload',
+// 14 Dec 2026: the seventh — submitting their own assigned task or deal milestone, with evidence, for someone else's review.
+const OPERATIONAL_WRITES = ['estatenex.research_tasks.create', 'estatenex.research_tasks.update', 'estatenex.research_tasks.submit', 'estatenex.documents.upload',
   'estatenex.ownership_verifications.create', 'estatenex.comp_reviews.create', 'estatenex.correspondence.create',
   'estatenex.correspondence.record_sent'];
 

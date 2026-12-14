@@ -19,7 +19,8 @@ const schema = require('../src/lib/estatenex/schema');
 const acquisition = require('../src/lib/estatenex/acquisition-schema');
 const pilot = require('../src/lib/estatenex/pilot-schema');
 const readiness = require('../src/lib/estatenex/readiness-schema');
-const MODULES = [schema, acquisition, pilot, readiness];                     // apply order; rollback runs it reversed
+const operations = require('../src/lib/estatenex/operations-schema');
+const MODULES = [schema, acquisition, pilot, readiness, operations];                     // apply order; rollback runs it reversed
 const ALL_TABLES = MODULES.flatMap((m) => m.CREATED_TABLES);
 const SEED_SOURCE_KEYS = [...schema.SOURCE_REGISTRY_SEED, ...acquisition.ACQUISITION_SOURCE_SEED, ...pilot.PILOT_SOURCE_SEED].map((s) => s.key);
 
@@ -37,7 +38,7 @@ Usage: node scripts/migrate-estatenex.js --check | --apply | --rollback --i-unde
     for (const t of ALL_TABLES) if (!(await exists(t))) missing.push(t);
     console.log(`EstateNex schema ${MODULES.map((m) => m.VERSION).join(' + ')}: ${ALL_TABLES.length - missing.length}/${ALL_TABLES.length} tables present`);
     if (missing.length) console.log(`  missing: ${missing.join(', ')}`);
-    for (const o of (readiness.REQUIRED_OBJECTS || [])) {
+    for (const o of [...(readiness.REQUIRED_OBJECTS || []), ...(operations.REQUIRED_OBJECTS || [])]) {
       const sql = o.kind === 'column'
         ? `SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name=$1 AND column_name=$2`
         : o.kind === 'constraint'

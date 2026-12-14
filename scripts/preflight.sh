@@ -843,6 +843,9 @@ pf_step "EstateNex search: price, beds, baths and home type filters return exact
 pf_step "EstateNex acquisition lifecycle: discovery to closing, with every refusal" node scripts/check-estatenex-lifecycle-db.js
 # Parsing is not rendering: every EstateNex screen in a real browser, as administrator, associate and founder.
 pf_step "EstateNex screens render and their controls work, by role" node scripts/check-estatenex-pages-render-db.js
+# Final End-to-End Development Authorization (14 Dec 2026): acquisition → renovation → resale → actual profit, the judicial-sale
+# route, research review, partners, the ledger and every refusal on the way.
+pf_step "EstateNex operations: renovation, ledger, resale, judicial sale and profit reconciliation" node scripts/check-estatenex-operations-db.js
 
 # ── FOUR GATES THAT PASSED BY HAND AND RAN IN NOTHING ────────────────────────
 #

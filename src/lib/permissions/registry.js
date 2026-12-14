@@ -3167,6 +3167,18 @@ module.exports = {
     defaultDeny: false, // the EstateNex associate's operational writes (founder approval, 9 Dec 2026), scoped in the router
   },
   {
+    key: 'estatenex.research_tasks.submit',
+    label: "Submit an assigned research task or milestone for review — POST /api/estatenex/research-tasks/:id/submit",
+    domain: 'estatenex',
+    surface: 'api_route',
+    ref: "POST /api/estatenex/research-tasks/:id/submit",
+    cost: 'free',
+    spend: [],
+    dangerous: false,
+    implies: [],
+    defaultDeny: false, // the associate's seventh operational write (founder approval, 14 Dec 2026): own assigned task, evidence, reviewed by someone else
+  },
+  {
     key: 'estatenex.page_estatenex_early.view',
     label: "EstateNex Early Acquisition (page)",
     domain: 'estatenex',

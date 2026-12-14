@@ -25,10 +25,10 @@ const MILESTONES = Object.freeze({
   inspection: { label: 'Inspection', evidence: ['inspection_report'], waivable: true },
   title_commitment: { label: 'Title commitment', evidence: ['title_commitment'], waivable: false },
   payoff_verification: { label: 'Lien payoff verification', evidence: ['payoff_statement'], waivable: true },
-  purchase_agreement: { label: 'Signed purchase agreement', evidence: ['other'], waivable: false },
-  earnest_money: { label: 'Earnest money deposited', evidence: ['other'], waivable: true },
+  purchase_agreement: { label: 'Signed purchase agreement', evidence: ['purchase_agreement', 'other'], waivable: false },
+  earnest_money: { label: 'Earnest money deposited', evidence: ['escrow_receipt', 'receipt', 'other'], waivable: true },
   financing_commitment: { label: 'Financing commitment', evidence: ['other'], waivable: true },
-  closing_statement: { label: 'Closing statement', evidence: ['other'], waivable: false },
+  closing_statement: { label: 'Closing statement', evidence: ['closing_statement', 'other'], waivable: false },
   deed_recorded: { label: 'Deed recorded to the acquiring entity', evidence: ['recorded_deed'], waivable: false },
 });
 const MILESTONE_PREFIX = 'milestone_';
@@ -85,6 +85,17 @@ async function unmet(q, deal, to) {
     const activity = to === 'contacted' ? 'seller_outreach' : deal.strategy === 'wholesale' ? 'assignment' : 'purchase_contract';
     const g = (await q(`SELECT status FROM estatenex_jurisdiction_gates WHERE jurisdiction = $1 AND activity = $2`, [deal.jurisdiction, activity])).rows[0];
     if (!g || g.status !== 'allowed') out.push(`${activity.replace(/_/g, ' ')} is disabled in ${deal.jurisdiction} until counsel approves`);
+  }
+  // The judicial route: compliance review → closed, on a sheriff's deed received (the database checks it too).
+  if (deal.stage === 'compliance_review' && to === 'closed') {
+    const a = (await q(`SELECT status FROM estatenex_auction_acquisitions WHERE deal_id = $1 AND status NOT IN ('lost','cancelled') ORDER BY id DESC LIMIT 1`, [deal.id])).rows[0];
+    if (!a || a.status !== 'deed_received') out.push(`a judicial-sale acquisition with the deed received${a ? ` (it is ${a.status.replace(/_/g, ' ')})` : ''}`);
+    if (!deal.acquiring_entity_id) out.push('an acquiring legal entity');
+    else {
+      const e = (await q(`SELECT status FROM estatenex_legal_entities WHERE id = $1`, [deal.acquiring_entity_id])).rows[0];
+      if (!e || e.status !== 'active') out.push('the acquiring legal entity must be active');
+    }
+    return out;
   }
   const req = STAGE_REQUIREMENTS[to];
   if (!req) return out;
@@ -179,10 +190,12 @@ async function transition(q, dealId, { to, reason, by }) {
       [dealId, to, reason ? String(reason).slice(0, 1000) : d.transition_reason])).rows[0];
   } catch (e) { throw dbRefusal(e); }
   if (to === 'closed') {
-    const price = d.terms && d.terms.offer && d.terms.offer.amount_cents;
+    const judicial = d.stage === 'compliance_review'
+      ? (await q(`SELECT winning_bid_cents FROM estatenex_auction_acquisitions WHERE deal_id = $1 AND status = 'deed_received'`, [d.id])).rows[0] : null;
+    const price = judicial ? Number(judicial.winning_bid_cents) : d.terms && d.terms.offer && d.terms.offer.amount_cents;
     await q(`INSERT INTO estatenex_property_holdings (property_id, entity_id, deal_id, acquired_on, acquisition_price, deed_document)
              VALUES ($1,$2,$3,(NOW() AT TIME ZONE 'America/Chicago')::date,$4,$5)`,
-    [d.property_id, d.acquiring_entity_id, d.id, price != null ? (price / 100).toFixed(2) : null, `deal ${d.id} deed_recorded milestone`]);
+    [d.property_id, d.acquiring_entity_id, d.id, price != null ? (price / 100).toFixed(2) : null, judicial ? `deal ${d.id} judicial-sale deed` : `deal ${d.id} deed_recorded milestone`]);
   }
   return updated;
 }
@@ -314,8 +327,10 @@ async function getDeal(q, id) {
       unmet: e.kind === 'normal' ? await unmet(q, d, e.to_stage) : [] });
   }
   const holding = (await q(`SELECT * FROM estatenex_property_holdings WHERE deal_id = $1`, [id])).rows[0] || null;
+  const auction = (await q(`SELECT * FROM estatenex_auction_acquisitions WHERE deal_id = $1 ORDER BY id DESC`, [id])).rows;
+  const assignments = (await q(`SELECT a.*, p.name AS partner_name, p.category FROM estatenex_deal_partner_assignments a JOIN estatenex_partners p ON p.id = a.partner_id WHERE a.deal_id = $1 ORDER BY a.id`, [id])).rows;
   const reviews = (await q(`SELECT id, deal_version, rules_version, findings, result, counsel_ref, reviewed_by, reviewed_at FROM estatenex_compliance_reviews WHERE deal_id = $1 ORDER BY id`, [id])).rows;
-  return { compliance_reviews: reviews, deal: d, history, approvals, milestones: ms, seller_responses: responses, terms_history: termsHistory, underwriting, next, holding };
+  return { compliance_reviews: reviews, auction_acquisitions: auction, partner_assignments: assignments, deal: d, history, approvals, milestones: ms, seller_responses: responses, terms_history: termsHistory, underwriting, next, holding };
 }
 
 module.exports = { MILESTONES, MILESTONE_PREFIX, STAGE_REQUIREMENTS, DealError, createDeal, setTerms, transition, requestApproval, decideApproval,

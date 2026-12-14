@@ -103,6 +103,17 @@ async function resolveProperty(q, { state, county, pin, address, municipality, z
       return { id: byAddr.id, created: false, matchedBy: 'address' };
     }
   }
+  // The same street and ZIP code under a differently spelled municipality (a source typo such as INGELSIDE for
+  // INGLESIDE) is the same property when exactly one record matches and no parcel number contradicts it.
+  if (address && zip) {
+    const street = address.split(',')[0];
+    const near = (await q(`SELECT id, parcel_id FROM estatenex_properties WHERE state=$1 AND county=$2 AND zip=$3
+                             AND split_part(normalized_address, ',', 1) = $4 AND identity_status IN ('verified','provisional')`, [state, county, zip, street])).rows;
+    if (near.length === 1 && (!pin || !near[0].parcel_id || near[0].parcel_id === pin.pin)) {
+      if (pin && !near[0].parcel_id) await q('UPDATE estatenex_properties SET parcel_id=$2, parcel_id_display=$3, updated_at=NOW() WHERE id=$1', [near[0].id, pin.pin, pin.display]);
+      return { id: near[0].id, created: false, matchedBy: 'street_and_zip' };
+    }
+  }
   const ins = (await q(`INSERT INTO estatenex_properties (state, county, municipality, zip, normalized_address, parcel_id, parcel_id_display)
                         VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
   [state, county, municipality || null, zip || null, address || null, pin ? pin.pin : null, pin ? pin.display : null])).rows[0];
