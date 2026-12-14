@@ -1122,6 +1122,7 @@ pf_step "every lifecycle stage has a record, money is cents, and paid is derived
 # check-before-insert is a prediction.
 pf_step "a confirmed order raises one invoice and one payment however often the webhook arrives" \
   node scripts/check-commercial-chain-db.js
+pf_step "a storefront enquiry arrives exactly once" node scripts/check-inquiry-external-ref-db.js
 
 # ── THE COMMERCIAL DISCOVERY WORKER ─────────────────────────────────────────
 #

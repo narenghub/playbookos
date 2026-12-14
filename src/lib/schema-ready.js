@@ -81,6 +81,11 @@ const REQUIRED_COLUMNS = Object.freeze([
   // readiness check that lists only the newest release's columns will keep being surprised by the
   // one before it, so a column the application cannot run without belongs here whatever its age.
   ['outreach', 'partner_id'],
+  // inquiries.external_ref — 2026-12-14. /api/inquiry/receive writes it on every storefront
+  // delivery; without it (and the partial unique index created in the same migration step) every
+  // storefront enquiry would 500. The storefront retries a 500, so nothing is lost, but nothing
+  // arrives either.
+  ['inquiries', 'external_ref'],
 ]);
 
 // ── A CHECK CONSTRAINT IS THE THIRD WAY A MIGRATION APPLIES ONLY PARTLY ─────

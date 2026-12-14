@@ -163,6 +163,10 @@ const EXEMPT = new Set([
   // act" — a GLOBAL question across every company, which a company-scoped accessor cannot ask.
   // Read-only: it writes nothing and sends nothing.
   path.join('scripts', 'confirm-legacy-email-state.js'),
+  // Storefront enquiry exactly-once (directive 2026-12-14 §2). Counts office_approvals GLOBALLY in
+  // a disposable cluster to prove a repeat delivery prepares no second approval — a measurement of
+  // the side effects, not a read the product makes. Read-only on that table.
+  path.join('scripts', 'check-inquiry-external-ref-db.js'),
 ]);
 
 // Product code may never be exempt. The only permitted exemptions under src/ are the accessor and
