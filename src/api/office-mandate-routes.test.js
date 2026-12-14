@@ -251,8 +251,15 @@ test('every mandate route is behind authMiddleware and adminOnly', () => {
   // it takes no body, and it is the one mandate route that does work on the outside world: it reads
   // public pages. It does NOT pass through withAlerts, which is why runDiscovery checks the kill
   // switch itself; that is asserted by execution in check-discovery-run-db.js, not here.
-  assert.equal(routes.length, 10,
-    'ten routes: two creates, two activations, one status change, two reads, one import, '
+  //
+  // THE TENTH DOOR is GET /office/commercial/finance — the money, read-only. Invoices, payments and
+  // commercial fulfillments became real records on 2026-12-13, and without this route they were
+  // reachable only by SQL, which is precisely what the founder's "I should not need Claude Code,
+  // DevTools, SQL or SSH" rules out. It is a GET on purpose: issuing an invoice and recording a
+  // payment are financial acts, and bundling a write path into the route that makes the records
+  // VISIBLE would be taking an authorization that was not given.
+  assert.equal(routes.length, 11,
+    'eleven routes: two creates, two activations, one status change, three reads, one import, '
     + 'one supplier-letter prepare, one discovery run-now');
   for (const r of routes) {
     const names = r.stack.map((s) => s.handle.name);

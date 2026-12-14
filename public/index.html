@@ -2658,7 +2658,7 @@ window.prpaCommandPage = async function prpaCommandPage() {
 // page's siblings before. Declared BEFORE `const pages = {` and attached with pages['...'] after it,
 // because a function declaration inside that object literal is a syntax error that kills the SPA.
 
-window._cwState = { mandate: null, stops: null, candidates: null, runs: null, busy: null, last: null };
+window._cwState = { mandate: null, stops: null, candidates: null, runs: null, finance: null, busy: null, last: null };
 
 window.cwEsc = function cwEsc(v) {
   if (v === null || v === undefined) return '';
@@ -2704,9 +2704,11 @@ window.cwLoad = async function cwLoad() {
   out.mandate = await read('/office/mandate');
   out.stops = await read('/autonomy/stops');
   out.candidates = await read('/office/commercial/discovery/candidates?limit=25');
+  out.finance = await read('/office/commercial/finance');
   window._cwState.mandate = out.mandate;
   window._cwState.stops = out.stops;
   window._cwState.candidates = out.candidates;
+  window._cwState.finance = out.finance;
   return out;
 };
 
@@ -2893,6 +2895,103 @@ window.cwRender = function cwRender() {
       + '<code style="font-size:11px;color:var(--gray)">' + E(JSON.stringify(st.last.detail).slice(0, 600)) + '</code></div>'
     : '';
 
+  // ── 5. THE MONEY ─────────────────────────────────────────────────────────
+  //
+  // Read-only, and said so on the card. The records behind it became real on 2026-12-13; before
+  // that this office could take an order and had nowhere to record that anyone paid for it.
+  //
+  // Cents are formatted HERE and nowhere upstream. The route returns integers, because the first
+  // division by 100 is where a float enters a money path and every later reader inherits it.
+  const money = function money(cents) {
+    const n = Number(cents);
+    if (!Number.isFinite(n)) return '—';
+    const neg = n < 0;
+    const a = Math.abs(Math.round(n));
+    return (neg ? '-$' : '$') + String(Math.floor(a / 100)).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+      + '.' + String(a % 100).padStart(2, '0');
+  };
+  const f = st.finance || {};
+  const finHtml = (function () {
+    const u = unreadable(f);
+    if (u) return u;
+    const absent = function absent(o) {
+      return o && o.state
+        ? '<div style="color:var(--gray);font-size:13px">' + E(o.state === 'absent'
+            ? 'the record table has not been migrated into this environment — which is NOT the same '
+              + 'as no records'
+            : 'unreadable: ' + (o.error || '')) + '</div>'
+        : null;
+    };
+    const rev = f.revenue || {};
+    const revBad = absent(rev);
+    let h = '<div style="font-size:13px;margin-bottom:10px">'
+      + '<b>Collected: ' + (revBad ? '—' : E(money(rev.collected_cents)))
+      + '</b>' + (revBad ? '' : ' across ' + E(String(rev.invoices_paid || 0)) + ' paid invoice(s)')
+      + '</div>' + (revBad || '');
+
+    const out = f.outstanding;
+    const outBad = absent(out);
+    if (outBad) h += outBad;
+    else if (!Array.isArray(out) || !out.length) {
+      h += '<div style="color:var(--gray);font-size:13px">Nothing outstanding.</div>';
+    } else {
+      const owed = out.reduce(function (a, r) { return a + Number(r.outstanding_cents || 0); }, 0);
+      h += '<div style="font-size:13px;margin:10px 0 6px"><b>Outstanding: ' + E(money(owed))
+        + '</b> across ' + E(String(out.length)) + ' invoice(s)</div>'
+        + '<table style="width:100%;border-collapse:collapse"><tr>'
+        + '<th ' + TH + '>Invoice</th><th ' + TH + '>Customer</th><th ' + TH + '>Owed</th>'
+        + '<th ' + TH + '>Overdue</th></tr>'
+        + out.slice(0, 15).map(function (r) {
+          const od = Number(r.days_overdue || 0);
+          return '<tr><td ' + TD + '>' + E(r.invoice_number || '') + '</td>'
+            + '<td ' + TD + '>' + E(r.customer_name || '') + '</td>'
+            + '<td ' + TD + '>' + E(money(r.outstanding_cents)) + '</td>'
+            + '<td ' + TD + '>'
+            + (od > 0 ? '<span style="color:#9A2B2A">' + E(String(od)) + ' days</span>' : 'not yet due')
+            + '</td></tr>';
+        }).join('') + '</table>';
+    }
+
+    const inv = f.invoices;
+    if (Array.isArray(inv) && inv.length) {
+      h += '<div style="font-size:12px;color:var(--gray);text-transform:uppercase;margin:14px 0 6px">'
+        + 'Invoices</div>'
+        + '<table style="width:100%;border-collapse:collapse"><tr>'
+        + '<th ' + TH + '>Number</th><th ' + TH + '>Customer</th><th ' + TH + '>Total</th>'
+        + '<th ' + TH + '>Status</th></tr>'
+        + inv.slice(0, 15).map(function (r) {
+          return '<tr><td ' + TD + '>' + E(r.invoice_number || '') + '</td>'
+            + '<td ' + TD + '>' + E(r.customer_name || '') + '</td>'
+            + '<td ' + TD + '>' + E(money(r.total_cents)) + '</td>'
+            + '<td ' + TD + '>' + E(r.status || '') + '</td></tr>';
+        }).join('') + '</table>';
+    }
+
+    const ful = f.fulfillments;
+    if (Array.isArray(ful) && ful.length) {
+      h += '<div style="font-size:12px;color:var(--gray);text-transform:uppercase;margin:14px 0 6px">'
+        + 'Fulfillment</div>'
+        + '<table style="width:100%;border-collapse:collapse"><tr>'
+        + '<th ' + TH + '>Order</th><th ' + TH + '>What</th><th ' + TH + '>Carrier</th>'
+        + '<th ' + TH + '>Status</th></tr>'
+        + ful.slice(0, 15).map(function (r) {
+          return '<tr><td ' + TD + '>' + E(r.order_ref || '') + '</td>'
+            + '<td ' + TD + '>' + E(r.description || '') + '</td>'
+            + '<td ' + TD + '>' + E([r.carrier, r.tracking_number].filter(Boolean).join(' ')) + '</td>'
+            + '<td ' + TD + '>' + E(r.status || '') + '</td></tr>';
+        }).join('') + '</table>';
+    }
+
+    // The basis, verbatim from the route. A revenue figure a founder cannot interrogate is a
+    // number he has to take on trust, and this one counts something specific.
+    if (f.basis) {
+      h += '<div style="font-size:12px;color:var(--gray);margin-top:14px;line-height:1.5">'
+        + '<b>What these figures count.</b> ' + E(f.basis.revenue) + ' ' + E(f.basis.paid_status)
+        + ' ' + E(f.basis.writes) + '</div>';
+    }
+    return h;
+  })();
+
   host.innerHTML = '<h2 style="margin:0 0 4px">Commercial Workforce</h2>'
     + '<p style="color:var(--gray);font-size:13px;margin:0 0 16px">Commissioning and operating the '
     + 'autonomous commercial workforce. Every control here calls a route that already existed.</p>'
@@ -2901,7 +3000,8 @@ window.cwRender = function cwRender() {
     + card('1 · Commercial objective', objHtml)
     + card('2 · External communication HOLD', holdHtml)
     + card('3 · Effective expenditure limits', spendHtml)
-    + card('4 · Workforce execution and findings', candHtml);
+    + card('4 · Workforce execution and findings', candHtml)
+    + card('5 · Revenue, collections and fulfillment (read-only)', finHtml);
 };
 
 window.commercialWorkforcePage = async function commercialWorkforcePage() {

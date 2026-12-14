@@ -234,6 +234,7 @@ const INTERNAL = [
   'POST /api/office/commercial/import-first20',
   'POST /api/office/commercial/discovery/run',
   'GET /api/office/commercial/discovery/candidates',
+  'GET /api/office/commercial/finance',
   'POST /api/office/mandate/campaigns', 'POST /api/office/mandate/campaigns/:id/activate',
   'POST /api/office/mandate/supplier-letters',
   'GET /api/office/mandate',

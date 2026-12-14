@@ -1030,4 +1030,69 @@ router.get('/office/mandate', authMiddleware, adminOnly, async (req, res) => {
   return res.json(out);
 });
 
+// ── THE MONEY, READ-ONLY ────────────────────────────────────────────────────
+//
+// Founder master directive 2026-12-13 item 6: "I should not need Claude Code, DevTools, SQL or SSH
+// to operate my company." Invoices, payments and fulfillments became real records today; without a
+// read route they were reachable only by SQL, which is the thing that sentence rules out.
+//
+//   GET /api/office/commercial/finance     (authenticated, admin)
+//
+// READ ONLY, deliberately. Issuing an invoice and recording a payment are financial acts, and the
+// founder's standing instruction is that "financial commitments, purchases and contracts must
+// operate within explicitly approved authority". A GET cannot commit anything, so this surface can
+// ship now and the write path can be authorized separately rather than bundled into this one.
+//
+// Amounts are returned in CENTS, as stored, and the page formats them. Dividing by 100 in the API
+// would be the first place a float enters a money path, and once it is in, every downstream reader
+// inherits it.
+router.get('/office/commercial/finance', authMiddleware, adminOnly, async (req, res) => {
+  const companyId = await resolveCompany(res);
+  if (!companyId) return;
+  const ctx = Object.freeze({ companyId });
+  const REC = require('../lib/office/commercial-records');
+  const out = { ok: true, company_id: companyId };
+
+  // Each read is caught on its own. An absent table means the migration has not reached this
+  // environment, which is a different fact from "no invoices", and collapsing them would report an
+  // un-migrated database as a company with no revenue.
+  const read = async (key, fn) => {
+    try { out[key] = await fn(); } catch (e) {
+      out[key] = { state: e.code === '42P01' ? 'absent' : 'unreadable', error: e.message };
+    }
+  };
+
+  await read('revenue', () => REC.revenueRecognised(ctx, {}, { query }));
+  await read('outstanding', () => REC.outstandingInvoices(ctx, { limit: 100 }, { query }));
+  await read('invoices', async () => (await query(
+    `SELECT id, invoice_number, customer_name, status, subtotal_cents, tax_cents, total_cents,
+            issued_at, due_at, created_at
+       FROM invoices WHERE company_id = $1 ORDER BY created_at DESC LIMIT 100`,
+    [companyId])).rows);
+  await read('payments', async () => (await query(
+    `SELECT p.id, p.invoice_id, i.invoice_number, p.amount_cents, p.method, p.reference,
+            p.received_at
+       FROM payments p LEFT JOIN invoices i ON i.id = p.invoice_id AND i.company_id = p.company_id
+      WHERE p.company_id = $1 ORDER BY p.received_at DESC LIMIT 100`,
+    [companyId])).rows);
+  await read('fulfillments', async () => (await query(
+    `SELECT id, order_ref, invoice_id, description, quantity, unit, carrier, tracking_number,
+            status, shipped_at, delivered_at
+       FROM commercial_fulfillments WHERE company_id = $1 ORDER BY created_at DESC LIMIT 100`,
+    [companyId])).rows);
+
+  // Stated rather than implied: a founder reading a revenue figure should be told what it counts.
+  out.basis = {
+    revenue: 'Money COLLECTED — the sum of recorded payments against paid invoices. It is not the '
+      + 'sum of orders entered, and not orders.payment_confirmed, which is a boolean with no '
+      + 'amount, date, method or reference behind it.',
+    paid_status: 'Derived from the sum of an invoice\'s payments, never written by hand. An '
+      + 'invoice reads paid only when its payments reach its total.',
+    amounts: 'Integer cents, as stored.',
+    writes: 'None. This route reads. Issuing an invoice or recording a payment is a financial act '
+      + 'and needs its own founder authorization.',
+  };
+  res.json(out);
+});
+
 module.exports = router;
