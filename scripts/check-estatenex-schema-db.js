@@ -59,7 +59,7 @@ async function main() {
   else bad(`IL gates wrong: ${JSON.stringify(gates)}`);
   const enabled = (await Q(`SELECT COUNT(*)::int n FROM estatenex_sources WHERE collection_enabled`)).rows[0].n;
   const nsrc = (await Q(`SELECT COUNT(*)::int n FROM estatenex_sources`)).rows[0].n;
-  if (nsrc === schema.SOURCE_REGISTRY_SEED.length + acquisition.ACQUISITION_SOURCE_SEED.length + pilot.PILOT_SOURCE_SEED.length && enabled === 0) ok(`${nsrc} sources registered, none enabled for collection`);
+  if (nsrc === schema.SOURCE_REGISTRY_SEED.length + acquisition.ACQUISITION_SOURCE_SEED.length + pilot.PILOT_SOURCE_SEED.length + require('../src/lib/estatenex/operations-schema').SEED_SOURCE_KEYS.length && enabled === 0) ok(`${nsrc} sources registered, none enabled for collection`);
   else bad(`sources: ${nsrc} registered, ${enabled} enabled`);
 
   // ── 2. the attacks ─────────────────────────────────────────────────────────
@@ -327,7 +327,8 @@ async function main() {
   else bad(`stage history: ${JSON.stringify(hist)}`);
   await expect('rewriting stage history', '23514', () => c.query(`UPDATE estatenex_deal_stage_history SET to_stage='closed' WHERE deal_id=$1`, [deal]));
   const nTrans = (await one(`SELECT COUNT(*)::int n FROM estatenex_deal_transitions`)).n;
-  if (nTrans === schema.DEAL_TRANSITIONS.length) ok(`the permitted graph holds exactly ${nTrans} transitions`); else bad(`graph has ${nTrans}`);
+  const wantTrans = schema.DEAL_TRANSITIONS.length + require('../src/lib/estatenex/operations-schema').EXTRA_TRANSITIONS.length;
+  if (nTrans === wantTrans) ok(`the permitted graph holds exactly ${nTrans} transitions (including the judicial-sale close)`); else bad(`graph has ${nTrans}, expected ${wantTrans}`);
 
   // audit
   const audits = (await one(`SELECT COUNT(*)::int n FROM estatenex_audit_log WHERE table_name='estatenex_deals' AND row_id=$1 AND actor='fx-actor'`, [deal])).n;
@@ -378,7 +379,8 @@ async function main() {
   else bad(`rollback: exit ${r2.code}, ${left} estatenex tables left, ${fns} functions left, others ${others}→${othersAfter}, users ${usersBefore}→${usersAfter}`);
   const re = node('scripts/migrate-estatenex.js', ['--apply'], env);
   const back = (await Q(`SELECT COUNT(*)::int n FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE' AND table_name LIKE 'estatenex\\_%'`)).rows[0].n;
-  if (re.code === 0 && back === schema.CREATED_TABLES.length + acquisition.CREATED_TABLES.length + pilot.CREATED_TABLES.length + readiness.CREATED_TABLES.length) ok('re-apply after rollback restores the full schema, all four modules'); else bad(`re-apply after rollback: exit ${re.code}, ${back} tables`);
+  const ops = require('../src/lib/estatenex/operations-schema');
+  if (re.code === 0 && back === schema.CREATED_TABLES.length + acquisition.CREATED_TABLES.length + pilot.CREATED_TABLES.length + readiness.CREATED_TABLES.length + ops.CREATED_TABLES.length) ok('re-apply after rollback restores the full schema, all five modules'); else bad(`re-apply after rollback: exit ${re.code}, ${back} tables`);
 
   await pool.end();
 }

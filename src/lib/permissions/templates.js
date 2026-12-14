@@ -76,6 +76,7 @@ module.exports = {
       'estatenex.parcel_matches.run',
       'estatenex.research_tasks.create',
       'estatenex.research_tasks.update',
+      'estatenex.research_tasks.submit',
       'estatenex.overview.read',
       'estatenex.page_estatenex_command.view',
       'estatenex.page_estatenex_find.view',
@@ -417,6 +418,7 @@ module.exports = {
       'estatenex.parcel_matches.run',
       'estatenex.research_tasks.create',
       'estatenex.research_tasks.update',
+      'estatenex.research_tasks.submit',
       'estatenex.overview.read',
       'estatenex.page_estatenex_command.view',
       'estatenex.page_estatenex_find.view',
@@ -1723,6 +1725,7 @@ module.exports = {
       // properties with an open task assigned to them; approval stays with the super admin.
       'estatenex.research_tasks.create',
       'estatenex.research_tasks.update',
+      'estatenex.research_tasks.submit',
       'estatenex.documents.upload',
       'estatenex.ownership_verifications.create',
       'estatenex.comp_reviews.create',

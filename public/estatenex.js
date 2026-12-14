@@ -92,6 +92,7 @@ async function enCommandPage() {
     : '<p class="sn-empty">Nobody holds EstateNex yet. A super admin grants it from Team Management.</p>';
 
   c.innerHTML = '<div class="sn">' + header
+    + '<div id="en-queue"></div><div id="en-portfolio"></div><div id="en-pipeline"></div>'
     + enPanel('Property intelligence — measured', measured, 'counts of stored records')
     + enPanel('Operating workflow', workflow)
     // Collapsed by default: hover (or click, on touch screens) shows the full lifecycle.
@@ -105,6 +106,9 @@ async function enCommandPage() {
     + enPanel('Roadmap', roadmap, 'timelines are estimates')
     + enPanel('Team', teamBody, team.length + ' with access')
     + '</div>';
+  enLoadPipeline();
+  enLoadQueue();
+  enLoadPortfolio();
 }
 
 /* ── FIND PROPERTIES: search, filters and a sortable table ─────────────── */
@@ -410,10 +414,10 @@ window.enShowPropertyFull = async function enShowPropertyFull(id) {
   const matches = (d.parcel_matches || []).map(m => '<tr><td>' + pill((EN_MATCH[m.outcome] || ['s-new'])[0], (EN_MATCH[m.outcome] || [0, m.outcome])[1]) + '</td><td>' + enEsc(m.method) + ': ' + enEsc(m.queried_value) + '</td><td>' + enEsc((m.candidate_pins || []).join(', ') || '—') + '</td><td class="nowrap">' + enWhen(m.matched_at) + '<span class="sn-sub2">dataset ' + enDate(m.dataset_published_at) + '</span></td></tr>').join('');
   const events = (d.events || []).map(e => '<tr><td class="nowrap">' + enWhen(e.observed_at) + '</td><td>' + enEsc(e.event_type.replace(/_/g, ' ')) + '</td><td class="sn-fine">' + enEsc(Object.keys(e.detail || {}).length ? JSON.stringify(e.detail) : '') + '</td><td>' + enEsc(e.source_key || '') + '</td></tr>').join('');
   const tasks = (d.research_tasks || []).map(t => '<tr><td>' + enEsc(t.title) + '<span class="sn-sub2">' + enEsc(t.task_type.replace(/_/g, ' ')) + '</span></td><td>' + pill(t.status === 'done' ? 's-signed' : 's-new', t.status) + '</td>'
-    + '<td>' + (t.status !== 'done' ? '<button class="btn-secondary sn-btn-xs" onclick="enTask(' + Number(t.id) + ',\'done\',' + Number(p.id) + ')">Mark done</button>' : enEsc(t.outcome_note || '')) + '</td></tr>').join('');
+    + '<td>' + (t.task_type.startsWith('milestone_') || t.task_type === 'negotiation_seller_response' ? (t.deal_id ? '<a href="javascript:void(0)" onclick="enShowDeal(' + Number(t.deal_id) + ')">on the deal →</a>' : '') : t.status !== 'done' ? '<button class="btn-secondary sn-btn-xs" onclick="enTask(' + Number(t.id) + ',\'done\',' + Number(p.id) + ')">Mark done</button>' : enEsc(t.outcome_note || '')) + '</td></tr>').join('');
   const missing = (d.missing || []).map(m => '<li><strong>' + enEsc(m.item) + '</strong> — <span class="sn-fine">' + enEsc(m.why) + '</span></li>').join('');
   host.innerHTML = '<div class="sn"><a href="javascript:void(0)" onclick="enShowProperty(' + Number(p.id) + ')">← Back to property</a>'
-    + '<div class="sn-head" style="margin-top:18px"><div><h2>' + enEsc(p.normalized_address || ('Property #' + p.id)) + '</h2><p class="sn-sub">Property #' + p.id + ' · updated ' + enWhen(p.updated_at) + '</p></div>'
+    + '<div class="sn-head is-record" style="margin-top:18px"><div><h2>' + enEsc(p.normalized_address || ('Property #' + p.id)) + '</h2><p class="sn-sub">Property #' + p.id + ' · updated ' + enWhen(p.updated_at) + '</p></div>'
     + '<div class="sn-head-right"><button class="btn-secondary sn-btn-sm" onclick="enMatchOne(' + Number(p.id) + ')">Match parcel</button></div></div>'
     + '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:14px">'
     + enPanel('Property identity', identity) + enPanel('Auction', auctions, 'as published')
@@ -429,7 +433,10 @@ window.enShowPropertyFull = async function enShowPropertyFull(id) {
       + ['title_search', 'lien_search', 'site_visit', 'confirm_with_source', 'comparable_sales', 'occupancy_check'].map(t => '<option value="' + t + '">' + t.replace(/_/g, ' ') + '</option>').join('')
       + '</select><button class="btn-primary sn-btn-sm" onclick="enAddTask(' + Number(p.id) + ')">Add task</button></div>')
     + enPanel('History', events ? '<table class="sn-table"><tbody>' + events + '</tbody></table>' : '<p class="sn-fine">No events.</p>', 'append-only')
+    + '<div id="en-deal-' + Number(p.id) + '"></div>' + '<div id="en-uw-' + Number(p.id) + '"></div>'
     + '<div id="en-acq-' + Number(p.id) + '"></div>' + '<div id="en-360-' + Number(p.id) + '"></div>' + '<div id="en-ready-' + Number(p.id) + '"></div></div>';
+  enLoadDealPanel(Number(p.id));
+  enLoadUnderwriting(Number(p.id));
   enLoadAcquisition(Number(p.id));
   enLoad360(Number(p.id));
   enLoadReadiness(Number(p.id));
@@ -650,7 +657,7 @@ async function enSourcesPage() {
     + '<td><span class="sn-strong">' + enEsc(s.name) + '</span><span class="sn-sub2">' + enEsc(s.agency || '') + '</span><span class="sn-sub2">' + enEsc(s.coverage || '') + '</span></td>'
     + '<td class="nowrap">' + enEsc([s.jurisdiction_level, s.county, s.state].filter(Boolean).join(' · ')) + (s.fips ? '<span class="sn-sub2">FIPS ' + enEsc(s.fips) + '</span>' : '') + '</td>'
     + '<td>' + pill(ACC[s.access_status] || 's-new', s.access_status.replace(/_/g, ' ')) + '<span class="sn-sub2">' + enEsc(s.access_method) + (s.collection_enabled ? ' · collection ON' : ' · collection off') + '</span>'
-    +   (s.access_reviews && s.access_reviews.length ? '<span class="sn-sub2">reviewed ' + enDate(s.access_reviews[0].reviewed_at) + ' by ' + enEsc(s.access_reviews[0].reviewer || '—') + '</span>' : '<span class="sn-sub2">no access review recorded</span>') + '</td>'
+    +   (s.access_reviews && s.access_reviews.length ? '<span class="sn-sub2">reviewed ' + enDate(s.access_reviews[0].reviewed_at) + ' by ' + enEsc(s.access_reviews[0].reviewer || '—') + '</span>' : '<span class="sn-sub2">no access review recorded</span>') + '<div style="margin-top:6px;min-width:190px">' + enSourceControls(s) + '</div></td>'
     + '<td class="sn-fine" style="max-width:340px">' + enEsc(s.permitted_usage || s.terms_summary || '') + (s.terms_url ? '<br>' + enLink(s.terms_url, 'terms ↗') : '') + '</td>'
     + '<td>' + enEsc(s.collection_schedule || '—') + '<span class="sn-sub2">' + enEsc(s.operational_status.replace(/_/g, ' ')) + '</span></td>'
     + '<td class="nowrap">' + (s.last_success_at ? enWhen(s.last_success_at) : enDash) + (s.last_run ? '<span class="sn-sub2">last run: ' + enEsc(s.last_run.status) + (s.last_run.error_count ? ' · ' + s.last_run.error_count + ' error(s)' : '') + '</span>' : '') + '</td>'
@@ -686,8 +693,12 @@ async function enLoadRegistries() {
   if (!pa.ok) { ph.innerHTML = apErrorCard('Professional partners', pa, 'enLoadRegistries()'); return; }
   const prow = pa.data.map(p => '<tr><td>' + enEsc(p.category.replace(/_/g, ' ')) + '</td><td><span class="sn-strong">' + enEsc(p.name) + '</span><span class="sn-sub2">' + enEsc(p.organization || '') + '</span></td>'
     + '<td class="sn-fine">' + enEsc([p.license_type, p.license_number].filter(Boolean).join(' · ')) + (p.license_verified_on ? '<br>verified ' + enEsc(String(p.license_verified_on).slice(0, 10)) : '') + '</td>'
-    + '<td>' + pill(p.status === 'approved' || p.status === 'engaged' ? 's-signed' : p.status === 'rejected' ? 's-lost' : 's-new', p.status.replace(/_/g, ' ')) + '</td></tr>').join('');
-  ph.innerHTML = enPanel('Professional partners', prow ? '<table class="sn-table"><tbody>' + prow + '</tbody></table>' : '<p class="sn-fine">No partners recorded yet. Nobody is engaged without founder approval.</p>');
+    + '<td>' + pill(p.status === 'approved' || p.status === 'engaged' ? 's-signed' : p.status === 'rejected' ? 's-lost' : 's-new', p.status.replace(/_/g, ' ')) + '</td>'
+    + '<td>' + (enIsAdmin() && ['identified', 'under_evaluation'].includes(p.status) ? '<input id="en-pl-type-' + p.id + '" class="sn-input" placeholder="Licence type"><input id="en-pl-num-' + p.id + '" class="sn-input" placeholder="Licence no."><input id="en-pl-src-' + p.id + '" class="sn-input" placeholder="Verified at (e.g. IDFPR lookup URL)"><input id="en-pl-eval-' + p.id + '" class="sn-input" placeholder="Evaluation: experience, references">'
+      + '<button class="btn-secondary sn-btn-xs" onclick="enPartnerStatus(' + p.id + ',\'approved\')">Approve partner</button> <button class="btn-secondary sn-btn-xs" onclick="enPartnerStatus(' + p.id + ',\'rejected\')">Reject</button>' : '') + '</td></tr>').join('');
+  ph.innerHTML = enPanel('Professional partners', (prow ? '<table class="sn-table"><tbody>' + prow + '</tbody></table>' : '<p class="sn-fine">No partners recorded yet. Nobody is engaged without founder approval.</p>')
+    + (enIsAdmin() ? '<div id="en-partner-form"></div>' : ''), 'approval here vets a partner; engaging one on a deal is the founder\'s decision');
+  enPartnerForm();
 }
 window.enLoadRegistries = enLoadRegistries;
 
@@ -787,6 +798,574 @@ window.enImportReport = async function enImportReport() {
   if (!r.ok) { out.innerHTML = '<p class="sn-fine is-bad">' + enEsc(r.error) + '</p>'; return; }
   out.innerHTML = r.data.duplicate ? '<p class="sn-fine">This exact report was already imported.</p>' : '<p class="sn-prose">Report kept. <strong>' + r.data.claims + '</strong> address claim(s) recorded as unverified.</p>';
 };
+
+/* ══ PRODUCT COMPLETION (14 Dec 2026): source controls (B0), underwriting (B4), deal pipeline (B1) ══════
+   Every button calls a server route that re-checks the role, the grant and the database rules; the client
+   only shows what the server will accept. Nothing here sends, signs, bids, pays or commits money. */
+const enIsAdmin = () => typeof currentUser !== 'undefined' && currentUser && ['admin', 'super_admin'].includes(currentUser.role);
+const enIsFounder = () => typeof currentUser !== 'undefined' && currentUser && currentUser.role === 'super_admin';
+const enCents = (id) => { const el = document.getElementById(id); if (!el || el.value === '') return null; const n = Number(String(el.value).replace(/[$,\s]/g, '')); return Number.isFinite(n) ? Math.round(n * 100) : NaN; };
+const enVal = (id) => { const el = document.getElementById(id); return el ? el.value : ''; };
+function enNotice(host, r, okMsg) {
+  if (!host) return;
+  host.innerHTML = r.ok ? '<p class="sn-fine" style="color:#1a7f37">' + enEsc(okMsg) + '</p>'
+    : '<p class="sn-fine is-bad" style="color:#b42318">' + enEsc(r.error) + (r.detail ? ' — ' + enEsc(r.detail) : '') + '</p>';
+}
+
+// ── B0. Source administration: record an access review; switch collection on or off (two clicks) ──
+function enSourceControls(s) {
+  if (!enIsAdmin()) return '<span class="sn-fine">administrators only</span>';
+  const k = enEsc(s.key);
+  const toggle = s.collection_enabled
+    ? '<button class="btn-secondary sn-btn-xs" id="en-col-' + k + '" onclick="enCollection(\'' + k + '\', false)">Turn collection off</button>'
+    : '<button class="btn-secondary sn-btn-xs" id="en-col-' + k + '" onclick="enCollection(\'' + k + '\', true)"' + (s.access_status !== 'authorized' ? ' disabled title="needs an authorised access review first"' : '') + '>Turn collection on</button>';
+  return toggle + ' <button class="btn-secondary sn-btn-xs" onclick="enReviewForm(\'' + k + '\')">Record access review</button><div id="en-srcmsg-' + k + '"></div>';
+}
+window.enCollection = async function enCollection(key, enabled) {
+  const btn = document.getElementById('en-col-' + key);
+  if (btn && !btn.dataset.armed) {   // first click arms; the second click acts — no browser dialog
+    btn.dataset.armed = '1'; btn.textContent = enabled ? 'Confirm: turn collection ON' : 'Confirm: turn collection OFF';
+    btn.classList.add('btn-primary'); setTimeout(() => { if (btn.dataset.armed) { delete btn.dataset.armed; btn.textContent = enabled ? 'Turn collection on' : 'Turn collection off'; btn.classList.remove('btn-primary'); } }, 8000);
+    return;
+  }
+  const r = await enSend('POST', '/estatenex/sources/' + encodeURIComponent(key) + '/collection', { enabled });
+  if (!r.ok) { enNotice(document.getElementById('en-srcmsg-' + key), r); return; }
+  pages['estatenex-sources']();
+};
+window.enReviewForm = function enReviewForm(key) {
+  const host = document.getElementById('en-srcmsg-' + key); if (!host) return;
+  host.innerHTML = '<div class="sn-panel" style="margin-top:8px;min-width:320px"><div class="sn-panel-body">'
+    + '<label class="sn-fine">Decision</label><select id="en-rv-dec-' + key + '" class="sn-select"><option value="pending_review">pending review</option><option value="authorized">authorized</option><option value="manual_only">manual only</option><option value="prohibited">prohibited</option><option value="suspended">suspended</option></select>'
+    + '<label class="sn-fine">Basis (who said what, where — at least 20 characters)</label><textarea id="en-rv-basis-' + key + '" class="sn-input" rows="3" style="width:100%"></textarea>'
+    + '<label class="sn-fine">Evidence URL (the terms)</label><input id="en-rv-url-' + key + '" class="sn-input" style="width:100%">'
+    + '<label class="sn-fine">Permitted usage</label><input id="en-rv-use-' + key + '" class="sn-input" style="width:100%">'
+    + '<p class="sn-fine">Anything but "authorized" switches collection off. Public availability is not permission.</p>'
+    + '<button class="btn-primary sn-btn-xs" onclick="enSaveReview(\'' + key + '\')">Save review</button> <span id="en-rv-msg-' + key + '"></span></div></div>';
+};
+window.enSaveReview = async function enSaveReview(key) {
+  const body = { decision: enVal('en-rv-dec-' + key), basis: enVal('en-rv-basis-' + key), evidence_url: enVal('en-rv-url-' + key) || undefined, permitted_usage: enVal('en-rv-use-' + key) || undefined };
+  const r = await enSend('POST', '/estatenex/sources/' + encodeURIComponent(key) + '/access-review', body);
+  if (!r.ok) { enNotice(document.getElementById('en-rv-msg-' + key), r); return; }
+  pages['estatenex-sources']();
+};
+
+// ── B4. Underwriting on the property record ──
+const EN_TIER = { cosmetic: 'Cosmetic $10–20K', light: 'Light $20–35K', medium: 'Medium $35–50K', heavy: 'Heavy $50K+ (enter amount)' };
+async function enLoadUnderwriting(id) {
+  const host = document.getElementById('en-uw-' + id); if (!host) return;
+  const [saved, ready] = await Promise.all([apGet('/estatenex/properties/' + id + '/underwriting'), apGet('/estatenex/properties/' + id + '/readiness')]);
+  if (!saved.ok) { host.innerHTML = apErrorCard('Underwriting', saved, 'enLoadUnderwriting(' + id + ')'); return; }
+  const last = saved.data.latest; const prev = last ? last.inputs : null;
+  const rd = ready.ok ? ready.data : null;
+  const sc = rd && rd.valuation && rd.valuation.after_repair && rd.valuation.after_repair.scenarios;
+  const auction = rd && rd.ownership && rd.ownership.auction;
+  const listing = rd && rd.listing;
+  const dflt = {
+    c: prev && prev.arv ? (prev.arv.conservative_cents ?? '') : sc ? sc.conservative * 100 : '',
+    b: prev && prev.arv ? (prev.arv.base_cents ?? '') : sc ? sc.base * 100 : '',
+    o: prev && prev.arv ? (prev.arv.optimistic_cents ?? '') : sc ? sc.optimistic * 100 : '',
+    verified: prev && prev.arv ? prev.arv.basis === 'verified' : !!(rd && rd.valuation.after_repair.status === 'reviewed'),
+    tier: prev && prev.renovation ? (prev.renovation.tier || '') : 'light', reno: prev && prev.renovation && prev.renovation.cents != null && !prev.renovation.tier ? prev.renovation.cents : '',
+    quote: prev && prev.renovation ? prev.renovation.basis === 'contractor_quote' : false,
+    acq: prev ? (prev.acquisition || 'listed') : auction && ['scheduled', 'postponed'].includes(auction.status) && !listing ? 'judicial' : 'listed',
+    price: prev && prev.price ? prev.price.cents : listing && listing.asking_price_cents != null ? listing.asking_price_cents : auction && auction.opening_bid_cents != null ? auction.opening_bid_cents : '',
+    pbasis: prev && prev.price ? prev.price.basis : listing && listing.asking_price_cents != null ? 'asking' : 'opening_bid',
+    fin: prev && prev.financing ? 'assumed' : '',
+    cap: prev && prev.capital && prev.capital.available_cents != null ? prev.capital.available_cents : '', res: prev && prev.capital && prev.capital.protected_reserve_cents != null ? prev.capital.protected_reserve_cents : '',
+    capok: prev && prev.capital ? prev.capital.confirmed === true : false, months: prev && prev.holding_months ? prev.holding_months : 4,
+  };
+  const d$ = (c) => c === '' || c == null ? '' : String(Math.round(Number(c) / 100));
+  const f = (label, html) => '<div><label class="sn-fine">' + label + '</label><br>' + html + '</div>';
+  const inp = (key, v, ph) => '<input id="en-uw-' + key + '-' + id + '" class="sn-input" style="width:120px" value="' + enEsc(v) + '" placeholder="' + enEsc(ph || '') + '">';
+  const form = '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px">'
+    + f('Resale — conservative ($)', inp('c', d$(dflt.c))) + f('Resale — base ($)', inp('b', d$(dflt.b))) + f('Resale — optimistic ($)', inp('o', d$(dflt.o)))
+    + f('Resale basis', '<label><input type="checkbox" id="en-uw-ver-' + id + '"' + (dflt.verified ? ' checked' : '') + '> reviewed comparables</label>')
+    + f('Renovation tier', '<select id="en-uw-tier-' + id + '" class="sn-select"><option value="">amount below</option>' + Object.entries(EN_TIER).map(([k, l]) => '<option value="' + k + '"' + (dflt.tier === k ? ' selected' : '') + '>' + l + '</option>').join('') + '</select>')
+    + f('Renovation amount ($)', inp('reno', d$(dflt.reno), 'optional'))
+    + f('Renovation basis', '<label><input type="checkbox" id="en-uw-quote-' + id + '"' + (dflt.quote ? ' checked' : '') + '> contractor quote</label>')
+    + f('Acquisition route', '<select id="en-uw-acq-' + id + '" class="sn-select"><option value="listed"' + (dflt.acq === 'listed' ? ' selected' : '') + '>listed / negotiated</option><option value="judicial"' + (dflt.acq === 'judicial' ? ' selected' : '') + '>sheriff / judicial sale</option></select>')
+    + f('Price basis ($)', inp('price', d$(dflt.price), 'optional'))
+    + f('Price is', '<select id="en-uw-pb-' + id + '" class="sn-select">' + ['asking', 'opening_bid', 'negotiated', 'proposed'].map(b => '<option value="' + b + '"' + (dflt.pbasis === b ? ' selected' : '') + '>' + b.replace('_', ' ') + '</option>').join('') + '</select>')
+    + f('Financing', '<select id="en-uw-fin-' + id + '" class="sn-select"><option value="">cash</option><option value="assumed"' + (dflt.fin ? ' selected' : '') + '>assumed terms (no quote)</option></select>')
+    + f('Holding months', inp('months', dflt.months))
+    + f('Capital available ($)', inp('cap', d$(dflt.cap))) + f('Protected reserve ($)', inp('res', d$(dflt.res)))
+    + f('Capital', '<label><input type="checkbox" id="en-uw-capok-' + id + '"' + (dflt.capok ? ' checked' : '') + '> confirmed by founder</label>')
+    + '</div><div class="sn-toolbar" style="margin-top:10px"><button class="btn-secondary sn-btn-sm" onclick="enUnderwrite(' + id + ', false)">Preview</button>'
+    + (enIsAdmin() ? ' <button class="btn-primary sn-btn-sm" onclick="enUnderwrite(' + id + ', true)">Save underwriting</button>' : '') + '</div>'
+    + '<div id="en-uw-out-' + id + '">' + (last ? enUnderwritingView(last.result, 'Saved ' + enWhen(last.created_at) + ' · #' + last.id) : '<p class="sn-fine">No underwriting saved for this property.</p>') + '</div>';
+  host.innerHTML = enPanel('Underwriting', form, 'policy: profit ≥ $30K · downside ≥ $10K · return ≥ 25% · contingency 15%');
+}
+window.enLoadUnderwriting = enLoadUnderwriting;
+function enUnderwritingInputs(id) {
+  const n = (k) => enCents('en-uw-' + k + '-' + id);
+  const tier = enVal('en-uw-tier-' + id);
+  const inputs = { arv: { conservative_cents: n('c'), base_cents: n('b'), optimistic_cents: n('o'), basis: document.getElementById('en-uw-ver-' + id).checked ? 'verified' : 'preliminary' },
+    renovation: { basis: document.getElementById('en-uw-quote-' + id).checked ? 'contractor_quote' : 'estimate' },
+    acquisition: enVal('en-uw-acq-' + id), holding_months: Number(enVal('en-uw-months-' + id)) || 4,
+    capital: { available_cents: n('cap'), protected_reserve_cents: n('res'), confirmed: document.getElementById('en-uw-capok-' + id).checked } };
+  if (tier) inputs.renovation.tier = tier;
+  if (n('reno') != null) inputs.renovation.cents = n('reno');
+  if (enVal('en-uw-fin-' + id) === 'assumed') inputs.financing = 'assumed';
+  if (n('price') != null) inputs.price = { cents: n('price'), basis: enVal('en-uw-pb-' + id) };
+  for (const k of ['conservative_cents', 'base_cents', 'optimistic_cents']) if (inputs.arv[k] == null) delete inputs.arv[k];
+  for (const k of ['available_cents', 'protected_reserve_cents']) if (inputs.capital[k] == null) delete inputs.capital[k];
+  return inputs;
+}
+window.enUnderwrite = async function enUnderwrite(id, save) {
+  const out = document.getElementById('en-uw-out-' + id);
+  const inputs = enUnderwritingInputs(id);
+  const r = save ? await enSend('POST', '/estatenex/properties/' + id + '/underwriting', { inputs }) : await enSend('POST', '/estatenex/underwriting/preview', { inputs });
+  if (!r.ok) { enNotice(out, r); return; }
+  out.innerHTML = enUnderwritingView(r.data, save ? 'Saved · #' + r.data.id : 'Preview — not saved');
+};
+function enUnderwritingView(u, label) {
+  const st = { blocked: 's-lost', preliminary: 's-proposal_sent', approvable: 's-signed' }[u.status] || 's-new';
+  let h = '<p style="margin-top:12px">' + pill(st, u.status) + ' <span class="sn-fine">' + enEsc(label) + '</span></p>';
+  if (u.missing && u.missing.length) h += '<p class="sn-fine is-bad">Missing: ' + enEsc(u.missing.join(', ')) + '</p>';
+  if (u.status === 'blocked') return h;
+  const C = u.ceilings;
+  h += '<div class="sn-stats">'
+    + '<div class="sn-stat"><div class="sn-stat-v">' + enUsd(C.recommended_ceiling_cents) + '</div><div class="sn-stat-l">Recommended ceiling</div><div class="sn-stat-h">' + enEsc(C.ceiling_limited_by) + '</div></div>'
+    + '<div class="sn-stat"><div class="sn-stat-v">' + enUsd(C.max_profitable_offer_cents) + '</div><div class="sn-stat-l">Max profitable offer</div><div class="sn-stat-h">' + enEsc(C.max_profitable_offer_basis) + ', conservative resale</div></div>'
+    + '<div class="sn-stat"><div class="sn-stat-v">' + enUsd(C.capital_affordable_offer_cents) + '</div><div class="sn-stat-l">Capital-affordable offer</div><div class="sn-stat-h">after protected reserve</div></div>'
+    + '<div class="sn-stat"><div class="sn-stat-v">' + enUsd(C.max_offer_at_20pct_contingency_cents) + '</div><div class="sn-stat-l">At 20% contingency</div></div></div>';
+  if (u.at_ceiling) {
+    const a = u.at_ceiling;
+    h += '<table class="sn-table"><tbody><tr><td>At the ceiling — projected profit</td><td class="num">' + enUsd(a.profit_cents) + '</td></tr>'
+      + '<tr><td>Combined downside profit (' + enEsc(u.assumptions.downside_case) + ')</td><td class="num">' + enUsd(a.downside_profit_cents) + '</td></tr>'
+      + '<tr><td>Cash invested · return on invested cash</td><td class="num">' + enUsd(a.invested_cents) + ' · ' + (a.roic_bps == null ? '—' : (a.roic_bps / 100).toFixed(1) + '%') + '</td></tr>'
+      + '<tr><td>Total project cost (incl. selling)</td><td class="num">' + enUsd(a.total_cost_cents) + '</td></tr></tbody></table>';
+  }
+  if (u.cases && u.cases.conservative) {
+    h += '<table class="sn-table"><thead><tr><th>At the price basis ' + enUsd(u.price_check.price_cents) + '</th><th>Conservative</th><th>Base</th><th>Optimistic</th></tr></thead><tbody>'
+      + [['Profit', 'profit_cents'], ['Downside profit', 'downside_profit_cents'], ['Cash invested', 'invested_cents']].map(([l, k]) => '<tr><td>' + l + '</td>' + ['conservative', 'base', 'optimistic'].map(c => '<td class="num">' + enUsd(u.cases[c][k]) + '</td>').join('') + '</tr>').join('')
+      + '<tr><td>Return</td>' + ['conservative', 'base', 'optimistic'].map(c => '<td class="num">' + (u.cases[c].roic_bps == null ? '—' : (u.cases[c].roic_bps / 100).toFixed(1) + '%') + '</td>').join('') + '</tr>'
+      + '<tr><td>Meets policy</td>' + ['conservative', 'base', 'optimistic'].map(c => '<td>' + pill(u.cases[c].passes_policy ? 's-signed' : 's-lost', u.cases[c].passes_policy ? 'yes' : 'no') + '</td>').join('') + '</tr></tbody></table>';
+  }
+  if (u.findings && u.findings.length) h += '<ul class="sn-list">' + u.findings.map(x => '<li><strong>' + enEsc(x) + '</strong></li>').join('') + '</ul>';
+  if (u.notes && u.notes.length) h += '<p class="sn-fine">' + enEsc(u.notes.join(' · ')) + '</p>';
+  return h;
+}
+
+// ── B1. Deal pipeline ──
+const EN_STAGE_CLS = (s) => ['closed'].includes(s) ? 's-signed' : ['rejected', 'declined', 'expired', 'cancelled', 'withdrawn', 'archived'].includes(s) ? 's-lost' : ['outreach_approved', 'offer_approved', 'closing_approved'].includes(s) ? 's-proposal_sent' : 's-intake';
+async function enLoadDealPanel(pid) {
+  const host = document.getElementById('en-deal-' + pid); if (!host) return;
+  const got = await apGet('/estatenex/deals');
+  if (!got.ok) { host.innerHTML = apErrorCard('Deal', got, 'enLoadDealPanel(' + pid + ')'); return; }
+  const mine = got.data.deals.filter(d => Number(d.property_id) === Number(pid));
+  const list = mine.map(d => '<p>' + pill(EN_STAGE_CLS(d.stage), d.stage.replace(/_/g, ' ')) + ' <a href="javascript:void(0)" onclick="enShowDeal(' + Number(d.id) + ')">Deal #' + Number(d.id) + ' · ' + enEsc(d.strategy.replace(/_/g, ' ')) + ' →</a></p>').join('');
+  const open = mine.some(d => !['closed', 'archived', 'rejected', 'declined', 'expired', 'cancelled', 'withdrawn', 'postponed'].includes(d.stage));
+  const create = enIsAdmin() && !open ? '<div class="sn-toolbar"><select id="en-newdeal-' + pid + '" class="sn-select">' + ['fix_and_flip', 'direct_resale', 'wholesale', 'rental', 'brrrr', 'joint_venture'].map(s => '<option value="' + s + '">' + s.replace(/_/g, ' ') + '</option>').join('')
+    + '</select><button class="btn-primary sn-btn-sm" onclick="enCreateDeal(' + pid + ')">Open a deal</button><span id="en-newdeal-msg-' + pid + '"></span></div>' : '';
+  host.innerHTML = enPanel('Deal', (list || '<p class="sn-fine">No deal for this property.</p>') + create, 'acquisition lifecycle');
+}
+window.enLoadDealPanel = enLoadDealPanel;
+window.enCreateDeal = async function enCreateDeal(pid) {
+  const r = await enSend('POST', '/estatenex/deals', { property_id: pid, strategy: enVal('en-newdeal-' + pid) });
+  if (!r.ok) { enNotice(document.getElementById('en-newdeal-msg-' + pid), r); return; }
+  enShowDeal(r.data.id);
+};
+
+async function enLoadPipeline() {
+  const host = document.getElementById('en-pipeline'); if (!host) return;
+  const got = await apGet('/estatenex/deals');
+  if (!got.ok) { host.innerHTML = apErrorCard('Deal pipeline', got, 'enLoadPipeline()'); return; }
+  const rows = got.data.deals.map(d => '<tr><td><a href="javascript:void(0)" onclick="enShowDeal(' + Number(d.id) + ')">#' + Number(d.id) + '</a></td><td>' + enEsc(d.normalized_address) + '<span class="sn-sub2">' + enEsc(d.county) + '</span></td>'
+    + '<td>' + enEsc(d.strategy.replace(/_/g, ' ')) + '</td><td>' + pill(EN_STAGE_CLS(d.stage), d.stage.replace(/_/g, ' ')) + '<span class="sn-sub2">since ' + enDate(d.stage_changed_at) + '</span></td>'
+    + '<td class="num">' + (d.offer_cents ? enUsd(Number(d.offer_cents)) : enDash) + '</td><td class="num">' + (d.approvals_waiting || 0) + '</td><td class="num">' + (d.open_milestones || 0) + '</td></tr>').join('');
+  host.innerHTML = enPanel('Deal pipeline', rows ? '<div class="sn-table-wrap"><table class="sn-table"><thead><tr><th>Deal</th><th>Property</th><th>Strategy</th><th>Stage</th><th>Our offer</th><th>Approvals waiting</th><th>Open milestones</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
+    : '<p class="sn-fine">No deals yet. Open one from a property record (Find Properties → property → full record → Deal).</p>', got.data.deals.length + ' deal(s)');
+}
+window.enLoadPipeline = enLoadPipeline;
+
+window.enShowDeal = async function enShowDeal(id) {
+  const c = enContent();
+  c.innerHTML = '<p style="color:#888;padding:20px">Loading deal…</p>';
+  const got = await apGet('/estatenex/deals/' + Number(id));
+  if (!got.ok) { c.innerHTML = apErrorCard('Deal', got, 'enShowDeal(' + Number(id) + ')'); return; }
+  const g = got.data; const d = g.deal; const pid = Number(d.property_id);
+  const docs = await apGet('/estatenex/properties/' + pid + '/documents');
+  const docList = docs.ok ? (docs.data.documents || docs.data || []) : [];
+  const admin = enIsAdmin(); const founder = enIsFounder();
+  const offer = d.terms && d.terms.offer;
+  const uw = g.underwriting; const ceiling = uw && uw.result && uw.result.ceilings ? uw.result.ceilings.recommended_ceiling_cents : null;
+
+  const head = '<a href="javascript:void(0)" onclick="navigate(\'estatenex-command\')">← Command Center</a> · <a href="javascript:void(0)" onclick="enShowPropertyFull(' + pid + ')">Property record</a>'
+    + '<div class="sn-head is-record" style="margin-top:14px"><div><h2>Deal #' + Number(d.id) + ' — ' + enEsc(d.normalized_address) + '</h2><p class="sn-sub">' + pill(EN_STAGE_CLS(d.stage), d.stage.replace(/_/g, ' '))
+    + ' · ' + enEsc(d.strategy.replace(/_/g, ' ')) + ' · version ' + Number(d.version) + ' · ' + enEsc(d.jurisdiction) + ' · acquiring entity: ' + (d.entity_name ? enEsc(d.entity_name) + ' (' + enEsc(d.entity_status) + ')' : 'not set') + '</p></div></div>';
+
+  const terminal = g.next.filter(n => n.kind === 'terminal');
+  const moves = g.next.filter(n => n.kind === 'normal').map(n => {
+    const blocked = n.unmet && n.unmet.length;
+    return '<tr><td>' + pill(n.kind === 'terminal' ? 's-lost' : 's-intake', n.to.replace(/_/g, ' ')) + (n.needs_approval ? ' <span class="sn-fine">needs founder approval</span>' : '') + '</td>'
+      + '<td class="sn-fine">' + (blocked ? enEsc(n.unmet.join('; ')) : 'ready') + '</td>'
+      + '<td>' + (admin ? '<button class="btn-' + (n.kind === 'terminal' ? 'secondary' : 'primary') + ' sn-btn-xs"' + (blocked ? ' disabled' : '') + ' onclick="enMoveDeal(' + Number(d.id) + ',\'' + enEsc(n.to) + '\',' + (n.needs_reason ? 'true' : 'false') + ')">Move</button>' : '') + '</td></tr>';
+  }).join('');
+  const movePanel = enPanel('Next step', (moves ? '<table class="sn-table"><tbody>' + moves + '</tbody></table>' : '<p class="sn-fine">No forward step from here.</p>')
+    + (admin && terminal.length ? '<div class="sn-toolbar" style="margin-top:8px"><select id="en-deal-term" class="sn-select">' + terminal.map(n => '<option value="' + enEsc(n.to) + '">' + enEsc(n.to.replace(/_/g, ' ')) + '</option>').join('') + '</select>'
+      + '<input id="en-deal-reason" class="sn-input sn-grow" placeholder="Reason (required)"><button class="btn-secondary sn-btn-xs" onclick="enMoveDeal(' + Number(d.id) + ', document.getElementById(\'en-deal-term\').value, true)">Close the deal as…</button></div>' : '')
+    + '<div id="en-deal-msg"></div>',
+  'the database refuses any move outside the lifecycle graph');
+
+  const offerPanel = enPanel('Our offer (deal terms)', (offer ? '<p><strong>' + enUsd(offer.amount_cents) + '</strong> · earnest ' + enUsd(offer.earnest_money_cents) + ' · close in ' + (offer.closing_days || '—') + ' days · ' + (offer.financed ? 'financed' : 'cash')
+      + (offer.contingencies && offer.contingencies.length ? '<br><span class="sn-fine">contingencies: ' + enEsc(offer.contingencies.join(', ')) + '</span>' : '') + '</p>' : '<p class="sn-fine">No offer recorded.</p>')
+    + '<p class="sn-fine">Recommended ceiling from the latest saved underwriting: <strong>' + enUsd(ceiling) + '</strong>' + (uw ? ' (#' + uw.id + ', ' + enEsc(uw.status) + ')' : ' — none saved') + '. An offer above it cannot be prepared. After the offer is approved, any change needs an approved amendment.</p>'
+    + (admin ? '<div class="sn-toolbar"><input id="en-of-amt" class="sn-input" placeholder="Offer $"><input id="en-of-em" class="sn-input" placeholder="Earnest $"><input id="en-of-days" class="sn-input" style="width:80px" placeholder="Days"><input id="en-of-cont" class="sn-input" placeholder="Contingencies, comma separated"><label class="sn-fine"><input type="checkbox" id="en-of-fin"> financed</label><button class="btn-primary sn-btn-xs" onclick="enSetOffer(' + Number(d.id) + ')">Record offer terms</button></div>'
+      + '<div class="sn-toolbar"><select id="en-entity" class="sn-select"><option value="">acquiring entity…</option></select><button class="btn-secondary sn-btn-xs" onclick="enSetEntity(' + Number(d.id) + ')">Set entity</button></div>' : '')
+    + '<div id="en-offer-msg"></div>' + (g.terms_history.length ? '<details><summary class="sn-fine">Terms history (' + g.terms_history.length + ' versions, from the audit log)</summary><table class="sn-table"><tbody>'
+      + g.terms_history.map(t => '<tr><td class="nowrap">' + enWhen(t.at) + '</td><td>v' + enEsc(t.from_version) + '→v' + enEsc(t.to_version) + '</td><td>' + (t.offer ? enUsd(t.offer.amount_cents) : enDash) + '</td><td class="sn-fine">' + enEsc(t.actor || '') + '</td></tr>').join('') + '</tbody></table></details>' : ''));
+
+  const apRows = g.approvals.map(a => '<tr><td>#' + a.id + '</td><td>' + enEsc(a.action) + ' · v' + a.deal_version + '</td><td>' + pill(a.status === 'approved' ? 's-signed' : a.status === 'requested' ? 's-proposal_sent' : 's-lost', a.status + (a.consumed_at ? ' · used' : '')) + '</td>'
+    + '<td class="sn-fine">requested ' + enWhen(a.requested_at) + (a.decided_at ? '<br>decided ' + enWhen(a.decided_at) : '') + (a.decision_note ? '<br>' + enEsc(a.decision_note) : '') + '</td>'
+    + '<td>' + (founder && a.status === 'requested' ? '<button class="btn-primary sn-btn-xs" onclick="enDecideApproval(' + a.id + ',\'approved\',' + Number(d.id) + ')">Approve</button> <button class="btn-secondary sn-btn-xs" onclick="enDecideApproval(' + a.id + ',\'rejected\',' + Number(d.id) + ')">Reject</button>' : '') + '</td></tr>').join('');
+  const gated = ['outreach_approved', 'offer_approved', 'closing_approved'];
+  const apPanel = enPanel('Approvals', (apRows ? '<table class="sn-table"><tbody>' + apRows + '</tbody></table>' : '<p class="sn-fine">None requested.</p>')
+    + (admin ? '<div class="sn-toolbar"><select id="en-ap-act" class="sn-select">' + gated.map(s => '<option value="enter:' + s + '">enter ' + s.replace(/_/g, ' ') + '</option>').join('') + '<option value="amend">amend terms</option></select><input id="en-ap-note" class="sn-input sn-grow" placeholder="Note for the founder"><button class="btn-secondary sn-btn-xs" onclick="enRequestApproval(' + Number(d.id) + ')">Request approval</button></div>' : '')
+    + '<div id="en-ap-msg"></div>', 'single use · bound to this version · never self-approved');
+
+  const msRows = g.milestones.map(m => '<tr><td>' + enEsc(m.title) + '</td><td>' + pill(m.state === 'done' ? 's-signed' : m.state === 'waived' ? 's-proposal_sent' : 's-new', m.state) + (m.due_on ? '<span class="sn-sub2">due ' + enEsc(String(m.due_on).slice(0, 10)) + '</span>' : '') + '</td>'
+    + '<td class="sn-fine">' + enEsc(m.outcome_note || '') + '</td>'
+    + '<td>' + (['open', 'in_progress', 'blocked'].includes(m.state) ? '<select id="en-ms-doc-' + m.id + '" class="sn-select"><option value="">evidence document…</option>' + docList.map(x => '<option value="' + Number(x.id) + '">#' + Number(x.id) + ' ' + enEsc(x.kind) + ' ' + enEsc(x.filename || x.document_ref || '') + '</option>').join('') + '</select>'
+      + ' <button class="btn-primary sn-btn-xs" onclick="enCompleteMilestone(' + Number(d.id) + ',' + m.id + ')">Complete</button>'
+      + (admin ? ' <button class="btn-secondary sn-btn-xs" onclick="enWaiveMilestone(' + Number(d.id) + ',' + m.id + ')">Waive…</button>' : '') : '') + '</td></tr>').join('');
+  const msPanel = enPanel('Diligence and contract milestones', (msRows ? '<table class="sn-table"><tbody>' + msRows + '</tbody></table>' : '<p class="sn-fine">No milestones yet.</p>')
+    + (admin ? '<div class="sn-toolbar"><select id="en-ms-kind" class="sn-select">' + Object.entries((await apGet('/estatenex/deals')).data.milestones || {}).map(([k, v]) => '<option value="' + k + '">' + enEsc(v.label) + '</option>').join('') + '</select><input id="en-ms-due" type="date" class="sn-input"><button class="btn-secondary sn-btn-xs" onclick="enAddMilestone(' + Number(d.id) + ')">Add milestone</button></div>'
+      + '<input id="en-ms-waive" class="sn-input" style="width:100%" placeholder="Waiver reason (at least 20 characters) — only inspection, payoff, earnest money and financing can be waived">' : '')
+    + '<div id="en-ms-msg"></div><p class="sn-fine">Evidence documents are uploaded on the property record (inspection report, title commitment, payoff statement, recorded deed…).</p>', 'evidence required');
+
+  const resp = enPanel('Seller responses', (g.seller_responses.length ? '<table class="sn-table"><tbody>' + g.seller_responses.map(r => '<tr><td class="nowrap">' + enWhen(r.completed_at) + '</td><td>' + enEsc(r.title) + '</td><td class="sn-fine">' + enEsc(r.outcome_note) + '</td></tr>').join('') + '</tbody></table>' : '<p class="sn-fine">None recorded.</p>')
+    + (admin ? '<div class="sn-toolbar"><input id="en-sr-amt" class="sn-input" placeholder="Amount $ (optional)"><input id="en-sr-sum" class="sn-input sn-grow" placeholder="What the seller said, and how we heard it"><button class="btn-secondary sn-btn-xs" onclick="enSellerResponse(' + Number(d.id) + ')">Record</button></div>' : '') + '<div id="en-sr-msg"></div>', 'information, not our terms');
+
+  const crRows = (g.compliance_reviews || []).map(r => '<tr><td>v' + r.deal_version + '</td><td>' + pill(r.result === 'pass' ? 's-signed' : 's-lost', r.result) + '</td><td class="sn-fine">' + enEsc((r.findings || []).map(f => f.code + ' (' + f.severity + ')').join(', ') || 'no findings') + '</td><td class="sn-fine">' + enEsc(r.counsel_ref || 'no counsel reference') + ' · ' + enWhen(r.reviewed_at) + '</td></tr>').join('');
+  const legal = enPanel('Legal gate — compliance review', (crRows ? '<table class="sn-table"><tbody>' + crRows + '</tbody></table>' : '<p class="sn-fine">No review recorded. Outreach Approved needs a passing review of the current version; with any foreclosure signal it needs counsel\'s reference.</p>')
+    + (founder ? '<div class="sn-toolbar"><input id="en-cr-ref" class="sn-input sn-grow" placeholder="Counsel\'s reference (matter number, letter date)"><button class="btn-secondary sn-btn-xs" onclick="enComplianceReview(' + Number(d.id) + ')">Record review</button></div>' : '') + '<div id="en-cr-msg"></div>',
+  'findings are computed from the statutes, not typed in');
+  const hist = enPanel('Stage history', '<table class="sn-table"><tbody>' + g.history.map(h => '<tr><td class="nowrap">' + enWhen(h.changed_at) + '</td><td>' + enEsc((h.from_stage || '—').replace(/_/g, ' ')) + ' → <strong>' + enEsc(h.to_stage.replace(/_/g, ' ')) + '</strong></td><td>' + enEsc(h.kind) + ' · v' + h.deal_version + (h.approval_ref_id ? ' · approval #' + h.approval_ref_id : '') + '</td><td class="sn-fine">' + enEsc(h.reason || '') + '</td></tr>').join('') + '</tbody></table>', 'append-only');
+  const holding = g.holding ? enPanel('Holding', '<p>Acquired ' + enEsc(String(g.holding.acquired_on).slice(0, 10)) + ' for ' + enMoney(g.holding.acquisition_price) + ' · <a href="javascript:void(0)" onclick="enShowHolding(' + Number(g.holding.id) + ')">Renovation, ledger and resale →</a></p>') : '';
+
+  window._enDealId = Number(d.id); window._enHoldingId = null;
+  c.innerHTML = '<div class="sn">' + head + movePanel + '<div id="en-deal-ops"></div>' + '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:14px">' + offerPanel + apPanel + '</div>' + legal + msPanel + resp + holding + hist + '</div>';
+  enLoadDealOps(d, g);
+  if (admin) {
+    const ents = await apGet('/estatenex/legal-entities');
+    const sel = document.getElementById('en-entity');
+    if (ents.ok && sel) sel.insertAdjacentHTML('beforeend', ents.data.map(e => '<option value="' + Number(e.id) + '"' + (Number(e.id) === Number(d.acquiring_entity_id) ? ' selected' : '') + '>' + enEsc(e.legal_name) + ' (' + enEsc(e.status) + ')</option>').join(''));
+  }
+};
+window.enMoveDeal = async function enMoveDeal(id, to, needsReason) {
+  const reason = enVal('en-deal-reason');
+  if (needsReason && reason.trim().length < 5) { enNotice(document.getElementById('en-deal-msg'), { ok: false, error: 'state the reason first' }); return; }
+  const r = await enSend('POST', '/estatenex/deals/' + id + '/transition', { to, reason: reason || undefined });
+  if (!r.ok) { enNotice(document.getElementById('en-deal-msg'), r); return; }
+  enShowDeal(id);
+};
+window.enSetOffer = async function enSetOffer(id) {
+  const cont = enVal('en-of-cont').split(',').map(s => s.trim()).filter(Boolean);
+  const offer = { amount_cents: enCents('en-of-amt'), financed: document.getElementById('en-of-fin').checked };
+  if (enCents('en-of-em') != null) offer.earnest_money_cents = enCents('en-of-em');
+  if (enVal('en-of-days')) offer.closing_days = Number(enVal('en-of-days'));
+  if (cont.length) offer.contingencies = cont;
+  const r = await enSend('PUT', '/estatenex/deals/' + id + '/terms', { offer });
+  if (!r.ok) { enNotice(document.getElementById('en-offer-msg'), r); return; }
+  enShowDeal(id);
+};
+window.enSetEntity = async function enSetEntity(id) {
+  const v = enVal('en-entity'); if (!v) return;
+  const r = await enSend('PUT', '/estatenex/deals/' + id + '/terms', { acquiring_entity_id: Number(v) });
+  if (!r.ok) { enNotice(document.getElementById('en-offer-msg'), r); return; }
+  enShowDeal(id);
+};
+window.enRequestApproval = async function enRequestApproval(id) {
+  const r = await enSend('POST', '/estatenex/deals/' + id + '/approvals', { action: enVal('en-ap-act'), note: enVal('en-ap-note') || undefined });
+  if (!r.ok) { enNotice(document.getElementById('en-ap-msg'), r); return; }
+  enShowDeal(id);
+};
+window.enDecideApproval = async function enDecideApproval(aid, decision, id) {
+  const r = await enSend('POST', '/estatenex/approvals/' + aid + '/decide', { decision });
+  if (!r.ok) { enNotice(document.getElementById('en-ap-msg'), r); return; }
+  enShowDeal(id);
+};
+window.enAddMilestone = async function enAddMilestone(id) {
+  const r = await enSend('POST', '/estatenex/deals/' + id + '/milestones', { kind: enVal('en-ms-kind'), due_on: enVal('en-ms-due') || undefined });
+  if (!r.ok) { enNotice(document.getElementById('en-ms-msg'), r); return; }
+  enShowDeal(id);
+};
+window.enCompleteMilestone = async function enCompleteMilestone(id, tid) {
+  const doc = enVal('en-ms-doc-' + tid);
+  const r = await enSend('POST', '/estatenex/deals/' + id + '/milestones/' + tid + '/complete', { evidence_document_id: doc ? Number(doc) : undefined });
+  if (!r.ok) { enNotice(document.getElementById('en-ms-msg'), r); return; }
+  enShowDeal(id);
+};
+window.enWaiveMilestone = async function enWaiveMilestone(id, tid) {
+  const r = await enSend('POST', '/estatenex/deals/' + id + '/milestones/' + tid + '/complete', { waive_reason: enVal('en-ms-waive') });
+  if (!r.ok) { enNotice(document.getElementById('en-ms-msg'), r); return; }
+  enShowDeal(id);
+};
+window.enComplianceReview = async function enComplianceReview(id) {
+  const r = await enSend('POST', '/estatenex/deals/' + id + '/compliance-reviews', { counsel_ref: enVal('en-cr-ref') || undefined });
+  if (!r.ok) { enNotice(document.getElementById('en-cr-msg'), r); return; }
+  enShowDeal(id);
+};
+window.enSellerResponse = async function enSellerResponse(id) {
+  const r = await enSend('POST', '/estatenex/deals/' + id + '/seller-responses', { amount_cents: enCents('en-sr-amt') ?? undefined, summary: enVal('en-sr-sum') });
+  if (!r.ok) { enNotice(document.getElementById('en-sr-msg'), r); return; }
+  enShowDeal(id);
+};
+
+/* ══ OPERATIONS (14 Dec 2026): evidence upload, work queue (B3), judicial sale (B1.1), partners (B2), holding view —
+   renovation (B5), ledger (B6), resale and reconciliation (B7). Every approval button is the founder's only. ══ */
+const EN_DOC_KINDS = ['recorded_deed', 'title_commitment', 'payoff_statement', 'court_record', 'inspection_report', 'contractor_quote', 'broker_opinion', 'appraisal', 'tax_bill',
+  'purchase_agreement', 'closing_statement', 'invoice', 'receipt', 'photo', 'permit', 'lien_waiver', 'listing_agreement', 'court_order', 'bid_receipt', 'sale_certificate', 'escrow_receipt', 'other'];
+const enW = (s) => enEsc(String(s || '').replace(/_/g, ' '));
+const enOptions = (list, sel) => list.map(v => '<option value="' + enEsc(v) + '"' + (v === sel ? ' selected' : '') + '>' + enW(v) + '</option>').join('');
+function enDocUploader(pid, after) {
+  const k = 'en-up-' + pid;
+  return '<div class="sn-toolbar" style="margin-top:8px"><select id="' + k + '-kind" class="sn-select">' + enOptions(EN_DOC_KINDS, 'other') + '</select>'
+    + '<input id="' + k + '-file" type="file" accept=".pdf,.png,.jpg,.jpeg,.tif,.tiff" class="sn-input"><input id="' + k + '-ref" class="sn-input" placeholder="Reference (document no.)">'
+    + '<input id="' + k + '-date" type="date" class="sn-input" title="recording date (deeds)"><button class="btn-secondary sn-btn-xs" onclick="enUploadDoc(' + Number(pid) + ', ' + enEsc(JSON.stringify(after || '')) + ')">Upload evidence</button><span id="' + k + '-msg"></span></div>';
+}
+window.enUploadDoc = async function enUploadDoc(pid, after) {
+  const k = 'en-up-' + pid; const f = document.getElementById(k + '-file').files[0]; const msg = document.getElementById(k + '-msg');
+  if (!f) { enNotice(msg, { ok: false, error: 'choose a file' }); return; }
+  const mime = f.type || (/\.pdf$/i.test(f.name) ? 'application/pdf' : 'application/octet-stream');
+  const qs = new URLSearchParams({ kind: enVal(k + '-kind'), mime_type: mime, source_key: 'company_transaction_records', obtained_via: 'received_from_counterparty', filename: f.name });
+  if (enVal(k + '-ref')) qs.set('document_ref', enVal(k + '-ref'));
+  if (enVal(k + '-date')) qs.set('recording_date', enVal(k + '-date'));
+  try {
+    const r = await fetch('/api/estatenex/properties/' + pid + '/documents?' + qs, { method: 'POST', headers: Object.assign({ 'Content-Type': 'application/octet-stream' }, token ? { Authorization: 'Bearer ' + token } : {}), body: f });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { enNotice(msg, { ok: false, error: d.error || ('HTTP ' + r.status) }); return; }
+    enNotice(msg, { ok: true }, 'uploaded as document #' + d.id);
+    if (after) setTimeout(() => { try { (new Function(after))(); } catch (_) {} }, 400);
+  } catch (e) { enNotice(msg, { ok: false, error: e.message }); }
+};
+async function enDocsOf(pid) { const r = await apGet('/estatenex/properties/' + pid + '/documents'); return r.ok ? (r.data.documents || r.data || []) : []; }
+const enDocSelect = (id, docs, kinds) => '<select id="' + id + '" class="sn-select"><option value="">evidence document…</option>'
+  + docs.filter(x => !kinds || kinds.includes(x.kind)).map(x => '<option value="' + Number(x.id) + '">#' + Number(x.id) + ' ' + enW(x.kind) + ' ' + enEsc(x.filename || x.document_ref || '') + '</option>').join('') + '</select>';
+const enToday = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago' }).format(new Date());
+async function enAct(method, path, body, msgId, then) {
+  const r = await enSend(method, path, body);
+  if (!r.ok) { enNotice(document.getElementById(msgId), r); return null; }
+  if (then) then(r.data);
+  return r.data;
+}
+
+// ── B3 work queue (Command Center) ──
+async function enLoadQueue() {
+  const host = document.getElementById('en-queue'); if (!host) return;
+  const got = await apGet('/estatenex/work-queue');
+  if (!got.ok) { host.innerHTML = apErrorCard('Work queue', got, 'enLoadQueue()'); return; }
+  const { mine, review } = got.data;
+  const mineRows = mine.map(t => '<tr><td>' + enEsc(t.title) + '<span class="sn-sub2">' + enW(t.task_type) + ' · ' + enEsc(t.normalized_address) + '</span>'
+    + (t.review_status === 'returned' ? '<span class="sn-sub2 is-bad">returned: ' + enEsc(t.review_note || '') + '</span>' : '') + '</td>'
+    + '<td>' + pill(t.review_status === 'submitted' ? 's-proposal_sent' : t.review_status === 'returned' ? 's-lost' : 's-new', t.review_status || t.status) + (t.due_on ? '<span class="sn-sub2">due ' + enEsc(String(t.due_on).slice(0, 10)) + '</span>' : '') + '</td>'
+    + '<td>' + (t.review_status === 'submitted' ? '<span class="sn-fine">waiting for review</span>' : '<span id="en-q-docs-' + t.id + '"></span><input id="en-q-note-' + t.id + '" class="sn-input" placeholder="Finding / note"><button class="btn-primary sn-btn-xs" onclick="enSubmitTask(' + t.id + ')">Submit for review</button>'
+      + ' <a href="javascript:void(0)" onclick="enShowPropertyFull(' + Number(t.property_id) + ')">property →</a>') + '<div id="en-q-msg-' + t.id + '"></div></td></tr>').join('');
+  const reviewRows = review.map(t => '<tr><td>' + enEsc(t.title) + '<span class="sn-sub2">' + enW(t.task_type) + ' · ' + enEsc(t.normalized_address) + '</span></td>'
+    + '<td class="sn-fine">by ' + enEsc(t.submitted_name || t.submitted_by) + ' · ' + enWhen(t.submitted_at) + '<br>' + (t.evidence_document_id ? 'document #' + Number(t.evidence_document_id) + ' ' : '') + enEsc(t.submission_note || '') + '</td>'
+    + '<td><input id="en-r-note-' + t.id + '" class="sn-input" placeholder="Review note (required to return)"><button class="btn-primary sn-btn-xs" onclick="enReviewTask(' + t.id + ',\'approve\')">Approve</button> <button class="btn-secondary sn-btn-xs" onclick="enReviewTask(' + t.id + ',\'return\')">Return</button><div id="en-r-msg-' + t.id + '"></div></td></tr>').join('');
+  host.innerHTML = enPanel('My work queue', mineRows ? '<table class="sn-table"><tbody>' + mineRows + '</tbody></table>' : '<p class="sn-fine">Nothing assigned to you.</p>', mine.length + ' open')
+    + (enIsAdmin() ? enPanel('Waiting for review', reviewRows ? '<table class="sn-table"><tbody>' + reviewRows + '</tbody></table>' : '<p class="sn-fine">No submissions waiting.</p>', 'nobody reviews their own submission') : '');
+  for (const t of mine.filter(x => x.review_status !== 'submitted')) {
+    const docs = await enDocsOf(t.property_id); const el = document.getElementById('en-q-docs-' + t.id);
+    if (el) el.innerHTML = enDocSelect('en-q-doc-' + t.id, docs);
+  }
+}
+window.enLoadQueue = enLoadQueue;
+window.enSubmitTask = (id) => enAct('POST', '/estatenex/research-tasks/' + id + '/submit', { evidence_document_id: enVal('en-q-doc-' + id) ? Number(enVal('en-q-doc-' + id)) : undefined, note: enVal('en-q-note-' + id) || undefined }, 'en-q-msg-' + id, () => enLoadQueue());
+window.enReviewTask = (id, decision) => enAct('POST', '/estatenex/research-tasks/' + id + '/review', { decision, note: enVal('en-r-note-' + id) || undefined }, 'en-r-msg-' + id, () => enLoadQueue());
+
+// ── B6 portfolio (Command Center, administrators) ──
+async function enLoadPortfolio() {
+  const host = document.getElementById('en-portfolio'); if (!host || !enIsAdmin()) return;
+  const got = await apGet('/estatenex/portfolio');
+  if (!got.ok) { host.innerHTML = apErrorCard('Portfolio', got, 'enLoadPortfolio()'); return; }
+  const t = got.data.totals;
+  const rows = got.data.holdings.map(h => '<tr><td><a href="javascript:void(0)" onclick="enShowHolding(' + Number(h.id) + ')">' + enEsc(h.address) + '</a><span class="sn-sub2">acquired ' + enEsc(String(h.acquired_on).slice(0, 10)) + (h.disposed_on ? ' · sold ' + enEsc(String(h.disposed_on).slice(0, 10)) : '') + '</span></td>'
+    + '<td>' + enW(h.renovation_status || '—') + '</td><td>' + enW(h.disposition_status || '—') + '</td>'
+    + '<td class="num">' + enUsd(h.total_cost_cents) + '</td><td class="num">' + enUsd(h.peak_capital_cents) + '</td>'
+    + '<td class="num">' + (h.actual_profit_cents == null ? enDash : enUsd(h.actual_profit_cents)) + '</td><td class="num">' + enUsd(h.projected_base_profit_cents) + '</td>'
+    + '<td class="sn-fine">' + enEsc((h.checks || []).join('; ')) + '</td></tr>').join('');
+  host.innerHTML = enPanel('Portfolio and capital', '<div class="sn-stats">' + enStat('Holdings', t.holdings) + enStat('Active', t.active)
+    + '<div class="sn-stat"><div class="sn-stat-v">' + enUsd(t.capital_deployed_cents) + '</div><div class="sn-stat-l">Capital deployed</div><div class="sn-stat-h">active holdings, from the ledger</div></div>'
+    + '<div class="sn-stat"><div class="sn-stat-v">' + enUsd(t.realized_profit_cents) + '</div><div class="sn-stat-l">Realized profit</div><div class="sn-stat-h">sold holdings only</div></div></div>'
+    + (rows ? '<div class="sn-table-wrap"><table class="sn-table"><thead><tr><th>Property</th><th>Renovation</th><th>Sale</th><th>Cost to date</th><th>Peak capital</th><th>Actual profit</th><th>Projected (base)</th><th>Checks</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
+      : '<p class="sn-fine">No properties owned yet. A holding appears when a deal closes.</p>'), 'actual figures come only from the ledger');
+}
+window.enLoadPortfolio = enLoadPortfolio;
+
+// ── B1.1 judicial sale and B2 engagements on the deal view ──
+async function enLoadDealOps(d, g) {
+  const host = document.getElementById('en-deal-ops'); if (!host) return;
+  const admin = enIsAdmin(); const founder = enIsFounder(); const pid = Number(d.property_id);
+  const docs = await enDocsOf(pid);
+  const auctions = g.auction_acquisitions || [];
+  const live = auctions.find(a => !['lost', 'cancelled'].includes(a.status));
+  let a = '';
+  if (live) {
+    const st = live.status; const id = live.id;
+    a += '<p>' + pill(st === 'deed_received' ? 's-signed' : 's-proposal_sent', st) + ' maximum bid <strong>' + enUsd(Number(live.max_bid_cents)) + '</strong>'
+      + (live.winning_bid_cents ? ' · won at ' + enUsd(Number(live.winning_bid_cents)) : '') + (live.sale_date ? ' · sale ' + enEsc(String(live.sale_date).slice(0, 10)) : '') + '</p>';
+    if (st === 'planned') a += founder ? '<button class="btn-primary sn-btn-xs" onclick="enAuction(' + id + ',\'approve\',{})">Approve the maximum bid</button>' : '<p class="sn-fine">Waiting for the founder to approve the maximum bid.</p>';
+    if (st === 'bid_approved' && admin) a += '<div class="sn-toolbar"><input id="en-au-bid" class="sn-input" placeholder="Bid placed $"><button class="btn-secondary sn-btn-xs" onclick="enAuction(' + id + ',\'submitted\',{bid_cents:enCents(\'en-au-bid\')})">Record the bid placed</button></div><p class="sn-fine">Refused while the Illinois auction-bid gate is disabled (counsel).</p>';
+    if (st === 'bid_submitted' && admin) a += '<div class="sn-toolbar"><input id="en-au-win" class="sn-input" placeholder="Winning bid $"><button class="btn-primary sn-btn-xs" onclick="enAuction(' + id + ',\'outcome\',{outcome:\'won\',winning_bid_cents:enCents(\'en-au-win\')})">Won</button> <button class="btn-secondary sn-btn-xs" onclick="enAuction(' + id + ',\'outcome\',{outcome:\'lost\'})">Lost</button></div>';
+    if (st === 'won' && admin) a += '<div class="sn-toolbar">' + enDocSelect('en-au-dep-doc', docs, ['receipt', 'escrow_receipt', 'bid_receipt']) + '<input id="en-au-dep" class="sn-input" placeholder="Deposit $"><button class="btn-secondary sn-btn-xs" onclick="enAuction(' + id + ',\'deposit\',{evidence_document_id:Number(enVal(\'en-au-dep-doc\')),amount_cents:enCents(\'en-au-dep\'),occurred_on:enToday()})">Record deposit</button></div>';
+    if (st === 'deposit_paid' && admin) a += '<div class="sn-toolbar">' + enDocSelect('en-au-conf-doc', docs, ['court_order', 'sale_certificate']) + '<input id="en-au-conf-date" type="date" class="sn-input"><button class="btn-secondary sn-btn-xs" onclick="enAuction(' + id + ',\'confirmation\',{evidence_document_id:Number(enVal(\'en-au-conf-doc\')),confirmed_on:enVal(\'en-au-conf-date\')})">Record court confirmation</button></div>';
+    if (st === 'confirmed' && admin) a += '<div class="sn-toolbar">' + enDocSelect('en-au-deed-doc', docs, ['recorded_deed']) + '<button class="btn-secondary sn-btn-xs" onclick="enAuction(' + id + ',\'deed\',{evidence_document_id:Number(enVal(\'en-au-deed-doc\'))})">Record sheriff\'s deed</button></div>';
+    if (st === 'deed_received') a += '<p class="sn-fine">Deed received. Close the deal from "Next step" (needs an active acquiring entity).</p>';
+  } else if (d.stage === 'compliance_review' && admin) {
+    a += '<p class="sn-fine">For a property sold at a sheriff\'s sale: plan a maximum bid within the latest sheriff-sale underwriting. The founder approves it; nothing can be bid while the Illinois auction-bid gate is disabled.</p>'
+      + '<div class="sn-toolbar"><input id="en-au-max" class="sn-input" placeholder="Maximum bid $"><input id="en-au-depreq" class="sn-input" placeholder="Deposit required $ (optional)"><button class="btn-primary sn-btn-xs" onclick="enPlanAuction(' + Number(d.id) + ')">Plan judicial-sale bid</button></div>';
+  }
+  if (auctions.filter(x => x !== live).length) a += '<p class="sn-fine">Earlier: ' + auctions.filter(x => x !== live).map(x => '#' + x.id + ' ' + enW(x.status)).join(', ') + '</p>';
+  const assign = enAssignmentsBlock(g.partner_assignments || [], { dealId: d.id });
+  host.innerHTML = (a ? enPanel('Judicial-sale acquisition', a + '<div id="en-au-msg"></div>', 'a separate route from a negotiated purchase') : '')
+    + enPanel('Professionals on this deal', assign + '<div id="en-pa-msg"></div>', 'engagement is a founder decision')
+    + enPanel('Evidence documents', '<p class="sn-fine">' + docs.length + ' document(s) on this property.</p>' + (enIsAdmin() ? enDocUploader(pid, 'enShowDeal(' + Number(d.id) + ')') : ''));
+  enFillPartnerSelect();
+}
+window.enPlanAuction = (dealId) => enAct('POST', '/estatenex/deals/' + dealId + '/auction', { max_bid_cents: enCents('en-au-max'), deposit_required_cents: enCents('en-au-depreq') ?? undefined }, 'en-au-msg', () => enShowDeal(dealId));
+window.enAuction = (id, step, body) => enAct('POST', '/estatenex/auction-acquisitions/' + id + '/' + step, body, 'en-au-msg', () => enShowDeal(window._enDealId));
+function enAssignmentsBlock(list, where) {
+  const admin = enIsAdmin(); const founder = enIsFounder();
+  const rows = list.map(x => '<tr><td>' + enEsc(x.partner_name) + '<span class="sn-sub2">' + enW(x.category) + ' · ' + enEsc(x.role) + '</span></td><td class="sn-fine">' + enEsc(x.scope) + (x.fee_terms ? '<br>' + enEsc(x.fee_terms) : '') + '</td>'
+    + '<td>' + pill(['approved', 'engaged'].includes(x.status) ? 's-signed' : x.status === 'proposed' ? 's-proposal_sent' : 's-lost', x.status) + '</td><td>'
+    + (x.status === 'proposed' && founder ? '<button class="btn-primary sn-btn-xs" onclick="enAssign(' + x.id + ',\'decide\',{decision:\'approved\'})">Approve</button> <button class="btn-secondary sn-btn-xs" onclick="enAssign(' + x.id + ',\'decide\',{decision:\'rejected\'})">Reject</button>' : '')
+    + (x.status === 'approved' && admin ? '<button class="btn-secondary sn-btn-xs" onclick="enAssign(' + x.id + ',\'status\',{status:\'engaged\'})">Mark engaged</button>' : '')
+    + (['approved', 'engaged'].includes(x.status) && admin ? ' <button class="btn-secondary sn-btn-xs" onclick="enAssign(' + x.id + ',\'status\',{status:\'released\'})">Release</button>' : '') + '</td></tr>').join('');
+  const form = admin ? '<div class="sn-toolbar"><select id="en-pa-partner" class="sn-select en-partner-select"><option value="">approved partner…</option></select><input id="en-pa-role" class="sn-input" placeholder="Role (e.g. title, inspector, broker)">'
+    + '<input id="en-pa-scope" class="sn-input sn-grow" placeholder="Scope of work"><input id="en-pa-fee" class="sn-input" placeholder="Fee terms"><button class="btn-secondary sn-btn-xs" onclick=\'enProposeAssignment(' + JSON.stringify(where) + ')\'>Propose</button></div>' : '';
+  return (rows ? '<table class="sn-table"><tbody>' + rows + '</tbody></table>' : '<p class="sn-fine">Nobody engaged.</p>') + form;
+}
+async function enFillPartnerSelect() {
+  const els = document.querySelectorAll('.en-partner-select'); if (!els.length) return;
+  const r = await apGet('/estatenex/partners'); if (!r.ok) return;
+  const opts = r.data.filter(p => ['approved', 'engaged'].includes(p.status)).map(p => '<option value="' + Number(p.id) + '">' + enEsc(p.name) + ' — ' + enW(p.category) + '</option>').join('');
+  els.forEach(el => el.insertAdjacentHTML('beforeend', opts));
+}
+window.enProposeAssignment = (where) => enAct('POST', '/estatenex/partner-assignments', { partner_id: Number(enVal('en-pa-partner')), deal_id: where.dealId, holding_id: where.holdingId, role: enVal('en-pa-role'), scope: enVal('en-pa-scope'), fee_terms: enVal('en-pa-fee') || undefined }, 'en-pa-msg', () => enRefresh());
+window.enAssign = (id, step, body) => enAct('POST', '/estatenex/partner-assignments/' + id + '/' + step, body, 'en-pa-msg', () => enRefresh());
+window.enRefresh = () => { if (window._enHoldingId) enShowHolding(window._enHoldingId); else if (window._enDealId) enShowDeal(window._enDealId); };
+
+// ── B2 partner registry controls (Sources page) ──
+window.enPartnerForm = function enPartnerForm() {
+  const host = document.getElementById('en-partner-form'); if (!host) return;
+  host.innerHTML = '<div class="sn-toolbar"><select id="en-pf-cat" class="sn-select">' + enOptions(['attorney', 'title_escrow', 'broker', 'appraiser', 'general_contractor', 'inspector', 'lender', 'property_manager', 'investor_buyer']) + '</select>'
+    + '<input id="en-pf-name" class="sn-input" placeholder="Name"><input id="en-pf-org" class="sn-input" placeholder="Organization"><input id="en-pf-contact" class="sn-input" placeholder="Business contact"><input id="en-pf-area" class="sn-input" placeholder="Service area">'
+    + '<button class="btn-primary sn-btn-xs" onclick="enCreatePartner()">Add partner</button></div><div id="en-pf-msg"></div>';
+};
+window.enCreatePartner = () => enAct('POST', '/estatenex/partners', { category: enVal('en-pf-cat'), name: enVal('en-pf-name'), organization: enVal('en-pf-org') || undefined, business_contact: enVal('en-pf-contact') || undefined, service_area: enVal('en-pf-area') || undefined }, 'en-pf-msg', () => enLoadRegistries());
+window.enPartnerStatus = function enPartnerStatus(id, status) {
+  const body = { status };
+  if (status === 'approved') {
+    const ev = enVal('en-pl-eval-' + id);
+    if (!ev || ev.trim().length < 10) { enNotice(document.getElementById('en-pf-msg'), { ok: false, error: 'record the evaluation (experience, references) before approving' }); return; }
+    body.evaluation = { notes: ev.trim() };
+    const lt = enVal('en-pl-type-' + id); const ln = enVal('en-pl-num-' + id); const lv = enVal('en-pl-src-' + id);
+    if (lt) body.license_type = lt; if (ln) body.license_number = ln; if (lv) { body.license_verified_on = enToday(); body.license_verification_source = lv; }
+  }
+  return enAct('POST', '/estatenex/partners/' + id + '/status', body, 'en-pf-msg', () => enLoadRegistries());
+};
+
+// ── the holding: renovation (B5), ledger (B6), resale and reconciliation (B7) ──
+window.enShowHolding = async function enShowHolding(id) {
+  window._enHoldingId = id; window._enDealId = null;
+  const c = enContent();
+  c.innerHTML = '<p style="color:#888;padding:20px">Loading holding…</p>';
+  const got = await apGet('/estatenex/holdings/' + Number(id));
+  if (!got.ok) { c.innerHTML = apErrorCard('Holding', got, 'enShowHolding(' + Number(id) + ')'); return; }
+  const g = got.data; const h = g.holding; const pid = Number(h.property_id); const f = g.financials;
+  const docs = await enDocsOf(pid); const admin = enIsAdmin(); const founder = enIsFounder();
+  const head = '<a href="javascript:void(0)" onclick="navigate(\'estatenex-command\')">← Command Center</a> · <a href="javascript:void(0)" onclick="enShowPropertyFull(' + pid + ')">Property record</a>'
+    + (h.deal_id ? ' · <a href="javascript:void(0)" onclick="enShowDeal(' + Number(h.deal_id) + ')">Deal #' + Number(h.deal_id) + '</a>' : '')
+    + '<div class="sn-head is-record" style="margin-top:14px"><div><h2>' + enEsc(g.property ? g.property.normalized_address : 'Holding #' + id) + '</h2><p class="sn-sub">Owned since ' + enEsc(String(h.acquired_on).slice(0, 10))
+    + ' · approved price ' + enMoney(h.acquisition_price) + (h.disposed_on ? ' · sold ' + enEsc(String(h.disposed_on).slice(0, 10)) : '') + '</p></div></div>';
+
+  // reconciliation
+  const P = g.projection && g.projection.projected;
+  const rec = '<div class="sn-stats">'
+    + '<div class="sn-stat"><div class="sn-stat-v">' + enUsd(f.total_cost_cents) + '</div><div class="sn-stat-l">Total cost to date</div><div class="sn-stat-h">acquisition ' + enUsd(f.acquisition_cents) + ' · renovation ' + enUsd(f.renovation_cents) + '</div></div>'
+    + '<div class="sn-stat"><div class="sn-stat-v">' + enUsd(f.peak_capital_cents) + '</div><div class="sn-stat-l">Peak capital</div><div class="sn-stat-h">loan outstanding ' + enUsd(f.loan_outstanding_cents) + '</div></div>'
+    + '<div class="sn-stat"><div class="sn-stat-v">' + (f.actual_profit_cents == null ? '—' : enUsd(f.actual_profit_cents)) + '</div><div class="sn-stat-l">Actual profit</div><div class="sn-stat-h">' + (f.roic_bps == null ? 'not sold' : (f.roic_bps / 100).toFixed(1) + '% on peak capital') + '</div></div>'
+    + '<div class="sn-stat"><div class="sn-stat-v">' + (P ? enUsd(P.base_profit_cents) : '—') + '</div><div class="sn-stat-l">Projected (base)</div><div class="sn-stat-h">' + (P ? 'conservative ' + enUsd(P.conservative_profit_cents) : 'no underwriting') + '</div></div></div>'
+    + (g.variance ? '<p>Actual vs projected (base): <strong>' + enUsd(g.variance.vs_base_cents) + '</strong> · vs conservative ' + enUsd(g.variance.vs_conservative_cents) + ' · renovation vs plan ' + enUsd(g.variance.renovation_vs_plan_cents) + '</p>' : '')
+    + (g.reconciliation_checks.length ? '<ul class="sn-list">' + g.reconciliation_checks.map(x => '<li class="is-bad"><strong>' + enEsc(x) + '</strong></li>').join('') + '</ul>' : '<p class="sn-fine">Reconciliation checks pass.</p>');
+
+  // renovation
+  const R = g.renovation; let reno = '';
+  if (!R) {
+    reno = admin && !h.disposed_on ? '<p class="sn-fine">No renovation project. Budget lines are approved by the founder; afterwards money moves only by approved change orders.</p>'
+      + '<textarea id="en-rn-lines" class="sn-input" rows="4" style="width:100%" placeholder="One line per budget item: category, description, amount — e.g. kitchen, cabinets and counters, 12000"></textarea><button class="btn-primary sn-btn-xs" onclick="enCreateProject(' + id + ')">Create renovation project</button>' : '<p class="sn-fine">No renovation project.</p>';
+  } else {
+    const p = R.project; const pidp = p.id;
+    reno += '<p>' + pill(p.status === 'complete' ? 's-signed' : p.status === 'planning' ? 's-new' : 's-intake', p.status) + ' budget ' + enUsd(R.totals.current_budget_cents) + ' (original ' + enUsd(R.totals.original_budget_cents) + ') · spent ' + enUsd(R.totals.actual_cents) + ' · remaining ' + enUsd(R.totals.remaining_cents) + '</p>';
+    reno += '<table class="sn-table"><thead><tr><th>Line</th><th>Contractor</th><th>Budget</th><th>Change orders</th><th>Actual</th><th>Remaining</th></tr></thead><tbody>' + R.lines.map(l => '<tr><td>' + enW(l.category) + '<span class="sn-sub2">' + enEsc(l.description) + '</span></td><td>' + enEsc(l.contractor_name || '—') + '</td><td class="num">' + enUsd(l.budget_cents) + '</td><td class="num">' + enUsd(l.change_orders_cents) + '</td><td class="num">' + enUsd(l.actual_cents) + '</td><td class="num' + (l.variance_cents < 0 ? ' is-bad' : '') + '">' + enUsd(l.variance_cents) + '</td></tr>').join('') + '</tbody></table>';
+    if (p.status === 'planning') reno += founder ? '<button class="btn-primary sn-btn-xs" onclick="enReno(' + pidp + ',\'approve-budget\',{})">Approve the budget</button>' : '<p class="sn-fine">Waiting for the founder to approve the budget.</p>';
+    if (p.status === 'budget_approved' && admin) reno += '<button class="btn-secondary sn-btn-xs" onclick="enReno(' + pidp + ',\'status\',{status:\'active\'})">Start work</button>';
+    if (p.status === 'active' && admin) reno += '<button class="btn-secondary sn-btn-xs" onclick="enReno(' + pidp + ',\'status\',{status:\'complete\'})">Mark complete</button> <span class="sn-fine">needs a passed final inspection, after photos and no pending change orders</span>';
+    const cos = R.change_orders.map(co => '<tr><td>#' + co.id + ' ' + enEsc(co.description) + '<span class="sn-sub2">' + enEsc(co.reason) + '</span></td><td class="num">' + enUsd(Number(co.amount_cents)) + '</td><td>' + pill(co.status === 'approved' ? 's-signed' : co.status === 'rejected' ? 's-lost' : 's-proposal_sent', co.status) + '</td><td>'
+      + (co.status === 'requested' && founder ? '<button class="btn-primary sn-btn-xs" onclick="enCO(' + co.id + ',\'approved\')">Approve</button> <button class="btn-secondary sn-btn-xs" onclick="enCO(' + co.id + ',\'rejected\')">Reject</button>' : '') + '</td></tr>').join('');
+    reno += '<h4 style="margin:14px 0 6px">Change orders</h4>' + (cos ? '<table class="sn-table"><tbody>' + cos + '</tbody></table>' : '<p class="sn-fine">None.</p>');
+    if (admin && ['budget_approved', 'active'].includes(p.status)) reno += '<div class="sn-toolbar"><select id="en-co-line" class="sn-select"><option value="">new line…</option>' + R.lines.map(l => '<option value="' + l.id + '">' + enW(l.category) + '</option>').join('') + '</select>'
+      + '<input id="en-co-cat" class="sn-input" placeholder="new line category"><input id="en-co-amt" class="sn-input" placeholder="Amount $ (negative to reduce)"><input id="en-co-desc" class="sn-input" placeholder="What"><input id="en-co-reason" class="sn-input sn-grow" placeholder="Why (at least 10 characters)">'
+      + '<button class="btn-secondary sn-btn-xs" onclick="enRequestCO(' + pidp + ')">Request change order</button></div>';
+    const ev = R.events.map(e => '<tr><td class="nowrap">' + enWhen(e.recorded_at) + '</td><td>' + enW(e.kind) + (e.result ? ' ' + pill(e.result === 'pass' ? 's-signed' : 's-lost', e.result) : '') + '</td><td>' + enEsc(e.title) + (e.evidence_document_id ? ' <span class="sn-fine">doc #' + e.evidence_document_id + '</span>' : '') + '</td></tr>').join('');
+    reno += '<h4 style="margin:14px 0 6px">Progress, inspections and photographs</h4>' + (ev ? '<table class="sn-table"><tbody>' + ev + '</tbody></table>' : '<p class="sn-fine">Nothing recorded.</p>');
+    if (admin && !['complete', 'cancelled'].includes(p.status)) reno += '<div class="sn-toolbar"><select id="en-ev-kind" class="sn-select">' + enOptions(['milestone', 'inspection', 'progress', 'before_photo', 'after_photo', 'material', 'note'], 'progress') + '</select>'
+      + '<input id="en-ev-title" class="sn-input sn-grow" placeholder="What happened"><select id="en-ev-result" class="sn-select"><option value="">result (inspections)</option><option value="pass">pass</option><option value="fail">fail</option></select>' + enDocSelect('en-ev-doc', docs)
+      + '<button class="btn-secondary sn-btn-xs" onclick="enRecordEvent(' + pidp + ')">Record</button></div>';
+  }
+
+  // ledger
+  const lines = R ? R.lines : [];
+  const led = g.entries.map(e => '<tr><td class="nowrap">' + enEsc(String(e.occurred_on).slice(0, 10)) + '</td><td>' + enW(e.category) + (e.reverses_id ? ' <span class="sn-fine">reversal of #' + e.reverses_id + '</span>' : '') + '</td><td class="sn-fine">' + enEsc(e.description) + '</td>'
+    + '<td class="num">' + (e.direction === 'outflow' ? '−' : '+') + enUsd(Number(e.amount_cents)) + '</td><td class="sn-fine">doc #' + Number(e.evidence_document_id) + '</td><td>'
+    + (admin && !e.reverses_id && !g.entries.some(x => Number(x.reverses_id) === Number(e.id)) ? '<button class="btn-secondary sn-btn-xs" onclick="enReverse(' + e.id + ')">Reverse…</button>' : '') + '</td></tr>').join('');
+  const ledger = (led ? '<table class="sn-table"><thead><tr><th>Date</th><th>Category</th><th>Description</th><th>Amount</th><th>Evidence</th><th></th></tr></thead><tbody>' + led + '</tbody></table>' : '<p class="sn-fine">No entries.</p>')
+    + (admin ? '<div class="sn-toolbar"><select id="en-le-cat" class="sn-select">' + enOptions(['acquisition_price', 'acquisition_cost', 'renovation', 'financing_proceeds', 'financing_cost', 'loan_repayment', 'holding_cost', 'selling_cost', 'refund'], 'holding_cost') + '</select>'
+      + '<select id="en-le-line" class="sn-select"><option value="">budget line (renovation)</option>' + lines.map(l => '<option value="' + l.id + '">' + enW(l.category) + '</option>').join('') + '</select>'
+      + '<input id="en-le-amt" class="sn-input" placeholder="Amount $"><input id="en-le-date" type="date" class="sn-input" value="' + enToday() + '"><input id="en-le-desc" class="sn-input sn-grow" placeholder="Description">' + enDocSelect('en-le-doc', docs)
+      + '<button class="btn-primary sn-btn-xs" onclick="enRecordEntry(' + pid + ',' + id + ')">Record</button></div><input id="en-le-why" class="sn-input" style="width:100%" placeholder="Reason for a reversal (at least 10 characters)">' : '')
+    + '<p class="sn-fine">Append-only. Every entry carries its evidence; a mistake is corrected by a reversal, never an edit. Renovation spending above a line\'s approved budget is refused until a change order is approved.</p>';
+
+  // resale
+  const D = g.disposition; let sale = '';
+  if (!D) sale = admin && !h.disposed_on ? '<button class="btn-secondary sn-btn-xs" onclick="enHoldingAct(\'/estatenex/holdings/' + id + '/disposition\',{})">Prepare the sale</button> <span class="sn-fine">after the renovation is complete</span>' : '<p class="sn-fine">No sale in preparation.</p>';
+  else {
+    const did = D.id;
+    sale += '<p>' + pill(D.status === 'closed' ? 's-signed' : 's-intake', D.status) + (D.list_price_cents ? ' list price ' + enUsd(Number(D.list_price_cents)) + (D.list_price_approved_by ? ' (approved)' : ' (proposed)') : '') + (D.listed_on ? ' · listed ' + enEsc(String(D.listed_on).slice(0, 10)) : '') + (D.gross_sale_cents ? ' · sold for ' + enUsd(Number(D.gross_sale_cents)) : '') + '</p>';
+    if (D.status === 'preparing') sale += (admin ? '<div class="sn-toolbar"><input id="en-ds-lp" class="sn-input" placeholder="List price $"><button class="btn-secondary sn-btn-xs" onclick="enHoldingAct(\'/estatenex/dispositions/' + did + '/list-price\',{list_price_cents:enCents(\'en-ds-lp\')})">Propose list price</button></div>' : '')
+      + (founder && D.list_price_cents ? '<button class="btn-primary sn-btn-xs" onclick="enHoldingAct(\'/estatenex/dispositions/' + did + '/approve-list-price\',{})">Approve the list price</button>' : '');
+    if (D.status === 'list_price_approved' && admin) sale += '<div class="sn-toolbar"><select id="en-ds-broker" class="sn-select en-partner-select"><option value="">broker (approved engagement on this property)…</option></select>' + enDocSelect('en-ds-ldoc', docs, ['listing_agreement']) + '<input id="en-ds-ldate" type="date" class="sn-input" value="' + enToday() + '"><button class="btn-secondary sn-btn-xs" onclick="enHoldingAct(\'/estatenex/dispositions/' + did + '/listed\',{broker_partner_id:Number(enVal(\'en-ds-broker\')),listing_document_id:Number(enVal(\'en-ds-ldoc\')),listed_on:enVal(\'en-ds-ldate\')})">Record the listing</button></div>';
+    const offers = g.buyer_offers.map(o => '<tr><td>' + enEsc(o.buyer_label) + '<span class="sn-sub2">' + enW(o.financing) + ' · received ' + enEsc(String(o.received_on).slice(0, 10)) + '</span></td><td class="num">' + enUsd(Number(o.amount_cents)) + '</td><td>' + pill(o.status === 'accepted' ? 's-signed' : ['rejected', 'fell_through', 'withdrawn'].includes(o.status) ? 's-lost' : 's-proposal_sent', o.status) + '</td><td>'
+      + (['received', 'countered'].includes(o.status) && founder ? '<button class="btn-primary sn-btn-xs" onclick="enHoldingAct(\'/estatenex/buyer-offers/' + o.id + '/decide\',{decision:\'accepted\'})">Accept</button> <button class="btn-secondary sn-btn-xs" onclick="enHoldingAct(\'/estatenex/buyer-offers/' + o.id + '/decide\',{decision:\'rejected\'})">Reject</button>' : '')
+      + (o.status === 'accepted' && admin && D.status === 'under_contract' ? '<button class="btn-secondary sn-btn-xs" onclick="enHoldingAct(\'/estatenex/buyer-offers/' + o.id + '/fell-through\',{note:enVal(\'en-ds-why\')})">Contract fell through</button>' : '') + '</td></tr>').join('');
+    if (['listed', 'under_contract', 'closed'].includes(D.status)) sale += '<h4 style="margin:14px 0 6px">Buyer offers</h4>' + (offers ? '<table class="sn-table"><tbody>' + offers + '</tbody></table>' : '<p class="sn-fine">None yet.</p>');
+    if (['listed', 'under_contract'].includes(D.status) && admin) sale += '<div class="sn-toolbar"><input id="en-bo-who" class="sn-input" placeholder="Buyer / agent"><input id="en-bo-amt" class="sn-input" placeholder="Offer $"><select id="en-bo-fin" class="sn-select">' + enOptions(['cash', 'conventional', 'fha', 'va', 'other'], 'conventional') + '</select><input id="en-bo-date" type="date" class="sn-input" value="' + enToday() + '">'
+      + '<button class="btn-secondary sn-btn-xs" onclick="enHoldingAct(\'/estatenex/dispositions/' + did + '/offers\',{buyer_label:enVal(\'en-bo-who\'),amount_cents:enCents(\'en-bo-amt\'),financing:enVal(\'en-bo-fin\'),received_on:enVal(\'en-bo-date\')})">Record offer</button></div><input id="en-ds-why" class="sn-input" style="width:100%" placeholder="Why a contract fell through (if it does)">';
+    if (D.status === 'under_contract' && admin) sale += '<div class="sn-toolbar">' + enDocSelect('en-cl-doc', docs, ['closing_statement']) + '<input id="en-cl-date" type="date" class="sn-input" value="' + enToday() + '"><input id="en-cl-gross" class="sn-input" placeholder="Gross price $"><input id="en-cl-sell" class="sn-input" placeholder="Selling costs $"><input id="en-cl-loan" class="sn-input" placeholder="Loan payoff $"><button class="btn-primary sn-btn-xs" onclick="enHoldingAct(\'/estatenex/dispositions/' + did + '/close\',{closing_document_id:Number(enVal(\'en-cl-doc\')),closed_on:enVal(\'en-cl-date\'),gross_sale_cents:enCents(\'en-cl-gross\'),selling_costs_cents:enCents(\'en-cl-sell\')??0,loan_payoff_cents:enCents(\'en-cl-loan\')??undefined})">Close the sale</button></div>';
+  }
+  c.innerHTML = '<div class="sn">' + head
+    + enPanel('Profit reconciliation', rec, 'actual from the ledger · projected from the underwriting at the price paid')
+    + enPanel('Renovation', reno + '<div id="en-rn-msg"></div>', 'founder approves the budget and every change order')
+    + enPanel('Investment ledger', ledger + '<div id="en-le-msg"></div>', g.entries.length + ' entries')
+    + enPanel('Resale and closing', sale + '<div id="en-hs-msg"></div>', 'founder approves the list price and the accepted offer')
+    + enPanel('Professionals on this property', enAssignmentsBlock(g.assignments, { holdingId: id }) + '<div id="en-pa-msg"></div>')
+    + enPanel('Evidence documents', '<p class="sn-fine">' + docs.length + ' document(s).</p>' + (admin ? enDocUploader(pid, 'enShowHolding(' + id + ')') : '')) + '</div>';
+  enFillPartnerSelect();
+};
+window.enCreateProject = (hid) => {
+  const lines = enVal('en-rn-lines').split('\n').map(s => s.trim()).filter(Boolean).map(s => { const [cat, desc, amt] = s.split(',').map(x => x.trim()); return { category: (cat || '').toLowerCase().replace(/\s+/g, '_'), description: desc, budget_cents: Math.round(Number(String(amt || '').replace(/[$,]/g, '')) * 100) }; });
+  return enAct('POST', '/estatenex/holdings/' + hid + '/renovation', { lines }, 'en-rn-msg', () => enShowHolding(hid));
+};
+window.enReno = (pidp, step, body) => enAct('POST', '/estatenex/renovation/' + pidp + '/' + step, body, 'en-rn-msg', () => enShowHolding(window._enHoldingId));
+window.enCO = (id, decision) => enAct('POST', '/estatenex/change-orders/' + id + '/decide', { decision }, 'en-rn-msg', () => enShowHolding(window._enHoldingId));
+window.enRequestCO = (pidp) => enAct('POST', '/estatenex/renovation/' + pidp + '/change-orders', { line_id: enVal('en-co-line') ? Number(enVal('en-co-line')) : undefined, new_line_category: enVal('en-co-cat') || undefined, amount_cents: enCents('en-co-amt'), description: enVal('en-co-desc'), reason: enVal('en-co-reason') }, 'en-rn-msg', () => enShowHolding(window._enHoldingId));
+window.enRecordEvent = (pidp) => enAct('POST', '/estatenex/renovation/' + pidp + '/events', { kind: enVal('en-ev-kind'), title: enVal('en-ev-title'), result: enVal('en-ev-result') || undefined, evidence_document_id: enVal('en-ev-doc') ? Number(enVal('en-ev-doc')) : undefined }, 'en-rn-msg', () => enShowHolding(window._enHoldingId));
+window.enRecordEntry = (pid, hid) => enAct('POST', '/estatenex/ledger', { property_id: pid, holding_id: hid, category: enVal('en-le-cat'), renovation_line_id: enVal('en-le-line') ? Number(enVal('en-le-line')) : undefined, amount_cents: enCents('en-le-amt'), occurred_on: enVal('en-le-date'), description: enVal('en-le-desc'), evidence_document_id: enVal('en-le-doc') ? Number(enVal('en-le-doc')) : undefined }, 'en-le-msg', () => enShowHolding(hid));
+window.enReverse = (eid) => enAct('POST', '/estatenex/ledger/' + eid + '/reverse', { reason: enVal('en-le-why') }, 'en-le-msg', () => enShowHolding(window._enHoldingId));
+window.enHoldingAct = (path, body) => enAct('POST', path, body, 'en-hs-msg', () => enShowHolding(window._enHoldingId));
 
 const enGuard = (id, title, fn) => (typeof apGuard === 'function' ? apGuard(id, title, fn) : fn);
 pages['estatenex-command'] = enGuard('estatenex-command', 'EstateNex', enCommandPage);

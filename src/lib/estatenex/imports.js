@@ -141,6 +141,144 @@ async function importAuctionCsv(q, { sourceKey, csvText, filename, importedBy })
   return { duplicate: false, report_id: report.id, run_id: finished.id, imported: rows.length, errors, ...stats };
 }
 
+// 3. COOK LIS PENDENS CSV (Founder directive, 13 Dec 2026) — rows a PERSON copied from the Cook County Clerk's
+//    recordings search (document type LIS PENDENS FORECLOSURE). Manual by design: automated Clerk collection
+//    waits for written permission, and so does storing real records — the import is REFUSED unless the
+//    source's access status is 'authorized' or 'manual_only' (it is 'pending_review' until the Clerk answers).
+//    Reuses the auction import's discipline: verbatim file + SHA-256, one run, duplicate-file refusal,
+//    unverified facts with their source record, and an audit event per new property. What a row becomes:
+//      • a source record (kind 'manual') keyed by the recorded document number — a re-import updates it;
+//      • a 'lis_pendens' distress signal dated the RECORDING date (once per document);
+//      • a foreclosure case (state, county, case number) with lis_pendens_recorded_on, when a case is given;
+//      • unverified facts: recorded mortgage document references (references only — never an amount or a
+//        balance), and the Assessor characteristics/assessed value if the person copied them;
+//      • two research tasks: verify ownership against the deed, and check sale lists / listing status.
+//    The plaintiff named in a lis pendens is the plaintiff's statement; nothing here verifies ownership.
+const LP_REQUIRED = ['source_url', 'observed_on', 'document_number', 'recorded_on', 'pin', 'address', 'city'];
+const LP_OPTIONAL = ['zip', 'case_number', 'filed_on', 'plaintiff', 'mortgage_documents', 'property_class', 'living_sqft',
+  'year_built', 'assessed_value', 'assessment_year', 'notes'];
+const LP_ALLOWED_ACCESS = ['authorized', 'manual_only'];
+
+function validateLisPendensCsv(csvText, source, today = new Date().toISOString().slice(0, 10)) {
+  const all = parseCsv(csvText);
+  if (!all.length) return { rows: [], errors: [{ line: 1, error: 'the file is empty' }] };
+  const header = all[0].map((h) => h.trim().toLowerCase());
+  const missingCols = LP_REQUIRED.filter((c) => !header.includes(c));
+  if (missingCols.length) return { rows: [], errors: [{ line: 1, error: `missing required column(s): ${missingCols.join(', ')}` }] };
+  const unknown = header.filter((h) => h && !LP_REQUIRED.includes(h) && !LP_OPTIONAL.includes(h));
+  const errors = unknown.length ? [{ line: 1, error: `unknown column(s) ignored: ${unknown.join(', ')}`, warning: true }] : [];
+  const allowedHost = source.base_url ? new URL(source.base_url).host : null;
+  const rows = []; const seenDocs = new Set();
+  all.slice(1).forEach((cells, i) => {
+    const line = i + 2;
+    const r = Object.fromEntries(header.map((h, j) => [h, String(cells[j] == null ? '' : cells[j]).trim()]));
+    const e = [];
+    let url = null; try { url = new URL(r.source_url); } catch (_) { /* reported below */ }
+    if (!url || !/^https?:$/.test(url.protocol)) e.push('source_url must be the http(s) address the row was copied from');
+    else if (allowedHost && url.host !== allowedHost) e.push(`source_url must be on ${allowedHost} for this source`);
+    if (!isDate(r.observed_on)) e.push('observed_on (the discovery date) must be YYYY-MM-DD');
+    else if (r.observed_on > today) e.push('observed_on is in the future');
+    if (!/^\d{6,13}$/.test(r.document_number)) e.push('document_number must be the recorded document number (digits)');
+    else if (seenDocs.has(r.document_number)) e.push('document_number appears twice in this file');
+    if (!isDate(r.recorded_on)) e.push('recorded_on must be YYYY-MM-DD');
+    else if (isDate(r.observed_on) && r.recorded_on > r.observed_on) e.push('recorded_on is after observed_on');
+    if (r.filed_on && !isDate(r.filed_on)) e.push('filed_on must be YYYY-MM-DD');
+    if (!r.pin || !normalizePin(r.pin)) e.push('pin is required and must be a parcel number');
+    if (!r.address) e.push('address is required');
+    if (!r.city) e.push('city is required');
+    if (r.zip && !/^\d{5}(-\d{4})?$/.test(r.zip)) e.push('zip must be 5 digits');
+    if (r.mortgage_documents && !r.mortgage_documents.split(/[;|]/).every((x) => /^\d{6,13}$/.test(x.trim()))) e.push('mortgage_documents must be document numbers separated by ;');
+    for (const k of ['living_sqft', 'year_built', 'assessed_value']) if (r[k] && Number.isNaN(money(r[k]))) e.push(`${k} must be a non-negative number`);
+    if (r.assessment_year && !/^\d{4}$/.test(r.assessment_year)) e.push('assessment_year must be YYYY');
+    if (e.length) errors.push({ line, error: e.join('; ') }); else { seenDocs.add(r.document_number); rows.push({ line, ...r }); }
+  });
+  return { rows, errors };
+}
+
+async function importLisPendensCsv(q, { csvText, filename, importedBy, sourceKey = 'il_cook_clerk_recordings' }) {
+  const source = await ingest.getSource(q, sourceKey);
+  if (!LP_ALLOWED_ACCESS.includes(source.access_status)) {
+    throw new Error(`source ${sourceKey} is ${source.access_status}: storing Clerk records waits for the commercial-use and storage permission`);
+  }
+  if (!source.county || !source.state) throw new Error(`source ${sourceKey} has no state/county to place properties in`);
+  const { rows, errors } = validateLisPendensCsv(csvText, source);
+  const hash = ingest.sha256(String(csvText));
+  const dup = (await q('SELECT id, imported_at FROM estatenex_external_reports WHERE content_sha256 = $1', [hash])).rows[0];
+  if (dup) return { duplicate: true, report_id: dup.id, imported_at: dup.imported_at, imported: 0, errors: [] };
+  const { run } = await ingest.startRun(q, source.id, { trigger: 'import', idempotencyKey: `import:${hash}`, startedBy: importedBy });
+  const report = (await q(`INSERT INTO estatenex_external_reports (source_id, run_id, original_filename, content_sha256, imported_by, status, row_count, raw_content, rejection_reason)
+                           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
+  [source.id, run.id, filename || null, hash, importedBy, rows.length ? 'parsed' : 'rejected', rows.length, String(csvText),
+    rows.length ? null : (errors[0] && errors[0].error) || 'no valid rows'])).rows[0];
+  const stats = { records_seen: 0, records_new: 0, records_changed: 0, properties_created: 0, duplicates_prevented: 0,
+    signals_created: 0, cases_recorded: 0, tasks_opened: 0, missing_fields: {} };
+  for (const r of rows) {
+    const street = normalizeStreet(r.address);
+    const city = r.city.toUpperCase().replace(/\s+/g, ' ').trim();
+    const address = canonicalAddress({ street, municipality: city, state: source.state, zip: r.zip || null });
+    const pin = normalizePin(r.pin);
+    const payload = { ...r, line: undefined, imported_from: filename || null };
+    const rec = await ingest.upsertRecord(q, { sourceId: source.id, runId: run.id, externalId: `LP|${r.document_number}`, recordKind: 'manual',
+      sourceUrl: r.source_url, payload, externalReportId: report.id });
+    const prop = await ingest.resolveProperty(q, { state: source.state, county: source.county, pin, address, municipality: city, zip: r.zip || null });
+    await q('UPDATE estatenex_source_records SET property_id = $2 WHERE id = $1', [rec.record.id, prop.id]);
+    if (prop.created) {
+      stats.properties_created++;
+      await ingest.addEvent(q, { propertyId: prop.id, type: 'first_seen', sourceId: source.id, recordId: rec.record.id, runId: run.id, by: importedBy,
+        detail: { via: 'manual_import', document: r.document_number, discovered_on: r.observed_on } });
+    } else stats.duplicates_prevented++;
+    const mortgages = r.mortgage_documents ? r.mortgage_documents.split(/[;|]/).map((x) => x.trim()) : [];
+    const sig = await q(`INSERT INTO estatenex_distress_signals (property_id, signal, signal_date, details, source_id, source_record_id, source_ref, observed_at)
+        SELECT $1, 'lis_pendens', $2, $3, $4, $5, $6, $7
+         WHERE NOT EXISTS (SELECT 1 FROM estatenex_distress_signals WHERE property_id = $1 AND signal = 'lis_pendens' AND source_ref = $6)
+        RETURNING id`,
+    [prop.id, r.recorded_on, JSON.stringify({ document_number: r.document_number, case_number: r.case_number || null, plaintiff: r.plaintiff || null,
+      mortgage_documents: mortgages, plaintiff_statement_only: true }), source.id, rec.record.id, r.document_number, `${r.observed_on}T12:00:00Z`]);
+    stats.signals_created += sig.rows.length;
+    if (r.case_number) {
+      const c = await q(`INSERT INTO estatenex_foreclosure_cases (property_id, state, county, case_number, filed_on, lis_pendens_recorded_on, status, source_id, source_record_id, source_ref)
+          VALUES ($1,$2,$3,$4,$5,$6,'filed',$7,$8,$9)
+          ON CONFLICT (state, county, case_number) DO UPDATE
+             SET filed_on = COALESCE(estatenex_foreclosure_cases.filed_on, EXCLUDED.filed_on),
+                 lis_pendens_recorded_on = LEAST(COALESCE(estatenex_foreclosure_cases.lis_pendens_recorded_on, EXCLUDED.lis_pendens_recorded_on), EXCLUDED.lis_pendens_recorded_on)
+           WHERE estatenex_foreclosure_cases.property_id = EXCLUDED.property_id
+          RETURNING id`, [prop.id, source.state, source.county, r.case_number, r.filed_on || null, r.recorded_on, source.id, rec.record.id, r.document_number]);
+      if (c.rows.length) stats.cases_recorded++;
+      else errors.push({ line: r.line, error: `case ${r.case_number} is already recorded for a different property; not attached`, warning: true });
+    }
+    const fact = (factClass, field, extra) => ingest.recordFact(q, { propertyId: prop.id, sourceId: source.id, recordId: rec.record.id, factClass, field,
+      asOf: r.observed_on, note: 'manual Cook Clerk/Assessor transcription — unverified', ...extra });
+    for (const [i, m] of mortgages.entries()) {
+      await fact('identity', `recorded_mortgage_document_${i + 1}`, { valueText: m,
+        note: 'mortgage document cited by the lis pendens — a reference only, not an amount and not a balance' });
+    }
+    if (r.property_class) await fact('characteristic', 'property_class', { valueText: r.property_class });
+    if (money(r.living_sqft)) await fact('characteristic', 'living_sqft', { valueNumeric: money(r.living_sqft) });
+    if (money(r.year_built)) await fact('characteristic', 'year_built', { valueNumeric: money(r.year_built) });
+    if (money(r.assessed_value)) await fact('monetary', 'assessed_value', { valueNumeric: money(r.assessed_value), currency: 'USD',
+      note: `Assessor assessed value${r.assessment_year ? ` (assessment year ${r.assessment_year})` : ''} — an assessment, not a market value` });
+    for (const [type, title] of [
+      ['ownership_research', 'Verify the recorded legal owner against the deed of record (the lis pendens names the plaintiff\'s view of title holders only)'],
+      ['sale_and_listing_check', 'Check the sheriff / judicial sale lists and listing status; record "no auction found", "unknown" or the sale found, with the date checked']]) {
+      const t = await q(`INSERT INTO estatenex_research_tasks (property_id, task_type, title, due_on, created_by)
+          SELECT $1, $2, $3, ($4::date + 7), $5
+           WHERE NOT EXISTS (SELECT 1 FROM estatenex_research_tasks WHERE property_id = $1 AND task_type = $2 AND status IN ('open','in_progress','blocked'))
+          RETURNING id`, [prop.id, type, title, r.observed_on, importedBy]);
+      stats.tasks_opened += t.rows.length;
+    }
+    stats.records_seen++;
+    if (rec.status === 'new') stats.records_new++;
+    if (rec.status === 'changed') stats.records_changed++;
+    for (const k of ['case_number', 'mortgage_documents', 'living_sqft', 'assessed_value']) if (!r[k]) stats.missing_fields[k] = (stats.missing_fields[k] || 0) + 1;
+  }
+  const hard = errors.filter((e) => !e.warning);
+  const finished = await ingest.finishRun(q, run.id, { records_seen: stats.records_seen, records_new: stats.records_new, records_changed: stats.records_changed,
+    properties_created: stats.properties_created, duplicates_prevented: stats.duplicates_prevented, missing_fields: stats.missing_fields,
+    status: rows.length ? (hard.length ? 'partial' : 'succeeded') : 'failed',
+    error_count: hard.length, error_summary: hard.slice(0, 20).map((e) => `line ${e.line}: ${e.error}`).join(' | ') || null });
+  return { duplicate: false, report_id: report.id, run_id: finished.id, imported: rows.length, errors, ...stats };
+}
+
 // County Property Watch: keep the report; extract address CLAIMS; create nothing authoritative.
 const ADDRESS_LINE = /\b(\d{1,6}\s+(?:[NSEW]\.?\s+)?[A-Za-z0-9.'\- ]{2,40}?\b(?:St|Street|Ave|Avenue|Rd|Road|Dr|Drive|Ct|Court|Ln|Lane|Blvd|Boulevard|Pl|Place|Ter|Terrace|Cir|Circle|Way|Pkwy|Parkway|Hwy|Highway|Trl|Trail)\b\.?(?:\s*(?:#|Unit|Apt)\s*[\w-]+)?,?\s+[A-Za-z .]{2,30},?\s+(?:IL|Illinois)\b\.?\s*(?:\d{5})?)/i;
 async function importExternalReport(q, { text, filename, reportDate, importedBy, sourceKey = 'ext_county_property_watch' }) {
@@ -173,4 +311,5 @@ async function importExternalReport(q, { text, filename, reportDate, importedBy,
   return { duplicate: false, report_id: report.id, claims };
 }
 
-module.exports = { parseCsv, validateAuctionCsv, importAuctionCsv, importExternalReport, REQUIRED, OPTIONAL, chicagoTimestamp };
+module.exports = { parseCsv, validateAuctionCsv, importAuctionCsv, importExternalReport, REQUIRED, OPTIONAL, chicagoTimestamp,
+  validateLisPendensCsv, importLisPendensCsv, LP_REQUIRED, LP_OPTIONAL, LP_ALLOWED_ACCESS };
