@@ -245,9 +245,15 @@ test('every mandate route is behind authMiddleware and adminOnly', () => {
   // THE EIGHTH DOOR (2026-12-13 §6): the supplier-letter surface, which PREPARES a supplier_email
   // approval and holds no transport (asserted in supplier-letters-route.test.js).
   //
-  // Counted rather than listed loosely, so a ninth door cannot appear without this line changing.
-  assert.equal(routes.length, 8,
-    'eight routes: two creates, two activations, one status change, one read, one import, one supplier-letter prepare');
+  // Counted rather than listed loosely, so a tenth door cannot appear without this line changing.
+  //
+  // THE NINTH DOOR is POST /office/commercial/discovery/run — the Run Now action. It is adminOnly,
+  // it takes no body, and it is the one mandate route that does work on the outside world: it reads
+  // public pages. It does NOT pass through withAlerts, which is why runDiscovery checks the kill
+  // switch itself; that is asserted by execution in check-discovery-run-db.js, not here.
+  assert.equal(routes.length, 10,
+    'ten routes: two creates, two activations, one status change, two reads, one import, '
+    + 'one supplier-letter prepare, one discovery run-now');
   for (const r of routes) {
     const names = r.stack.map((s) => s.handle.name);
     assert.ok(names.length >= 3,

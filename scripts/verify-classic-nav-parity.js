@@ -223,9 +223,30 @@ console.log(`${roles.length} roles\n`);
 // estatenex_team has no entry at all now: its only gain is `my-work`, which defaultExpectedFor()
 // already gives every non-partner role. An override that merely restates the default is one more
 // place for the two to drift apart.
+//
+// 2026-12-13 adds `commercial-workforce`, the founder commissioning surface, and it goes to
+// super_admin and admin and ONLY those two for exactly the reason `workforce` does: it sits in
+// EXECUTIVE (access: admin + director), so a director would see the SECTION — but the page is named
+// in the admin-only list inside passesPageReads(), because every route it calls is adminOnly server
+// side (the mandate surface, the import, Run Now, the stop routes). Drawing the link for a director
+// would offer a door whose only outcome is a 403. If a director ever appears in this diff, the gate
+// and the nav have drifted apart.
+//
+// ── AND `workforce` AND `my-work` ARE GONE FROM HERE, FOR THE THIRD TIME ────
+//
+// I first added commercial-workforce ALONGSIDE them, reasoning that an override replaces the
+// default so the entry must list everything. The rule is right; the list was wrong. The comparison
+// baseline has advanced past the commits that introduced those two pages, so they are BASELINE now,
+// not gains — and the checker said so precisely: the only gain is commercial-workforce.
+//
+// That is this file's own warning met a third time in as many days, and I walked into it while
+// quoting it. An EXPECTED entry describes a DIFFERENCE FROM A BASELINE, so it must be RE-DERIVED
+// whenever the baseline moves, never carried forward on the assumption that it still holds. The
+// reliable way to write one is to read what the checker reports and declare that, rather than to
+// reason about what the change ought to have produced.
 const EXPECTED = {
-  super_admin:          { gained: ['workforce', 'my-work'], lost: [] },
-  admin:                { gained: ['workforce', 'my-work'], lost: [] },
+  super_admin:          { gained: ['commercial-workforce'], lost: [] },
+  admin:                { gained: ['commercial-workforce'], lost: [] },
 };
 // 'my-work' is §2's employee surface and it lives in OPERATIONS, whose access is '*' — so EVERY
 // role gains it, and that is the point: an employee who cannot reach the page cannot see the work

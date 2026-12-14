@@ -208,6 +208,109 @@ router.post('/office/commercial/import-first20', authMiddleware, adminOnly, asyn
   }
 });
 
+// ── WHAT THE WORKER HAS FOUND, AND WHEN IT LAST RAN ─────────────────────────
+//
+// Owner directive 2026-12-13 item 2 asks the founder surface to show "Discovery history" and
+// "Commercial results". Both are reads of tables that already exist: discovery_candidates, and the
+// source_sync_runs rows the worker writes for every pass.
+//
+//   GET /api/office/commercial/discovery/candidates?limit=N     (authenticated, admin)
+//
+// Company-scoped through resolveSoleCompanyForAgent, which takes no company from the caller. The
+// evidence sentence is returned because it is the entire point of the row: a candidate without the
+// words that made it one is an assertion, and a reviewer needs to re-check the claim, not trust it.
+router.get('/office/commercial/discovery/candidates', authMiddleware, adminOnly, async (req, res) => {
+  const companyId = await resolveCompany(res);
+  if (!companyId) return;
+  const raw = Number(req.query && req.query.limit);
+  const limit = Number.isInteger(raw) && raw > 0 && raw <= 200 ? raw : 50;
+  const out = { ok: true, company_id: companyId, candidates: [], runs: [], counts: null };
+  try {
+    // Interpolated after an integer coercion, the same rule listOwnedProspects states: a
+    // non-integer there is an injection shape rather than a bad parameter.
+    const c = await query(
+      `SELECT url, host, title, basis, evidence, status, times_seen, first_seen_at, last_seen_at,
+              reviewed_by, reviewed_at
+         FROM discovery_candidates
+        WHERE company_id = $1
+        ORDER BY last_seen_at DESC
+        LIMIT ${limit}`, [companyId]);
+    out.candidates = c.rows;
+    const n = await query(
+      `SELECT basis, status, COUNT(*)::int AS n FROM discovery_candidates
+        WHERE company_id = $1 GROUP BY basis, status`, [companyId]);
+    out.counts = n.rows;
+  } catch (e) {
+    // An absent table is a real and reportable state — discovery has never been migrated here —
+    // and it is NOT zero candidates. Same distinction the mandate surface draws for campaigns.
+    out.candidates = { state: e.code === '42P01' ? 'absent' : 'unreadable', error: e.message };
+  }
+  try {
+    const r = await query(
+      `SELECT status, calls_made, call_ceiling, records_seen, records_upserted, started_at, finished_at
+         FROM source_sync_runs
+        WHERE company_id = $1 AND source_key = $2
+        ORDER BY started_at DESC
+        LIMIT 10`, [companyId, require('../lib/research/discovery-run').SOURCE_KEY]);
+    out.runs = r.rows;
+  } catch (e) {
+    out.runs = { state: e.code === '42P01' ? 'absent' : 'unreadable', error: e.message };
+  }
+  res.json(out);
+});
+
+// ── RUN NOW ─────────────────────────────────────────────────────────────────
+//
+// Owner directive 2026-12-13 item 5: "Provide an authenticated Run Now action for the initial
+// governed discovery run. Do not require me to wait until the next scheduled firing to determine
+// whether the workforce operates. Preserve deduplication, expenditure reservations and persistent
+// execution controls."
+//
+//   POST /api/office/commercial/discovery/run      (authenticated, admin)
+//
+// ── WHAT THIS DOES NOT BYPASS, WHICH IS THE WHOLE DESIGN ────────────────────
+//
+// A manual run does NOT pass through withAlerts, so the kill switch the scheduler applies to every
+// cron would not have applied here. That is why runDiscovery now checks the switch ITSELF — proven
+// by execution in check-discovery-run-db.js, where a stop on the workflow, the agent or a global
+// stop each halt this path with zero pages read. The button cannot outrun the brake.
+//
+// It also does not bypass: the objective requirement (no run, no pass), the activated connector,
+// the finite ceiling, the per-request charge, or the day's reservation against source_call_budget.
+//
+// ── THE ONE CONTROL IT DELIBERATELY RELAXES, AND BY HOW MUCH ────────────────
+//
+// beginObjectiveRun's derived intent key is a UTC DAY slot, so a manual run after the scheduled one
+// would DECLINE as a duplicate — which is precisely the "wait until tomorrow to find out" the
+// directive refuses. So a manual run gets its own namespace keyed to the MINUTE.
+//
+// Deduplication is preserved, not removed: two clicks in the same minute are one intent and the
+// second declines. What changes is the granularity, from a day to a minute, and only for the
+// manual path. The scheduled path is untouched.
+router.post('/office/commercial/discovery/run', authMiddleware, adminOnly, async (req, res) => {
+  const actor = actorOf(req);
+  if (!actor) return res.status(401).json({ ok: false, code: 'no_authenticated_actor' });
+  try {
+    const { runDiscovery, OBJECTIVE_ID } = require('../lib/research/discovery-run');
+    const d = new Date();
+    const two = (n) => String(n).padStart(2, '0');
+    const minute = `${d.getUTCFullYear()}-${two(d.getUTCMonth() + 1)}-${two(d.getUTCDate())}`
+      + `T${two(d.getUTCHours())}:${two(d.getUTCMinutes())}`;
+    const r = await runDiscovery(query, {
+      intentKey: `office:commercial-discovery-manual:${OBJECTIVE_ID}:${minute}`,
+      log: (s) => console.log(`[RUN-NOW]${s}`),
+    });
+    // A refusal is a 200 with the reason, not an error: "the pipeline is deep enough" and "today's
+    // budget is spent" are correct outcomes, and a founder pressing a button needs to read which.
+    return res.json({ ok: r.ok !== false, actor, ...r });
+  } catch (e) {
+    // The objective being absent or inactive is the founder's to fix, so it is a 409 rather than a
+    // 500 — a 500 would read as a broken worker when the worker is correctly refusing.
+    const refusal = /objective|context|connector|activated/i.test(e.message);
+    return res.status(refusal ? 409 : 500).json({ ok: false, error: e.message });
+  }
+});
+
 router.post('/office/mandate/objectives', authMiddleware, adminOnly, async (req, res) => {
   if (rejectForbidden(req, res)) return;
   const b = req.body || {};

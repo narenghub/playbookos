@@ -1069,6 +1069,20 @@ pf_step "the first-20 import persists, is idempotent, invents no study and sends
 pf_step "discovery is metered, bounded to one hop, files for review only, and reads nothing when it cannot be recorded" \
   node scripts/check-discovery-run-db.js
 
+# ── THE DISCOVERY WORKER REACHES PAGES, NEVER PEOPLE ────────────────────────
+#
+# cron-alerts.js DISCOVERY_JOBS lists the jobs that claim they cannot reach anyone, and its own rule
+# is that adding a name there "is a claim that the job cannot reach anyone, and is reviewable as
+# one". This makes the claim CHECKABLE for the discovery worker across its transitive require graph,
+# the standard check-commercial-manager-isolation.js already set.
+#
+# Its forbidden list is that one MINUS the HTTP rules, and the difference is the point: this worker
+# is an HTTP client by design, so borrowing the stricter checker would have meant either a false pass
+# or deleting the fetch rule for everybody. The claim it proves is narrower and true — no mailer, no
+# SES, no Resend, no Twilio, no WhatsApp, no email gate, no model client.
+pf_step "the discovery worker cannot reach a person — no transport, no model client, 11 files walked" \
+  node scripts/check-discovery-isolation.js
+
 # One approved signature across the renderer, the authorization row and the one-pager. The
 # one-pager's title was changed to "Director" on 12 Oct 2026 and the renderer went on signing
 # "Chief Executive Officer" for nearly two months — two independently typed strings in one email,

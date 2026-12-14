@@ -399,6 +399,208 @@ async function main() {
     ok('no prospect was claimed — read through pipelineDepth, which is the accessor that owns that table');
   } else bad(`discovery claimed prospects: ${JSON.stringify(depth)}`);
 
+  // ── 14b. THE SOURCE REGISTRY, WHICH EVERY ASSERTION ABOVE BYPASSED ──────
+  //
+  // Every pass above injects `seeds`, because a checker must drive fixture pages rather than read
+  // five real universities. That is correct and it means none of them exercised the registry — the
+  // thing the runner actually uses in production. Asserted separately, and the empty case asserted
+  // too, because "no active sources" must be a stated refusal rather than a quiet no-op.
+  const SRC = require('../src/lib/research/discovery-sources');
+  {
+    const rows = await SRC.activeSources(companyId, q);
+    if (rows.length === 5) ok(`the registry is seeded with ${rows.length} active index pages`);
+    else bad(`the registry holds ${rows.length} active sources, expected the 5 commissioning indexes`);
+    if (rows.every((r) => /^https?:\/\//.test(r.url))) ok('every seeded source is an absolute http(s) index URL');
+    else bad('a seeded source is not an absolute URL, so one-hop link resolution would silently yield nothing');
+    const segs = new Set(rows.map((r) => r.segment));
+    if ([...segs].every((x) => SRC.SEGMENTS.includes(x))) ok(`seeded segments are from the registry vocabulary: ${[...segs].join(', ')}`);
+    else bad(`a seeded segment is outside SEGMENTS: ${[...segs].join(', ')}`);
+
+    // The directive names the segments the registry must cover. Asserted so a later edit cannot
+    // quietly drop one and leave the registry unable to describe a CRO or a pharma company.
+    for (const want of ['university', 'pharmaceutical', 'biotechnology', 'cro', 'research_institute']) {
+      if (!SRC.SEGMENTS.includes(want)) bad(`the registry cannot describe a ${want} source`);
+    }
+    ok('the registry vocabulary covers universities, pharma, biotech, CROs and research institutes');
+
+    // An invented segment is refused by the database, not merely by the application.
+    let segRefused = false;
+    try {
+      await q(`INSERT INTO ${SRC.TABLE} (id, company_id, url, label, segment, added_by)
+               VALUES ('ds-bad', $1, 'https://fixture.edu/x', 'bad', 'looks_interesting', 'test')`, [companyId]);
+    } catch (e) { segRefused = /discovery_sources_segment_check/.test(e.message); }
+    if (segRefused) ok('a segment outside the vocabulary is refused by the database');
+    else bad('an invented segment was accepted');
+
+    // And a relative URL is refused, because the runner resolves one-hop links against it.
+    let urlRefused = false;
+    try {
+      await q(`INSERT INTO ${SRC.TABLE} (id, company_id, url, label, segment, added_by)
+               VALUES ('ds-rel', $1, '/cores/', 'relative', 'university', 'test')`, [companyId]);
+    } catch (e) { urlRefused = /discovery_sources_url_check/.test(e.message); }
+    if (urlRefused) ok('a relative source URL is refused — link resolution needs an absolute base');
+    else bad('a relative source URL was accepted');
+  }
+
+  // ── 14c. AN EMPTY REGISTRY REFUSES, AND SAYS SO ─────────────────────────
+  {
+    await q(`UPDATE ${SRC.TABLE} SET active = FALSE WHERE company_id = $1`, [companyId]);
+    const f = makeFetcher();
+    const r = await runDiscovery(q, { fetchPage: f.fetchPage, intentKey: nextIntent('empty-registry') });
+    if (r.ok && r.ran === false && /registry/.test(r.because)) ok(`an empty registry refuses and names it: ${r.because}`);
+    else bad(`an empty registry did not refuse clearly: ran=${r.ran} because=${r.because}`);
+    if (f.reads.length === 0) ok('and read ZERO pages');
+    else bad(`read ${f.reads.length} page(s) with no active sources`);
+    await q(`UPDATE ${SRC.TABLE} SET active = TRUE WHERE company_id = $1`, [companyId]);
+  }
+
+  // ── 14d. FOUR STRENGTHS, AND THE ONE A MACHINE MAY NOT CLAIM ────────────
+  //
+  // Owner directive 2026-12-13 item 6: "Do not represent an inferred prospect as a confirmed buyer."
+  // evidence-strength.js states which codes an automated path may write; the DATABASE is what
+  // enforces it. If the two disagree the flag is decoration, so both are asserted together.
+  const EV = require('../src/lib/research/evidence-strength');
+  {
+    if (EV.HUMAN_ONLY_CODES.includes('confirmed_customer_demand')) {
+      ok('confirmed_customer_demand is declared NOT machine-assignable');
+    } else bad('confirmed_customer_demand is declared machine-assignable — a page cannot confirm a buyer');
+
+    let refused = false;
+    try {
+      await q(`INSERT INTO ${CAND.TABLE} (id, company_id, url, basis, evidence, found_by)
+               VALUES ('dc-confirmed', $1, 'https://fixture.edu/confirmed',
+                       'confirmed_customer_demand', 'a page said so', 'test')`, [companyId]);
+    } catch (e) { refused = /discovery_candidates_basis_check/.test(e.message); }
+    if (refused) ok('the DATABASE refuses confirmed_customer_demand from an automated path');
+    else bad('an automated path wrote confirmed_customer_demand — an inferred prospect became a buyer');
+
+    // The table permits exactly the two codes the DETECTOR can produce, which is deliberately a
+    // SUBSET of the four a machine may hold: the inferred levels are human research classifications
+    // in first20-dataset.js, not detector output, and widening this table to accept them would let a
+    // regex match be filed as a judgement somebody made.
+    let inferredRefused = false;
+    try {
+      await q(`INSERT INTO ${CAND.TABLE} (id, company_id, url, basis, evidence, found_by)
+               VALUES ('dc-inferred', $1, 'https://fixture.edu/inferred',
+                       'inferred_from_published_services', 'service list', 'test')`, [companyId]);
+    } catch (e) { inferredRefused = /discovery_candidates_basis_check/.test(e.message); }
+    if (inferredRefused) ok('the review queue accepts only the two codes the detector can evidence');
+    else bad('the review queue accepted an inferred classification the detector cannot produce');
+
+    for (const code of ['requirement_stated_on_page', 'standards_use_stated_on_page']) {
+      if (!EV.MACHINE_CODES.includes(code)) bad(`${code} is not declared machine-assignable but discovery writes it`);
+    }
+    ok('both codes discovery writes are declared machine-assignable');
+
+    if (EV.rankOf('requirement_stated_on_page') < EV.rankOf('standards_use_stated_on_page')
+      && EV.rankOf('standards_use_stated_on_page') < EV.rankOf('segment_fit_only')
+      && EV.rankOf('segment_fit_only') < EV.rankOf('confirmed_customer_demand')) {
+      ok('the four strengths are ordered: requirement < consumption < inferred < confirmed');
+    } else bad('the evidence strengths are not ordered as the directive describes');
+
+    if (EV.isConfirmedBuyer('requirement_stated_on_page') === false
+      && EV.isConfirmedBuyer('confirmed_customer_demand') === true) {
+      ok('isConfirmedBuyer answers the directive question directly');
+    } else bad('isConfirmedBuyer does not distinguish a published requirement from a confirmed buyer');
+  }
+
+  // ── 15. THE SIX CONDITIONS THAT MUST HOLD AT THE SAME TIME ──────────────
+  //
+  // Owner directive 2026-12-13 item 1: internal discovery, contact research, qualification, CRM
+  // persistence and campaign preparation PERMITTED, while external communication is STOPPED.
+  // "Demonstrate this through an actual execution test, not only source inspection."
+  //
+  // I had claimed that reusing `demand-pipeline` as this worker's workflow meant a stop on it would
+  // halt discovery "too". BOTH HALVES WERE WRONG, and this section is what would have caught it:
+  // withAlerts checks scopesForCron(name), whose workflow is the CRON NAME, so a demand-pipeline
+  // stop never reached the worker — and sharing the key with the authorized external-communication
+  // stop would have meant the hold on outreach also described discovery.
+  //
+  // The worker now declares its own workflow AND checks the switch itself, because the Run Now
+  // action does not pass through the scheduler and would otherwise bypass a stop the owner pulled.
+  const AUT = require('../src/lib/autonomy');
+  const GATE = require('../src/lib/email-gate');
+  // outreach-release owns the demand-pipeline scope; requiring it registers that key, exactly as
+  // the API process does. Without this the stop below is refused as naming nothing.
+  require('../src/lib/agents/demand-pipeline/outreach-release');
+
+  const setStop = async (scope_type, scope_key) => {
+    AUT.resetForTests && AUT.resetForTests();
+    const r = await AUT.stop({ scope_type, scope_key, actor: 'check-discovery-run-db.js',
+      reason: 'execution test of the stop separation required by the directive' }, { deps: { query: q } });
+    return r;
+  };
+  const clearStop = async (scope_type, scope_key) => {
+    await AUT.resume({ scope_type, scope_key, actor: 'check-discovery-run-db.js',
+      reason: 'execution test teardown' }, { deps: { query: q } }).catch(() => {});
+    AUT.resetForTests && AUT.resetForTests();
+  };
+
+  // ── 15a. EXTERNAL COMMUNICATION STOPPED ─────────────────────────────────
+  {
+    const r = await setStop('workflow', 'demand-pipeline');
+    if (r && r.ok) ok('a workflow stop on demand-pipeline is accepted and stored');
+    else bad(`the demand-pipeline stop was refused: ${r && r.error}`);
+
+    // The transport boundary, asked the real question with the real function.
+    const send = await GATE.assertSendAllowed(
+      { capability: 'email.send', workflow: 'demand-pipeline', agent: 'abiozen-demand-pipeline' },
+      { autonomy: AUT, env: process.env });
+    if (send && send.allowed === false) ok(`EXTERNAL COMMUNICATION IS STOPPED: ${String(send.refusal || send.reason).slice(0, 48)}`);
+    else bad(`the transport was ALLOWED under a demand-pipeline stop: ${JSON.stringify(send)}`);
+
+    // ── 15b. AND INTERNAL DISCOVERY IS PERMITTED AT THE SAME TIME ─────────
+    const f = makeFetcher();
+    const run = await runDiscovery(q, { fetchPage: f.fetchPage, seeds: SEEDS, intentKey: nextIntent('under-comms-stop') });
+    if (run.ok && run.ran) ok('INTERNAL DISCOVERY IS PERMITTED under the same stop — it ran');
+    else bad(`discovery was blocked by the external-communication stop: ${run.because}`);
+    if (f.reads.length > 0) ok(`and it genuinely read pages (${f.reads.length}) rather than reporting a run it did not do`);
+    else bad('it reported a run and read nothing');
+    await clearStop('workflow', 'demand-pipeline');
+  }
+
+  // ── 15c. DISCOVERY IS STILL STOPPABLE ON ITS OWN NAME ───────────────────
+  //
+  // The separation is only worth having if the owner can still halt discovery deliberately. A
+  // worker that no stop reaches is not "permitted", it is ungoverned.
+  {
+    await setStop('workflow', 'commercial-discovery');
+    const f = makeFetcher();
+    const run = await runDiscovery(q, { fetchPage: f.fetchPage, seeds: SEEDS, intentKey: nextIntent('own-stop') });
+    if (run.ran === false && run.stopped === true) ok('a stop on workflow=commercial-discovery HALTS the worker');
+    else bad(`the worker ran under its own stop: ran=${run.ran} stopped=${run.stopped}`);
+    if (f.reads.length === 0) ok('and read ZERO pages — halted, not halted-then-read-anyway');
+    else bad(`halted and still read ${f.reads.length} page(s)`);
+    await clearStop('workflow', 'commercial-discovery');
+  }
+
+  // ── 15d. AND BY ITS AGENT, AND GLOBALLY ────────────────────────────────
+  {
+    await setStop('agent', 'abiozen-commercial-discovery');
+    const f = makeFetcher();
+    const run = await runDiscovery(q, { fetchPage: f.fetchPage, seeds: SEEDS, intentKey: nextIntent('agent-stop') });
+    if (run.stopped === true && f.reads.length === 0) ok('an agent stop halts the worker and reads nothing');
+    else bad(`agent stop did not halt: stopped=${run.stopped} reads=${f.reads.length}`);
+    await clearStop('agent', 'abiozen-commercial-discovery');
+
+    await setStop('global', '');
+    const g = makeFetcher();
+    const grun = await runDiscovery(q, { fetchPage: g.fetchPage, seeds: SEEDS, intentKey: nextIntent('global-stop') });
+    if (grun.stopped === true && g.reads.length === 0) ok('a global stop halts the worker and reads nothing');
+    else bad(`global stop did not halt: stopped=${grun.stopped} reads=${g.reads.length}`);
+    await clearStop('global', '');
+  }
+
+  // ── 15e. AFTER EVERY STOP IS LIFTED, IT WORKS AGAIN ────────────────────
+  //
+  // A stop that cannot be lifted is an outage, not a control.
+  {
+    const f = makeFetcher();
+    const run = await runDiscovery(q, { fetchPage: f.fetchPage, seeds: SEEDS, intentKey: nextIntent('after-resume') });
+    if (run.ok && run.ran) ok('with every stop lifted the worker runs again');
+    else bad(`the worker stayed halted after the stops were lifted: ${run.because}`);
+  }
+
   await client.end();
   stopCluster();
   if (fail) { console.log(`\nFAIL  ${fail} assertion(s) failed`); process.exit(1); }

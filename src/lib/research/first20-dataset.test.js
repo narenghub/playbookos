@@ -140,3 +140,41 @@ test('a contact is sendable only if the institution published its address in pla
     }
   }
 });
+
+test('the contact disposition is exactly what the header claims', () => {
+  // Owner directive 2026-12-13 item 3 asked for the disposition of the contacts that are not
+  // imported. The header states it; this asserts it, so a later edit cannot move a contact between
+  // categories and leave the explanation describing the old shape.
+  const all = D.ORGS.reduce((n, o) => n + o.contacts.length, 0);
+  const written = D.seedableContacts().length;
+  const withheld = D.ORGS.flatMap((o) => o.contacts)
+    .filter((c) => !/^published_plaintext/.test(c.how));
+  const recipients = D.ORGS.reduce((n, o) => n + o.contacts.filter((c) => c.sendable).length, 0);
+
+  assert.equal(all, 20, 'the dataset no longer holds 20 contacts');
+  assert.equal(written, 16, 'the import no longer writes 16 contacts');
+  assert.equal(withheld.length, 4, 'the withheld count changed');
+  assert.equal(recipients, 10, 'the campaign recipient count changed');
+  assert.equal(written + withheld.length, all, 'written + withheld must account for every contact');
+
+  // Every withheld contact must say WHY, in its own row, rather than being absent for a reason that
+  // lives only in a comment.
+  for (const c of withheld) {
+    assert.match(c.how, /NOT_SEEDED|not_published/,
+      `a contact is withheld without recording why: ${c.email || c.name}`);
+    assert.equal(c.sendable, false, `a withheld contact is marked sendable: ${c.name}`);
+  }
+});
+
+test('a withheld contact is never addressed by a draft', () => {
+  // The guard that matters: the four withheld addresses are withheld because the institution did not
+  // publish them. A draft addressed to one would undo that decision silently.
+  const withheldEmails = new Set(D.ORGS.flatMap((o) => o.contacts)
+    .filter((c) => !/^published_plaintext/.test(c.how))
+    .map((c) => c.email).filter(Boolean));
+  for (const o of D.ORGS) {
+    if (!o.draft) continue;
+    assert.ok(!withheldEmails.has(o.draft.to),
+      `${o.key}: the draft is addressed to a contact whose address was never published`);
+  }
+});

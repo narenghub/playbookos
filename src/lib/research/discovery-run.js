@@ -44,9 +44,25 @@ const OBJECTIVE_ID = 'obj-abiozen-commercial-pipeline';
 
 const AGENT = 'abiozen-commercial-discovery';
 
-// Already one of the three scopes the owner authorized, so a `demand-pipeline` stop halts this
-// worker too — which is the point of reusing it rather than inventing a fourth.
-const WORKFLOW = 'demand-pipeline';
+// ── ITS OWN WORKFLOW, BECAUSE THE OWNER MUST BE ABLE TO STOP ONE WITHOUT THE OTHER ──
+//
+// This was `demand-pipeline`, and the comment here claimed that reusing it meant a demand-pipeline
+// stop would halt this worker too. BOTH HALVES WERE WRONG.
+//
+// Wrong on the mechanism: withAlerts checks `scopesForCron(name)`, which sets workflow to the CRON
+// NAME — `commercial-discovery-daily` — and never consults the workflow a runner declares on its
+// run record. So a demand-pipeline stop never reached this worker, and the "reuse makes it
+// stoppable" claim was unverified.
+//
+// Wrong on the intent: the owner's directive of 2026-12-13 requires external communication STOPPED
+// and internal discovery PERMITTED at the same time. demand-pipeline is one of the three authorized
+// external-communication stops (outreach-release.js declares that same workflow at the transport
+// boundary), so sharing the key would have meant the stop that holds outreach also described
+// discovery. Even where it did not halt it, the run record would have said the two were one thing.
+//
+// Separated: external communication keeps `demand-pipeline`, discovery gets its own key, and each
+// is independently stoppable. Proven by execution in check-discovery-run-db.js, not by reading this.
+const WORKFLOW = 'commercial-discovery';
 
 // ── THE AGENT NAME HAS TO BE DECLARED TO BE STOPPABLE ───────────────────────
 //
@@ -173,8 +189,11 @@ async function recordCandidate(ctx, query, { url, host, title, basis, evidence, 
 async function runDiscovery(query, opts = {}) {
   const log = opts.log || (() => {});
   const fetchPage = opts.fetchPage || defaultFetchPage;
-  const seeds = opts.seeds || DIRECTORY_SEEDS;
   const deps = { query, ...(opts.deps || {}) };
+  // `seeds` stays injectable for the checker, which must drive fixture pages rather than the real
+  // registry. When it is not injected the registry decides — see the resolution after the context
+  // is known, because the registry is per-tenant and there is no tenant until the run opens.
+  const injectedSeeds = opts.seeds || null;
 
   const RUNS = require('../office/run');
   const SCOPE = require('../office/scope');
@@ -182,6 +201,36 @@ async function runDiscovery(query, opts = {}) {
 
   const stats = { pagesRead: 0, callsCharged: 0, requirementFound: 0, useFound: 0,
     candidatesNew: 0, candidatesUpdated: 0, fetchFailures: 0 };
+
+  // ── THE KILL SWITCH, HERE AND NOT ONLY IN THE CRON WRAPPER ───────────────
+  //
+  // withAlerts checks stops for every scheduled firing, and that was the only gate this worker had.
+  // It is not enough, for a reason the Run Now action makes immediate: an authenticated manual run
+  // does not pass through the scheduler, so a stop the owner had pulled would have been bypassed by
+  // the very button that exists to prove the worker runs.
+  //
+  // consequential: TRUE, deliberately, and the alternative was measured. matchStop's first line is
+  // `if (!consequential && t !== 'capability') continue` — under a read-only check ONLY a capability
+  // stop matches, so a stop naming workflow=commercial-discovery would be silently ignored and the
+  // owner could not stop discovery by name at all. A gate that cannot be aimed is not a gate.
+  //
+  // The cost is that a GLOBAL stop halts discovery too. That is the behaviour every other cron
+  // already has, and cron-alerts.js records the complaint it caused — a global stop halting
+  // read-only harvesting "along with everything else". The answer there is the environment control,
+  // CRON_MODE=discovery_only, which this job is registered for; it is not to make this check
+  // unaimable.
+  const AUTONOMY = deps.autonomy || require('../autonomy');
+  {
+    const blocked = await AUTONOMY.checkStopped(
+      { workflow: WORKFLOW, agent: AGENT }, { consequential: true, deps });
+    if (blocked) {
+      const because = `STOPPED_BY_POLICY: ${blocked.scope_type}`
+        + `${blocked.scope_key ? `:${blocked.scope_key}` : ''} — ${blocked.reason}`;
+      log(`  ${because}`);
+      try { AUTONOMY.recordRefusal({ stop: blocked, what: 'research/discovery-run' }); } catch (_) { /* refusal logging is best-effort */ }
+      return { ok: true, ran: false, stopped: true, because, stats };
+    }
+  }
 
   // ── 1. THE RUN. NOT CAUGHT. ──────────────────────────────────────────────
   //
@@ -218,6 +267,29 @@ async function runDiscovery(query, opts = {}) {
   if (!ctx || !ctx.companyId) {
     throw new Error('beginObjectiveRun returned no company context, so nothing can be scoped');
   }
+
+  // ── 1b. WHICH SOURCES ─────────────────────────────────────────────────────
+  //
+  // From the registry, not from a constant: owner directive 2026-12-13 item 4 requires the source
+  // list to be expandable across universities, pharma, biotech, CROs and research institutes
+  // without a release. Ordered oldest-read-first so a sweep ROTATES rather than re-reading the same
+  // index every firing — with five sources and a twelve-page budget that hardly matters, and with
+  // fifty it is the difference between covering the registry and covering its first page.
+  const SOURCES = require('./discovery-sources');
+  let sourceRows = [];
+  if (!injectedSeeds) {
+    sourceRows = await SOURCES.activeSources(ctx.companyId, query);
+    if (!sourceRows.length) {
+      // Said rather than silently read-nothing. An empty registry is a configuration state with a
+      // remedy, and a worker that reports "nothing to do" for it is indistinguishable from one
+      // whose pipeline is simply full.
+      const because = 'the discovery source registry has no active sources for this company';
+      log(`  refused: ${because}`);
+      return { ok: true, ran: false, because, stats };
+    }
+  }
+  const seeds = injectedSeeds || sourceRows.map((r) => r.url);
+  const sourceIdByUrl = new Map(sourceRows.map((r) => [r.url, r.id]));
 
   // ── 2. IS THERE ANYTHING TO DO? ──────────────────────────────────────────
   const depth = await SCOPE.pipelineDepth(ctx, deps);
@@ -293,9 +365,12 @@ async function runDiscovery(query, opts = {}) {
 
       // An index page may itself state a policy. Check it before following it.
       queue.push({ url: seed, page });
-      for (const link of DISC.candidateFacilityLinks(page.html, seed)) {
+      const links = DISC.candidateFacilityLinks(page.html, seed);
+      for (const link of links) {
         if (!queue.some((x) => x.url === link)) queue.push({ url: link, page: null });
       }
+      const sid = sourceIdByUrl.get(seed);
+      if (sid) await SOURCES.markRead(ctx.companyId, sid, links.length, query);
     }
 
     // ── 5. READ, DETECT, RECORD ────────────────────────────────────────────
