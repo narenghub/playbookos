@@ -50,7 +50,14 @@
 // on the primary key the moment a prospect is re-acquired.
 
 const crypto = require('crypto');
-const DATASET = require('./first20-dataset');
+// Two committed datasets share this one import (founder directive 2026-12-13 §1): the
+// medicinal-chemistry list runs the initial campaign, the metabolomics list is preserved for a later
+// one. Selecting by name from a closed map means a caller cannot point the import at anything else.
+const DATASETS = Object.freeze({
+  metabolomics: { data: require('./first20-dataset'), draftKey: 'first20', version: 'first20-v2' },
+  medchem: { data: require('./first20-medchem-dataset'), draftKey: 'first20-medchem', version: 'first20-medchem-v1' },
+});
+const DATASET_NAMES = Object.freeze(Object.keys(DATASETS));
 
 const ACTOR = 'first20-import';
 
@@ -77,7 +84,10 @@ const slug = (s) => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(
  *                       query and scope are injected so the route and the checks share one path.
  * @returns {Promise<object>} per-table created/existing counts, plus the held and rejected rows.
  */
-async function importFirst20({ ctx, query, scope } = {}) {
+async function importFirst20({ ctx, query, scope, dataset = 'metabolomics' } = {}) {
+  const chosen = DATASETS[dataset];
+  if (!chosen) throw new Error(`unknown_dataset: ${dataset} (expected one of ${DATASET_NAMES.join(', ')})`);
+  const DATASET = chosen.data;
   const q = query || require('../db').query;
   const SCOPE = scope || require('../office/scope');
   // VALIDATE BEFORE WRITING ANYTHING. A truthy ctx.companyId is not the same as a valid context,
@@ -90,6 +100,7 @@ async function importFirst20({ ctx, query, scope } = {}) {
   require('../office/context').assertContext(ctx);
 
   const counts = {
+    dataset,
     companyId: ctx.companyId,
     objectiveId: ctx.objectiveId || null,
     runId: ctx.runId || null,
@@ -172,9 +183,9 @@ async function importFirst20({ ctx, query, scope } = {}) {
          ON CONFLICT (contact_id) WHERE study_id IS NULL
          DO UPDATE SET subject = EXCLUDED.subject, body = EXCLUDED.body, generated_at = NOW()
          RETURNING (xmax = 0) AS inserted`,
-        [derivedId('rout', `first20|${org.draft.to.toLowerCase()}`), draftContactId,
+        [derivedId('rout', `${chosen.draftKey}|${org.draft.to.toLowerCase()}`), draftContactId,
           org.draft.subject, `${org.draft.body}\n\n${DATASET.FOOTER}`,
-          'first20-v2', 'human-authored', ctx.companyId],
+          chosen.version, 'human-authored', ctx.companyId],
       );
       if ((d.rows[0] || {}).inserted) counts.drafts.created += 1; else counts.drafts.existing += 1;
     }
@@ -183,4 +194,4 @@ async function importFirst20({ ctx, query, scope } = {}) {
   return counts;
 }
 
-module.exports = { importFirst20 };
+module.exports = { importFirst20, DATASET_NAMES };

@@ -152,6 +152,13 @@ const actorOf = (req) => (req.user && (req.user.email || req.user.id)) || null;
 // holds no transport, and saying so in the response is cheaper than someone wondering.
 router.post('/office/commercial/import-first20', authMiddleware, adminOnly, async (req, res) => {
   let objectiveId = (req.body && req.body.objectiveId) || null;
+  // Which committed dataset to import. A closed list, defaulting to the original metabolomics set so
+  // an existing caller with no body behaves exactly as before.
+  const dataset = (req.body && req.body.dataset) || 'metabolomics';
+  const { DATASET_NAMES } = require('../lib/research/first20-import');
+  if (!DATASET_NAMES.includes(dataset)) {
+    return res.status(400).json({ error: 'unknown_dataset', permitted: DATASET_NAMES, got: dataset });
+  }
 
   if (!objectiveId) {
     const companyId = await resolveCompany(res);
@@ -188,7 +195,7 @@ router.post('/office/commercial/import-first20', authMiddleware, adminOnly, asyn
     const run = await RUNS.beginObjectiveRun({
       objectiveId,
       trigger: 'founder_action',
-      triggerDetail: 'first20 prospect import',
+      triggerDetail: `first20 prospect import (${dataset})`,
       workflow: 'first20-import',
       agent: 'first20-import',
     });
@@ -198,7 +205,7 @@ router.post('/office/commercial/import-first20', authMiddleware, adminOnly, asyn
     if (!ctx || !ctx.companyId) {
       return res.status(409).json({ error: 'no_company_context', detail: 'the objective resolved to no company context' });
     }
-    const counts = await require('../lib/research/first20-import').importFirst20({ ctx, query });
+    const counts = await require('../lib/research/first20-import').importFirst20({ ctx, query, dataset });
     res.json({ ok: true, actor: actorOf(req), duplicateRun: !!(run && run.duplicate), ...counts });
   } catch (e) {
     // A missing or unresolvable objective is the caller's to fix, so it is a 409 rather than a 500
