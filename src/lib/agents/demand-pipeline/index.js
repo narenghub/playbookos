@@ -568,7 +568,9 @@ async function reconcile({ day, agent = 'research-intelligence', queryFn = query
               COALESCE(SUM(cost_estimated_usd), 0)               AS estimated_usd
          FROM llm_spend_log
         WHERE agent = $2
-          AND at >= $1::date AND at < ($1::date + INTERVAL '1 day')
+          -- A UTC day, explicitly: d is a UTC date, and a bare $1::date boundary is midnight in the
+          -- SESSION's timezone, so on a session that is not UTC the evening's rows fell outside the day.
+          AND at >= ($1::date::timestamp AT TIME ZONE 'UTC') AND at < (($1::date + 1)::timestamp AT TIME ZONE 'UTC')
         GROUP BY workflow ORDER BY workflow`,
       [d, agent]
     );
