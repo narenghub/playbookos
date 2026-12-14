@@ -133,6 +133,7 @@ pf_step "rotation snapshot survives a new process" node scripts/check-rotation-s
 # history. It also MEASURES propagation with the LISTEN accelerator deliberately disabled — a kill
 # switch whose latency is asserted in a comment is a kill switch nobody has timed.
 pf_step "kill switch stops, propagates and audits" node scripts/check-autonomy-stop-db.js
+pf_step "a storefront enquiry arrives exactly once" node scripts/check-inquiry-external-ref-db.js
 # K8: a stop must NAME something. matchStop() matches by exact string equality, so a key no caller
 # ever passes matches nothing for ever — yet before K8 such a stop was accepted, stored, audited and
 # reported as successful. `capability=email_send` and `agent=seo` looked like protection and were

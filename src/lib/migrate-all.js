@@ -564,6 +564,15 @@ const SCHEMA_STEPS = [
     run: (q) => q(require('./agents/draft-archive').DDL),
   },
   {
+    // Storefront enquiry delivery, exactly-once (founder directive 2026-12-14 §2, a limited
+    // exception to the release freeze). ADDITIVE: one nullable column and one PARTIAL unique index
+    // on (source, external_ref); every existing row keeps NULL and the index ignores it.
+    name: 'inquiry external reference (storefront dedupe)',
+    required: true,
+    run: (q) => q(require('./agents/inquiry-agent').EXTERNAL_REF_DDL),
+  },
+
+  {
     // LAST on purpose, and it stays last through every merge. This creates the table boot reads to
     // decide whether a build may run, and the row recording a release is written only after every
     // step above has succeeded. Creating it last keeps the sequence honest: the evidence cannot

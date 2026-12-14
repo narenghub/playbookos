@@ -607,9 +607,69 @@ async function recordDeliveredBuyerEmail(inquiryId, { subject, body, html }) {
   await query(`UPDATE inquiries SET total_emails_sent=COALESCE(total_emails_sent,0)+1, last_email_at=NOW(), updated_at=NOW() WHERE id=$1`, [inquiryId]);
 }
 
+// ── STOREFRONT DELIVERY IS EXACTLY-ONCE (founder directive 2026-12-14 §2) ────
+//
+// The storefront forwards each enquiry through an outbox that RETRIES until it sees a 2xx. A
+// retry after a lost response, or two deliveries racing, used to create a second inquiry (and a
+// second prepared first-response approval), because every receipt minted a fresh UUID.
+//
+// Each storefront delivery now carries `external_ref` ("abiozen:rfq:123"). It is stored on the
+// inquiry, and a PARTIAL UNIQUE INDEX on (source, external_ref) makes the second insert a no-op
+// inside Postgres — atomic under concurrency, not a check-then-insert. The repeat is acknowledged
+// (202) with the original inquiry id, and nothing downstream runs for it: no inbound message, no
+// first-response approval, no WhatsApp, no activity entry.
+//
+// ADDITIVE ONLY. One nullable column and one partial index; existing rows keep NULL and the index
+// ignores them. Deliveries without a ref (inbound email, older storefront builds) behave exactly
+// as before.
+const EXTERNAL_REF_DDL = `
+  ALTER TABLE inquiries ADD COLUMN IF NOT EXISTS external_ref TEXT;
+  CREATE UNIQUE INDEX IF NOT EXISTS uq_inquiries_source_external_ref
+    ON inquiries (source, external_ref) WHERE external_ref IS NOT NULL;
+`;
+const EXTERNAL_REF_RE = /^[A-Za-z0-9:_.-]{1,200}$/;
+const INQUIRY_SOURCES = ['abiozen_form', 'email', 'apollo', 'manual'];
+const inquirySource = (s) => (INQUIRY_SOURCES.includes(s) ? s : 'abiozen_form');
+
+// The same reference with a DIFFERENT enquiry is not a retry: it is a sender bug or a reused id,
+// and acknowledging it would silently drop the second buyer's request. Compared on what the
+// inquiry row stores from the payload.
+function externalRefConflicts(existing, data) {
+  const norm = (v) => (v == null ? '' : String(v).trim().toLowerCase());
+  const diffs = [];
+  if (norm(existing.buyer_email) !== norm(data.buyer_email)) diffs.push('buyer_email');
+  if (norm(existing.molecule_name) !== norm(data.molecule_name)) diffs.push('molecule_name');
+  const qty = Number(data.quantity) || null;
+  const had = existing.quantity_requested == null ? null : Number(existing.quantity_requested);
+  if (qty !== had) diffs.push('quantity');
+  if (qty !== null && (existing.quantity_unit || 'g') !== (data.quantity_unit === 'kg' ? 'kg' : 'g')) {
+    diffs.push('quantity_unit');
+  }
+  if (data.cas_number && norm(existing.cas_number) !== norm(data.cas_number)) diffs.push('cas_number');
+  if (norm(existing.buyer_company) !== norm(data.buyer_company)) diffs.push('buyer_company');
+  return diffs;
+}
+
 // ── Function 1 — receive an inquiry ───────────────────────────────────────────
-async function receiveInquiry(data) {
+//
+// Split in two so the storefront route can RECORD synchronously (and so know, before it
+// acknowledges, whether this is a first delivery, a repeat or a conflict) and run the slow part —
+// the AI first response — in the background, as before.
+//
+// recordInquiry: the row, the inbound message, the spam verdict. Fast; no model call.
+// Returns { id, duplicate, conflict: [fields], spam }.
+async function recordInquiry(data) {
   const molecule = data.molecule_name || null;
+  const source = inquirySource(data.source);
+  const externalRef = data.external_ref || null;
+  if (externalRef !== null && !EXTERNAL_REF_RE.test(externalRef)) {
+    throw Object.assign(new Error('invalid external_ref'), { status: 400 });
+  }
+  if (externalRef !== null) {
+    const seen = (await query(
+      'SELECT * FROM inquiries WHERE source=$1 AND external_ref=$2', [source, externalRef])).rows[0];
+    if (seen) return { id: seen.id, duplicate: true, conflict: externalRefConflicts(seen, data), spam: seen.status === 'spam' };
+  }
   const pricing = await findPricing(molecule, data.cas_number);
   const buyerType = data.buyer_type || classifyBuyer(data.buyer_company, data.buyer_email);
   const qty = Number(data.quantity) || null;
@@ -635,27 +695,46 @@ async function receiveInquiry(data) {
   });
 
   const id = crypto.randomUUID();
-  await query(
+  const params = [id, molecule, data.cas_number || pricing?.cas_number || null, data.buyer_name || null, data.buyer_email || null,
+    data.buyer_company || null, buyerType, data.country || null, data.intended_use || null, qty, unit,
+    priority, source, externalRef];
+  // ON CONFLICT only when a ref is present: a delivery without one never touches the index.
+  const inserted = (await query(
     `INSERT INTO inquiries (id, molecule_name, cas_number, buyer_name, buyer_email, buyer_company, buyer_type,
-       country, intended_use, quantity_requested, quantity_unit, status, priority, source, created_at, updated_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,${verdict.spam ? "'spam'" : "'new'"},$12,$13,NOW(),NOW())`,
-    [id, molecule, data.cas_number || pricing?.cas_number || null, data.buyer_name || null, data.buyer_email || null,
-     data.buyer_company || null, buyerType, data.country || null, data.intended_use || null, qty, unit,
-     priority, ['abiozen_form', 'email', 'apollo', 'manual'].includes(data.source) ? data.source : 'abiozen_form']);
+       country, intended_use, quantity_requested, quantity_unit, status, priority, source, external_ref, created_at, updated_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,${verdict.spam ? "'spam'" : "'new'"},$12,$13,$14,NOW(),NOW())
+     ${externalRef !== null ? 'ON CONFLICT (source, external_ref) WHERE external_ref IS NOT NULL DO NOTHING' : ''}
+     RETURNING id`,
+    params)).rows[0];
+  if (!inserted) {
+    // Lost the race to a concurrent delivery of the same ref. That one owns every side effect.
+    const seen = (await query(
+      'SELECT * FROM inquiries WHERE source=$1 AND external_ref=$2', [source, externalRef])).rows[0];
+    return { id: seen.id, duplicate: true, conflict: externalRefConflicts(seen, data), spam: seen.status === 'spam' };
+  }
 
-  // Log the buyer's inbound message (the form message).
-  if (data.message) await logMessage(id, { direction: 'inbound', sender_name: data.buyer_name, sender_email: data.buyer_email, subject: `Inquiry: ${molecule || 'GMP API'}`, body_text: data.message });
+  // Log the buyer's inbound message (the form message). Best-effort: the inquiry is recorded, and
+  // failing the delivery here would make the sender retry into the duplicate path above.
+  if (data.message) {
+    await logMessage(id, { direction: 'inbound', sender_name: data.buyer_name, sender_email: data.buyer_email, subject: `Inquiry: ${molecule || 'GMP API'}`, body_text: data.message })
+      .catch((e) => console.error(`[inquiry] inbound message not logged for ${id}:`, e.message));
+  }
 
   if (verdict.spam) {
     await logAgentActivity({ agent_name: AGENT, action_type: 'inquiry_spam_blocked', user_id: null,
       reasoning: `Blocked inbound as spam from ${data.buyer_email}: ${verdict.reasons.join(', ')}. No reply sent, no escalation.`,
       source_kpi: 'kpi-sg-sales', output_summary: `inquiry=${id} status=spam reasons=${verdict.reasons.join('|')}`.slice(0, 300) }).catch(() => {});
     console.log(`[inquiry] spam blocked ${data.buyer_email} — ${verdict.reasons.join(', ')}`);
-    return id;
   }
+  return { id, duplicate: false, conflict: [], spam: !!verdict.spam, priority };
+}
 
+// followUpInquiry: what a NEW, non-spam inquiry triggers. Never called for a repeat delivery.
+async function followUpInquiry(id, data, { priority } = {}) {
+  const molecule = data.molecule_name || null;
+  const qty = Number(data.quantity) || null;
+  const unit = data.quantity_unit === 'kg' ? 'kg' : 'g';
   // Immediate first response (satisfies the "within 5 minutes" SLA).
-  const inquiry = (await query('SELECT * FROM inquiries WHERE id=$1', [id])).rows[0];
   await sendFirstResponse(id).catch(e => console.error('[inquiry] first response failed:', e.message));
 
   // WhatsApp Naresh.
@@ -666,9 +745,16 @@ async function receiveInquiry(data) {
       { user_id: naresh.id || null, message_type: 'inquiry' }).catch(() => {});
   }
   await logAgentActivity({ agent_name: AGENT, action_type: 'inquiry_received', user_id: null,
-    reasoning: `New inquiry from ${data.buyer_company || data.buyer_email} for ${molecule} (${priority}).`,
-    source_kpi: 'kpi-sg-sales', output_summary: `inquiry=${id} molecule=${molecule} priority=${priority}` }).catch(() => {});
+    reasoning: `New inquiry from ${data.buyer_company || data.buyer_email} for ${molecule} (${priority || 'medium'}).`,
+    source_kpi: 'kpi-sg-sales', output_summary: `inquiry=${id} molecule=${molecule} priority=${priority || 'medium'}` }).catch(() => {});
   return id;
+}
+
+// The whole receipt, in one call — the contract every other caller (inbound email) relies on.
+async function receiveInquiry(data) {
+  const rec = await recordInquiry(data);
+  if (rec.duplicate || rec.spam) return rec.id;
+  return followUpInquiry(rec.id, data, rec);
 }
 
 // ── Function 2 — first response ───────────────────────────────────────────────
@@ -1714,7 +1800,7 @@ async function getPipeline() {
 }
 
 module.exports = {
-  receiveInquiry, sendFirstResponse, processInboundReply, generateQuote, escalateToHuman,
+  receiveInquiry, recordInquiry, followUpInquiry, EXTERNAL_REF_DDL, externalRefConflicts, sendFirstResponse, processInboundReply, generateQuote, escalateToHuman,
   handleFollowUp, runInquiryAgent, seedMoleculePricing, findPricing, classifyBuyer,
   pollSalesEmailbox, findStock, findDemand, handleAcceptance, markPaymentReceived, getPipeline,
   handleStripeEvent, createStripePaymentLink,
