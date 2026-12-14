@@ -67,6 +67,13 @@ const REVIEWED_WRITES = [
   'post /estatenex/partners/:id/status',
   // Founder Directive 010 §8 — records decisions only; sends, opens, signs and pays nothing
   'post /estatenex/founder-decisions', 'post /estatenex/founder-decisions/:id/decide', 'post /estatenex/founder-decisions/:id/withdraw',
+  // Product Completion Directive, 14 Dec 2026 — underwriting (B4) and the deal pipeline (B1). Records only:
+  // nothing here contacts a seller, signs, bids, pays or commits money.
+  'post /estatenex/underwriting/preview', 'post /estatenex/properties/:id/underwriting',
+  'post /estatenex/deals', 'put /estatenex/deals/:id/terms', 'post /estatenex/deals/:id/transition', 'post /estatenex/deals/:id/approvals',
+  'post /estatenex/approvals/:id/decide', 'post /estatenex/deals/:id/milestones', 'post /estatenex/deals/:id/milestones/:tid/complete',
+  'post /estatenex/deals/:id/seller-responses', 'post /estatenex/legal-entities', 'post /estatenex/legal-entities/:id/activate',
+  'post /estatenex/deals/:id/compliance-reviews',
 ];
 
 test('contact access is decided by an active grant, not by role; every access and refusal is logged', async () => {
@@ -95,6 +102,20 @@ test('contact access is decided by an active grant, not by role; every access an
 test('the grant query only accepts unrevoked, unexpired grants', () => {
   const src = require('fs').readFileSync(require('path').join(__dirname, '../../api/estatenex.routes.js'), 'utf8');
   assert.match(src, /WHERE user_id = \$1 AND revoked_at IS NULL AND expires_at > NOW\(\)/);
+});
+
+test('approval decisions and entity activation are the super admin\'s; deal writes are administrator writes', () => {
+  const router = require('../../api/estatenex.routes');
+  const names = (p, m) => { const l = router.stack.find((x) => x.route && x.route.path === p && x.route.methods[m]); return l.route.stack.map((s) => s.handle.name); };
+  for (const [p, m] of [['/estatenex/approvals/:id/decide', 'post'], ['/estatenex/legal-entities/:id/activate', 'post'], ['/estatenex/deals/:id/compliance-reviews', 'post']])
+    assert.ok(names(p, m).includes('founderOnly'), `${m} ${p} is not super-admin only`);
+  for (const [p, m] of [['/estatenex/deals', 'post'], ['/estatenex/deals/:id/terms', 'put'], ['/estatenex/deals/:id/transition', 'post'],
+    ['/estatenex/deals/:id/approvals', 'post'], ['/estatenex/deals/:id/milestones', 'post'], ['/estatenex/deals/:id/milestones/:tid/complete', 'post'],
+    ['/estatenex/deals/:id/seller-responses', 'post'], ['/estatenex/properties/:id/underwriting', 'post'], ['/estatenex/legal-entities', 'post']]) {
+    const n = names(p, m);
+    assert.ok(n.includes('requireEstateNexGrant'), `${m} ${p} lacks the EstateNex grant check`);
+    assert.ok(!n.includes('operationalWriter'), `${m} ${p} must not be an associate write`);
+  }
 });
 
 test('contact routes use the grant chain; grant management is super admin only', () => {

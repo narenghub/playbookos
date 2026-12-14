@@ -838,6 +838,11 @@ pf_step "EstateNex delegated contact access is scoped, approved, revocable and l
 pf_step "EstateNex ownership is verified only from reviewed documents; reviews and weights hold" node scripts/check-estatenex-readiness-db.js
 pf_step "EstateNex associate: six scoped writes, no admin, no other company, revocable, audited" node scripts/check-estatenex-associate-db.js
 pf_step "EstateNex search: price, beds, baths and home type filters return exactly what they should" node scripts/check-estatenex-search-db.js
+# Product Completion Directive (14 Dec 2026): the acquisition lifecycle end to end through the API — underwriting,
+# deal stages, founder approvals, evidence-backed milestones, closing and the holding — and every refusal on the way.
+pf_step "EstateNex acquisition lifecycle: discovery to closing, with every refusal" node scripts/check-estatenex-lifecycle-db.js
+# Parsing is not rendering: every EstateNex screen in a real browser, as administrator, associate and founder.
+pf_step "EstateNex screens render and their controls work, by role" node scripts/check-estatenex-pages-render-db.js
 
 # ── FOUR GATES THAT PASSED BY HAND AND RAN IN NOTHING ────────────────────────
 #

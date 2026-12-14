@@ -292,7 +292,7 @@ router.get('/estatenex/properties/:id', ...gate, async (req, res) => {
                                  LEFT JOIN estatenex_sources s ON s.id=e.source_id WHERE e.property_id=$1 ORDER BY e.observed_at DESC, e.id DESC LIMIT 200`);
     const matches = await rows(`SELECT m.method, m.outcome, m.queried_value, m.candidate_pins, m.dataset_published_at, m.matched_at, m.detail, s.key source_key
                                   FROM estatenex_parcel_matches m JOIN estatenex_sources s ON s.id=m.source_id WHERE m.property_id=$1 ORDER BY m.matched_at DESC, m.id DESC`);
-    const tasks = await rows(`SELECT t.id, t.task_type, t.title, t.status, t.due_on, t.created_at, t.completed_at, t.outcome_note, u.name assigned_name
+    const tasks = await rows(`SELECT t.id, t.task_type, t.deal_id, t.title, t.status, t.due_on, t.created_at, t.completed_at, t.outcome_note, u.name assigned_name
                                 FROM estatenex_research_tasks t LEFT JOIN users u ON u.id=t.assigned_to WHERE t.property_id=$1 ORDER BY t.created_at DESC`);
     const comps = await rows(`SELECT * FROM estatenex_comparable_sales WHERE subject_property_id=$1`);
     const valuations = await rows(`SELECT valuation_type, amount, as_of, method, confidence, verified, prepared_by FROM estatenex_valuations WHERE property_id=$1 ORDER BY as_of DESC`);
@@ -470,6 +470,7 @@ router.post('/estatenex/research-tasks', ...opGate, async (req, res) => {
   try {
     const { property_id: propertyId, task_type: taskType, title, due_on: dueOn, assigned_to: assignTo } = req.body || {};
     if (!Number.isInteger(Number(propertyId)) || !taskType || !title) return res.status(400).json({ error: 'property_id, task_type and title are required' });
+    if (/^milestone_|^negotiation_seller_response$/.test(String(taskType))) return res.status(400).json({ error: 'deal milestones are created on the deal' });
     // An associate adds follow-up tasks on a property already assigned to them, always to themselves.
     // Only full scope assigns a property to someone, and only to an active account holding EstateNex.
     if (req.estatenexScope !== 'full' && assignTo !== undefined && String(assignTo) !== String(req.user.id)) {
@@ -496,6 +497,11 @@ router.put('/estatenex/research-tasks/:id', ...opGate, async (req, res) => {
     if (!schema.TASK_STATUSES.includes(status)) return res.status(400).json({ error: `status must be one of ${schema.TASK_STATUSES.join(', ')}` });
     if (assignTo !== undefined && req.estatenexScope !== 'full') return res.status(403).json({ error: 'refused: only an EstateNex administrator reassigns a task' });
     const t = await asActor(req, async (q) => {
+      // A deal milestone closes only with its evidence (POST /deals/:id/milestones/:tid/complete); a seller response is a record.
+      const kind = (await q(`SELECT task_type FROM estatenex_research_tasks WHERE id=$1`, [Number(req.params.id)])).rows[0];
+      if (kind && (kind.task_type.startsWith('milestone_') || kind.task_type === 'negotiation_seller_response')) {
+        throw Object.assign(new Error('a deal milestone is completed or waived through the deal, with its evidence'), { status: 409 });
+      }
       if (assignTo !== undefined) {
         const ok = (await q(`SELECT 1 FROM users u WHERE u.id = $1 AND COALESCE(u.is_active, 1) = 1
             AND (u.role = 'super_admin' OR EXISTS (SELECT 1 FROM user_products p WHERE p.user_id = u.id AND p.product = 'estatenex'))`, [String(assignTo)])).rows.length;
@@ -1093,6 +1099,146 @@ router.post('/estatenex/outreach-log', ...contactGateChain, async (req, res) => 
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id, direction, outcome`,
       [b.deal_id || null, b.party_id, b.contact_id || null, b.channel, b.direction, b.occurred_at, b.outcome, String(req.user.id)])).rows[0]));
   } catch (e) { pgRefusal(res, e); }
+});
+
+// ══ UNDERWRITING AND THE DEAL PIPELINE (Product Completion Directive, 14 Dec 2026 — B4, B1) ══════════
+// Reads use the EstateNex read gate; every write is an administrator write through `gate` — the associate's
+// approved operational writes are unchanged. Deciding an approval or activating a legal entity is the super
+// admin's alone, and never on their own request (the database refuses self-approval too).
+const { underwrite, UnderwritingInputError } = require('../lib/estatenex/underwriting');
+const deals = require('../lib/estatenex/deals');
+const readGate = [authMiddleware, requireTierRead('estatenex'), requireEstateNexGrant];
+function founderOnly(req, res, next) {
+  return req.user && req.user.role === 'super_admin' ? next() : res.status(403).json({ error: 'only the super admin decides EstateNex approvals and activates legal entities' });
+}
+const dealFail = (res, e, what) => {
+  if (e instanceof deals.DealError) return res.status(e.status).json({ error: e.message, ...(e.details ? { details: e.details } : {}) });
+  return fail(res, e, what);
+};
+const intId = (v) => { const n = Number(v); return Number.isSafeInteger(n) && n > 0 ? n : null; };
+
+router.post('/estatenex/underwriting/preview', ...readGate, (req, res) => {
+  try { res.json(underwrite((req.body || {}).inputs)); }
+  catch (e) { if (e instanceof UnderwritingInputError) return res.status(400).json({ error: e.message }); fail(res, e, 'underwrite'); }
+});
+router.get('/estatenex/properties/:id/underwriting', ...readGate, async (req, res) => {
+  try {
+    const id = propId(req); if (!id) return res.status(400).json({ error: 'bad property id' });
+    const rows = (await query(`SELECT id, status, inputs, result, created_by, created_at FROM estatenex_offer_analyses
+                                WHERE property_id=$1 AND engine_version LIKE 'underwriting.%' ORDER BY id DESC LIMIT 10`, [id])).rows;
+    res.json({ latest: rows[0] || null, history: rows.map(({ inputs, result, ...r }) => ({ ...r, ceiling_cents: result.ceilings ? result.ceilings.recommended_ceiling_cents : null })) });
+  } catch (e) { fail(res, e, 'read the underwriting'); }
+});
+router.post('/estatenex/properties/:id/underwriting', ...gate, async (req, res) => {
+  try {
+    const id = propId(req); if (!id) return res.status(400).json({ error: 'bad property id' });
+    const inputs = (req.body || {}).inputs;
+    let result;
+    try { result = underwrite(inputs); } catch (e) { if (e instanceof UnderwritingInputError) return res.status(400).json({ error: e.message }); throw e; }
+    const saved = await asActor(req, async (q) => {
+      if (!(await q(`SELECT 1 FROM estatenex_properties WHERE id=$1`, [id])).rows.length) throw new deals.DealError('property not found', 404);
+      const dealId = intId((req.body || {}).deal_id);
+      return (await q(`INSERT INTO estatenex_offer_analyses (property_id, deal_id, engine_version, inputs, result, status, created_by)
+                       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id, created_at`,
+      [id, dealId, result.engine_version, JSON.stringify(inputs), JSON.stringify(result), result.status, String(req.user.id)])).rows[0];
+    });
+    res.json({ id: saved.id, created_at: saved.created_at, ...result });
+  } catch (e) { dealFail(res, e, 'save the underwriting'); }
+});
+
+router.get('/estatenex/deals', ...readGate, async (req, res) => {
+  try { res.json({ deals: await deals.listDeals((sql, p) => query(sql, p)), milestones: deals.MILESTONES, requirements: deals.STAGE_REQUIREMENTS }); }
+  catch (e) { fail(res, e, 'list deals'); }
+});
+router.get('/estatenex/deals/:id', ...readGate, async (req, res) => {
+  try { const id = intId(req.params.id); if (!id) return res.status(400).json({ error: 'bad deal id' }); res.json(await deals.getDeal((sql, p) => query(sql, p), id)); }
+  catch (e) { dealFail(res, e, 'read the deal'); }
+});
+router.post('/estatenex/deals', ...gate, async (req, res) => {
+  try {
+    const b = req.body || {}; const pid = intId(b.property_id); if (!pid) return res.status(400).json({ error: 'property_id is required' });
+    res.json(await asActor(req, (q) => deals.createDeal(q, { propertyId: pid, strategy: b.strategy, jurisdiction: b.jurisdiction || 'IL', by: String(req.user.id) })));
+  } catch (e) { dealFail(res, e, 'create the deal'); }
+});
+router.put('/estatenex/deals/:id/terms', ...gate, async (req, res) => {
+  try {
+    const id = intId(req.params.id); if (!id) return res.status(400).json({ error: 'bad deal id' });
+    const b = req.body || {};
+    res.json(await asActor(req, (q) => deals.setTerms(q, id, { offer: b.offer, acquiringEntityId: b.acquiring_entity_id === undefined ? undefined : (b.acquiring_entity_id === null ? null : intId(b.acquiring_entity_id)), by: String(req.user.id) })));
+  } catch (e) { dealFail(res, e, 'change the deal terms'); }
+});
+router.post('/estatenex/deals/:id/transition', ...gate, async (req, res) => {
+  try {
+    const id = intId(req.params.id); if (!id) return res.status(400).json({ error: 'bad deal id' });
+    const b = req.body || {};
+    res.json(await asActor(req, (q) => deals.transition(q, id, { to: String(b.to || ''), reason: b.reason, by: String(req.user.id) })));
+  } catch (e) { dealFail(res, e, 'move the deal'); }
+});
+router.post('/estatenex/deals/:id/approvals', ...gate, async (req, res) => {
+  try {
+    const id = intId(req.params.id); if (!id) return res.status(400).json({ error: 'bad deal id' });
+    res.json(await asActor(req, (q) => deals.requestApproval(q, id, { action: (req.body || {}).action, note: (req.body || {}).note, by: String(req.user.id) })));
+  } catch (e) { dealFail(res, e, 'request the approval'); }
+});
+router.post('/estatenex/approvals/:id/decide', ...gate, founderOnly, async (req, res) => {
+  try {
+    const id = intId(req.params.id); if (!id) return res.status(400).json({ error: 'bad approval id' });
+    res.json(await asActor(req, (q) => deals.decideApproval(q, id, { decision: (req.body || {}).decision, note: (req.body || {}).note, by: String(req.user.id) })));
+  } catch (e) { dealFail(res, e, 'decide the approval'); }
+});
+// The legal gate before Outreach Approved: the founder records counsel's reference; the findings are computed.
+router.post('/estatenex/deals/:id/compliance-reviews', ...gate, founderOnly, async (req, res) => {
+  try {
+    const id = intId(req.params.id); if (!id) return res.status(400).json({ error: 'bad deal id' });
+    res.json(await asActor(req, (q) => deals.recordComplianceReview(q, id, { counselRef: (req.body || {}).counsel_ref, channels: (req.body || {}).channels, by: String(req.user.id) })));
+  } catch (e) { dealFail(res, e, 'record the compliance review'); }
+});
+router.post('/estatenex/deals/:id/milestones', ...gate, async (req, res) => {
+  try {
+    const id = intId(req.params.id); if (!id) return res.status(400).json({ error: 'bad deal id' });
+    const b = req.body || {};
+    res.json(await asActor(req, (q) => deals.addMilestone(q, id, { kind: b.kind, dueOn: b.due_on, assignedTo: b.assigned_to ? String(b.assigned_to) : null, by: String(req.user.id) })));
+  } catch (e) { dealFail(res, e, 'add the milestone'); }
+});
+router.post('/estatenex/deals/:id/milestones/:tid/complete', ...gate, async (req, res) => {
+  try {
+    const id = intId(req.params.id); const tid = intId(req.params.tid); if (!id || !tid) return res.status(400).json({ error: 'bad id' });
+    const b = req.body || {};
+    res.json(await asActor(req, async (q) => {
+      // Administrators only for now: extending the associate's approved operational writes needs the founder (module B3).
+      return deals.completeMilestone(q, id, tid, { evidenceDocumentId: b.evidence_document_id == null ? undefined : Number(b.evidence_document_id),
+        waiveReason: b.waive_reason, note: b.note, by: String(req.user.id) });
+    }));
+  } catch (e) { dealFail(res, e, 'complete the milestone'); }
+});
+router.post('/estatenex/deals/:id/seller-responses', ...gate, async (req, res) => {
+  try {
+    const id = intId(req.params.id); if (!id) return res.status(400).json({ error: 'bad deal id' });
+    const b = req.body || {};
+    res.json(await asActor(req, (q) => deals.logSellerResponse(q, id, { amountCents: b.amount_cents == null ? null : Number(b.amount_cents), summary: b.summary, by: String(req.user.id) })));
+  } catch (e) { dealFail(res, e, 'record the seller response'); }
+});
+router.get('/estatenex/legal-entities', ...readGate, async (req, res) => {
+  try { res.json((await query(`SELECT id, legal_name, entity_type, formation_state, status, created_at FROM estatenex_legal_entities ORDER BY id`)).rows); }
+  catch (e) { fail(res, e, 'list legal entities'); }
+});
+router.post('/estatenex/legal-entities', ...gate, async (req, res) => {
+  try {
+    const b = req.body || {};
+    if (!b.legal_name || String(b.legal_name).trim().length < 3) return res.status(400).json({ error: 'legal_name is required' });
+    if (!schema.ENTITY_TYPES.includes(b.entity_type)) return res.status(400).json({ error: `entity_type must be one of ${schema.ENTITY_TYPES.join(', ')}` });
+    res.json(await asActor(req, async (q) => (await q(`INSERT INTO estatenex_legal_entities (legal_name, entity_type, formation_state, status, notes, created_by)
+        VALUES ($1,$2,$3,'proposed',$4,$5) RETURNING *`, [String(b.legal_name).trim(), b.entity_type, b.formation_state || null, b.notes || null, String(req.user.id)])).rows[0]));
+  } catch (e) { pgRefusal(res, e); }
+});
+// Only the founder confirms that an entity exists and may hold property.
+router.post('/estatenex/legal-entities/:id/activate', ...gate, founderOnly, async (req, res) => {
+  try {
+    const id = intId(req.params.id); if (!id) return res.status(400).json({ error: 'bad id' });
+    const out = await asActor(req, async (q) => (await q(`UPDATE estatenex_legal_entities SET status='active', updated_at=NOW() WHERE id=$1 AND status='proposed' RETURNING *`, [id])).rows[0]);
+    if (!out) return res.status(409).json({ error: 'only a proposed entity can be activated' });
+    res.json(out);
+  } catch (e) { fail(res, e, 'activate the entity'); }
 });
 
 module.exports = router;
