@@ -268,6 +268,11 @@ const OFFICE_SCOPES = Object.freeze({
     // governed architecture — not before.
     'legacy-inquiry-buyer-email',   // agents/inquiry-agent.js — autonomous AI email to BUYERS
     'legacy-supplier-rfq-email',    // agents/procurement-agent.js — weekly supplier RFQs
+    // Founder directive 2026-12-13 (Release Freeze) §2: two more commercial senders that reached
+    // a provider with no name an operator could stop, so only capability:email.send — which also
+    // silences invitations, reminders and every other business — could hold them.
+    'cphi-followup',                // campaigns/cphi-runner.js — hourly CPHI Gmail follow-ups
+    'legacy-cphi-contact-email',    // api/routes.js — admin "email this CPHI contact" route
   ]),
   agents: Object.freeze([
     'executive-agent',            // office/executive-agent.js

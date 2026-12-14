@@ -108,7 +108,9 @@ function at(v) {
   // on a laptop in Chicago, and the gate passed or failed by where it ran. These columns are
   // written by Postgres NOW() in a UTC session, so an offset-less value is UTC, and says so here
   // rather than inheriting whatever TZ the process happens to have.
-  let norm = s.replace(/([+-]\d{2})$/, '$1:00');
+  // The bare-hour offset is padded only AFTER a time of day: a date-only '2026-11-20' also ends in
+  // '-NN', and padding it gave '2026-11-20:00', which does not parse (at() returned null).
+  let norm = s.replace(/(\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)([+-]\d{2})$/, '$1$2:00');
   if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(norm)) norm = norm.replace(' ', 'T') + 'Z';
   const d = new Date(norm);
   return Number.isNaN(d.getTime()) ? null : d;

@@ -172,8 +172,10 @@ install(RUNS, {
 // under test here is WHICH context the route hands it, not what it writes — check-first20-import-db.js
 // runs the real importer against a real cluster for that.
 install(FIRST20, {
-  importFirst20: async ({ ctx }) => {
-    state.importCalls.push({ ctx });
+  // Mirrors the real module's interface: the closed dataset list the route validates against.
+  DATASET_NAMES: Object.freeze(['metabolomics', 'medchem']),
+  importFirst20: async ({ ctx, dataset }) => {
+    state.importCalls.push({ ctx, dataset });
     if (state.importThrows) throw state.importThrows;
     return state.importCounts;
   },
@@ -1067,6 +1069,28 @@ test('no body at all: the route resolves the sole active objective and imports',
   assert.equal(run.spec.trigger, 'founder_action');
   assert.equal(run.spec.workflow, 'first20-import');
   assert.equal(state.importCalls.length, 1);
+});
+
+test('the import defaults to the metabolomics dataset and passes a chosen dataset through', async () => {
+  reset();
+  await call('post', '/office/commercial/import-first20', { user: FOUNDER });
+  assert.equal(state.importCalls[0].dataset, 'metabolomics');
+  reset();
+  await call('post', '/office/commercial/import-first20', { user: FOUNDER, body: { dataset: 'medchem' } });
+  assert.equal(state.importCalls.length, 1);
+  assert.equal(state.importCalls[0].dataset, 'medchem');
+  const run = state.calls.find((c) => c.fn === 'beginObjectiveRun');
+  assert.match(run.spec.triggerDetail, /medchem/);
+});
+
+test('an unknown dataset is refused with the permitted list, and nothing is imported', async () => {
+  reset();
+  const r = await call('post', '/office/commercial/import-first20', { user: FOUNDER, body: { dataset: 'everyone' } });
+  assert.equal(r.statusCode, 400);
+  assert.equal(r.body.error, 'unknown_dataset');
+  assert.deepEqual([...r.body.permitted].sort(), ['medchem', 'metabolomics']);
+  assert.equal(state.importCalls.length, 0);
+  assert.ok(!state.calls.some((c) => c.fn === 'beginObjectiveRun'), 'a run was begun for a refused dataset');
 });
 
 test('counts come back per table, so running it twice is checkable from the answer', async () => {

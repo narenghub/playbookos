@@ -247,8 +247,10 @@ async function main() {
   else bad(`${copied} draft(s) marked copied`);
 
   // ── THE CAMPAIGN ARITHMETIC ──────────────────────────────────────────────
-  if (expectDrafts * DATASET.CAMPAIGN.maxTouchesPerRecipient === DATASET.CAMPAIGN.maxTotal) {
-    ok(`${expectDrafts} recipients × ${DATASET.CAMPAIGN.maxTouchesPerRecipient} touches = ${DATASET.CAMPAIGN.maxTotal}, exactly the authorized cap`);
+  // At most the cap. This read `===`, which held only while the dataset said two touches (10 × 2 = 20);
+  // the founder's one-touch rule (2026-12-13 §4) makes it 10 × 1, which is inside the cap, not over it.
+  if (expectDrafts * DATASET.CAMPAIGN.maxTouchesPerRecipient <= DATASET.CAMPAIGN.maxTotal) {
+    ok(`${expectDrafts} recipients × ${DATASET.CAMPAIGN.maxTouchesPerRecipient} touch(es) = ${expectDrafts * DATASET.CAMPAIGN.maxTouchesPerRecipient}, within the authorized cap of ${DATASET.CAMPAIGN.maxTotal}`);
   } else bad(`campaign arithmetic exceeds the cap: ${expectDrafts} × ${DATASET.CAMPAIGN.maxTouchesPerRecipient} vs ${DATASET.CAMPAIGN.maxTotal}`);
 
   await client.end();

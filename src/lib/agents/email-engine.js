@@ -22,6 +22,54 @@ const { query } = require('../db');
 const { logAgentActivity, parseClaudeJSON, extractClaudeText } = require('../agent-core');
 const { getAppId, getSearchKey } = require('../algolia-keys');
 
+// ── APOLLO SEQUENCES ARE OUTBOUND EMAIL, AND GO THROUGH THE SAME GATE ───────
+//
+// Publishing a sequence and enrolling contacts in it makes APOLLO send commercial email to people
+// outside the company, on its own schedule, with no further call from us. That is a transmission
+// in every sense the sending hold cares about, and until 2026-12-13 it reached Apollo without
+// consulting src/lib/email-gate.js at all: a global stop, a workflow stop and the external-recipient
+// approval rule all stopped at our own mail transports while this road stayed open. Approving a
+// campaign in the UI published it immediately.
+//
+// Both write paths now ask assertSendAllowed FIRST, before any request to Apollo, as an external
+// send (the audience is Apollo's contact list, which is outside the company by definition). With no
+// released approval bound to the exact payload, the gate refuses — so a campaign approval alone can
+// never start Apollo sending. A refusal is returned, never thrown, and no Apollo request is made.
+// Reads (sequence and message searches) are unaffected.
+const APOLLO_WORKFLOW = 'apollo-sequence';
+const APOLLO_AGENT = 'email-engine';
+// Not an email address on purpose: classifyRecipients treats an unparseable recipient as EXTERNAL,
+// which is the truth about an Apollo audience. A real address list is added where one is known.
+const APOLLO_AUDIENCE = 'apollo-sequence-audience';
+try { require('../autonomy').registerScopes({ agents: [APOLLO_AGENT], workflows: [APOLLO_WORKFLOW] }); } catch (_) { /* a stop can still name the capability */ }
+
+/** Payload digest the approval must be bound to. Stable key order is not needed: the caller hashes the bytes it sends. */
+function apolloDigest(body) {
+  return crypto.createHash('sha256').update(JSON.stringify(body)).digest('hex');
+}
+
+/**
+ * May this Apollo write happen? Never throws; a failure to evaluate is a refusal.
+ * @returns {Promise<{allowed:boolean, reason:string|null}>}
+ */
+async function authorizeApolloSend({ stage, recipients = [], approvalId = null, digest = null } = {}, deps = {}) {
+  try {
+    const gate = deps.gate || require('../email-gate').assertSendAllowed;
+    const r = await gate({
+      capability: 'email.send', workflow: APOLLO_WORKFLOW, agent: APOLLO_AGENT,
+      to: [APOLLO_AUDIENCE, ...recipients], approvalId, digest,
+    }, deps.gateDeps || {});
+    if (!r || !r.allowed) {
+      const why = (r && r.reason) || 'authorization undetermined';
+      console.warn(`[email-engine] Apollo ${stage} REFUSED before any request: ${why}`);
+      return { allowed: false, reason: why };
+    }
+    return { allowed: true, reason: null };
+  } catch (e) {
+    return { allowed: false, reason: `AUTHORIZATION_UNDETERMINED: ${e && e.message}` };
+  }
+}
+
 const EMAIL_MODEL = 'claude-opus-4-8';
 const MAX_TOKENS = 4000; // copy-only now, not full HTML — smaller budget suffices
 
@@ -257,7 +305,7 @@ async function validateAgainstCatalog(molecules, algoliaByKey) {
 //
 // FOOTER ADDRESS: CAN-SPAM requires a real physical postal address in commercial
 // email. Rendered on its own line in the footer under the company name.
-const SENDER_ADDRESS = '1333 Barclay Blvd, Suite 1333, Buffalo Grove, IL 60089';
+const SENDER_ADDRESS = '1333 Barclay Blvd, Buffalo Grove, IL 60089';
 
 function badge(text, bg, fg = '#ffffff') {
   return `<span style="display:inline-block;background:${bg};color:${fg};font-size:11px;font-weight:700;letter-spacing:.3px;padding:4px 10px;border-radius:12px;margin:0 6px 6px 0">${esc(text)}</span>`;
@@ -517,11 +565,20 @@ async function runEmailEngine({ weekStart, dryRun = false, topMolecules = 10 } =
 // Still true: inline emailer_steps on campaign create, nested emailer_template on the
 // touch, and subject/body_html at the touch top level all 200 and silently lose
 // content; /sequences aliases /emailer_campaigns but its sub-routes 404.
-async function publishSequenceToApollo(payload, apolloKey) {
+async function publishSequenceToApollo(payload, apolloKey, opts = {}) {
+  // THE GATE, FIRST. Nothing below runs, and Apollo is not called, unless it allows.
+  const auth = await authorizeApolloSend({
+    stage: 'sequence publish', approvalId: opts.approvalId || null,
+    digest: opts.approvalId ? apolloDigest(payload) : null,
+  }, opts.deps || {});
+  if (!auth.allowed) {
+    return { ok: false, refused: true, stage: 'authorization', status: 403, detail: auth.reason, stepsDone: [] };
+  }
+  const fetchFn = opts.fetchFn || fetch;
   const call = async (path, body, method = 'POST') => {
     const opts = { method, headers: { 'Content-Type': 'application/json', 'X-Api-Key': apolloKey } };
     if (body !== null && body !== undefined && method !== 'GET') opts.body = JSON.stringify(body);
-    const r = await fetch('https://api.apollo.io/api/v1' + path, opts);
+    const r = await fetchFn('https://api.apollo.io/api/v1' + path, opts);
     const text = await r.text();
     let json = null;
     try { json = JSON.parse(text); } catch {}
@@ -664,7 +721,13 @@ async function inFlightByDomain(apolloKey, fetchFn = fetch) {
   throw new Error('in-flight scan exceeded 50 pages — refusing to guess the per-company count');
 }
 
-async function addSequenceContacts(sequenceId, segment, apolloKey, fetchFn = fetch) {
+async function addSequenceContacts(sequenceId, segment, apolloKey, fetchFn = fetch, opts = {}) {
+  // THE GATE, FIRST: enrolling contacts is what makes Apollo start emailing them.
+  const auth = await authorizeApolloSend({
+    stage: 'contact enrollment', approvalId: opts.approvalId || null,
+    digest: opts.approvalId ? apolloDigest({ sequenceId, segment }) : null,
+  }, opts.deps || {});
+  if (!auth.allowed) return { label: SEGMENT_APOLLO_LABEL[segment] || null, added: 0, refused: true, error: auth.reason };
   const label = SEGMENT_APOLLO_LABEL[segment] || null;
   if (!label) return { label: null, added: 0, skipped: `no S-label for segment ${segment}` };
   const raw = (process.env[`APOLLO_CONTACTS_${label}`] || '').trim();
@@ -693,4 +756,4 @@ async function addSequenceContacts(sequenceId, segment, apolloKey, fetchFn = fet
   } catch (e) { return { label, added: 0, error: e.message }; }
 }
 
-module.exports = { runEmailEngine, SEGMENTS, buildApolloPayload, sanitizeHtml, generateEmailHtml, EMAIL_MODEL, publishSequenceToApollo, addSequenceContacts, SEGMENT_APOLLO_LABEL, capPerCompany, inFlightByDomain, maxPerCompany };
+module.exports = { runEmailEngine, SEGMENTS, buildApolloPayload, sanitizeHtml, generateEmailHtml, EMAIL_MODEL, publishSequenceToApollo, addSequenceContacts, SEGMENT_APOLLO_LABEL, capPerCompany, inFlightByDomain, maxPerCompany, authorizeApolloSend, APOLLO_WORKFLOW, APOLLO_AUDIENCE };

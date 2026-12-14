@@ -31,7 +31,7 @@ test('no certification prints unless someone has configured a verified one', () 
 
 test('the footer separates the corporate office from the facility', () => {
   assert.match(html, /Corporate office: 155 N Michigan Ave, Suite 334, Chicago, IL 60601/);
-  assert.match(html, /US warehouse: 1333 Barclay Blvd, Suite 1333, Buffalo Grove, IL 60089/);
+  assert.match(html, /US warehouse: 1333 Barclay Blvd, Buffalo Grove, IL 60089/);
 });
 
 test('GMP is a label only when a staff-entered pricing row says so', () => {

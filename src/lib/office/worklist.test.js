@@ -745,3 +745,31 @@ test('a future appointment sorts BELOW an overdue one', async () => {
   const sorted = [...r.items].sort(W.compareItems);
   assert.strictEqual(sorted[0].id, 'appointment-ap-past', 'the unrecorded past meeting comes first');
 });
+
+test('at gives the same instant whatever the server timezone, across day and year boundaries', () => {
+  // The suite failed under America/Chicago and passed under UTC: a no-offset timestamp was read as
+  // LOCAL time. process.env.TZ is honoured by Node when changed at runtime, so each zone is
+  // exercised here rather than relying on whichever zone the machine running the tests is in.
+  const cases = [
+    ['2026-11-20 10:00:00', '2026-11-20T10:00:00.000Z'],
+    ['2026-12-31 23:30:00', '2026-12-31T23:30:00.000Z'],   // UTC year end: Chicago is still on the 31st
+    ['2027-01-01 05:59:59.999', '2027-01-01T05:59:59.999Z'], // Chicago midnight boundary, expressed in UTC
+    ['2026-03-08 08:30:00', '2026-03-08T08:30:00.000Z'],   // US DST start day
+    ['2026-11-01 06:30:00', '2026-11-01T06:30:00.000Z'],   // US DST end day
+    ['2026-11-20', '2026-11-20T00:00:00.000Z'],             // date only: already UTC
+    ['2026-11-20T10:00:00+05:30', '2026-11-20T04:30:00.000Z'], // a stated zone is kept
+  ];
+  const saved = process.env.TZ;
+  try {
+    for (const tz of ['UTC', 'America/Chicago', 'Asia/Kolkata', 'Pacific/Auckland']) {
+      process.env.TZ = tz;
+      for (const [input, want] of cases) {
+        const got = W.at(input);
+        assert.ok(got, `${tz}: at() returned null for ${input}`);
+        assert.strictEqual(got.toISOString(), want, `${tz}: at(${input})`);
+      }
+    }
+  } finally {
+    if (saved === undefined) delete process.env.TZ; else process.env.TZ = saved;
+  }
+});
