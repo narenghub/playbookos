@@ -1,0 +1,143 @@
+#!/usr/bin/env node
+'use strict';
+
+// Does THIS database actually have the commercial lifecycle's tables? Asked of the database
+// directly, and answered with an exit status.
+//
+// WHY A SEPARATE SCRIPT, when `migrate.js --check` already reports "schema ready".
+//
+// On 2026-12-14 that check was run against a live database and printed `schema ready: YES`. The
+// five tables the commercial lifecycle cannot record money without — invoices, payments,
+// commercial_fulfillments, agent_company_assignments, financial_reconciliation_tasks — were NOT in
+// that build's REQUIRED_TABLES. So "ready" was a true statement about the list and said nothing
+// whatever about the tables anyone wanted to know about. The same shape as 2026-12-02, which
+// schema-ready.js records in capitals: "The gate was not missing. THE LIST WAS."
+//
+// This script does not consult a list of what ought to be required. It names the tables and asks
+// information_schema whether they are there. A readiness check can be out of date with the schema;
+// `SELECT ... FROM information_schema.tables` cannot.
+//
+// AND IT ANSWERS THE OTHER HALF. `railway ssh` exits 0 when it has no SSH key and has done nothing
+// at all — it prints "No SSH keys found" and reports success. So a migration driven by
+// `railway ssh … && <next>` can silently skip the migration and proceed. The protection against
+// that is not a more careful chain, it is a verdict that comes from the database rather than from
+// the transport: run this afterwards, on its own line, and read ITS exit status.
+//
+//   railway ssh --service playbookos --environment staging \
+//     'node /app/scripts/verify-commercial-schema-presence.js'
+//   echo $?            # 0 = the money tables are present. Anything else = they are not.
+//
+// It prints the deployed commit, so the answer is keyed to a release rather than to a moment, and
+// the database name — never a credential, never a connection string.
+
+const { query } = require('../src/lib/db');
+
+// Without these the application cannot record that money moved: recordPayment has nowhere to
+// write, and openReconciliationTask — whose entire purpose is to make a bookkeeping failure
+// durable — fails at the same absent table and so loses the record of the loss.
+const MONEY_TABLES = [
+  'invoices',
+  'payments',
+  'commercial_fulfillments',
+  'agent_company_assignments',
+  'financial_reconciliation_tasks',
+];
+
+// Reported, not required. These two carry the spend ceiling and the approval gate, and whether they
+// should join REQUIRED_TABLES is an open decision that wants evidence from BOTH databases before it
+// is made — promoting a table to "boot refuses without it" on an assumption is how a safety check
+// becomes an outage.
+const CONTROL_TABLES = ['office_cost_ledger', 'office_approvals'];
+
+const ALL = [...MONEY_TABLES, ...CONTROL_TABLES];
+
+async function main() {
+  const env = process.env.RAILWAY_ENVIRONMENT_NAME || process.env.RAILWAY_ENVIRONMENT || '(unset)';
+  const sha = process.env.RAILWAY_GIT_COMMIT_SHA || '(unset)';
+
+  console.log('─'.repeat(78));
+  console.log('COMMERCIAL SCHEMA PRESENCE');
+  console.log('─'.repeat(78));
+  console.log(`  environment: ${env}`);
+  console.log(`  commit:      ${sha}`);
+
+  let dbname;
+  try {
+    const r = await query('SELECT current_database() AS db, current_user AS usr');
+    dbname = r.rows[0].db;
+    console.log(`  database:    ${dbname}  ·  role: ${r.rows[0].usr}`);
+  } catch (e) {
+    console.error(`\nFAIL  cannot reach the database: ${e.message}`);
+    console.error('      This is not "the tables are missing". It is "nothing was asked".');
+    process.exit(2);
+  }
+
+  // One query, parameterised. A per-table loop would report a connection failure partway through as
+  // "some tables missing", which is the wrong answer to a different question.
+  const found = new Set();
+  try {
+    const r = await query(
+      `SELECT table_name FROM information_schema.tables
+        WHERE table_schema = 'public' AND table_name = ANY($1)`,
+      [ALL],
+    );
+    for (const row of r.rows) found.add(row.table_name);
+  } catch (e) {
+    console.error(`\nFAIL  the presence query itself failed: ${e.message}`);
+    process.exit(2);
+  }
+
+  console.log('\n  Required by the commercial lifecycle:');
+  const absent = [];
+  for (const t of MONEY_TABLES) {
+    const here = found.has(t);
+    if (!here) absent.push(t);
+    console.log(`    ${here ? 'present' : 'ABSENT '}  ${t}`);
+  }
+
+  console.log('\n  Reported for the open required-table decision (not asserted here):');
+  for (const t of CONTROL_TABLES) {
+    console.log(`    ${found.has(t) ? 'present' : 'ABSENT '}  ${t}`);
+  }
+
+  // Row counts only where the table exists, and only as a count. A present-but-empty table is the
+  // expected state before any commercial transaction, and reporting it as a problem would send
+  // somebody to re-run a migration that had already worked.
+  if (absent.length === 0) {
+    const counts = [];
+    for (const t of MONEY_TABLES) {
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        const r = await query(`SELECT count(*)::int AS n FROM ${t}`);
+        counts.push(`${t}=${r.rows[0].n}`);
+      } catch (e) {
+        counts.push(`${t}=unreadable(${e.code || 'error'})`);
+      }
+    }
+    console.log(`\n  Rows: ${counts.join('  ')}`);
+    console.log('  An empty table here is the expected state before the first transaction — it is'
+      + ' the ABSENCE of the table that stops money being recorded, not the absence of rows.');
+  }
+
+  if (absent.length === 0) {
+    console.log('\nPASS  every table the commercial lifecycle writes to is present in '
+      + `${dbname} (${env}) at ${sha}.`);
+    process.exit(0);
+  }
+
+  console.log(`\nFAIL  ${absent.length} of ${MONEY_TABLES.length} required tables absent: `
+    + `${absent.join(', ')}`);
+  console.log('      The migration has NOT been applied to this database, whatever any transport');
+  console.log('      or readiness check reported. Apply it, as its own command:');
+  console.log('');
+  console.log(`        railway ssh --service playbookos --environment ${env === '(unset)' ? '<env>' : env} \\`);
+  console.log("          'node /app/scripts/migrate.js'");
+  console.log('');
+  console.log('      then run this script again and read its exit status.');
+  process.exit(1);
+}
+
+main().catch((e) => {
+  console.error(`\nFAIL  ${e.message}`);
+  process.exit(2);
+});
