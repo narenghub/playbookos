@@ -16,25 +16,33 @@
 // has one answer instead of six joins nobody has written. Every row here is (thread, stage, table,
 // id) and a signature. Nothing else. If a value is wanted, it is read from the record that owns it.
 //
-// ── THE STAGES THAT HAVE NO RECORD TO CORRELATE TO ───────────────────────────
+// ── EVERY STAGE NOW HAS A RECORD. IT DID NOT WHEN THIS FILE WAS WRITTEN ──────
 //
-// The brief names twelve stages. EIGHT have a durable record in this system. FOUR DO NOT, and they
-// are declared below rather than quietly given a table that nearly fits:
+// The brief names twelve stages. This file shipped declaring EIGHT backed and FOUR unbacked, in
+// the belief that stating the gap was better than pointing a thread at a table that nearly fits.
+// As of 2026-12-13 all twelve are backed, and the four are worth recording individually because
+// they did not all resolve the same way:
 //
-//   fulfillment   `fulfillment_authorizations` exists but is keyed on `solicitation_id` — it is
-//                 the federal bid path, not commercial order fulfillment. Pointing a commercial
-//                 thread at it would make the correlation read true and be wrong.
-//   invoice       there is no invoices table. Searched: zero CREATE TABLE statements.
-//   payment       there is no payments table. `orders.payment_confirmed` is a BOOLEAN FLAG on the
-//                 order, not a payment record: it has no amount, no date, no method and no
-//                 reference, so it cannot be a stage of a thread.
-//   retention     there is no retention, renewal or subscription record of any kind.
+//   invoice       NOW `invoices`. There genuinely was no invoices table; it was built.
+//   payment       NOW `payments`. There genuinely was no payments table. `orders.payment_confirmed`
+//                 is still a boolean flag with no amount, date, method or reference — the new
+//                 record carries all four, and an invoice's paid status is DERIVED from the sum of
+//                 its payments rather than written by hand.
+//   fulfillment   NOW `commercial_fulfillments`. `fulfillment_authorizations` is keyed on
+//                 `solicitation_id` — the federal bid path — so correlating a commercial thread to
+//                 it would have read true and been wrong. A separate commercial record was built
+//                 rather than overloading the federal one.
+//   retention     NOW `reorder_campaigns` — WHICH EXISTED ALL ALONG. The note claiming no retention
+//                 record existed was simply wrong: reorder_campaigns has buyer, molecule, last
+//                 purchase, probability, campaign status and order value. This stage was
+//                 REGISTERED, not built.
 //
-// linkRecord REFUSES those four and names the missing table. followThread reports them in the
-// thread with `no_record_type_exists: true` and the reason, so a reader sees a gap in the
-// infrastructure rather than a gap in the data — those are different problems with different
-// fixes, and collapsing them is how "we have end-to-end tracking" gets said about a system that
-// stops at the order.
+// The refusal machinery below is kept with UNBACKED_STAGES empty. linkRecord refuses any stage
+// listed there and names the missing table; followThread reports it as `no_record_type_exists`
+// with the reason, so a reader sees a gap in the INFRASTRUCTURE rather than a gap in the DATA.
+// Those are different problems with different fixes, and collapsing them is how "we have
+// end-to-end tracking" gets said about a system that stops at the order. The machinery stays so
+// that the next stage added without a record is declared rather than quietly mapped.
 //
 // ── ONE RECORD BELONGS TO ONE THREAD ─────────────────────────────────────────
 //
@@ -86,23 +94,45 @@ const STAGE_RECORDS = Object.freeze({
   supplier_sourcing: Object.freeze(['rfq_responses', 'supplier_outreach_log']),
   quotation: Object.freeze(['inquiry_quotes']),
   order: Object.freeze(['orders']),
-  fulfillment: Object.freeze([]),
-  invoice: Object.freeze([]),
-  payment: Object.freeze([]),
-  retention: Object.freeze([]),
+  // ── THE FOUR THAT WERE UNBACKED, 2026-12-13 ─────────────────────────────
+  //
+  // Three got a record built for them in office/commercial-records.js, each carrying the facts this
+  // file said were missing. The fourth did not, and that is the more interesting one.
+  fulfillment: Object.freeze(['commercial_fulfillments']),
+  invoice: Object.freeze(['invoices']),
+  payment: Object.freeze(['payments']),
+  // RETENTION WAS NEVER UNBACKED. The note below said "no retention, renewal or subscription record
+  // exists". `reorder_campaigns` in src/lib/db.js has buyer_id, molecule, last_purchase_date,
+  // days_since_purchase, reorder_probability, campaign_status (pending|email_sent|replied|ordered|
+  // declined) and order_value_usd — a repeat-purchase campaign against a prior buyer, with an
+  // outcome. That is customer retention, and it was there the whole time.
+  //
+  // So this stage is REGISTERED, not built. Adding a fourth table beside a record that already does
+  // the job is this file's own "table that nearly fits" rule in the other direction: a second
+  // retention record would make "which retention campaign" ambiguous exactly where somebody relies
+  // on the answer.
+  retention: Object.freeze(['reorder_campaigns']),
 });
 
 // Why each unbacked stage is unbacked. Stated so a reader can check the claim rather than take it,
 // and so the day somebody adds the table it is obvious what to change here.
 const UNBACKED_STAGES = Object.freeze({
-  fulfillment: 'no commercial fulfillment record exists. `fulfillment_authorizations` is keyed on '
-    + 'solicitation_id — it is the federal bid path, not an order being shipped. Correlating a '
-    + 'commercial thread to it would read true and be wrong.',
-  invoice: 'no invoices table exists in this system. Searched every CREATE TABLE statement under '
-    + 'src/ and scripts/: there is no invoice record of any kind to correlate a thread to.',
-  payment: 'no payments table exists. `orders.payment_confirmed` is a boolean flag on the order '
-    + 'with no amount, date, method or reference, so it cannot be a stage of a thread.',
-  retention: 'no retention, renewal or subscription record exists.',
+  // EMPTY SINCE 2026-12-13, and kept rather than deleted because an empty map is the claim.
+  //
+  // It held four entries, each a precise statement of why a stage had no record to correlate to.
+  // Three were true and are now false: invoices, payments and commercial_fulfillments exist in
+  // office/commercial-records.js, carrying the amount, date, method and reference that
+  // orders.payment_confirmed never had, and keyed on commercial orders rather than on the federal
+  // solicitation_id that made fulfillment_authorizations the wrong table.
+  //
+  // The fourth — retention — was simply WRONG. reorder_campaigns existed before any of this and
+  // does exactly that job; the entry was written without finding it. Recorded here rather than
+  // quietly dropped, because "we searched and there is nothing" is a claim, and this one did not
+  // hold.
+  //
+  // linkRecord refuses any stage listed here and names the missing table. With the map empty it
+  // refuses nothing, which is what an end-to-end lifecycle means. The machinery stays so the next
+  // stage added without a record is declared rather than pointed at a table that nearly fits.
 });
 
 const RECORD_TABLES = Object.freeze(

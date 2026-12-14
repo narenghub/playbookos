@@ -118,16 +118,37 @@ test('threads can be listed with their stages', async () => {
 
 // ── A STAGE WITH NO RECORD SAYS SO, AND IS NOT INVENTED ──────────────────────
 
-test('the four unbacked stages are refused BY NAME, with the missing record type stated', async () => {
+// 2026-12-13: these four were the UNBACKED set, and this test asserted they were refused. They are
+// now backed — three by records built in office/commercial-records.js, and retention by
+// reorder_campaigns, which existed all along. The test is inverted rather than deleted: the four
+// that were refused are the four most worth proving linkable, and the assertion that used to say
+// "this cannot be tracked" now says "this is tracked", on the same four names.
+test('the four formerly-unbacked stages are linkable, each to its own record table', async () => {
   const w = world();
-  for (const stage of ['fulfillment', 'invoice', 'payment', 'retention']) {
-    const r = await L.linkRecord(ctx, { threadId: 'thr-4', stage, recordTable: 'orders',
-      recordId: 'x', linkedBy: 'u' }, D(w));
-    assert.equal(r.linked, false, `${stage} must not be correlatable to a record that does not exist`);
-    assert.equal(r.reason, 'no_record_type_exists');
-    assert.equal(r.missing_record_type, true);
-    assert.ok(r.detail.length > 40, `${stage} is refused with no stated reason`);
+  const expected = {
+    fulfillment: 'commercial_fulfillments',
+    invoice: 'invoices',
+    payment: 'payments',
+    retention: 'reorder_campaigns',
+  };
+  for (const [stage, table] of Object.entries(expected)) {
+    assert.deepEqual([...L.STAGE_RECORDS[stage]], [table],
+      `${stage} should be recorded in ${table}`);
+    const r = await L.linkRecord(ctx, { threadId: `thr-4-${stage}`, stage, recordTable: table,
+      recordId: `${stage}-1`, linkedBy: 'u' }, D(w));
+    assert.equal(r.linked, true, `${stage} is still refused: ${r.reason} ${r.detail || ''}`);
   }
+});
+
+test('the refusal machinery is still live — a stage pointed at the WRONG table is refused', async () => {
+  // UNBACKED_STAGES is empty, so no stage reaches the `no_record_type_exists` branch any more. The
+  // neighbouring refusal is the one that still fires, and it is the one that matters now: a thread
+  // correlated to a table that is not the stage's authority reads true and is wrong.
+  const w = world();
+  const r = await L.linkRecord(ctx, { threadId: 'thr-4-wrong', stage: 'invoice',
+    recordTable: 'orders', recordId: 'o-1', linkedBy: 'u' }, D(w));
+  assert.equal(r.linked, false);
+  assert.equal(r.reason, 'wrong_record_table');
 });
 
 test('a followed thread distinguishes "not reached yet" from "we do not track this"', async () => {
@@ -135,12 +156,19 @@ test('a followed thread distinguishes "not reached yet" from "we do not track th
   await L.beginThread(ctx, { threadId: 'thr-5', stage: 'lead', recordTable: 'leads',
     recordId: 'lead-5', linkedBy: 'u' }, D(w));
   const t = await L.followThread(ctx, 'thr-5', D(w));
-  assert.deepEqual(t.untrackable, ['fulfillment', 'invoice', 'payment', 'retention']);
-  assert.ok(!t.not_yet_reached.includes('invoice'),
-    'an untrackable stage must not be reported as missing data — they are different problems');
+  // Nothing is untrackable any more, which is the end-to-end claim. The DISTINCTION the test was
+  // written for still has to hold, so it is asserted from the other side: invoice is now reported
+  // as not-yet-reached — a gap in the DATA — where before it was untrackable, a gap in the
+  // INFRASTRUCTURE. Collapsing those two is how "we have end-to-end tracking" gets said about a
+  // system that stops at the order, and the machinery that keeps them apart is unchanged.
+  assert.deepEqual(t.untrackable, []);
+  assert.ok(t.not_yet_reached.includes('invoice'),
+    'invoice is backed now, so an unreached invoice is missing DATA and must be reported as such');
   assert.ok(t.not_yet_reached.includes('order'));
-  for (const s of t.stages.filter((x) => x.no_record_type_exists)) {
-    assert.ok(s.why && s.why.length > 40, `${s.stage} is declared untrackable with no reason`);
+  assert.equal(t.stages.filter((x) => x.no_record_type_exists).length, 0);
+  for (const s of t.stages) {
+    assert.ok(Array.isArray(s.recordedIn) && s.recordedIn.length,
+      `${s.stage} is reported with no record table`);
   }
 });
 
@@ -178,7 +206,12 @@ test('the record tables named here are the ones that exist in the repository', (
   }
 });
 
-test('the tables for the four unbacked stages genuinely do not exist', () => {
+// This test used to assert the OPPOSITE: that no invoices, payments or retention table existed, so
+// that the day one appeared the suite would fail and tell the next reader to wire it up. It fired,
+// on 2026-12-13, and did exactly that. Inverted here so it keeps earning its place — the four
+// stages must now stay backed by DDL that is really in the repository, and the refusal cannot
+// quietly come back.
+test('the records behind the four formerly-unbacked stages exist in the repository', () => {
   const root = path.join(__dirname, '..', '..', '..');
   const haystack = [];
   const walk = (dir) => {
@@ -191,10 +224,12 @@ test('the tables for the four unbacked stages genuinely do not exist', () => {
   };
   for (const d of ['src', 'scripts']) walk(path.join(root, d));
   const all = haystack.join('\n');
-  for (const t of ['invoices', 'invoice', 'payments', 'payment', 'retention', 'renewals', 'subscriptions']) {
-    assert.ok(!new RegExp(`CREATE TABLE IF NOT EXISTS ${t}\\b`).test(all),
-      `a ${t} table now exists — the 'no record type' refusal for that stage is stale and should be wired up`);
+  for (const t of ['invoices', 'payments', 'commercial_fulfillments', 'reorder_campaigns']) {
+    assert.match(all, new RegExp(`CREATE TABLE IF NOT EXISTS ${t}\\b`),
+      `${t} backs a lifecycle stage but nothing in this repository creates it`);
   }
+  assert.deepEqual(Object.keys(L.UNBACKED_STAGES), [],
+    'a stage was declared unbacked again — if that is right, say which record is missing and why');
 });
 
 // ── ONE RECORD BELONGS TO ONE THREAD ─────────────────────────────────────────

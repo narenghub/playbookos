@@ -1055,6 +1055,26 @@ pf_step "non-study drafts persist, deduplicate, and the clinical-study path is u
 pf_step "the first-20 import persists, is idempotent, invents no study and sends nothing" \
   node scripts/check-first20-import-db.js
 
+# ── THE WHOLE LIFECYCLE, ONE THREAD, REAL POSTGRES ──────────────────────────
+#
+# The founder's master directive says: "Do not declare the end-to-end system complete while any
+# required stage remains disconnected." commercial-lifecycle.js declared twelve stages and four of
+# them unbacked IN ITS OWN WORDS, so the claim was checkable and it failed. Three records were built
+# and the fourth turned out to exist already.
+#
+# This runs the stages that used to be refused against a real database: an invoice whose total must
+# reconcile, a payment that must carry an amount and a method, an invoice that becomes paid ONLY
+# when its payments reach the total because the status is DERIVED, a shipment that cannot be marked
+# shipped without a date, collections that reads arrears, revenue that counts money COLLECTED rather
+# than orders entered, and one thread followed order -> invoice -> payment -> fulfillment ->
+# retention.
+#
+# The most valuable assertions in it are the refusals. `orders.payment_confirmed` is a boolean
+# somebody writes; a paid flag with no money behind it is the exact defect this work removes, so
+# every constraint that stops one is asserted rather than assumed.
+pf_step "every lifecycle stage has a record, money is cents, and paid is derived from payments" \
+  node scripts/check-commercial-lifecycle-e2e-db.js
+
 # ── THE COMMERCIAL DISCOVERY WORKER ─────────────────────────────────────────
 #
 # Every claim worth making about this worker is a claim about what it does NOT do, and this

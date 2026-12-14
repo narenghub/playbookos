@@ -623,6 +623,14 @@ const SCHEMA_STEPS = [
     run: (q) => require('./office/campaign').migrateCampaigns({ query: q }),
   },
   {
+    name: 'office commercial records (invoice, payment, fulfillment)',
+    required: true,
+    // BEFORE the lifecycle links, because the links table's CHECK names every record table it will
+    // accept, and a stage registered against a table that does not exist yet would make the
+    // constraint reference a missing relation on a fresh database.
+    run: (q) => require('./office/commercial-records').migrateCommercialRecords(q),
+  },
+  {
     name: 'office commercial lifecycle links',
     required: true,
     run: (q) => require('./office/commercial-lifecycle').migrateCommercialLifecycle({ query: q }),
