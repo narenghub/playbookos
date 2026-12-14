@@ -1240,6 +1240,11 @@ async function migrateResearchIntelligencePhase3() {
       CREATE INDEX IF NOT EXISTS idx_rc_org       ON research_contacts (organization_id);
       CREATE INDEX IF NOT EXISTS idx_rc_apollo_id ON research_contacts (apollo_contact_id);
       CREATE INDEX IF NOT EXISTS idx_rc_role      ON research_contacts (role_category);
+      -- Founder attestation that the institution published the address (email_status
+      -- 'institution_published'). Who, when, and the words attested — recorded on the row it governs.
+      ALTER TABLE research_contacts ADD COLUMN IF NOT EXISTS email_attested_by TEXT;
+      ALTER TABLE research_contacts ADD COLUMN IF NOT EXISTS email_attested_at TEXT;
+      ALTER TABLE research_contacts ADD COLUMN IF NOT EXISTS email_attestation TEXT;
 
       ALTER TABLE clinical_studies ADD COLUMN IF NOT EXISTS resolved_organization_id TEXT;  -- logical FK -> research_organizations.id
       CREATE INDEX IF NOT EXISTS idx_cs_resolved_org ON clinical_studies (resolved_organization_id);

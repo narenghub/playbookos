@@ -266,9 +266,16 @@ test('every mandate route is behind authMiddleware and adminOnly', () => {
   // founder's "communication HOLD versus internal discovery conflict" was, at root, that an idle
   // worker and a held worker looked identical from outside: the only signal was a JSON advisory on
   // /health. Also a GET, for the same reason as the finance read — it reports, it does not hold.
-  assert.equal(routes.length, 12,
-    'twelve routes: two creates, two activations, one status change, four reads, one import, '
-    + 'one supplier-letter prepare, one discovery run-now');
+  //
+  // THE THIRTEENTH AND FOURTEENTH DOORS (founder directive 2026-12-14, "fix both, then deploy"):
+  // POST /office/commercial/attest-first20 records the founder's attestation that an institution
+  // published an address — it requires the exact attestation text and writes only the dataset's
+  // published, sendable contacts, by id. POST /office/mandate/campaigns/:id/prepare-outreach turns
+  // held drafts into PENDING approvals under an ACTIVE campaign. Neither holds a transport; each
+  // approval is still decided and released individually.
+  assert.equal(routes.length, 14,
+    'fourteen routes: two creates, two activations, one status change, four reads, one import, '
+    + 'one supplier-letter prepare, one discovery run-now, one attestation, one campaign prepare');
   for (const r of routes) {
     const names = r.stack.map((s) => s.handle.name);
     assert.ok(names.length >= 3,

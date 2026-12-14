@@ -392,7 +392,8 @@ async function resolveResearchContact(id, deps) {
   let rows;
   try {
     rows = (await q(deps)(
-      `SELECT id, email, email_status FROM research_contacts WHERE id = $1`, [id])).rows;
+      `SELECT id, email, email_status, email_attested_by, email_attested_at
+         FROM research_contacts WHERE id = $1`, [id])).rows;
   } catch (e) {
     return refusal('records_unreadable', `research contact ${id} could not be read (${e && e.message})`);
   }
@@ -407,7 +408,12 @@ async function resolveResearchContact(id, deps) {
     return refusal('record_address_unparseable',
       `research contact ${id} records email '${address}', which is not a single well-formed address`);
   }
-  if (rows[0].email_status !== 'verified') {
+  // 'institution_published' (founder directive 2026-12-14) is a founder's recorded attestation that
+  // the institution published this address on its own page. It counts ONLY with the attestation
+  // present on the row — a status someone typed without the who and when is not an attestation.
+  const attested = rows[0].email_status === 'institution_published'
+    && !!rows[0].email_attested_by && !!rows[0].email_attested_at;
+  if (rows[0].email_status !== 'verified' && !attested) {
     return refusal('record_address_unverified',
       `research contact ${id} records email_status '${rows[0].email_status || 'null'}'. Only `
       + "'verified' is a confirmed mailbox: a guessed address is a stranger's inbox if the guess is "
