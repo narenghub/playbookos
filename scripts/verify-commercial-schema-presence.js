@@ -51,6 +51,20 @@ const CONTROL_TABLES = ['office_cost_ledger', 'office_approvals'];
 
 const ALL = [...MONEY_TABLES, ...CONTROL_TABLES];
 
+// The ledger rows for the two steps that create the money tables. migrate-all records each step
+// under its own `name`, so these strings are the versions — kept here verbatim rather than derived,
+// because requiring migrate-all would pull the whole migration graph into a read-only check.
+//
+// Reported ALONGSIDE the tables and never instead of them. A ledger row says a step reported
+// success once; the tables say the schema is there now. On 2026-12-04 those came apart in this very
+// table — three steps applied correctly and their ledger writes all failed on a missing column, so
+// the record was lost while the schema was fine. The reverse is also possible: a row recorded
+// against a database that has since been replaced. Two independent facts, both printed.
+const LEDGER_VERSIONS = [
+  'office commercial records (invoice, payment, fulfillment)',
+  'office financial ownership (agent mapping, reconciliation tasks)',
+];
+
 async function main() {
   const env = process.env.RAILWAY_ENVIRONMENT_NAME || process.env.RAILWAY_ENVIRONMENT || '(unset)';
   const sha = process.env.RAILWAY_GIT_COMMIT_SHA || '(unset)';
@@ -98,6 +112,44 @@ async function main() {
   console.log('\n  Reported for the open required-table decision (not asserted here):');
   for (const t of CONTROL_TABLES) {
     console.log(`    ${found.has(t) ? 'present' : 'ABSENT '}  ${t}`);
+  }
+
+  // The migration RECORD, as a second and independent fact.
+  console.log('\n  Migration ledger (schema_migrations) — a record, not a substitute for the above:');
+  try {
+    const r = await query(
+      `SELECT version, applied_at, applied_by, ms FROM schema_migrations
+        WHERE version = ANY($1) ORDER BY version`,
+      [LEDGER_VERSIONS],
+    );
+    const byVersion = new Map(r.rows.map((row) => [row.version, row]));
+    for (const v of LEDGER_VERSIONS) {
+      const row = byVersion.get(v);
+      if (!row) {
+        console.log(`    NO ROW   ${v}`);
+      } else {
+        const at = row.applied_at instanceof Date
+          ? row.applied_at.toISOString() : String(row.applied_at);
+        console.log(`    recorded ${v}`);
+        console.log(`             ${at}  by ${row.applied_by}${row.ms == null ? '' : `  (${row.ms}ms)`}`);
+      }
+    }
+    // Stated rather than left for the reader to notice, because this exact divergence happened on
+    // 2026-12-04 and reading one as the other is what made it invisible.
+    const recorded = LEDGER_VERSIONS.filter((v) => byVersion.has(v)).length;
+    if (recorded !== LEDGER_VERSIONS.length && absent.length === 0) {
+      console.log('    NOTE: the tables are present but not fully recorded. The schema is what'
+        + ' matters for serving; the gap is in the record. Do NOT re-run on the strength of this —'
+        + ' the steps are idempotent, but a missing row is not evidence of a missing table.');
+    }
+    if (recorded === LEDGER_VERSIONS.length && absent.length > 0) {
+      console.log('    NOTE: recorded as applied, and the tables are NOT here. The record is'
+        + ' describing a different database than this one. Trust the tables.');
+    }
+  } catch (e) {
+    console.log(`    unreadable: ${e.message}`);
+    console.log('    An unreadable ledger is not a failed migration — the table verdict above'
+      + ' stands on its own.');
   }
 
   // Row counts only where the table exists, and only as a count. A present-but-empty table is the
