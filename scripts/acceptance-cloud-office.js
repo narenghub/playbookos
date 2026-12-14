@@ -109,6 +109,10 @@ async function main() {
   // Direct assignment, not `|| '<fallback>'`: a fallback secret reads as a hard-coded one to the
   // credential scanner, and it is right to.
   process.env.JWT_SECRET = 'REPLACE_ME-cloud-office-acceptance-only';
+  // Same reasoning as the line above, for the courier webhook. Stage 13 drives
+  // POST /api/courier/event through the REAL route, which refuses without this and would otherwise
+  // answer 503 — an untested route reported as a refusal.
+  process.env.PLAYBOOKOS_WEBHOOK_SECRET = 'REPLACE_ME-cloud-office-acceptance-courier-only';
   process.env.ADMIN_EMAIL = FOUNDER.email;
   process.env.ADMIN_PASSWORD = FOUNDER.password;
 
@@ -1074,6 +1078,169 @@ async function main() {
       ok(`and the mandate surface still answers (${mandateStill.status})`);
     } else bad(`the mandate surface returned ${mandateStill.status} at the end of the run`);
   } catch (e) { bad('stage 12 threw', e.stack || e.message); }
+
+  // ════════════════════════════════════════════════════════════════════════
+  stage(13, 'INTEGRATED LEAD-TO-REVENUE — the money half, through the real routes');
+  try {
+    const CHAIN = require('../src/lib/office/commercial-chain');
+    const FO = require('../src/lib/office/financial-ownership');
+    const ctx = Object.freeze({ companyId: soleCompany });
+    const deps = { query: db.query };
+    const ORDER = 'ABZ-ACC-2026-0001';
+    const INQ = 'inq-acceptance-ltr-1';
+
+    // The courier webhook resolves an INQUIRY from the reference — `quote_ref` is the
+    // customer-facing order number. Discovered by this stage's first run, which passed a bare
+    // order_ref and got a correct 404. The fixture has to be the shape the product actually uses.
+    await db.query(
+      `INSERT INTO inquiries (id, buyer_email, buyer_company, buyer_name, molecule_name,
+         quantity_requested, quantity_unit, order_value_usd, advance_amount, quote_ref,
+         status, source)
+       VALUES ($1,'procurement@acceptance.example','Acceptance Buyer','A Buyer','C13-Glucose',
+         5,'kg',25000,12500,$2,'new','manual')
+       ON CONFLICT (id) DO NOTHING`, [INQ, ORDER]);
+
+    // Its own helper and its own header: the webhook is not an authenticated user, and a shared
+    // helper that silently omitted the header would produce a 401 that reads like a working guard.
+    const courier = async (body, secret = process.env.PLAYBOOKOS_WEBHOOK_SECRET) => {
+      const r = await fetch(`${base}/api/courier/event`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-PlaybookOS-Secret': secret },
+        body: JSON.stringify(body),
+      });
+      const t = await r.text();
+      let pp; try { pp = JSON.parse(t); } catch (_) { pp = { raw: t.slice(0, 300) }; }
+      return { status: r.status, body: pp };
+    };
+
+    // ── the money is recorded, once, however the confirmation arrives ──────
+    const money = await CHAIN.recordConfirmedOrderMoney(ctx, {
+      orderRef: ORDER,
+      customerName: 'Acceptance Buyer',
+      customerEmail: 'procurement@acceptance.example',
+      orderTotalCents: 2500000,
+      amountCents: 1250000,
+      method: 'wire',
+      reference: `order:${ORDER}:advance`,
+      recordedBy: 'acceptance-cloud-office.js',
+    }, deps);
+    if (money.ok && money.invoice) ok('a confirmed order raises an invoice and records the advance');
+    else bad('the order money was not recorded', JSON.stringify(money).slice(0, 220));
+
+    // ── the founder can read it over HTTP, which is the point of recording it ──
+    //
+    // ASSERTED ON THE PAYLOAD, NOT THE STATUS. This stage's first run checked `status === 200` on
+    // the wrong path and passed — the SPA catch-all answers 200 with HTML for anything unrouted. A
+    // 200 is not evidence that a route exists.
+    const fin = await api('GET', '/api/office/commercial/finance');
+    const isJson = fin.status === 200 && fin.body && !fin.body.raw
+      && Object.prototype.hasOwnProperty.call(fin.body, 'basis');
+    if (isJson) ok('the finance surface answers the authenticated founder with JSON, not the SPA');
+    else bad(`the finance surface did not answer as a route (${fin.status})`,
+      JSON.stringify(fin.body).slice(0, 200));
+
+    // Matched on invoice_number, not order_ref: listInvoices does not PROJECT order_ref, so the
+    // first run of this stage failed against a payload that plainly contained the invoice. The
+    // number is derived (`INV-<orderRef>`), so it identifies the order — but a reader of the finance
+    // surface has to know that, which is worth saying out loud rather than leaving implicit.
+    const invs = (fin.body && fin.body.invoices) || [];
+    if (invs.some((i) => i.invoice_number === `INV-${ORDER}`)) {
+      ok('and the invoice is visible THERE, not only in the table it was written to');
+    } else bad('the invoice is not on the finance surface', JSON.stringify(invs).slice(0, 300));
+    if (invs.length && !Object.prototype.hasOwnProperty.call(invs[0], 'order_ref')) {
+      note('the finance surface does not project order_ref — the order is identifiable only '
+        + 'through the derived invoice_number');
+    }
+
+    // ── the balance is a record, not a sentence in an email ────────────────
+    const bal = await CHAIN.orderBalance(ctx, { orderRef: ORDER }, deps);
+    if (bal && bal.balanceCents === 1250000 && bal.status === 'part_paid') {
+      ok('the outstanding balance is $12,500.00 as a stored figure, and the invoice reads part_paid');
+    } else bad('the balance is wrong or absent', JSON.stringify(bal).slice(0, 220));
+
+    // ── an unverified secret does not move goods ──────────────────────────
+    const forged = await courier({ order_ref: ORDER, event: 'shipped' }, 'not-the-secret');
+    if (forged.status === 401) ok('the courier webhook refuses a forged secret (401)');
+    else bad(`a forged courier secret got ${forged.status}`, JSON.stringify(forged.body).slice(0, 200));
+
+    // The inquiry has to be in production before anything ships — markShipped refuses otherwise,
+    // which is the product's own ordering and not something to work around.
+    await db.query("UPDATE inquiries SET status = 'in_production' WHERE id = $1", [INQ]);
+
+    // ── an unresolved financial record blocks the shipment, at the boundary ──
+    const opened = await FO.openReconciliationTask(ctx, {
+      orderRef: ORDER, stage: 'payment', amountCents: 1250000,
+      error: 'acceptance: a deliberate unresolved financial record',
+    }, deps);
+    const taskId = opened && opened.task && opened.task.id;
+    if (opened && opened.ok && taskId) ok('a financial failure opens a durable reconciliation task');
+    else bad('no reconciliation task was opened', JSON.stringify(opened).slice(0, 220));
+
+    const blocked = await courier({ order_ref: ORDER, event: 'shipped', carrier: 'acceptance' });
+    if (blocked.status === 409) {
+      ok('and the courier webhook REFUSES to ship it (409) — at the route, not in the UI');
+    } else bad(`shipment was not blocked: ${blocked.status}`, JSON.stringify(blocked.body).slice(0, 220));
+
+    // ── resolving it is specific, not a blanket allow ──────────────────────
+    await FO.resolveReconciliationTask(ctx, {
+      id: taskId, resolvedBy: FOUNDER.email, resolution: 'acceptance: resolved deliberately',
+    }, deps);
+    const shipped = await courier({
+      order_ref: ORDER, event: 'shipped', carrier: 'acceptance', tracking_number: 'ACC-1',
+    });
+    if (shipped.status === 200) ok('once resolved, the shipment is accepted (200)');
+    else bad(`shipment still refused after resolution: ${shipped.status}`, JSON.stringify(shipped.body).slice(0, 220));
+
+    const fr = await db.query(
+      `SELECT status, shipped_at, delivered_at FROM commercial_fulfillments
+        WHERE company_id = $1 AND order_ref = $2`, [soleCompany, ORDER]);
+    if (fr.rows.length === 1 && fr.rows[0].shipped_at) {
+      ok('a fulfillment row exists and carries a shipped_at');
+    } else bad('the fulfillment row is missing or unshipped', JSON.stringify(fr.rows).slice(0, 220));
+
+    // ── delivery, then the balance collected ──────────────────────────────
+    const delivered = await courier({ order_ref: ORDER, event: 'delivered', carrier: 'acceptance' });
+    if (delivered.status === 200) ok('delivery is accepted (200)');
+    else bad(`delivery refused: ${delivered.status}`, JSON.stringify(delivered.body).slice(0, 200));
+
+    const dr = await db.query(
+      `SELECT status, delivered_at FROM commercial_fulfillments
+        WHERE company_id = $1 AND order_ref = $2`, [soleCompany, ORDER]);
+    if (dr.rows.length === 1 && dr.rows[0].delivered_at) {
+      ok('and delivered_at is recorded, so delivery is a fact rather than a claim');
+    } else bad('delivery was not recorded', JSON.stringify(dr.rows).slice(0, 220));
+
+    const settle = await CHAIN.recordOrderPayment(ctx, {
+      orderRef: ORDER, orderTotalCents: 2500000, amountCents: 1250000, method: 'wire',
+      reference: `order:${ORDER}:balance`, recordedBy: 'acceptance-cloud-office.js',
+    }, deps);
+    // recordOrderPayment returns { invoice, payment } — it has no `ok` field, which the first run
+    // of this stage asserted on and so reported a successful settlement as a failure.
+    if (settle && settle.invoice && settle.payment && settle.invoice.status === 'paid') {
+      ok('the balance payment is recorded against the same invoice, which is now paid');
+    } else bad('the balance payment failed', JSON.stringify(settle).slice(0, 220));
+
+    const cleared = await CHAIN.orderBalance(ctx, { orderRef: ORDER }, deps);
+    if (cleared && cleared.balanceCents === 0 && cleared.status === 'paid') {
+      ok('and the order is collected in full — balance 0, invoice paid');
+    } else bad('the order is not settled', JSON.stringify(cleared).slice(0, 220));
+
+    // Revenue counts CASH, so it must move with the payments and not with the order value.
+    const fin2 = await api('GET', '/api/office/commercial/finance');
+    const rev = fin2.body && fin2.body.revenue;
+    if (rev && Number(rev.cents || rev.total_cents || rev) >= 2500000) {
+      ok('recognised revenue reflects the collected cash on the finance surface');
+    } else note(`revenue surface reported ${JSON.stringify(rev)} — read, not asserted`);
+
+    // ── THE WHOLE MONEY CHAIN, AND NOT ONE MESSAGE SENT ───────────────────
+    //
+    // The point of the stage. Everything above moved money, goods and state through real routes
+    // while external communication was held; if any of it reached a provider, the hold is decoration.
+    await nothingTransmitted('a re-read of the settled chain', async () => {
+      await CHAIN.orderBalance(ctx, { orderRef: ORDER }, deps);
+      await api('GET', '/api/office/commercial/finance');
+    });
+  } catch (e) { bad('stage 13 threw', e.stack || e.message); }
 
   // ════════════════════════════════════════════════════════════════════════
   stage(2, 'COMPANY ISOLATION — last, because it creates the second tenant');
