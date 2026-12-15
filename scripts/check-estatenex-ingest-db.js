@@ -221,6 +221,29 @@ async function main() {
     const cx_badLp = await imports.importLisPendensCsv(q, { csvText: cx_lp.split('\n')[0] + '\nhttps://aggregator.example/x,2026-12-09,12,2026-12-20,nope,,Chicago\n', filename: 'fx-bad-cx_lp.csv', importedBy: user });
     if (cx_badLp.imported === 0 && /must be on/.test(JSON.stringify(cx_badLp.errors)) && /recorded_on is after/.test(JSON.stringify(cx_badLp.errors))) ok('a row from the wrong host, with a bad document number or a future recording, is rejected');
     else bad(`bad cx_lp: ${JSON.stringify(cx_badLp.errors)}`);
+
+    // ── 7. manual comparable sales (fixture subject; authorised/manual-only source; batch is all-or-nothing) ──
+    const compsLib = require('../src/lib/estatenex/comps');
+    const cs0 = await n(`SELECT COUNT(*)::int n FROM estatenex_comparable_sales`);
+    let csRefused = '';
+    try { await compsLib.addManualComps(q, { propertyId: cx_lpProp.id, sourceKey: 'il_cook_assessor_parcel_sales', comps: [{}], selectedBy: user, today: '2026-12-15' }); } catch (e) { csRefused = e.message; }
+    if (/comparables are recorded only from an authorised or manual-only source/.test(csRefused)) ok('comparables from a source that is not authorised or manual-only are refused'); else bad(`source gate: ${csRefused}`);
+    const good = { address: '3 Fixture Ave, Chicago', sale_date: '2026-06-23', price: 245000, distance_miles: 0.14, living_sqft: 1449, bedrooms: 3, bathrooms: 1,
+      validity_code: 'Q – QUALIFIED', arms_length: true, evidence_url: 'https://tax.example.gov/fx/1', adjustments: { gla: -14050, bath: 5000 }, adjustment_method: 'stated assumptions' };
+    const badBatch = await compsLib.addManualComps(q, { propertyId: cx_lpProp.id, sourceKey: 'il_cook_clerk_recordings', selectedBy: user, today: '2026-12-15',
+      comps: [good, { ...good, address: '4 Fixture Ave', sale_date: '2027-01-02' }, { ...good, address: '5 Fixture Ave', validity_code: '' }, { ...good, address: '6 Fixture Ave', arms_length: undefined }] });
+    const csAfterBad = await n(`SELECT COUNT(*)::int n FROM estatenex_comparable_sales`);
+    const be = JSON.stringify(badBatch.errors);
+    if (badBatch.recorded === 0 && csAfterBad === cs0 && /in the future/.test(be) && /validity_code is required/.test(be) && /arms_length must be/.test(be))
+      ok('an invalid batch records nothing: future sale, missing validity code and missing arms-length judgment are each named'); else bad(`bad batch: ${be} ${cs0}->${csAfterBad}`);
+    const okBatch = await compsLib.addManualComps(q, { propertyId: cx_lpProp.id, sourceKey: 'il_cook_clerk_recordings', selectedBy: user, today: '2026-12-15',
+      comps: [good, { ...good, address: '7 Fixture Ave', price: 150000, arms_length: false, included: false, exclusion_reason: 'trustee deed, U-coded' }] });
+    const stored = (await q(`SELECT verification_status, arms_length, included, adjustments FROM estatenex_comparable_sales WHERE id = ANY($1) ORDER BY id`, [okBatch.ids])).rows;
+    if (okBatch.recorded === 2 && stored.length === 2 && stored.every((r) => r.verification_status === 'unverified') && stored[0].adjustments._evidence.validity_code === 'Q – QUALIFIED'
+        && stored[0].adjustments._evidence.evidence_url === 'https://tax.example.gov/fx/1' && stored[1].included === false)
+      ok('valid comparables are stored unverified, with validity code, evidence URL and the exclusion kept'); else bad(`stored: ${JSON.stringify(stored)}`);
+    const csAgain = await compsLib.addManualComps(q, { propertyId: cx_lpProp.id, sourceKey: 'il_cook_clerk_recordings', selectedBy: user, today: '2026-12-15', comps: [{ ...good, address: '3 FIXTURE AVE, CHICAGO' }] });
+    if (csAgain.recorded === 0 && csAgain.skipped === 1) ok('re-entering the same address and sale date is skipped, not duplicated'); else bad(`again: ${JSON.stringify(csAgain)}`);
   } finally { await pool.end(); }
 }
 

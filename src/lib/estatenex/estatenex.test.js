@@ -47,7 +47,7 @@ test('every EstateNex route checks the grant itself, independent of PRODUCT_BOUN
 const GRANT_GATED_CONTACT_WRITES = ['estatenex.parties.create', 'estatenex.contacts.create',
   'estatenex.suppressions.create', 'estatenex.outreach_log.create'];
 const REVIEWED_WRITES = [
-  'post /estatenex/imports/auctions', 'post /estatenex/imports/report',
+  'post /estatenex/imports/auctions', 'post /estatenex/imports/report', 'post /estatenex/imports/lis-pendens', 'post /estatenex/properties/:id/comparable-sales',
   'post /estatenex/sources/:key/access-review', 'post /estatenex/sources/:key/collection',
   'post /estatenex/sources/il_lake_sheriff_sales/run', 'post /estatenex/parcel-matches',
   'post /estatenex/research-tasks', 'put /estatenex/research-tasks/:id',

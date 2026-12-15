@@ -28,7 +28,8 @@ const SHOTS = process.argv[2] || null;
 
 let fail = 0; let passed = 0;
 const ok = (m) => { passed++; console.log(`  ok    ${m}`); };
-const bad = (m) => { fail++; console.log(`  FAIL  ${m}`); };
+const failures = [];
+const bad = (m) => { fail++; failures.push(m); console.log(`  FAIL  ${m}`); };
 
 function request(method, pathname, token, body, { raw = null, contentType = null } = {}) {
   return new Promise((resolve) => {
@@ -220,6 +221,7 @@ main()
   .catch((e) => bad(`harness error: ${e.stack || e.message}`))
   .finally(() => {
     if (CLUSTER) { try { stopTlsCluster(CLUSTER); } catch (_) {} }
+    if (fail) console.log(`\nfailed: ${failures.map((f) => String(f).slice(0, 160)).join(' | ')}`);
     console.log(fail ? `\n${fail} check(s) failed, ${passed} passed` : `\nevery EstateNex screen renders and works: ${passed} checks`);
     process.exit(fail ? 1 : 0);
   });

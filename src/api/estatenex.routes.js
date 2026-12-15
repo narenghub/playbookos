@@ -25,6 +25,7 @@ const { overview } = require('../lib/estatenex/plan');
 const { effectiveProducts } = require('../lib/products/held');
 const ingest = require('../lib/estatenex/ingest');
 const imports = require('../lib/estatenex/imports');
+const comps = require('../lib/estatenex/comps');
 const { politeClient } = require('../lib/estatenex/http');
 const lakeSheriff = require('../lib/estatenex/connectors/lake-sheriff');
 const lakeParcels = require('../lib/estatenex/connectors/lake-parcels');
@@ -374,6 +375,24 @@ router.post('/estatenex/imports/auctions', ...gate, async (req, res) => {
     if (String(csv).length > 2000000) return res.status(413).json({ error: 'file too large (2 MB limit)' });
     res.json(await asActor(req, (q) => imports.importAuctionCsv(q, { sourceKey, csvText: String(csv), filename, importedBy: String(req.user.id) })));
   } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+router.post('/estatenex/imports/lis-pendens', ...gate, async (req, res) => {
+  try {
+    const { source_key: sourceKey, csv, filename } = req.body || {};
+    if (!sourceKey || !csv) return res.status(400).json({ error: 'source_key and csv are required' });
+    if (String(csv).length > 2000000) return res.status(413).json({ error: 'file too large (2 MB limit)' });
+    res.json(await asActor(req, (q) => imports.importLisPendensCsv(q, { sourceKey, csvText: String(csv), filename, importedBy: String(req.user.id) })));
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+router.post('/estatenex/properties/:id/comparable-sales', ...gate, async (req, res) => {
+  try {
+    const { source_key: sourceKey, comps: rows } = req.body || {};
+    if (!sourceKey) return res.status(400).json({ error: 'source_key is required' });
+    const out = await asActor(req, (q) => comps.addManualComps(q, { propertyId: Number(req.params.id), sourceKey, comps: rows, selectedBy: String(req.user.id) }));
+    res.status(out.errors.length ? 422 : 200).json(out);
+  } catch (e) { res.status(e.status || 400).json({ error: e.message }); }
 });
 
 router.post('/estatenex/imports/report', ...gate, async (req, res) => {

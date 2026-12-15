@@ -69,6 +69,8 @@ module.exports = {
     label: "Super Admin",
     grants: [
       'estatenex.imports.auctions',
+      'estatenex.imports.lis_pendens',
+      'estatenex.comparable_sales.add',
       'estatenex.imports.report',
       'estatenex.sources.access_review',
       'estatenex.sources.collection',
@@ -411,6 +413,8 @@ module.exports = {
     label: "Admin",
     grants: [
       'estatenex.imports.auctions',
+      'estatenex.imports.lis_pendens',
+      'estatenex.comparable_sales.add',
       'estatenex.imports.report',
       'estatenex.sources.access_review',
       'estatenex.sources.collection',
