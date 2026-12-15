@@ -111,3 +111,57 @@ test('program and purchasing contacts are classified apart, with roles the schem
 test('every organisation carries a source URL', () => {
   for (const o of D.ORGS) assert.match(o.source, /^https:\/\//, `${o.key}: no source`);
 });
+
+// ── A SENDABLE ADDRESS MUST BE SOURCED FROM THE INSTITUTION'S OWN PAGES ─────
+//
+// attestInstitutionPublished records the founder's statement that "each address was published by
+// the institution itself on its own pages", and it attests the WHOLE sendable set of a dataset —
+// there is no per-row exclusion. So a single sendable row sourced from somewhere else makes that
+// attestation false for a real outbound campaign.
+//
+// On 2026-12-15, two of fourteen were exactly that: scheidt@northwestern.edu came from a 2017 CV
+// PDF uploaded to boschem.eu (a conference site) and georg@umn.edu from the author-info tab of a
+// molpharm.aspetjournals.org article. Both are genuinely public. Neither is the institution
+// publishing on its own pages — a journal's correspondence block is the journal's page, and a
+// conference's CV upload is the conference's. Both are now withheld (sendable: false), with `how`
+// recording which third party it actually came from rather than the blanket 'published_plaintext'.
+//
+// This test is the thing that keeps the attestation true as the dataset grows: a new sendable row
+// whose source sits on any other host fails here, loudly, before anybody attests to it.
+test('every sendable medchem address is sourced from the institution\'s own domain', () => {
+  const sendable = typeof D.sendable === 'function' ? D.sendable() : D.sendable;
+  assert.ok(Array.isArray(sendable) && sendable.length > 0, 'there is a sendable set to check');
+
+  const registrable = (host) => host.split('.').slice(-2).join('.');
+  const offenders = [];
+
+  for (const org of sendable) {
+    const domain = String(org.domain || '').toLowerCase();
+    assert.ok(domain, `${org.name} declares a domain`);
+    let host;
+    try {
+      host = new URL(String(org.source)).hostname.toLowerCase();
+    } catch (e) {
+      offenders.push(`${domain}: source is not a URL (${org.source})`);
+      continue;
+    }
+    const ownPage = host === domain || host.endsWith(`.${domain}`)
+      || registrable(host) === registrable(domain);
+    if (!ownPage) offenders.push(`${domain}: sourced from ${host}`);
+  }
+
+  assert.deepEqual(offenders, [],
+    'a sendable address sourced off the institution\'s own domain cannot be covered by the '
+    + '"published by the institution itself on its own pages" attestation — withhold it '
+    + '(sendable: false) or re-source it from the institution\'s own page');
+});
+
+test('the withheld third-party addresses record which third party they came from', () => {
+  const all = Array.isArray(D.ORGS) ? D.ORGS : [];
+  const withheld = all.flatMap((o) => (o.contacts || []).filter((c) => c.sendable === false));
+  assert.ok(withheld.length >= 2, 'the two third-party-sourced addresses are withheld');
+  for (const c of withheld) {
+    assert.notEqual(c.how, 'published_plaintext',
+      `${c.email} is withheld, so 'published_plaintext' would misdescribe why`);
+  }
+});

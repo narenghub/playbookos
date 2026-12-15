@@ -43,7 +43,7 @@ const ORGS = [
     basis: 'program_scope_from_source',
     relevance: 'Scheidt lab discovers catalytic reactions that create new building blocks; leads drug-discovery chemistry at CMIDD and the NewCures accelerator.',
     tier: 'A',
-    contacts: [{ name: 'Karl Scheidt', title: 'Professor of Chemistry and Pharmacology; CMIDD', email: 'scheidt@northwestern.edu', how: 'published_plaintext', role: 'rd_cmc', sendable: true }],
+    contacts: [{ name: 'Karl Scheidt', title: 'Professor of Chemistry and Pharmacology; CMIDD', email: 'scheidt@northwestern.edu', how: 'third_party_conference_cv', role: 'rd_cmc', sendable: false }],
     draft: {
       to: 'scheidt@northwestern.edu',
       subject: 'Scarce building blocks for NewCures chemistry',
@@ -171,7 +171,7 @@ ${SIGN}`,
     basis: 'program_scope_from_source',
     relevance: 'Translational drug-discovery institute; Georg is Director. Correspondence address published by the journal.',
     tier: 'A',
-    contacts: [{ name: 'Gunda I. Georg', title: 'Director, ITDD', email: 'georg@umn.edu', how: 'published_plaintext', role: 'rd_cmc', sendable: true }],
+    contacts: [{ name: 'Gunda I. Georg', title: 'Director, ITDD', email: 'georg@umn.edu', how: 'third_party_journal_author_info', role: 'rd_cmc', sendable: false }],
     draft: {
       to: 'georg@umn.edu',
       subject: 'Intermediates for ITDD translational chemistry',
