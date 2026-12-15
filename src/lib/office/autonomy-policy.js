@@ -148,6 +148,73 @@ function capabilityForActionKind(actionKind) {
     : null;
 }
 
+// ── AN UNBOUNDED POLICY AUTHORIZES NOTHING ──────────────────────────────────
+//
+// Directive 2026-12-15: "Do not permit unbounded policies or unrestricted agent authority. Missing
+// mandatory commercial limits must cause authorization to refuse."
+//
+// This is a REFUSAL, not a default. Supplying a default ceiling would be worse than refusing: a
+// policy would then carry a limit nobody chose, and whoever read it later would have no way to tell
+// an authorized ceiling from one this file invented. The whole point of a standing authorization is
+// that a human decided the rule, so a rule missing its numbers has not been decided.
+//
+// Found as a governance fact while building acceptance stage 14: a policy with `bounds: {}`
+// authorized correctly and claimed nothing, because there is no unit to claim when no limit is
+// configured. Correct behaviour, and an unbounded standing authority.
+//
+// WHY `agents` IS ON THIS LIST. `agents: null` means "any agent", and withinBounds reads it as an
+// absent restriction rather than a failed one. That is the unrestricted agent authority the
+// directive forbids, and it is the exact workaround it forbids reaching for.
+//
+// WHY `expires_at` IS ON IT. A standing authority with no end is one nobody has to revisit. The
+// revocation path exists, but revocation is an act somebody must remember to perform; an expiry is
+// the same decision taken in advance.
+//
+// RECIPIENT DOMAINS ARE REQUIRED ONLY FOR THE CAPABILITIES THAT REACH A PERSON. `llm.call` has no
+// recipient, and demanding one of it would be a limit that cannot be satisfied — the always-refusing
+// guard this repository keeps finding, introduced on purpose.
+const EXTERNAL_COMMUNICATION_CAPABILITIES = Object.freeze(['email.send', 'whatsapp.send']);
+
+const MANDATORY_COMMERCIAL_LIMITS = Object.freeze([
+  'agents', 'expires_at', 'bounds.max_per_day', 'bounds.max_total',
+  'bounds.max_ai_spend_usd_per_day',
+]);
+
+/**
+ * Which mandatory commercial limits a policy is missing. Empty array means none.
+ *
+ * Pure, and exported so the proposal script and its config test can refuse the same policy this
+ * module would refuse to authorize — one definition, three enforcement points.
+ */
+function missingCommercialLimits(policy) {
+  const p = policy || {};
+  const b = p.bounds && typeof p.bounds === 'object' ? p.bounds : {};
+  const kinds = Array.isArray(p.action_kinds) ? p.action_kinds
+    : (Array.isArray(p.actionKinds) ? p.actionKinds : []);
+  // STATED, not positive. A deliberate `max_per_day: 0` is a limit somebody chose — a policy that
+  // authorizes nothing — and `withinBounds` already refuses against it by exhaustion, with an
+  // existing test covering exactly that. Calling zero "missing" would conflate a decided ceiling
+  // with an undecided one and would report the wrong reason for the same refusal.
+  //
+  // A string "10" is NOT stated: the claim compares `used < cap` in SQL, where a string would
+  // compare as text, and a limit that silently means something else is worse than one that is
+  // absent. Negative is not stated either — there is no such ceiling.
+  const stated = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+
+  const missing = [];
+  if (!Array.isArray(p.agents) || p.agents.length === 0) missing.push('agents');
+  if (!p.expires_at) missing.push('expires_at');
+  if (!stated(b.max_per_day)) missing.push('bounds.max_per_day');
+  if (!stated(b.max_total)) missing.push('bounds.max_total');
+  if (!stated(b.max_ai_spend_usd_per_day)) missing.push('bounds.max_ai_spend_usd_per_day');
+
+  if (kinds.some((k) => EXTERNAL_COMMUNICATION_CAPABILITIES.includes(k))
+      && !(Array.isArray(b.recipient_domains) && b.recipient_domains.length > 0)) {
+    missing.push('bounds.recipient_domains');
+  }
+  return missing;
+}
+
 // Enacting a policy is itself an approved action, and it has its own action kind so that no
 // unrelated approval can be presented as authority for autonomy.
 const ENACT_ACTION_KIND = 'autonomy.policy.enact';
@@ -1233,6 +1300,15 @@ async function considerForAutoApproval(ctx, { approvalId, agent = null }, deps =
   for (const p of policies) {
     // Terms that disagree with their own digest are not terms a human approved.
     if (digestOfRow(p) !== p.terms_digest) { rejections.push(`${p.id}:terms_digest_mismatch`); continue; }
+    // Checked BEFORE withinBounds, so a policy missing its limits is refused for that and not for
+    // whichever bound it happens to fail first — the refusal names what the author must supply.
+    // Applied to STORED policies as well as proposed ones: rows written before this rule existed
+    // are inert rather than grandfathered, which is the point of enforcing it at authorization.
+    const incomplete = missingCommercialLimits(p);
+    if (incomplete.length) {
+      rejections.push(`${p.id}:missing_mandatory_limits:${incomplete.join('+')}`);
+      continue;
+    }
     const v = withinBounds({ actionKind, payload: row.action_payload, policy: p, agent, now });
     if (v.within) covering.push(p); else rejections.push(`${p.id}:${v.reason}`);
   }
@@ -1564,6 +1640,7 @@ async function revalidateForRelease(ctx, { approvalId }, deps = {}) {
 module.exports = {
   STATUSES, AUTHORIZABLE_CAPABILITIES, AMOUNT_KEYS, RECIPIENT_KEYS, KNOWN_BOUNDS,
   CAPABILITY_FOR_ACTION_KIND, capabilityForActionKind,
+  MANDATORY_COMMERCIAL_LIMITS, EXTERNAL_COMMUNICATION_CAPABILITIES, missingCommercialLimits,
   RECIPIENT_DESTINATION_KEYS, RECIPIENT_NON_DESTINATION_KEYS, RECIPIENT_OBJECT_ADDRESS_FIELDS,
   RECIPIENT_SHAPED,
   ENFORCED_BOUNDS, ADVISORY_BOUNDS, BUSINESS_ACTION_BOUNDS, BUSINESS_ACTION_UNITS,

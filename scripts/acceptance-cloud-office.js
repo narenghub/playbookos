@@ -903,7 +903,14 @@ async function main() {
       // EXPLICIT CAPS. A policy with empty bounds authorizes without any daily limit — correct, and
       // the reason the first standing campaign policy must state its ceilings rather than rely on a
       // default that does not exist.
-      bounds: { max_per_day: 2, max_total: 5, max_ai_spend_usd_per_day: 1 },
+      // EVERY MANDATORY LIMIT, because since 2026-12-15 a policy missing one authorizes nothing.
+      // This fixture was written before that rule and the rule then refused it here first — which is
+      // the acceptance doing its job on the change that introduced it.
+      bounds: {
+        max_per_day: 2, max_total: 5, max_ai_spend_usd_per_day: 1,
+        recipient_domains: ['westbrook-bio.invalid'],
+      },
+      expiresAt: '2027-12-31T00:00:00Z',
       reason: 'routine prospect outreach within stated limits', proposedBy: FOUNDER.email,
     }, { query: db.query });
     if (PROPOSED && PROPOSED.policyId) ok(`policy proposed (${PROPOSED.policyId}, status=${PROPOSED.status})`);

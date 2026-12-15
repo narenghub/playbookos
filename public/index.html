@@ -2761,14 +2761,20 @@ window.cwRunNow = async function cwRunNow() {
   });
 };
 
-window.cwHold = async function cwHold(scopeKey, on) {
+window.cwHold = async function cwHold(scopeKey, on, scopeType) {
+  // scopeType defaults to 'workflow' so the three external-communication rows call this exactly as
+  // before. The COMPANY-WIDE stop had no control at all on any screen, which is why lifting it
+  // required a raw API call and why it sat in force for a day halting the whole workforce — 51
+  // refusals of inquiry triage alone. A control that does not exist is not a safeguard, it is a
+  // gap somebody has to work around.
+  const st = scopeType || 'workflow';
   const reason = on
     ? 'External commercial communication remains on HOLD per founder directive 2026-12-13.'
     : 'Founder lifted the hold from the Commercial Workforce surface.';
-  await window.cwAct((on ? 'hold ' : 'release ') + scopeKey, function () {
+  await window.cwAct((on ? 'hold ' : 'release ') + st + ':' + scopeKey, function () {
     return API('/autonomy/stops', {
       method: on ? 'POST' : 'DELETE',
-      body: JSON.stringify({ scope_type: 'workflow', scope_key: scopeKey, reason: reason }),
+      body: JSON.stringify({ scope_type: st, scope_key: scopeKey, reason: reason }),
     });
   });
 };
@@ -2826,8 +2832,36 @@ window.cwRender = function cwRender() {
     var stops = (st.stops && Array.isArray(st.stops.stops)) ? st.stops.stops
       : (Array.isArray(st.stops) ? st.stops : []);
     var held = {};
-    stops.forEach(function (s) { if (s.scope_type === 'workflow') held[s.scope_key] = s; });
-    holdHtml = '<table style="width:100%;border-collapse:collapse"><tr><th ' + TH + '>scope</th><th '
+    var companyHeld = null;
+    stops.forEach(function (s) {
+      if (s.scope_type === 'workflow') held[s.scope_key] = s;
+      if (s.scope_type === 'company') companyHeld = s;
+    });
+    // ── THE COMPANY-WIDE STOP, FIRST, BECAUSE IT OUTRANKS THE THREE BELOW ───
+    //
+    // A company stop halts EVERY consequential action for Abiozen — triage, the hourly polls, reply
+    // sync, harvesting, the manager shift, the demand pipeline, nightly research. The three rows
+    // below are external communication only. Showing just those made a company-wide halt invisible
+    // on the one screen that exists to report what the workforce is doing.
+    //
+    // Releasing it does NOT release external communication: that is `capability:email.send`, a
+    // different scope, and a capability stop matches both consequential and read-only paths while a
+    // company stop matches only consequential ones. The note below says so where the button is,
+    // rather than somewhere a reader has to go and find.
+    var cwHeld = !!companyHeld;
+    holdHtml = '<table style="width:100%;border-collapse:collapse;margin-bottom:12px">'
+      + '<tr><th ' + TH + '>company-wide</th><th ' + TH + '>state</th><th ' + TH + '>action</th></tr>'
+      + '<tr><td ' + TD + '><code>company:abiozen</code></td><td ' + TD + '>'
+      + (cwHeld ? '<b style="color:#9A2B2A">HELD — the entire workforce is stopped</b>'
+        : '<span style="color:var(--gray)">not held</span>')
+      + '</td><td ' + TD + '>'
+      + btn(cwHeld ? 'Release company-wide' : 'Hold company-wide',
+        "window.cwHold('abiozen'," + (cwHeld ? 'false' : 'true') + ",'company')", st.busy)
+      + '</td></tr></table>'
+      + (cwHeld ? '<p style="color:#9A2B2A;font-size:11px;margin:0 0 12px">Every consequential '
+        + 'action is refused while this stands — not only outreach. Releasing it leaves '
+        + '<code>capability:email.send</code> in force, so nothing external sends.</p>' : '');
+    holdHtml += '<table style="width:100%;border-collapse:collapse"><tr><th ' + TH + '>scope</th><th '
       + TH + '>state</th><th ' + TH + '>action</th></tr>'
       + window.CW_HOLD_SCOPES.map(function (k) {
         var on = !!held[k];

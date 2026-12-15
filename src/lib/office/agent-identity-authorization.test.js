@@ -59,12 +59,24 @@ const isApprovalReview = (sql) => /action_kind, action_payload/.test(sql);
 const isDecide = (sql) => /SET status = \$3, resolved_at = NOW\(\)/.test(sql);
 const isClaim = (sql) => /INSERT INTO office_autonomy_policy_usage/.test(sql);
 
+const BOUNDS_FLOOR = Object.freeze({
+  max_per_day: 5, max_total: 50, max_ai_spend_usd_per_day: 1,
+  recipient_domains: ['example.test'],
+});
+
 function makePolicy(over = {}) {
   const base = {
+    // COMPLETE BY DEFAULT: since 2026-12-15 a policy missing any mandatory commercial limit
+    // authorizes nothing, so an unbounded fixture would make every test here measure that one
+    // refusal rather than the identity question it was written for.
     id: 'pol-campaign', status: 'active', version: 1, action_kinds: ['email.send'],
-    agents: [TRUSTED], bounds: {}, expires_at: null, reason: 'routine commercial campaign',
+    agents: [TRUSTED], expires_at: '2027-12-31T00:00:00Z', bounds: { ...BOUNDS_FLOOR },
+    reason: 'routine commercial campaign',
     enacted_by: 'naren@abiozen.com', approval_id: 'ap-policy-1', ...over,
   };
+  // Overrides MERGE onto the floor: tests here override one cap to drive an exhaustion, and a
+  // wholesale replacement would strip the other mandatory limits and refuse for the wrong reason.
+  if (over.bounds) base.bounds = { ...BOUNDS_FLOOR, ...over.bounds };
   return { ...base, terms_digest: over.terms_digest || policyMod.digestOfRow(base) };
 }
 

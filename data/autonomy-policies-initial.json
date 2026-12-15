@@ -96,6 +96,57 @@
     },
 
     {
+      "id": "abz-C-commercial-campaign",
+      "letter": "C",
+      "title": "Standing commercial campaign — prospect outreach to verified scientific buyers",
+      "enactable_now": "requires verified supplier domains",
+      "_why_held": "recipient_domains is EMPTY and stays empty until the founder supplies the qualified prospect domains. Nobody else can supply them — an invented domain is an invented customer. While empty this policy is HELD and authorizes nothing, the same posture as B and D. `enactable_now` carries the exact wording the config test requires; for this policy the domains are prospect domains rather than supplier domains.",
+      "_limits_note": "max_ai_spend_usd_per_day is 20, matching the founder's recorded Phase B figure and every other policy here. NOTE FOR THE FOUNDER: the production aggregate ceiling is $18/day (LLM_AGGREGATE_DAILY_CAP_USD), so the aggregate gate binds first and this policy can never reach its own $20. The two figures were set at different times; reconciling them is his decision, not one to take here.",
+      "_follow_up_note": "Follow-up frequency and suppression are NOT policy bounds — there is no such key in KNOWN_BOUNDS. They are enforced at the send path in lib/outbound/ledger.js::recordSend, as one atomic statement carrying the per-touch, per-day and per-total caps and the suppression list. The policy expresses the nearest equivalent it can: a ceiling on DISTINCT prospects per day via max_business_actions_per_day.",
+      "terms": {
+        "actionKinds": [
+          "email.send"
+        ],
+        "agents": [
+          "abiozen-commercial-manager",
+          "prospect-outreach",
+          "research-intelligence"
+        ],
+        "bounds": {
+          "recipient_domains": [],
+          "require_fields": [
+            "subject",
+            "body",
+            "signed_by_email",
+            "research_contact_id",
+            "campaign_id"
+          ],
+          "max_per_day": 25,
+          "max_total": 500,
+          "max_business_actions_per_day": 15,
+          "business_action_unit": "prospect",
+          "business_action_key_field": "research_contact_id",
+          "max_ai_spend_usd_per_day": 20
+        },
+        "expiresAt": "2027-03-15T00:00:00Z"
+      },
+      "reason": "Routine prospect outreach to verified scientific buyers within stated limits",
+      "governance": {
+        "permitted_action_types": "Nonbinding introductory and follow-up email to verified scientific buyers at qualified prospect organizations. No pricing commitment, no contractual term, no certification or capability claim beyond what topics/abiozen-certifications records.",
+        "recipient_restrictions": "Only addresses on verified research_contacts rows whose domain appears in bounds.recipient_domains. The allowlist holds literal domains only — no wildcards. A payload whose recipient cannot be read is refused rather than guessed.",
+        "compliance_controls": "Suppression list and per-touch, per-day and per-total frequency caps are enforced at the send path in lib/outbound/ledger.js::recordSend as one atomic statement. The transport refuses entirely while the capability:email.send stop stands. Every send is recorded with its transport digest, so the bytes that left can be compared with the bytes authorized.",
+        "prohibited": "Finished pharmaceutical distribution, clinical diagnostic testing, any claim that the Buffalo Grove laboratory is operational, any claim of ISO 17025, GLP/GCP, FDA establishment registration, DEA registration or a state wholesale drug distributor licence. No invented customer references, pricing or contract values.",
+        "escalation": "Anything outside these terms becomes a pending approval for a human. A refused release files a critical exception with a 4-hour SLA. Repeated refusals of the same action are a signal to review the policy, not to widen it."
+      },
+      "_limits": {
+        "founder_figure": "$20/day AI spend per policy, Phase B — the same figure carried by every other policy in this file. The daily and cumulative action counts below were chosen here.",
+        "business_actions": "max_business_actions_per_day 15 distinct prospects, keyed on research_contact_id, so several authorizations for one prospect consume one unit — chosen here as a conservative opening volume, not a founder figure.",
+        "authorizations": "max_per_day 25 and max_total 500 authorizations. Higher than the prospect ceiling on purpose: one prospect legitimately takes more than one authorization (draft, revision, follow-up). Chosen here.",
+        "spend": "max_ai_spend_usd_per_day 20, the founder's Phase B figure. Enforced by aiSpendGate before any unit is claimed, and bounded further by the environment's aggregate ceiling, which is $18/day in production and $2/day in staging."
+      }
+    },
+
+    {
       "id": "abz-D-routine-followup",
       "letter": "D",
       "title": "Routine supplier follow-ups",
