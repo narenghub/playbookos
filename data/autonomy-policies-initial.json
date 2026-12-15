@@ -121,14 +121,14 @@
             "research_contact_id",
             "campaign_id"
           ],
-          "max_per_day": 25,
-          "max_total": 500,
-          "max_business_actions_per_day": 15,
+          "max_per_day": 15,
+          "max_total": 60,
+          "max_business_actions_per_day": 5,
           "business_action_unit": "prospect",
           "business_action_key_field": "research_contact_id",
           "max_ai_spend_usd_per_day": 20
         },
-        "expiresAt": "2027-03-15T00:00:00Z"
+        "expiresAt": "2026-12-29T00:00:00Z"
       },
       "reason": "Routine prospect outreach to verified scientific buyers within stated limits",
       "governance": {
@@ -140,10 +140,12 @@
       },
       "_limits": {
         "founder_figure": "$20/day AI spend per policy, Phase B — the same figure carried by every other policy in this file. The daily and cumulative action counts below were chosen here.",
-        "business_actions": "max_business_actions_per_day 15 distinct prospects, keyed on research_contact_id, so several authorizations for one prospect consume one unit — chosen here as a conservative opening volume, not a founder figure.",
-        "authorizations": "max_per_day 25 and max_total 500 authorizations. Higher than the prospect ceiling on purpose: one prospect legitimately takes more than one authorization (draft, revision, follow-up). Chosen here.",
-        "spend": "max_ai_spend_usd_per_day 20, the founder's Phase B figure. Enforced by aiSpendGate before any unit is claimed, and bounded further by the environment's aggregate ceiling, which is $18/day in production and $2/day in staging."
-      }
+        "business_actions": "max_business_actions_per_day 5 distinct prospects, keyed on research_contact_id, so several authorizations for one prospect consume one unit. Mirrors the founder's 5-attempts-per-day figure as a second, independent guard.",
+        "authorizations": "max_per_day 15 and max_total 60 are AUTHORIZATION ceilings and are deliberately ABOVE the founder's campaign figures. One prospect legitimately takes several authorizations (draft, revision, follow-up), so an authorization ceiling set to the attempt figure would bind first and the campaign would deliver FEWER than 5 attempts a day while this file claimed 5. Written that way first and caught by the config test's arithmetic invariant. Chosen here at roughly three authorizations per prospect.",
+        "spend": "max_ai_spend_usd_per_day 20, the founder's Phase B figure. Enforced by aiSpendGate before any unit is claimed, and bounded further by the environment's aggregate ceiling, which is $18/day in production and $2/day in staging.",
+        "expiry": "expiresAt 2026-12-29 — FOUNDER FIGURE 2026-12-15: 14 days. After it the policy authorizes nothing and must be re-proposed and re-approved."
+      },
+      "_touch_limit_note": "THE FOUNDER'S THREE CAMPAIGN FIGURES LIVE ON THE CAMPAIGN, NOT HERE. office_campaigns carries max_total, max_per_day, max_touches_per_recipient and min_hours_between_touches, enforced atomically by computed sequence numbers and a unique constraint — not a read-then-insert count, which two concurrent senders both pass. So 20 total, 5 per day and 2 touches per recipient are set THERE and are the binding limits. This policy's bounds sit above them on purpose: a policy that bound first would silently deliver less than the campaign promises. KNOWN_BOUNDS has no per-recipient-lifetime key and no business-action total, so the two-touch and twenty-total limits cannot be expressed here at all — stated so nobody reads this policy and believes they are."
     },
 
     {
