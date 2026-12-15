@@ -174,7 +174,18 @@ async function importFirst20({ ctx, query, scope, dataset = 'metabolomics' } = {
     }
 
     // The draft, for the one sendable contact on this organisation.
-    if (org.draft) {
+    //
+    // THE SENDABILITY CONDITION IS PART OF THE TEST, not just `org.draft`. It used to read
+    // `if (org.draft)`, which drafts to an address even after that address has been withheld —
+    // on 2026-12-15 two were withheld because their provenance could not support the
+    // institution-published attestation, and this still produced drafts addressed to them.
+    //
+    // Those drafts were inert: the send gate reads the contact's LIVE email_status and an
+    // unattested row is refused. But a draft addressed to an address we have decided not to
+    // write to should not exist, and `dataset.sendable()` already encodes exactly this
+    // condition — `o.draft && o.contacts.some((c) => c.sendable)` — so the import now matches it
+    // rather than approximating it.
+    if (org.draft && (org.contacts || []).some((c) => c.sendable)) {
       const draftContactId = derivedId('rc', org.draft.to.toLowerCase());
       const d = await q(
         `INSERT INTO research_outreach
