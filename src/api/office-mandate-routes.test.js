@@ -48,6 +48,15 @@ function reset(over = {}) {
     campaignsAbsent: false,
     stops: [],
     stopsThrow: null,
+    // Explicit defaults, because reset() only clears keys it names: a key set by one test and
+    // absent here would persist into the next, which makes test ORDER significant. That exact leak
+    // made the audit-failure test read 404 instead of 500, because a prior test's releaseModeRow
+    // was still null.
+    checkStopped: undefined,
+    checkStoppedThrows: null,
+    releaseModeRow: undefined,
+    releaseModeThrows: null,
+    decisionRecordThrows: null,
     members: [],
     attention: { overdue: [], unacknowledged: [] },
     exceptions: [],
@@ -101,6 +110,14 @@ install(SCOPE, {
     if (state.createObjectiveThrows) throw state.createObjectiveThrows;
     return state.createdObjective;
   },
+  setObjectiveReleaseMode: async (args) => {
+    state.calls.push({ fn: 'setObjectiveReleaseMode', args });
+    if (state.releaseModeThrows) throw state.releaseModeThrows;
+    return state.releaseModeRow === undefined
+      ? { id: args.id, status: 'active', release_mode: args.releaseMode,
+        company_id: args.companyId, previous_release_mode: 'explicit' }
+      : state.releaseModeRow;
+  },
   ceoSetObjectiveStatus: async (args) => {
     state.calls.push({ fn: 'ceoSetObjectiveStatus', args });
     return state.objectiveStatus;
@@ -123,6 +140,18 @@ install(SCOPE, {
 install(AUTONOMY, {
   // The kill switch, which is what actually stops a send. Read-only from this surface.
   listStops: async () => { state.calls.push({ fn: 'listStops' }); if (state.stopsThrow) throw state.stopsThrow; return state.stops; },
+  // THE COMMISSIONING PAGE'S ACTUAL QUESTION. Absent from this mock until 2026-12-15, which is
+  // why nothing caught that the route read a `.stopped` field that checkStopped never returns.
+  // The real contract: THE MATCHING STOP ROW, or null when the action may proceed.
+  recordAutonomyDecision: async (args) => {
+    state.calls.push({ fn: 'recordAutonomyDecision', args });
+    if (state.decisionRecordThrows) throw state.decisionRecordThrows;
+  },
+  checkStopped: async (scopes, opts) => {
+    state.calls.push({ fn: 'checkStopped', scopes, consequential: opts && opts.consequential });
+    if (state.checkStoppedThrows) throw state.checkStoppedThrows;
+    return state.checkStopped === undefined ? null : state.checkStopped;
+  },
   SCOPE_TYPES: ['global', 'company', 'agent', 'workflow', 'capability'],
   CAPABILITIES: ['email.send', 'whatsapp.send', 'llm.call'],
 });
@@ -273,9 +302,15 @@ test('every mandate route is behind authMiddleware and adminOnly', () => {
   // published, sendable contacts, by id. POST /office/mandate/campaigns/:id/prepare-outreach turns
   // held drafts into PENDING approvals under an ACTIVE campaign. Neither holds a transport; each
   // approval is still decided and released individually.
-  assert.equal(routes.length, 14,
-    'fourteen routes: two creates, two activations, one status change, four reads, one import, '
-    + 'one supplier-letter prepare, one discovery run-now, one attestation, one campaign prepare');
+  // THE FIFTEENTH DOOR is POST /office/mandate/objectives/:id/release-mode — Decision A. Until
+  // 2026-12-15 release_mode had read sites only, so the founder could authorize unattended release
+  // and have nowhere to record it. It grants and revokes the HUMAN-IN-THE-LOOP requirement only;
+  // the kill switch still decides whether anything sends at all, and the response states which
+  // stop is holding external email so a grant can never read as an activation.
+  assert.equal(routes.length, 15,
+    'fifteen routes: two creates, two activations, one status change, one release-mode decision, '
+    + 'four reads, one import, one supplier-letter prepare, one discovery run-now, one attestation, '
+    + 'one campaign prepare');
   for (const r of routes) {
     const names = r.stack.map((s) => s.handle.name);
     assert.ok(names.length >= 3,
@@ -1179,4 +1214,142 @@ test('a run that yields no company context refuses instead of importing', async 
   assert.equal(r.statusCode, 409);
   assert.equal(r.body.error, 'no_company_context');
   assert.equal(state.importCalls.length, 0);
+});
+
+// ── THE COMMISSIONING PAGE MUST BE ABLE TO REPORT A HOLD ────────────────────
+//
+// On 2026-12-15 production had fifteen stops in force, capability:email.send among them, and this
+// page reported all three capabilities as not-stopped. The route read `r.stopped`; checkStopped
+// returns THE MATCHING STOP ROW, which has no such field, so the expression was always false and
+// the matched stop's own reason sat beside it in `because` looking like a footnote.
+//
+// Nothing caught it because checkStopped was absent from this file's autonomy mock entirely, so
+// every existing assertion exercised the catch branch instead of the contract. These three pin
+// all three states against the real return shape.
+
+test('a matching stop is reported as STOPPED, and names which stop holds it', async () => {
+  reset({ checkStopped: { scope_type: 'capability', scope_key: 'email.send', reason: 'HELD until founder activation' } });
+  const r = await call('get', '/office/commercial/commissioning', { user: FOUNDER });
+  assert.equal(r.statusCode, 200);
+  const caps = r.body.capabilities;
+  assert.ok(caps.length >= 1, 'the page reports capabilities');
+  for (const c of caps) {
+    assert.equal(c.stopped, true, `${c.capability} must report stopped when a stop matches`);
+    assert.equal(c.stopped_by, 'capability:email.send');
+    assert.match(c.because, /HELD until founder activation/);
+  }
+});
+
+test('no matching stop is reported as not stopped, and names no holder', async () => {
+  reset({ checkStopped: null });
+  const r = await call('get', '/office/commercial/commissioning', { user: FOUNDER });
+  assert.equal(r.statusCode, 200);
+  for (const c of r.body.capabilities) {
+    assert.equal(c.stopped, false);
+    assert.equal(c.stopped_by, null);
+  }
+});
+
+// checkStopped RETURNS this rather than throwing, so the route's catch never sees it. Before the
+// fix an unknowable kill-state rendered as stopped:false — reported as permitted, which is the
+// one thing this surface promises never to do.
+test('an unknowable kill state is reported as unknown, never as permitted', async () => {
+  reset({ checkStopped: { scope_type: 'global', scope_key: '', reason: 'kill-state could not be determined', unknown: true } });
+  const r = await call('get', '/office/commercial/commissioning', { user: FOUNDER });
+  assert.equal(r.statusCode, 200);
+  for (const c of r.body.capabilities) {
+    assert.equal(c.stopped, null, 'unknown is null, not false');
+    assert.notEqual(c.stopped, false);
+    assert.match(c.because, /could not be determined/);
+  }
+});
+
+// ── DECISION A HAD NO DOOR ──────────────────────────────────────────────────
+//
+// release_mode had read sites only. The founder authorized unattended release on 2026-12-11 and
+// there was nowhere to record it: creation REFUSES a release_mode field (asserted above, and
+// rightly — accepting one there lifts the hold through the back door) and the only write in the
+// repository was a direct UPDATE in an acceptance fixture.
+
+test('Decision A: an active objective can be granted unattended release, and it is audited', async () => {
+  reset({ checkStopped: { scope_type: 'capability', scope_key: 'email.send', reason: 'HELD until founder activation' } });
+  const r = await call('post', '/office/mandate/objectives/:id/release-mode', {
+    params: { id: 'obj-abiozen-commercial-pipeline' },
+    body: { release_mode: 'on_approval', reason: 'Founder Decision A, authorized 2026-12-11' },
+    user: FOUNDER,
+  });
+  assert.equal(r.statusCode, 200);
+  assert.equal(r.body.objective.release_mode, 'on_approval');
+  assert.equal(r.body.decided_by, FOUNDER.email);
+
+  // companyId, never a ctx — an agent holds a context and would otherwise be able to promote its
+  // own objective to unattended release.
+  const c = state.calls.find((x) => x.fn === 'setObjectiveReleaseMode');
+  assert.ok(c, 'the scoped writer was called');
+  assert.equal(c.args.companyId, 'co-1');
+  assert.equal(c.args.actor, FOUNDER.email);
+  assert.equal(c.args.ctx, undefined, 'no context is passed to this writer');
+
+  const a = state.calls.find((x) => x.fn === 'recordAutonomyDecision');
+  assert.ok(a, 'the decision was recorded');
+  assert.equal(a.args.action, 'RELEASE_MODE_GRANTED');
+  assert.equal(a.args.scopeKey, 'obj-abiozen-commercial-pipeline');
+  assert.equal(a.args.detail.from, 'explicit');
+  assert.equal(a.args.detail.to, 'on_approval');
+
+  // THE POINT OF THE WHOLE FEATURE: granting unattended release does not release the hold.
+  assert.equal(r.body.external_communication_hold.held, true);
+  assert.equal(r.body.external_communication_hold.by, 'capability:email.send');
+});
+
+test('Decision A is reversible', async () => {
+  reset({});
+  const r = await call('post', '/office/mandate/objectives/:id/release-mode', {
+    params: { id: 'ob-1' },
+    body: { release_mode: 'explicit', reason: 'Revoking unattended release for review' },
+    user: FOUNDER,
+  });
+  assert.equal(r.statusCode, 200);
+  assert.equal(state.calls.find((x) => x.fn === 'recordAutonomyDecision').args.action, 'RELEASE_MODE_REVOKED');
+});
+
+test('Decision A refuses a non-active objective — a draft is not a licence to execute', async () => {
+  reset({ releaseModeRow: null });
+  const r = await call('post', '/office/mandate/objectives/:id/release-mode', {
+    params: { id: 'ob-draft' },
+    body: { release_mode: 'on_approval', reason: 'attempting to promote a draft objective' },
+    user: FOUNDER,
+  });
+  assert.equal(r.statusCode, 404);
+  assert.equal(r.body.code, 'no_active_objective');
+  assert.equal(state.calls.filter((x) => x.fn === 'recordAutonomyDecision').length, 0);
+});
+
+test('Decision A refuses a bad mode and a missing reason, and writes nothing', async () => {
+  for (const body of [
+    { release_mode: 'unattended', reason: 'a perfectly good reason here' },
+    { release_mode: 'on_approval', reason: 'short' },
+    { release_mode: 'on_approval' },
+  ]) {
+    reset({});
+    const r = await call('post', '/office/mandate/objectives/:id/release-mode', {
+      params: { id: 'ob-1' }, body, user: FOUNDER,
+    });
+    assert.equal(r.statusCode, 400, JSON.stringify(body));
+    assert.equal(state.calls.filter((x) => x.fn === 'setObjectiveReleaseMode').length, 0);
+  }
+});
+
+// An authorization whose audit row did not land is an authorization with no author anywhere. The
+// stop table gets its audit from a trigger; this column does not, so the request must fail.
+test('Decision A fails the request when the audit row cannot be written', async () => {
+  reset({ decisionRecordThrows: new Error('autonomy_events is unreachable') });
+  const r = await call('post', '/office/mandate/objectives/:id/release-mode', {
+    params: { id: 'ob-1' },
+    body: { release_mode: 'on_approval', reason: 'Founder Decision A, authorized 2026-12-11' },
+    user: FOUNDER,
+  });
+  assert.equal(r.statusCode, 500);
+  assert.equal(r.body.code, 'decision_not_recorded');
+  assert.match(r.body.detail, /unrecorded authorization/);
 });

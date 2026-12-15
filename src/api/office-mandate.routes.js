@@ -507,6 +507,93 @@ router.post('/office/mandate/objectives/:id/activate', authMiddleware, adminOnly
   }
 });
 
+// ── DECISION A: UNATTENDED RELEASE, GRANTED AND REVOKED FROM THE APPLICATION ─
+//
+// release_mode had READ SITES ONLY. The founder authorized Decision A on 2026-12-11 and there was
+// nowhere to record it: objective creation REFUSES a release_mode field on purpose (accepting one
+// there would lift the hold through the back door), and the only write in the repository was a
+// direct UPDATE inside an acceptance fixture. So this is the surface that was missing, not a new
+// authority — the authority was granted and had no door.
+//
+// IT IS NOT THE KILL SWITCH, and the response says so. capability:email.send decides whether
+// anything may send at all, human included; this decides only whether a human must release each
+// approved action. Both must permit a send. Promoting here while email.send is stopped changes
+// nothing about what leaves the building, which is the point: the founder can grant unattended
+// release in advance and still hold all external communication.
+//
+// Reversible by the same route, because a control that can only be turned on is not a control.
+router.post('/office/mandate/objectives/:id/release-mode', authMiddleware, adminOnly, async (req, res) => {
+  const actor = actorOf(req);
+  if (!actor) return res.status(401).json({ ok: false, code: 'no_authenticated_actor' });
+  const companyId = await resolveCompany(res);
+  if (!companyId) return;
+
+  const mode = String((req.body && req.body.release_mode) || '').trim();
+  if (!['explicit', 'on_approval'].includes(mode)) {
+    return res.status(400).json({ ok: false, code: 'bad_release_mode',
+      detail: "release_mode must be 'explicit' or 'on_approval'" });
+  }
+  const reason = String((req.body && req.body.reason) || '').trim();
+  if (reason.length < 10) {
+    return res.status(400).json({ ok: false, code: 'reason_required',
+      detail: 'a reason of at least 10 characters is required: this is an authorization, and the '
+        + 'audit row is the only place its author is recorded' });
+  }
+
+  const AUT = require('../lib/autonomy');
+  try {
+    // companyId, never a context: an agent holds a context and could otherwise promote its own
+    // objective to unattended release. See the K2 note on setObjectiveReleaseMode.
+    const row = await scope.setObjectiveReleaseMode({
+      companyId, id: req.params.id, releaseMode: mode, actor,
+    }, { query });
+    if (!row) {
+      return res.status(404).json({ ok: false, code: 'no_active_objective',
+        detail: `${req.params.id} is not an ACTIVE objective for this company. A draft or paused `
+          + 'objective is not a licence to execute, so it cannot be granted unattended release.' });
+    }
+
+    // Awaited, and a failure FAILS THE REQUEST. The stop table gets its audit from a trigger; this
+    // column does not, so an unrecorded grant would be an authorization with no author anywhere.
+    try {
+      await AUT.recordAutonomyDecision({
+        action: mode === 'on_approval' ? 'RELEASE_MODE_GRANTED' : 'RELEASE_MODE_REVOKED',
+        scopeType: 'objective',
+        scopeKey: row.id,
+        reason,
+        actor,
+        detail: { from: row.previous_release_mode || null, to: row.release_mode, company_id: companyId },
+        deps: { query },
+      });
+    } catch (e) {
+      return res.status(500).json({ ok: false, code: 'decision_not_recorded',
+        detail: `the objective was updated to ${row.release_mode} but the audit row could not be `
+          + `written (${e.message}). Reporting failure rather than an unrecorded authorization.` });
+    }
+
+    const stop = await AUT.checkStopped(
+      { company: 'abiozen', workflow: 'governed-rfq-release', capability: 'email.send' },
+      { consequential: true, deps: { query } },
+    ).catch(() => null);
+
+    return res.json({
+      ok: true,
+      objective: row,
+      decided_by: actor,
+      external_communication_hold: stop
+        ? { held: true, by: `${stop.scope_type}:${stop.scope_key}`, reason: stop.reason }
+        : { held: false, by: null,
+          reason: 'NOTHING IS HOLDING EXTERNAL EMAIL. This route did not change that and cannot.' },
+      note: mode === 'on_approval'
+        ? 'An enacted standing policy may now release approved actions on this objective with no '
+          + 'human. The kill switch is unchanged and still decides whether anything sends at all.'
+        : 'Every approved action on this objective again requires an explicit human release.',
+    });
+  } catch (e) {
+    return res.status(500).json({ ok: false, code: 'release_mode_failed', error: e.message });
+  }
+});
+
 // ── PAUSING AN OBJECTIVE WAS NOT REACHABLE FROM THE APPLICATION ────────────
 //
 // The route above hardcodes `status: 'active'`. ceoSetObjectiveStatus accepts the whole CEO
@@ -1201,8 +1288,42 @@ router.get('/office/commercial/commissioning', authMiddleware, adminOnly, async 
   const ask = async (label, scopes, consequential, note) => {
     try {
       const r = await AUT.checkStopped(scopes, { consequential, deps });
-      return { capability: label, stopped: !!(r && r.stopped),
-        because: (r && (r.reason || r.because)) || null, scopes, note };
+
+      // ── WHY THIS READS `!!r` AND NOT `r.stopped` ─────────────────────────
+      //
+      // checkStopped returns THE MATCHING STOP ROW — { scope_type, scope_key, reason, unknown? }
+      // — or null when the action may proceed. Its own docstring says so. A stop row has no
+      // `.stopped` field, so the previous `!!(r && r.stopped)` was ALWAYS false: on 2026-12-15
+      // this page reported all three capabilities as not-stopped while fifteen stops were in
+      // force, including capability:email.send, with the matched stop's own reason sitting
+      // beside it in `because` reading like an explanatory note.
+      //
+      // That is the worst direction for the one surface whose job is to show whether the HOLD is
+      // on: it cannot report a hold at all, and it fails looking permissive.
+      //
+      // The unknown case is the same bug twice. checkStopped RETURNS { unknown: true } for an
+      // unknowable kill-state rather than throwing, so the catch below never saw it and it also
+      // rendered as stopped:false — flatly contradicting this function's own promise that a
+      // guard which cannot be evaluated is reported as unknown, never as permitted.
+      if (r && r.unknown) {
+        return {
+          capability: label,
+          stopped: null,
+          because: r.reason || 'the kill state could not be determined',
+          scopes,
+          note,
+        };
+      }
+      return {
+        capability: label,
+        stopped: !!r,
+        because: (r && (r.reason || r.because)) || null,
+        // WHICH stop holds it. Without this the founder sees "stopped" and still has to go
+        // read the stop list to learn whether it is the one he meant to leave in place.
+        stopped_by: r ? `${r.scope_type}:${r.scope_key}` : null,
+        scopes,
+        note,
+      };
     } catch (e) {
       // A guard that cannot be evaluated is reported as unknown, never as permitted. Treating an
       // unreadable guard as "fine" is how a hold stops being a hold.

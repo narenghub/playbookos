@@ -238,6 +238,66 @@ async function setObjectiveStatus(ctx, { id, status }, deps = {}) {
   return res.rows[0] || null;
 }
 
+// ── DECISION A: WHETHER AN OBJECTIVE MAY RELEASE WITHOUT A HUMAN ────────────
+//
+// `release_mode` is the difference between "a human releases each approved action" (explicit) and
+// "an enacted standing policy may release it unattended" (on_approval). It is NOT the kill switch:
+// capability:email.send decides whether anything may send at all, human included, and nothing here
+// touches it. Both controls must permit a send; this one only ever decides the human-in-the-loop
+// question.
+//
+// Until 2026-12-15 this column had READ SITES ONLY — no write path existed anywhere in the API,
+// and `POST /office/mandate/objectives` deliberately REFUSES a release_mode field because
+// accepting one on creation would lift the hold through the back door. So the founder could
+// authorize Decision A and have nowhere to record it, which is why the only existing write was a
+// direct UPDATE in an acceptance fixture.
+//
+// ── WHY ACTIVE ONLY ─────────────────────────────────────────────────────────
+//
+// A draft or paused objective is not a licence to execute. Promoting one would pre-authorize
+// unattended sending for work that is not running, and the promotion would then take effect
+// silently at some later activation that nobody connected to this decision. Requiring `active`
+// makes the promotion a decision about something happening now.
+//
+// ── WHY THIS TAKES A companyId AND NOT A CONTEXT (K2) ───────────────────────
+//
+// The first draft of this function took a ctx, like setObjectiveStatus. That was wrong, and the
+// reason is written two functions up: an agent-reachable path HOLDS a context and can never
+// express a company, so taking a ctx is precisely what lets an agent change its own objective.
+// Activation already refuses to be reachable that way. Granting unattended release is strictly
+// more dangerous than activating — an agent that could promote its own objective to 'on_approval'
+// would be authorizing itself to send with no human — so it follows the same rule, and harder:
+// an actor is mandatory, as it is for activation, because an authorization with no author has no
+// authority behind it.
+//
+// Returns null when no ACTIVE objective with that id exists for this company — a caller must not
+// read that as success. Scoped by company AND id, so a correct id under the wrong company matches
+// nothing rather than reaching another tenant's row.
+async function setObjectiveReleaseMode({ companyId, id, releaseMode, actor }, deps = {}) {
+  if (!companyId) throw new Error('setObjectiveReleaseMode requires a companyId: see K2 above');
+  if (!id) throw new Error('setObjectiveReleaseMode requires an objective id');
+  if (!actor) {
+    throw new Error('setObjectiveReleaseMode requires an actor: releasing without a human is an '
+      + 'authorization, and one with no author has no authority behind it');
+  }
+  if (!['explicit', 'on_approval'].includes(releaseMode)) {
+    throw new Error(`bad release mode: ${releaseMode}`);
+  }
+  // The PREVIOUS value comes back from the same statement rather than a read before it. A separate
+  // SELECT could observe a value that another writer changed before this UPDATE landed, and the
+  // audit would then record a transition that never happened.
+  const res = await q(deps)(
+    `UPDATE objectives o
+        SET release_mode = $3, updated_at = NOW()
+       FROM (SELECT id, release_mode FROM objectives WHERE company_id = $1 AND id = $2) prev
+      WHERE o.company_id = $1 AND o.id = $2 AND o.status = 'active' AND prev.id = o.id
+      RETURNING o.id, o.status, o.release_mode, o.company_id,
+                prev.release_mode AS previous_release_mode`,
+    [companyId, id, releaseMode]
+  );
+  return res.rows[0] || null;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Reads. Each one is scoped by the context's company and by nothing the caller passed.
 // ---------------------------------------------------------------------------------------------
@@ -1592,7 +1652,8 @@ module.exports = {
   verifyReleasedApprovalForDigest, approvalsForReview, approvalForReview,
   bootstrapObjectiveForContext, bootstrapApprovalForExecution, bootstrapApprovalOwner,
   rfqApprovalsForEligibility,
-  createObjective, setObjectiveStatus, ceoSetObjectiveStatus, activeObjectivesForApproval,
+  createObjective, setObjectiveStatus, ceoSetObjectiveStatus, setObjectiveReleaseMode,
+  activeObjectivesForApproval,
   listObjectives, getObjective, listOpenExceptions, listPendingApprovals, spendToday, listOutcomes,
   recordCost, openException, resolveException, requestApproval, decideApproval, supersedeApproval,
   recordOutcome,
