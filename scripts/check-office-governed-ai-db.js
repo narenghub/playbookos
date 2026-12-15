@@ -141,6 +141,11 @@ globalThis.fetch = async (u, opts) => {
   try {
     await migrateRuns(q);
     await migrateOffice(q);
+    // release() now revalidates any standing-policy authorization before the claim, which reads
+    // office_autonomy_policies and office_autonomy_policy_events. Absent, that read fails closed
+    // and EVERY release refuses — which is how this harness first reported 'the mailer was called
+    // 0 times'. The harness must model the schema the chokepoint actually reads.
+    await require('../src/lib/office/autonomy-policy').migrateAutonomyPolicy({ query: q });
     await require('../src/lib/autonomy').migrateAutonomy(q);
     ok('schema applied (runs + office + autonomy)');
 

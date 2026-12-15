@@ -91,6 +91,11 @@ const digestOf = (p) => crypto.createHash('sha256').update(canonical(p)).digest(
   try {
     await require('../src/lib/runs').migrateRuns(q);
     await require('../src/lib/office/schema').migrateOffice(q);
+    // release() now revalidates any standing-policy authorization before the claim, which reads
+    // office_autonomy_policies and office_autonomy_policy_events. Absent, that read fails closed
+    // and EVERY release refuses — which is how this harness first reported 'the mailer was called
+    // 0 times'. The harness must model the schema the chokepoint actually reads.
+    await require('../src/lib/office/autonomy-policy').migrateAutonomyPolicy({ query: q });
     await q(`CREATE TABLE IF NOT EXISTS supplier_outreach_log (
       id TEXT PRIMARY KEY, rfq_id TEXT, supplier_id TEXT, email_sent_to TEXT, email_subject TEXT,
       email_body TEXT, sent_at TEXT, replied_at TEXT, reply_text TEXT, status TEXT DEFAULT 'sent')`);

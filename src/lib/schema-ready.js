@@ -79,6 +79,35 @@ const REQUIRED_TABLES = Object.freeze([
   // /health above.
   'invoices', 'payments', 'commercial_fulfillments',
   'agent_company_assignments', 'financial_reconciliation_tasks',
+
+  // ── 2026-12-15: THE SAME LESSON, A THIRD TIME, AND THIS TIME WE CAUSED IT ──
+  //
+  // Standing-policy autonomy was wired into the approval path, and that wiring put these two
+  // tables on the UNIVERSAL route rather than a policy-only one:
+  //
+  //   • office/scope.js::requestApproval now offers every new approval to the policy, which reads
+  //     office_autonomy_policies on EVERY approval creation, human-approved included.
+  //   • office/approval.js::release now revalidates the authorization before the claim, which reads
+  //     office_autonomy_policy_events on EVERY release.
+  //
+  // Both reads FAIL CLOSED, correctly: "we cannot tell whether a policy authorized this" must not
+  // resolve to "assume a human did". But fail-closed on a missing table means boot SUCCEEDS and
+  // then every consequential release refuses — a silent, total outage of the approval path, which
+  // is precisely the runtime-surprise class the required list exists to turn into a loud refusal.
+  //
+  // They were in NOT_REQUIRED_TABLES below, written in this file on 2026-12-14, and that statement
+  // became false the moment the wiring landed. It is the money-table finding again: THE GATE WAS
+  // NOT MISSING, THE LIST WAS — except the first two were inherited and this one is ours.
+  //
+  // SAFE TO REQUIRE: migrate-all SCHEMA_STEPS carries "office autonomy policies" with
+  // required: true, and both environments have applied all 77 steps (production ledger ≥ 60,
+  // RELEASE_MIGRATION_OK, boot verified ready). Promoting a table that does not exist would make
+  // boot refuse, so the order matters: presence established first, promotion second.
+  //
+  // office_autonomy_policy_usage stays OUT, deliberately: it is claimed only once a policy covers
+  // an action, so it is one step off the universal path. If usage claiming ever moves onto it,
+  // this note is the precedent for promoting that one too.
+  'office_autonomy_policies', 'office_autonomy_policy_events',
 ]);
 
 // Tables an office migration creates that boot does NOT require — the other half of the decision.
@@ -109,7 +138,7 @@ const NOT_REQUIRED_TABLES = Object.freeze([
   // Autonomy policy. The stop controls read these, and their absence is reported by the advisory
   // rows rather than by refusing to boot — deliberately: a server that will not start cannot be
   // told to stop, so the kill switch must not depend on its own table being present.
-  'office_autonomy_policies', 'office_autonomy_policy_events', 'office_autonomy_policy_usage',
+  'office_autonomy_policy_usage',
   // Campaign machinery. External communication is held, so these are inert by design; when they
   // are activated the send path checks them itself.
   'office_campaigns', 'office_campaign_sends', 'office_campaign_events',

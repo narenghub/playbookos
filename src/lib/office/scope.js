@@ -412,7 +412,36 @@ async function resolveException(ctx, { id, resolvedBy, resolution }, deps = {}) 
   return res.rows[0] || null;
 }
 
-async function requestApproval(ctx, { id, runId, actionKind, actionPayload, reason, ownerUserId }, deps = {}) {
+// ── STANDING POLICY, CONNECTED TO THE PATH THAT CREATES APPROVALS ───────────
+//
+// `considerForAutoApproval` in autonomy-policy.js was complete before today — stop check,
+// kill-state refusal, monetary ceiling, atomic daily and cumulative usage claims, business-action
+// limits, give-back on every failure path, and a decision written through this module's own
+// `decideApproval` so the audit names both the policy and the human whose authority it runs on.
+//
+// IT HAD NO CALLERS. Not one, outside its own tests. A founder could enact a standing policy and
+// every routine action would still wait for an individual approval, because nothing ever asked the
+// policy. The capability existed and delivered nothing — the same shape as a readiness list that
+// names no tables and a transport that exits 0 having done nothing.
+//
+// This is the call. It is deliberately the ONLY change:
+//
+//   · No executor is touched. `execute.js` still requires status='approved', an unclaimed release,
+//     an active objective, a release_mode it recognises, and a kill-switch check before any claim.
+//     Those six refusals are untouched, so there is no bypass — what changes is the BASIS on which
+//     an approval reaches 'approved', not what an approved action may then do.
+//   · No transport is touched. email-gate.js still gates every send.
+//   · Required lazily. autonomy-policy.js requires THIS module at load time, so requiring it back
+//     at load time would close a cycle; the same lazy pattern the budget ceiling already uses.
+//   · Never throws. If consideration fails for any reason the approval stays pending, which is a
+//     human escalation — the safe direction, and the one the founder's workflow ends with.
+//
+// `agent` is forwarded because withinBounds refuses an agent-restricted policy when no agent is
+// supplied ('agent_not_supplied_so_restriction_unprovable'). A caller that omits it gets the
+// refusal, not an exemption.
+async function requestApproval(
+  ctx, { id, runId, actionKind, actionPayload, reason, ownerUserId, agent = null }, deps = {}
+) {
   assertContext(ctx);
   const res = await q(deps)(
     `INSERT INTO office_approvals
@@ -421,7 +450,21 @@ async function requestApproval(ctx, { id, runId, actionKind, actionPayload, reas
     [id, ctx.companyId, runId, ctx.objectiveId || null, actionKind,
      JSON.stringify(actionPayload ?? {}), reason, ownerUserId ?? null]
   );
-  return res.rows[0];
+  const row = res.rows[0];
+
+  let policy = { autoApproved: false, reason: 'not_considered' };
+  try {
+    // eslint-disable-next-line global-require
+    const POLICY = require('./autonomy-policy');
+    policy = await POLICY.considerForAutoApproval(ctx, { approvalId: row.id, agent }, deps);
+  } catch (e) {
+    policy = { autoApproved: false, reason: 'consideration_failed', detail: e.message };
+  }
+
+  // The status is re-read from the decision rather than assumed: considerForAutoApproval writes
+  // through decideApproval, so reporting the INSERT's 'pending' after a successful auto-approval
+  // would hand the caller a stale answer about the row it just created.
+  return { ...row, status: policy && policy.autoApproved ? 'approved' : row.status, policy };
 }
 
 // ── SUPERSESSION: THE ONE NEW TRANSITION, AND NOTHING WIDER ─────────────────
