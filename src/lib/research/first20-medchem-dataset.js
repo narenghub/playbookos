@@ -31,7 +31,12 @@ const READ_ON = '2026-12-13';
 
 const { FOOTER } = require('./first20-dataset');
 
-const SIGN = 'Naren Boda, CEO, Abiozen LLC';
+// Director, not CEO. The founder's business card says Director and his standing instruction is
+// that outreach signatures match the card rather than the CEO title. Confirmed 2026-12-15 for
+// this campaign. SIGN is interpolated into every draft body at definition time, so changing it
+// here changes every draft; stored drafts are corrected by a re-import, whose insert is
+// ON CONFLICT (contact_id) DO UPDATE SET subject, body.
+const SIGN = 'Naren Boda, Director, Abiozen LLC';
 const POSITION = 'Abiozen is a US-based scientific sourcing and custom synthesis solutions provider';
 
 const ORGS = [
@@ -408,15 +413,25 @@ ${SIGN}`,
 // emails per business day, twenty in total, fourteen days from activation.
 const CAMPAIGN = Object.freeze({
   name: 'Abiozen First-20 medicinal chemistry pilot',
-  maxTotal: 20,
+  // 24, not 20. 20 was set when the set was 14 contacts at ONE touch. The set is now 12 at two
+  // touches, and 12 x 2 = 24: at 20 the total binds before the per-recipient cap does, so four
+  // recipients would be first-touch-only, chosen by whatever order the worker ran in. 24 makes
+  // "2 touches per recipient" true for every recipient rather than most. Founder-approved
+  // 2026-12-15. These are ceilings, not targets.
+  maxTotal: 24,
   maxPerDay: 5,
-  maxTouchesPerRecipient: 1,
+  // 2, per the founder's directive of 2026-12-15, repeated across three messages. The dataset
+  // shipped 1, which forbids any follow-up at all — and a follow-up is the thing item 5 asks to
+  // schedule, so at 1 there is no second touch to schedule and the capability is dead by
+  // configuration rather than by decision. Cessation on reply or opt-out is enforced
+  // separately, by suppression and the cross-campaign interval, not by this cap.
+  maxTouchesPerRecipient: 2,
   durationDays: 14,
   businessDaysOnly: true,
   automaticFollowup: false,
   senderIdentity: 'sales@abiozen.com',
   senderName: 'Naren Boda',
-  senderTitle: 'CEO',
+  senderTitle: 'Director',
 });
 
 const REJECTED = [];

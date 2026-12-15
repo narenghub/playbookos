@@ -44,7 +44,10 @@ test('no draft makes a claim the capability registry cannot support', () => {
 test('every draft carries the approved positioning and the preferred signatory', () => {
   for (const [o, d] of allDrafts()) {
     assert.match(d.body, /US-based scientific sourcing/, `${o.key}: positioning missing`);
-    assert.ok(d.body.includes('Naren Boda, CEO, Abiozen LLC'), `${o.key}: signatory missing`);
+    // Director, not CEO: the founder's card says Director and his standing instruction is that
+    // outreach signatures match the card. Confirmed for this campaign 2026-12-15.
+    assert.ok(d.body.includes('Naren Boda, Director, Abiozen LLC'), `${o.key}: signatory missing`);
+    assert.ok(!d.body.includes('CEO'), `${o.key}: the CEO title must not appear in outreach`);
   }
 });
 
@@ -54,10 +57,10 @@ test('the footer is the shared one: Chicago address and a permanent opt-out, no 
   assert.ok(!/Buffalo Grove/.test(D.FOOTER));
 });
 
-test('the campaign is one touch, five a day on business days, no automatic follow-up, fourteen days', () => {
-  assert.strictEqual(D.CAMPAIGN.maxTouchesPerRecipient, 1);
+test('the campaign is two touches, five a day on business days, fourteen days, and its total covers every recipient', () => {
+  assert.strictEqual(D.CAMPAIGN.maxTouchesPerRecipient, 2);
   assert.strictEqual(D.CAMPAIGN.maxPerDay, 5);
-  assert.strictEqual(D.CAMPAIGN.maxTotal, 20);
+  assert.strictEqual(D.CAMPAIGN.maxTotal, 24);
   assert.strictEqual(D.CAMPAIGN.durationDays, 14);
   assert.strictEqual(D.CAMPAIGN.businessDaysOnly, true);
   assert.strictEqual(D.CAMPAIGN.automaticFollowup, false);
