@@ -387,7 +387,7 @@ function computeFinancials(entries) {
 /** The underwriting that justified the deal, re-run at the actual purchase price for a like-for-like projection. */
 async function projectionFor(q, holding) {
   const uw = await one(q, `SELECT id, inputs, result FROM estatenex_offer_analyses WHERE property_id = $1 AND engine_version LIKE 'underwriting.%'
-                           AND created_at <= COALESCE((SELECT acquired_on FROM estatenex_property_holdings WHERE id = $2)::timestamptz + INTERVAL '1 day', NOW())
+                           AND created_at <= COALESCE(((SELECT acquired_on FROM estatenex_property_holdings WHERE id = $2) + 1)::timestamp AT TIME ZONE 'America/Chicago', NOW())
                            ORDER BY id DESC LIMIT 1`, [holding.property_id, holding.id]);
   if (!uw) return null;
   const price = holding.acquisition_price != null ? Math.round(Number(holding.acquisition_price) * 100) : null;
