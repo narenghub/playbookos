@@ -3071,6 +3071,18 @@ module.exports = {
     defaultDeny: false,
   },
   {
+    key: 'estatenex.imports.listings',
+    label: "Import listed bank/agency inventory (CSV) — POST /api/estatenex/imports/listings",
+    domain: 'estatenex',
+    surface: 'api_route',
+    ref: "POST /api/estatenex/imports/listings",
+    cost: 'free',
+    spend: [],
+    dangerous: false,
+    implies: [],
+    defaultDeny: true,
+  },
+  {
     key: 'estatenex.imports.lis_pendens',
     label: "Import recorded lis pendens (CSV) — POST /api/estatenex/imports/lis-pendens",
     domain: 'estatenex',

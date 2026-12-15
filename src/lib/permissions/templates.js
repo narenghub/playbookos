@@ -70,6 +70,7 @@ module.exports = {
     grants: [
       'estatenex.imports.auctions',
       'estatenex.imports.lis_pendens',
+      'estatenex.imports.listings',
       'estatenex.comparable_sales.add',
       'estatenex.imports.report',
       'estatenex.sources.access_review',
@@ -414,6 +415,7 @@ module.exports = {
     grants: [
       'estatenex.imports.auctions',
       'estatenex.imports.lis_pendens',
+      'estatenex.imports.listings',
       'estatenex.comparable_sales.add',
       'estatenex.imports.report',
       'estatenex.sources.access_review',
