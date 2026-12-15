@@ -27,8 +27,33 @@
 // it makes "I forgot entirely" impossible, which is the common failure, and leaves "I called it
 // wrongly" to review and to the unit tests.
 //
-// Wiring the recheck inside `release()` itself would make it structural and this check
-// unnecessary. That change belongs to the owner of the shared approval path; until then, this.
+// ── 2026-12-15: THE STRUCTURAL FIX LANDED, AND THIS CHECK NOW ASSERTS IT ────
+//
+// The paragraph that stood here said: "Wiring the recheck inside `release()` itself would make it
+// structural and this check unnecessary. That change belongs to the owner of the shared approval
+// path; until then, this." That wiring is now in `src/lib/office/approval.js::release()`, which is
+// that module's documented single route to execution and already had five independent callers.
+//
+// This check was NOT deleted and NOT weakened, and the distinction matters because the first real
+// caller of `considerForAutoApproval` is what tripped it. What it asserted — that authorization and
+// recheck sit in the same module — turned out to encode a hypothesis written when there were ZERO
+// callers: that the two would co-locate. They do not. Authorization happens when the approval is
+// CREATED (`scope.requestApproval`) and release happens later at the chokepoint, which is the whole
+// point of a prepare → approve → release module. The rule could only be satisfied by co-locating
+// them, which is wrong, or by calling the recheck in a module that releases nothing, which is
+// ceremony.
+//
+// So the check now makes a STRICTLY STRONGER claim. Before, it would have passed a repository in
+// which `release()` never revalidated at all, so long as nobody called the authorization. It now
+// fails that repository. The per-module pairing rule and all six of its negative controls are
+// unchanged; a module that authorizes AND releases must still pair them in place. The one
+// exemption added is narrow, named, and CONDITIONAL on the structural assertion passing — remove
+// the recheck from `release()` and the exemption stops applying.
+//
+// What it still cannot do is prove the verdict is honoured. That is now covered by
+// `src/lib/office/approval-policy-release.test.js`, which drives the real `release()` against
+// revoked, paused, deleted, expired, digest-altered and stopped policies and asserts it does not
+// release — with a positive control, so the suite can fail.
 'use strict';
 
 const fs = require('fs');
@@ -122,9 +147,72 @@ if (api) {
   }
 }
 
-const v = violations(files, ROOT);
+// ── THE STRUCTURAL ASSERTION ─────────────────────────────────────────────────
+//
+// `release()` is the documented single route to execution. If the recheck lives there, every
+// caller inherits it and a sixth caller cannot forget it. Two properties are asserted, because
+// presence alone is not enough: §2 asks for the recheck "immediately before consequential
+// execution", and a recheck issued AFTER the claim reports a correct verdict about an action that
+// has already been released.
+const CHOKEPOINT = path.join('src', 'lib', 'office', 'approval.js');
+const CLAIM = 'claimApprovalRelease';
+
+function chokepointState(src) {
+  const c = code(src);
+  const iCheck = c.search(new RegExp(`${RECHECK}\\s*\\(`));
+  const iClaim = c.search(new RegExp(`${CLAIM}\\s*\\(`));
+  return {
+    hasRecheck: iCheck >= 0,
+    hasClaim: iClaim >= 0,
+    ordered: iCheck >= 0 && iClaim >= 0 && iCheck < iClaim,
+  };
+}
+
+let structural = false;
+{
+  const abs = path.join(ROOT, CHOKEPOINT);
+  let src = null;
+  try { src = fs.readFileSync(abs, 'utf8'); } catch (e) {
+    bad(`could not read the release chokepoint ${CHOKEPOINT}`, e.message);
+  }
+  if (src !== null) {
+    const st = chokepointState(src);
+    if (!st.hasClaim) {
+      // If the claim moved, this assertion is measuring nothing and must say so rather than pass.
+      bad(`${CHOKEPOINT} no longer calls ${CLAIM}() — this assertion can no longer locate the `
+        + 'point of no return and would pass vacuously');
+    } else if (!st.hasRecheck) {
+      bad(`${CHOKEPOINT}::release() does not call ${RECHECK}()`,
+        'Every policy-authorized action would execute on the strength of a row that says '
+        + '"approved", even after the authorizing policy was revoked, paused or expired.');
+    } else if (!st.ordered) {
+      bad(`${CHOKEPOINT} calls ${RECHECK}() AFTER ${CLAIM}()`,
+        '§2 requires the recheck immediately BEFORE consequential execution. A recheck after the '
+        + 'claim reports a correct verdict about an action already released.');
+    } else {
+      structural = true;
+      ok(`${CHOKEPOINT}::release() calls ${RECHECK}() before ${CLAIM}() — the recheck is structural`);
+    }
+  }
+}
+
+// ── THE ONE EXEMPTION THE STRUCTURAL FIX EARNS ───────────────────────────────
+//
+// `scope.js` offers each newly created approval to the policy, and releases nothing. Its actions
+// can only reach execution through the chokepoint above, which rechecks. The exemption is
+// conditional: if the structural assertion failed, nothing is exempt and the original per-module
+// rule applies to every caller.
+const COVERED_BY_CHOKEPOINT = structural
+  ? new Set([path.join('src', 'lib', 'office', 'scope.js')])
+  : new Set();
+if (structural && COVERED_BY_CHOKEPOINT.size) {
+  ok(`${COVERED_BY_CHOKEPOINT.size} authorizing module(s) exempt: they release nothing and must `
+    + 'pass through the chokepoint');
+}
+
+const v = violations(files, ROOT).filter((rel) => !COVERED_BY_CHOKEPOINT.has(rel));
 if (!v.length) {
-  ok(`every caller of ${AUTHORIZE}() also calls ${RECHECK}()`);
+  ok(`every caller of ${AUTHORIZE}() either calls ${RECHECK}() or releases only via the chokepoint`);
 } else {
   bad(`${v.length} module(s) take policy authorization without rechecking it before release`,
     `${v.join('\n')}\n\n`
@@ -192,6 +280,42 @@ try {
     ok('negative control: naming the authorization without calling it is NOT a caller');
   } else {
     bad('negative control FAILED: a mention was treated as a call');
+  }
+
+  // ── controls for the STRUCTURAL assertion ──────────────────────────────────
+  //
+  // The assertion above reads one real file, so on its own it cannot distinguish "the chokepoint
+  // is correctly wired" from "my matcher finds anything". These three bodies are the three
+  // outcomes it must tell apart.
+  const chokeGood = `async function release(ctx, { approvalId }) {\n`
+    + `  const chk = await POLICY.${RECHECK}(ctx, { approvalId }, deps);\n`
+    + `  if (!chk.valid) return { released: false };\n`
+    + `  const r = await scope.${CLAIM}(ctx, { approvalId }, deps);\n  return r;\n}\n`;
+  const chokeMissing = `async function release(ctx, { approvalId }) {\n`
+    + `  const r = await scope.${CLAIM}(ctx, { approvalId }, deps);\n  return r;\n}\n`;
+  const chokeLate = `async function release(ctx, { approvalId }) {\n`
+    + `  const r = await scope.${CLAIM}(ctx, { approvalId }, deps);\n`
+    + `  const chk = await POLICY.${RECHECK}(ctx, { approvalId }, deps);\n`
+    + `  return chk.valid ? r : null;\n}\n`;
+  const chokeCommented = `async function release(ctx, { approvalId }) {\n`
+    + `  // const chk = await POLICY.${RECHECK}(ctx, { approvalId }, deps);\n`
+    + `  const r = await scope.${CLAIM}(ctx, { approvalId }, deps);\n  return r;\n}\n`;
+
+  const g = chokepointState(chokeGood);
+  if (g.hasRecheck && g.hasClaim && g.ordered) ok('negative control: a correctly wired chokepoint IS recognised');
+  else bad('negative control FAILED: a correctly wired chokepoint was not recognised');
+
+  if (!chokepointState(chokeMissing).hasRecheck) ok('negative control: a chokepoint with NO recheck IS detected');
+  else bad('negative control FAILED: a chokepoint with no recheck was accepted');
+
+  const l = chokepointState(chokeLate);
+  if (l.hasRecheck && !l.ordered) ok('negative control: a recheck AFTER the claim IS detected');
+  else bad('negative control FAILED: a recheck after the claim was accepted as correctly ordered');
+
+  if (!chokepointState(chokeCommented).hasRecheck) {
+    ok('negative control: a COMMENTED-OUT recheck in the chokepoint IS detected');
+  } else {
+    bad('negative control FAILED: a commented-out chokepoint recheck was accepted as present');
   }
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
