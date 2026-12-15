@@ -234,3 +234,46 @@ test('the readiness check runs SELECTs only — boot holds no DDL', async () => 
       `the readiness check issued a non-SELECT, which would require the application to hold DDL: ${sql.slice(0, 60)}`);
   }
 });
+
+// ── A DRAFT OBJECTIVE IS AS DISABLING AS AN ABSENT ONE ──────────────────────
+//
+// Both advisory probes matched on `id` alone, so a DRAFT row satisfied them and the advisory fell
+// silent at the precise moment it had something to say. `seed-commercial-objective.js --apply`
+// creates the row as a draft and `--activate` is a separate step, so that state is the normal way
+// to arrive, not an exotic one — and `discovery-run.js` refuses against a draft objective exactly
+// as it refuses against a missing one.
+//
+// Asserting the generated SQL rather than only the constant: a `status = 'active'` sitting in the
+// literal proves nothing if the clause never reaches the query. This records every probe and reads
+// the one that was actually issued.
+test('both objective advisories probe for ACTIVE status, not mere existence', async () => {
+  const probes = [];
+  const q = async (sql, params = []) => {
+    const flat = String(sql).replace(/\s+/g, ' ').trim();
+    // Matched on the objective ID rather than the table name. check-office-scope-discipline.js
+    // flags a kernel table in SQL-shaped text outside the accessor and, unlike the pairing checker,
+    // does NOT strip comments first — so the earlier version of this very comment tripped it by
+    // quoting the clause it was explaining. Both advisory rows reference an obj-abiozen-* id, which
+    // is also the more precise predicate: another query against the same table no longer matches.
+    if (/obj-abiozen-/.test(flat)) {
+      probes.push(flat);
+      // Model a row that EXISTS but is a draft: present only if status is not demanded.
+      return { rows: [{ present: !/status = 'active'/.test(flat) }] };
+    }
+    return fakeQuery({})(sql, params);
+  };
+
+  const r = await SR.check(q);
+
+  assert.strictEqual(probes.length, 2, `expected two objective probes, got ${probes.length}`);
+  for (const id of ['obj-abiozen-federal-contracts', 'obj-abiozen-commercial-pipeline']) {
+    const p = probes.find((s) => s.includes(id));
+    assert.ok(p, `no probe was issued for ${id}`);
+    assert.match(p, /status = 'active'/, `${id} is probed on existence alone, so a draft row silences it`);
+  }
+
+  // The boot is still not blocked — an objective is a governance decision, and failing the deploy
+  // on one pushes whoever is on call to seed it blindly.
+  assert.strictEqual(r.ready, true, 'a draft objective blocked the boot');
+  assert.strictEqual(r.advisories.length, 2, 'a draft objective was reported as healthy');
+});

@@ -176,7 +176,33 @@ test('AGENT RESTRICTION: wrong agent refused, missing agent refused, named agent
 test('action kind is exact membership, never a prefix match', () => {
   const r = policy.withinBounds({ actionKind: 'email.send.bulk', payload: {}, policy: makePolicy(), now: NOW });
   assert.equal(r.within, false, 'email.send must not authorize email.send.bulk');
-  assert.equal(r.reason, 'action_kind_not_declared');
+  // The REASON changed on 2026-12-15 and the property did not. Matching now resolves the kind to
+  // the capability it acts through, because policies are declared over stoppable capabilities while
+  // approvals carry business kinds — so `email.send.bulk` is refused one step earlier, for having
+  // no declared capability at all, rather than for being absent from the list. That is the stricter
+  // of the two refusals: an unrecognised kind cannot be folded into a neighbouring policy by
+  // resembling its name. The assertion names the kind so a silent default would fail it.
+  assert.equal(r.reason, 'action_kind_has_no_declared_capability:email.send.bulk');
+});
+
+test('a business action kind matches a policy over the capability it acts through', () => {
+  // The other half of the same change, and the reason it exists: before it, no policy could cover
+  // any approval this system creates — every real approval carries a business kind and
+  // proposePolicy refuses to declare a policy over one.
+  for (const kind of ['send_rfq_email', 'send_prospect_outreach_email', 'supplier_email', 'buyer_email']) {
+    const r = policy.withinBounds({ actionKind: kind, payload: { to: 'a@x.com' }, policy: makePolicy(), now: NOW });
+    assert.equal(r.within, true, `${kind} was not covered by an email.send policy: ${r.reason}`);
+  }
+});
+
+test('a GOVERNANCE action kind has no capability and is never policy-authorizable', () => {
+  // authorize_campaign and the federal_* approvals are decisions, not transport. They must not
+  // become autonomously authorizable by sharing a table with the email kinds.
+  for (const kind of ['authorize_campaign', 'federal_proposal_approval', 'autonomy.policy.enact']) {
+    const r = policy.withinBounds({ actionKind: kind, payload: {}, policy: makePolicy(), now: NOW });
+    assert.equal(r.within, false, `${kind} was authorized by an email.send policy`);
+    assert.match(r.reason, /no_declared_capability/);
+  }
 });
 
 test('a bound this module does not understand is a REFUSAL, not an ignored field', () => {

@@ -35,22 +35,25 @@ const { assertContext } = require('./context');
  *
  * Returns { approvalId, status: 'pending' }.
  */
-// `agent` IS THREADED THROUGH, AND WITHOUT IT STANDING AUTONOMY IS INERT.
+// ── THE AGENT IS NOT A PARAMETER HERE, DELIBERATELY ─────────────────────────
 //
-// `scope.requestApproval` now offers the created approval to `autonomy-policy`. A policy that
-// names agents is checked by `withinBounds`, which refuses when no agent was supplied:
+// This function briefly accepted `agent` and passed it to `scope.requestApproval`, because a policy
+// that names agents is refused by `withinBounds` when none is supplied:
 //
 //     if (!agent) return { within: false, reason: 'agent_not_supplied_so_restriction_unprovable' };
 //
-// That refusal is correct — an unprovable restriction is not a satisfied one — but it means every
-// action prepared through this function would be refused by an agent-scoped policy, for the sole
-// reason that the caller never said who was acting. Fail-closed and useless are not the same
-// thing, and a capability that always refuses is the defect class this repository keeps finding.
+// That refusal is correct, and without an agent a narrow, well-governed policy would be permanently
+// inert — fail-closed and useless are not the same thing. But a caller-supplied agent is the
+// caller's assertion about itself: anything able to prepare an approval could name whichever agent
+// a policy trusts, and the restriction would authorize the thing it exists to restrict.
 //
-// So the caller may name the acting agent. Omitting it still refuses against an agent-scoped
-// policy; it is not a default and nothing is inferred.
-async function prepare(ctx, { id, actionKind, actionPayload, reason, ownerUserId = null,
-  agent = null }, deps = {}) {
+// So the parameter was REMOVED rather than kept, and `requestApproval` reads the agent from the run
+// row instead (context.agentForRun). It is removed rather than shadowed because a parameter that is
+// silently ignored is worse than no parameter: the next caller to pass one would believe it took
+// effect. If you are here because you wanted to name the agent, the answer is that the run already
+// does.
+async function prepare(ctx, { id, actionKind, actionPayload, reason, ownerUserId = null },
+  deps = {}) {
   assertContext(ctx);
   if (!ctx.runId) throw new Error('prepare requires a context carrying a runId: an approval must attach to the run that will act');
   if (!actionKind) throw new Error('prepare requires an actionKind');
@@ -67,7 +70,6 @@ async function prepare(ctx, { id, actionKind, actionPayload, reason, ownerUserId
     actionPayload,
     reason,
     ownerUserId,
-    agent,
   }, deps);
   return { approvalId: row.id, status: row.status, created_at: row.created_at,
     // The policy decision, when one was taken. `status` above is already the post-decision status,

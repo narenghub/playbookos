@@ -49,7 +49,30 @@ const MONEY_TABLES = [
 // becomes an outage.
 const CONTROL_TABLES = ['office_cost_ledger', 'office_approvals'];
 
-const ALL = [...MONEY_TABLES, ...CONTROL_TABLES];
+// ── THE STANDING-POLICY TABLES, ASSERTED RATHER THAN REPORTED ───────────────
+//
+// Added 2026-12-15, when standing-policy autonomy was wired into the approval path and put these
+// two on the UNIVERSAL route: `listPolicies` runs on every approval creation and the authorization
+// provenance is read on every release, human-approved included. Both reads fail closed, correctly —
+// so if either table is absent, boot succeeds and then EVERY consequential release refuses. They
+// were promoted into schema-ready's REQUIRED_TABLES in the same change, which is what makes that
+// failure loud at boot instead of silent at run time.
+//
+// ASSERTED, not merely reported, for exactly that reason: a required table whose absence stops all
+// releases is not an open question the way office_cost_ledger still is.
+//
+// office_autonomy_policy_usage is REPORTED only. A unit is claimed just once a policy covers an
+// action, so it is one step off the universal path — the same reasoning that kept it out of
+// REQUIRED_TABLES.
+const POLICY_TABLES = ['office_autonomy_policies', 'office_autonomy_policy_events'];
+const POLICY_REPORTED = ['office_autonomy_policy_usage'];
+
+// ASSERTED = the money tables plus the two standing-policy tables promoted into REQUIRED_TABLES on
+// 2026-12-15. Both groups share one exit status because both stop the system when absent: the money
+// tables lose a confirmed order, the policy tables refuse every consequential release.
+const ASSERTED = [...MONEY_TABLES, ...POLICY_TABLES];
+
+const ALL = [...ASSERTED, ...CONTROL_TABLES, ...POLICY_REPORTED];
 
 // The ledger rows for the two steps that create the money tables. migrate-all records each step
 // under its own `name`, so these strings are the versions — kept here verbatim rather than derived,
@@ -63,6 +86,9 @@ const ALL = [...MONEY_TABLES, ...CONTROL_TABLES];
 const LEDGER_VERSIONS = [
   'office commercial records (invoice, payment, fulfillment)',
   'office financial ownership (agent mapping, reconciliation tasks)',
+  // The step that creates the standing-policy tables. Its name is taken verbatim from
+  // migrate-all's SCHEMA_STEPS, where it carries required: true.
+  'office autonomy policies',
 ];
 
 async function main() {
@@ -101,16 +127,16 @@ async function main() {
     process.exit(2);
   }
 
-  console.log('\n  Required by the commercial lifecycle:');
+  console.log('\n  Required by the commercial lifecycle and the approval path:');
   const absent = [];
-  for (const t of MONEY_TABLES) {
+  for (const t of ASSERTED) {
     const here = found.has(t);
     if (!here) absent.push(t);
     console.log(`    ${here ? 'present' : 'ABSENT '}  ${t}`);
   }
 
   console.log('\n  Reported for the open required-table decision (not asserted here):');
-  for (const t of CONTROL_TABLES) {
+  for (const t of [...CONTROL_TABLES, ...POLICY_REPORTED]) {
     console.log(`    ${found.has(t) ? 'present' : 'ABSENT '}  ${t}`);
   }
 
@@ -157,7 +183,7 @@ async function main() {
   // somebody to re-run a migration that had already worked.
   if (absent.length === 0) {
     const counts = [];
-    for (const t of MONEY_TABLES) {
+    for (const t of ASSERTED) {
       try {
         // eslint-disable-next-line no-await-in-loop
         const r = await query(`SELECT count(*)::int AS n FROM ${t}`);
@@ -177,7 +203,7 @@ async function main() {
     process.exit(0);
   }
 
-  console.log(`\nFAIL  ${absent.length} of ${MONEY_TABLES.length} required tables absent: `
+  console.log(`\nFAIL  ${absent.length} of ${ASSERTED.length} required tables absent: `
     + `${absent.join(', ')}`);
   console.log('      The migration has NOT been applied to this database, whatever any transport');
   console.log('      or readiness check reported. Apply it, as its own command:');

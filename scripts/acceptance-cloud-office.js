@@ -822,6 +822,256 @@ async function main() {
   } catch (e) { bad('stage 7 threw', e.stack || e.message); }
 
   // ════════════════════════════════════════════════════════════════════════
+  stage(14, 'UNATTENDED STANDING-POLICY EXECUTION — authorization to transport, no human in the loop');
+  // Directive 2026-12-15 §2: "Demonstrate an unattended commercial action progressing from standing
+  // policy authorization through the actual executor to a capture transport without individual
+  // founder intervention."
+  //
+  // ── WHAT THE OTHER STAGES DO NOT COVER ──────────────────────────────────
+  //
+  // Stage 10 releases through `POST /api/approvals/:id/release` with a typed confirmation — a
+  // FOUNDER action, which is the opposite of unattended. Stage 4 proves an autonomous caller is
+  // refused while the objective requires an explicit release, and it builds its approval by
+  // INSERTing a row already marked 'approved', so it never passes through `requestApproval` and the
+  // policy is never consulted. Neither stage has ever exercised a standing policy deciding an
+  // approval on its own.
+  //
+  // So this stage does the whole chain with nobody typing anything: a founder-enacted policy, an
+  // approval created by an agent run, authorized by that policy against the agent recorded on the
+  // run, released by the executor, and delivered to the capture transport.
+  //
+  // ── THE ONE THING A HUMAN STILL DOES ────────────────────────────────────
+  //
+  // Enacting the policy. That is the point of a standing authorization — the human decides the
+  // RULE once, not each action under it — and the enactment itself can never be autonomous
+  // (`policy_enactment_is_never_autonomous`), which this stage also demonstrates rather than
+  // assumes.
+  try {
+    // Declared locally: the acceptance's stages each require what they use, and EXEC/LEDGER/objective
+    // live inside stage 4's own try block rather than at module scope.
+    const EXEC = require('../src/lib/office/execute');
+    const LEDGER = require('../src/lib/outbound/ledger');
+    const SCOPE = require('../src/lib/office/scope');
+    const POLICY = require('../src/lib/office/autonomy-policy');
+    const mine = Object.freeze({ companyId: soleCompany });
+    const objective = (await db.query(
+      `SELECT id, release_mode FROM objectives WHERE company_id = $1 AND status = 'active' LIMIT 1`,
+      [soleCompany])).rows[0];
+    if (!objective) { bad('stage 14 has no active objective to run against'); throw new Error('no objective'); }
+    const camp2 = await C.getCampaign(mine, 'camp-acceptance', { query: db.query });
+
+    const POLICY_AGENT = 'abiozen-commercial-manager';
+    const RUN14 = '00000000-0000-4000-8000-00000000ac14';
+    const PCTX = Object.freeze({ companyId: soleCompany, objectiveId: objective.id, runId: RUN14 });
+
+    // The run is the identity. `scope.requestApproval` reads the acting agent from THIS row, never
+    // from a parameter or a context field — see context.agentForRun. Created by explicit id so the
+    // cleanup at the end of this stage removes exactly what it made.
+    await db.query(
+      `INSERT INTO agent_runs (run_id, root_run_id, trigger, workflow, agent, product, company_id,
+         objective_id, state, started_at)
+       VALUES ($1,$1,'cron',$2,$3,'playbookos',$4,$5,'RUNNING',NOW())
+       ON CONFLICT (run_id) DO UPDATE SET agent = EXCLUDED.agent, state = 'RUNNING'`,
+      [RUN14, EXEC.PROSPECT_WORKFLOW, POLICY_AGENT, soleCompany, objective.id]);
+    const runAgent = (await db.query('SELECT agent FROM agent_runs WHERE run_id = $1', [RUN14])).rows[0];
+    if (runAgent && runAgent.agent === POLICY_AGENT) ok(`the run records its acting agent (${POLICY_AGENT})`);
+    else bad('the run does not record an agent, so identity cannot be established', JSON.stringify(runAgent));
+
+    // ── THE OBJECTIVE MUST PERMIT AN AUTONOMOUS RELEASE (Decision A) ──────
+    //
+    // Stage 4 proved the refusal under 'explicit'. The success path has to be proven too: a system
+    // that refuses everything is not demonstrably safe, it is broken, and from outside the two look
+    // the same. Flipped here rather than at the top so every earlier stage ran under 'explicit'.
+    await db.query(`UPDATE objectives SET release_mode = 'on_approval' WHERE id = $1`, [objective.id]);
+    const rm = (await db.query('SELECT release_mode FROM objectives WHERE id = $1', [objective.id])).rows[0];
+    if (rm && rm.release_mode === 'on_approval') ok('the objective now permits a release on approval');
+    else bad('release_mode was not changed', JSON.stringify(rm));
+
+    // ── PROPOSE FIRST, THEN APPROVE THOSE EXACT TERMS ────────────────────
+    //
+    // The order is forced by a control, not a preference: enactPolicy recomputes the policy's terms
+    // digest and refuses unless the approval carries the SAME one — "the human approved different
+    // terms from the ones now stored; re-propose and re-approve". So the terms must exist before
+    // there is anything to approve. Written the other way first, which is how that was found.
+    const PROPOSED = await POLICY.proposePolicy(PCTX, {
+      // Declared over the CAPABILITY, not the business kind. proposePolicy refuses anything the
+      // kill switch cannot stop by name, and `send_prospect_outreach_email` is not such a name —
+      // which is exactly how the capability/kind mismatch was found. The approval's business kind
+      // resolves to this capability through capabilityForActionKind.
+      id: 'pol-acceptance-14', actionKinds: ['email.send'],
+      agents: [POLICY_AGENT],
+      // EXPLICIT CAPS. A policy with empty bounds authorizes without any daily limit — correct, and
+      // the reason the first standing campaign policy must state its ceilings rather than rely on a
+      // default that does not exist.
+      bounds: { max_per_day: 2, max_total: 5, max_ai_spend_usd_per_day: 1 },
+      reason: 'routine prospect outreach within stated limits', proposedBy: FOUNDER.email,
+    }, { query: db.query });
+    if (PROPOSED && PROPOSED.policyId) ok(`policy proposed (${PROPOSED.policyId}, status=${PROPOSED.status})`);
+    else bad('the policy could not be proposed', JSON.stringify(PROPOSED).slice(0, 200));
+
+    // ── A POLICY MAY NEVER AUTHORIZE ITS OWN ENACTMENT ───────────────────
+    const ENACT_AP = 'ap-policy-enactment-14';
+    const enactReq = await SCOPE.requestApproval(PCTX, {
+      id: ENACT_AP, runId: RUN14, actionKind: POLICY.ENACT_ACTION_KIND,
+      // policy_id and terms_digest are both read by enactPolicy: the approval must NAME the policy
+      // it authorizes AND pin the exact terms, so one approval cannot be reused for a different
+      // policy and the stored terms cannot drift away from the ones a human read.
+      actionPayload: { policy_id: 'pol-acceptance-14', terms_digest: PROPOSED && PROPOSED.termsDigest },
+      reason: 'enact the standing commercial policy', ownerUserId: null,
+    }, { query: db.query });
+    if (enactReq.status === 'pending') ok('the enactment approval is PENDING — a policy cannot enact itself');
+    else bad(`the enactment approval came back ${enactReq.status}`, JSON.stringify(enactReq.policy));
+
+    // `id`, not `approvalId`. Written the other way first, which matched no row and decided
+    // NOTHING — silently, because the UPDATE simply affected zero rows rather than throwing.
+    await SCOPE.decideApproval(PCTX, { id: ENACT_AP, decision: 'approved',
+      resolvedBy: FOUNDER.email, resolution: 'standing commercial authorization' }, { query: db.query })
+      .catch((e) => note(`enactment decision: ${e.message.slice(0, 120)}`));
+    const enactDecided = (await db.query(
+      'SELECT status FROM office_approvals WHERE id = $1', [ENACT_AP])).rows[0];
+    if (enactDecided && enactDecided.status === 'approved') ok('the founder APPROVED those exact terms');
+    else bad('the enactment decision did not land', JSON.stringify(enactDecided));
+
+    // enactPolicy verifies the actor against users BY ID, and checks the role at write time so a
+    // role revoked yesterday cannot enact today. The id is looked up rather than assumed, and the
+    // role is asserted rather than forced.
+    const enactor = (await db.query(
+      'SELECT id, role, is_active FROM users WHERE LOWER(email) = LOWER($1)', [FOUNDER.email])).rows[0];
+    if (enactor && Number(enactor.is_active) === 1
+        && POLICY.ENACTOR_ROLES.includes(String(enactor.role || '').toLowerCase())) {
+      ok(`the enacting human holds an enacting role (${enactor.role})`);
+    } else {
+      bad('the fixture founder cannot enact a policy', JSON.stringify(enactor));
+    }
+
+    const enacted = await POLICY.enactPolicy(PCTX, { policyId: 'pol-acceptance-14',
+      approvalId: ENACT_AP, actorUserId: enactor && enactor.id }, { query: db.query });
+    if (enacted && enacted.enacted) ok('policy ENACTED on the founder\'s approved decision');
+    else bad('the policy was not enacted', JSON.stringify(enacted).slice(0, 240));
+
+    // ── NOW THE UNATTENDED ACTION ────────────────────────────────────────
+    const TO14 = 'dana.r@westbrook-bio.invalid';
+    await db.query(
+      `INSERT INTO research_contacts (id, organization_id, full_name, email, email_status)
+       VALUES ($1,$2,$3,$4,'verified')
+       ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email, email_status = 'verified'`,
+      ['rc-acceptance-14', 'ro-acceptance', 'Dana R', TO14]);
+
+    const msg14 = { to: TO14, subject: 'Abiozen — building blocks and intermediates',
+      html: '<p>Acceptance fixture: unattended standing-policy execution.</p>' };
+    const payload14 = { ...msg14, from: FOUNDER.email, signed_by_email: FOUNDER.email,
+      campaign_id: 'camp-acceptance', campaign_content_digest: camp2.content_digest,
+      research_contact_id: 'rc-acceptance-14', transport_digest: LEDGER.digestOf(msg14) };
+
+    const AP14 = 'ap-unattended-14';
+    const asked = await SCOPE.requestApproval(PCTX, {
+      id: AP14, runId: RUN14, actionKind: EXEC.PROSPECT_ACTION_KIND,
+      actionPayload: payload14, reason: 'routine prospect outreach', ownerUserId: null,
+    }, { query: db.query });
+
+    if (asked.status === 'approved' && asked.policy && asked.policy.autoApproved) {
+      ok(`AUTHORIZED BY STANDING POLICY with no human in the loop (${asked.policy.policyId || 'pol-acceptance-14'})`);
+    } else {
+      bad('the action was not authorized by the standing policy',
+        JSON.stringify({ status: asked.status, policy: asked.policy }).slice(0, 340));
+    }
+
+    // The decision names the policy and its authority, not a person — which is what makes an
+    // unattended authorization auditable after the fact.
+    const decided = (await db.query(
+      'SELECT status, resolved_by FROM office_approvals WHERE id = $1', [AP14])).rows[0];
+    if (decided && /^policy:/.test(String(decided.resolved_by))) {
+      ok(`and the row records WHO authorized it (${String(decided.resolved_by).slice(0, 60)})`);
+    } else bad('the approval does not record a policy as its authority', JSON.stringify(decided));
+
+    // ── THROUGH THE ACTUAL EXECUTOR TO THE TRANSPORT ─────────────────────
+    //
+    // The capture is installed in the SPAWNED SERVER, because every other stage reaches the
+    // provider through an HTTP route. This stage does not: an autonomous release is by definition
+    // not a human route, so the executor runs in THIS process — where there was no capture and no
+    // key, and the send refused with `send_failed_definitively: RESEND_API_KEY not configured`.
+    //
+    // So the same capture is installed here, writing to the same log `captured()` reads. It
+    // intercepts only the provider host; the acceptance's own HTTP to the application is localhost
+    // and untouched. Its own refuseIfDeployed/refuseIfLiveKey guards still apply, so this cannot be
+    // installed over a real transport.
+    //
+    // RESTORED AFTERWARDS, deliberately. Left installed, a send attempted by a LATER stage would be
+    // captured rather than refused for want of a key — which is better evidence, but it would change
+    // the meaning of stages this change is not about. Scoped here; widening it is a separate
+    // decision with its own review.
+    const realFetchBefore14 = globalThis.fetch;
+    process.env.CAPTURE_TRANSPORT_LOG = CAPTURE_LOG;
+    process.env.CAPTURE_TRANSPORT_MODE = 'accept';
+    // eslint-disable-next-line global-require
+    require('./lib/capture-transport');
+    const before14 = captured().length;
+    const run14 = await EXEC.executeApprovedProspectOutreach(AP14,
+      { releasedBy: POLICY_AGENT, requireExplicitRelease: false }, { query: db.query });
+    const after14 = captured().length;
+
+    // Only on refusal, and the detail is stringified DEFENSIVELY: JSON.stringify(undefined) returns
+    // undefined rather than the string "undefined", so the first version of this diagnostic threw
+    // on the success path — the one path it was never needed on.
+    if (!run14 || !run14.ok) {
+      note(`executor returned ok=${run14 && run14.ok} refusal=${run14 && run14.refusal} `
+        + `detail=${String(JSON.stringify((run14 && run14.detail) ?? null)).slice(0, 180)}`);
+    }
+    if (after14 === before14 + 1) ok('exactly ONE message reached the capture transport, unattended');
+    else {
+      bad(`${after14 - before14} message(s) reached the transport on one unattended release`,
+        JSON.stringify(run14).slice(0, 400));
+    }
+    const sent14 = captured()[after14 - 1];
+    if (sent14) {
+      if (String(sent14.to) === TO14) ok('and it went to the verified recipient, nobody else');
+      else bad(`it went to ${JSON.stringify(sent14.to)}`);
+      const recomputed14 = LEDGER.digestOf({ to: sent14.to, subject: sent14.subject, html: msg14.html });
+      if (recomputed14 === payload14.transport_digest) ok('and the released bytes are the authorized bytes');
+      else bad('the bytes that went out do not hash to the authorized digest');
+    }
+
+    const rel14 = (await db.query(
+      'SELECT released_at, released_by FROM office_approvals WHERE id = $1', [AP14])).rows[0];
+    if (rel14 && rel14.released_at) ok(`the approval is recorded as released (by ${rel14.released_by})`);
+    else bad('an action reached the transport without being recorded as released', JSON.stringify(rel14));
+
+    // The unit was spent. A cap that is never decremented is not a cap.
+    const spent = (await db.query(
+      `SELECT used FROM office_autonomy_policy_usage WHERE company_id = $1 AND policy_id = $2
+         AND bucket <> 'total' ORDER BY used DESC LIMIT 1`,
+      [soleCompany, 'pol-acceptance-14'])).rows[0];
+    if (spent && Number(spent.used) >= 1) ok(`and a usage unit was claimed against the daily cap (used=${spent.used})`);
+    else bad('no usage unit was claimed, so the cap is decorative', JSON.stringify(spent));
+
+    globalThis.fetch = realFetchBefore14;
+    ok('the in-process capture was removed again, so later stages are unaffected');
+
+    // ── AND THE AUTHORIZATION CAN BE WITHDRAWN ───────────────────────────
+    //
+    // The same chain, after the founder revokes the policy. Without this the stage would prove the
+    // office can act unattended and say nothing about whether it can be stopped.
+    await POLICY.revokePolicy(PCTX, { policyId: 'pol-acceptance-14', actorUserId: FOUNDER.email,
+      reason: 'acceptance — proving the authorization can be withdrawn' }, { query: db.query })
+      .catch((e) => note(`revoke: ${e.message.slice(0, 120)}`));
+
+    await nothingTransmitted('a REVOKED policy no longer authorizes the same action', async () => {
+      const after = await SCOPE.requestApproval(PCTX, {
+        id: 'ap-unattended-14b', runId: RUN14, actionKind: EXEC.PROSPECT_ACTION_KIND,
+        actionPayload: { ...payload14, research_contact_id: 'rc-acceptance-14' },
+        reason: 'routine prospect outreach', ownerUserId: null,
+      }, { query: db.query });
+      if (after.status === 'pending') ok('the next action came back PENDING — it needs a human again');
+      else bad(`a revoked policy still authorized an action (${after.status})`, JSON.stringify(after.policy).slice(0, 240));
+      return EXEC.executeApprovedProspectOutreach('ap-unattended-14b',
+        { releasedBy: POLICY_AGENT, requireExplicitRelease: false }, { query: db.query });
+    });
+  } catch (e) { bad('stage 14 threw', e.stack || e.message); }
+  // ORDERED BEFORE STAGE 8, DELIBERATELY. Stage 8 TERMINATES camp-acceptance, and only an active
+  // campaign authorizes a send — the executor refused this stage with
+  // `ineligible_campaign_terminated` when it ran afterwards. Placed here the campaign is still
+  // live, and stage 4's refusal under release_mode='explicit' has already been established.
+  // ════════════════════════════════════════════════════════════════════════
   stage(8, 'OBJECTIVE PAUSE AND CAMPAIGN TERMINATION');
   try {
     const mine = Object.freeze({ companyId: soleCompany });
@@ -1241,6 +1491,7 @@ async function main() {
       await api('GET', '/api/office/commercial/finance');
     });
   } catch (e) { bad('stage 13 threw', e.stack || e.message); }
+
 
   // ════════════════════════════════════════════════════════════════════════
   stage(2, 'COMPANY ISOLATION — last, because it creates the second tenant');

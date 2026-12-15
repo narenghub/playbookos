@@ -253,7 +253,13 @@ const REQUIRED_TRIGGERS = Object.freeze([
 const ADVISORY_ROWS = Object.freeze([
   {
     table: 'objectives',
-    where: "id = 'obj-abiozen-federal-contracts'",
+    // Same correction, and extended here rather than left as a known hole one entry above: only the
+    // commercial advisory was named in the directive, but a draft federal objective disables the
+    // same control for the same reason. The federal harvests catch the refusal and then run OUTSIDE
+    // the run envelope — no kill switch, no quota ledger, no cost attribution — so a draft row is
+    // if anything worse here than for discovery, which simply stops. Flagged for review rather than
+    // changed silently.
+    where: "id = 'obj-abiozen-federal-contracts' AND status = 'active'",
     because: 'both federal harvests open their agent_run against it. Without the row every '
       + 'scheduled harvest runs outside the run envelope — no kill switch, no quota ledger, no '
       + 'cost attribution — and says so in one log line nobody reads.',
@@ -261,7 +267,18 @@ const ADVISORY_ROWS = Object.freeze([
   },
   {
     table: 'objectives',
-    where: "id = 'obj-abiozen-commercial-pipeline'",
+    // ── STATUS, NOT MERE EXISTENCE ────────────────────────────────────────
+    //
+    // This matched on the id alone, so a DRAFT row satisfied it. An objective that is not active is
+    // deliberately not a licence to execute — `discovery-run.js` refuses against it exactly as it
+    // refuses against an absent row — so the advisory fell silent at the precise moment it had
+    // something to say. `seed-commercial-objective.js --apply` creates the row as a draft and
+    // `--activate` is a separate step, which is the normal way to end up in that state.
+    //
+    // The row's own note above says an advisory belongs here "only when its absence silently
+    // disables a control". A draft row disables the same control as an absent one; the probe just
+    // could not tell them apart.
+    where: "id = 'obj-abiozen-commercial-pipeline' AND status = 'active'",
     because: 'the commercial discovery worker opens its agent_run against it. Unlike the federal '
       + 'harvests, discovery-run.js does NOT catch that refusal — it reads no pages at all without '
       + 'a run — so the absence costs availability rather than accounting. Reported here because '
