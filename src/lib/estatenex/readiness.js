@@ -197,7 +197,7 @@ function gatesFor(d) {
     why: { legal: purchase ? `${d.p.state} purchase-contract gate: ${purchase.status} — ${purchase.basis}` : 'no purchase gate recorded',
       title: title === 'pass' ? 'verified owner and a title commitment on file' : title === 'fail' ? 'the latest ownership verification is a conflict' : 'no title commitment; owner not verified from a deed',
       compliance: d.compliance ? `latest compliance review: ${d.compliance.result}` : 'no compliance review (requires a deal record and counsel where foreclosure is involved)',
-      capital: 'no capital ledger in EstateNex; available capital not confirmed by the founder' } };
+      capital: 'available capital and the protected reserve are not confirmed by the founder (set them in underwriting)' } };
 }
 
 async function dossier(q, propertyId, opts = {}) {
