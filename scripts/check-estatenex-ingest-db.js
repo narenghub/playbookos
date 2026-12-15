@@ -244,6 +244,33 @@ async function main() {
       ok('valid comparables are stored unverified, with validity code, evidence URL and the exclusion kept'); else bad(`stored: ${JSON.stringify(stored)}`);
     const csAgain = await compsLib.addManualComps(q, { propertyId: cx_lpProp.id, sourceKey: 'il_cook_clerk_recordings', selectedBy: user, today: '2026-12-15', comps: [{ ...good, address: '3 FIXTURE AVE, CHICAGO' }] });
     if (csAgain.recorded === 0 && csAgain.skipped === 1) ok('re-entering the same address and sale date is skipped, not duplicated'); else bad(`again: ${JSON.stringify(csAgain)}`);
+
+    // ── 8. listed inventory (manual-only agency source; price history; delisting) ──
+    const LH = 'source_url,observed_on,listing_type,address,city,county,zip,asking_price,status,listing_id,investor_eligible_on,broker_name\n';
+    let liRefused = '';
+    try { await imports.importListingCsv(q, { sourceKey: 'us_fannie_homepath', csvText: LH + 'https://homepath.example/p/1,2026-12-15,gse,9 Fixture Ct,Riverdale,Cook,60827,159000,active,FX-1,,\n', filename: 'fx-li0.csv', importedBy: user }); } catch (e) { liRefused = e.message; }
+    if (/need an access review of authorized or manual_only/.test(liRefused)) ok('listing import refuses a source still pending review'); else bad(`listing source gate: ${liRefused}`);
+    await q(`UPDATE estatenex_sources SET access_status='manual_only' WHERE key='us_fannie_homepath'`);
+    const li1 = await imports.importListingCsv(q, { sourceKey: 'us_fannie_homepath', filename: 'fx-li1.csv', importedBy: user,
+      csvText: LH + 'https://homepath.example/p/1,2026-12-10,gse,9 Fixture Ct,Riverdale,Cook,60827,"159,000",active,FX-1,2026-12-20,Fixture Broker\n'
+        + 'https://homepath.example/p/2,2026-12-10,gse,10 Fixture Ct,Elgin,Kane,60120,99000,active,FX-2,,\n'
+        + 'http://homepath.example/p/3,2026-12-10,gse,11 Fixture Ct,Riverdale,Cook,60827,0,active,FX-3,,\n' });
+    const liErr = JSON.stringify(li1.errors);
+    const liRow = (await q(`SELECT l.listing_type, l.listing_status, l.asking_price::float AS p, l.contact_name, l.property_id FROM estatenex_listings l
+                             JOIN estatenex_source_records r ON r.id = l.source_record_id WHERE r.external_id = 'listing:FX-1'`)).rows[0];
+    if (li1.imported === 1 && /county must be one of/.test(liErr) && /must be the https address/.test(liErr) && /asking_price must be a positive/.test(liErr)
+        && liRow && liRow.listing_type === 'gse' && liRow.p === 159000 && liRow.contact_name === 'Fixture Broker')
+      ok('a valid listing is stored; an unapproved county, a non-https source and a zero price are each rejected'); else bad(`listing import: ${JSON.stringify(li1)} ${JSON.stringify(liRow)}`);
+    const li2 = await imports.importListingCsv(q, { sourceKey: 'us_fannie_homepath', filename: 'fx-li2.csv', importedBy: user,
+      csvText: LH + 'https://homepath.example/p/1,2026-12-15,gse,9 Fixture Ct,Riverdale,Cook,60827,135000,active,FX-1,2026-12-20,\n' });
+    const priceFacts = (await q(`SELECT value_numeric::float AS v, verification_status FROM estatenex_property_facts WHERE property_id=$1 AND field='asking_price' ORDER BY id`, [liRow.property_id])).rows;
+    const pcEvents = await n(`SELECT COUNT(*)::int n FROM estatenex_property_events WHERE property_id=$1 AND event_type='price_changed'`, [liRow.property_id]);
+    if (li2.price_changes === 1 && pcEvents === 1 && priceFacts.length === 2 && priceFacts[0].v === 159000 && priceFacts[1].v === 135000 && li2.properties_created === 0)
+      ok('a price cut updates the listing, keeps the old asking price as history and records one price_changed event'); else bad(`price change: ${JSON.stringify(li2)} facts ${JSON.stringify(priceFacts)} events ${pcEvents}`);
+    const li3 = await imports.importListingCsv(q, { sourceKey: 'us_fannie_homepath', filename: 'fx-li3.csv', importedBy: user,
+      csvText: LH + 'https://homepath.example/p/1,2026-12-15,gse,9 Fixture Ct,Riverdale,Cook,60827,135000,sold,FX-1,,\n' });
+    const liEnd = (await q(`SELECT l.listing_status, l.delisted_on::text AS d FROM estatenex_listings l JOIN estatenex_source_records r ON r.id = l.source_record_id WHERE r.external_id = 'listing:FX-1'`)).rows[0];
+    if (li3.delisted === 1 && li3.price_changes === 0 && liEnd.listing_status === 'sold' && liEnd.d === '2026-12-15') ok('a sold listing is marked delisted on the day it was observed'); else bad(`delist: ${JSON.stringify(li3)} ${JSON.stringify(liEnd)}`);
   } finally { await pool.end(); }
 }
 

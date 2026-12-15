@@ -385,6 +385,15 @@ router.post('/estatenex/imports/lis-pendens', ...gate, async (req, res) => {
     res.json(await asActor(req, (q) => imports.importLisPendensCsv(q, { sourceKey, csvText: String(csv), filename, importedBy: String(req.user.id) })));
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
+// Listed bank/agency/broker inventory a person recorded from listing pages (agency sites forbid scraping).
+router.post('/estatenex/imports/listings', ...gate, async (req, res) => {
+  try {
+    const { source_key: sourceKey, csv, filename } = req.body || {};
+    if (!sourceKey || !csv) return res.status(400).json({ error: 'source_key and csv are required' });
+    if (String(csv).length > 2000000) return res.status(413).json({ error: 'file too large (2 MB limit)' });
+    res.json(await asActor(req, (q) => imports.importListingCsv(q, { sourceKey, csvText: String(csv), filename, importedBy: String(req.user.id) })));
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
 
 router.post('/estatenex/properties/:id/comparable-sales', ...gate, async (req, res) => {
   try {

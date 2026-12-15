@@ -311,5 +311,116 @@ async function importExternalReport(q, { text, filename, reportDate, importedBy,
   return { duplicate: false, report_id: report.id, claims };
 }
 
+// 4. LISTED INVENTORY CSV (Founder directive, 15 Dec 2026) — bank/agency-owned and other listings a PERSON
+//    recorded from a listing page (HomePath, HomeSteps, HUD, land bank, broker listing). Agency sites forbid
+//    automated extraction, so this is manual by design and REFUSED unless the source is 'authorized' or
+//    'manual_only'. Agency sources are national, so each row names its county, and only approved counties
+//    are accepted. What a row becomes:
+//      • a source record (kind 'listing') keyed by the listing id (or address + type) — a re-import updates it;
+//      • one estatenex_listings row per source record: type, status, asking price, dates, broker;
+//      • unverified facts: asking_price (superseded, never overwritten, so the price history survives) and
+//        investor_eligible_on when the page states one;
+//      • events: 'listed' the first time, 'price_changed' when the asking price moves, 'delisted' when the
+//        status becomes sold/withdrawn/expired.
+//    An asking price is what a seller asks — never a value or a sale price.
+const LI_REQUIRED = ['source_url', 'observed_on', 'listing_type', 'address', 'city', 'county', 'asking_price', 'status'];
+const LI_OPTIONAL = ['zip', 'pin', 'listing_id', 'listed_on', 'investor_eligible_on', 'broker_name', 'broker_phone', 'notes'];
+const LI_ALLOWED_ACCESS = ['authorized', 'manual_only'];
+const LI_COUNTIES = ['Cook', 'Lake', 'DuPage', 'Will'];
+const { LISTING_TYPES, LISTING_STATUSES } = require('./schema');
+
+function validateListingCsv(csvText, source, today = new Date().toISOString().slice(0, 10)) {
+  const all = parseCsv(csvText);
+  if (!all.length) return { rows: [], errors: [{ line: 1, error: 'the file is empty' }] };
+  const header = all[0].map((h) => h.trim().toLowerCase());
+  const missingCols = LI_REQUIRED.filter((c) => !header.includes(c));
+  if (missingCols.length) return { rows: [], errors: [{ line: 1, error: `missing required column(s): ${missingCols.join(', ')}` }] };
+  const unknown = header.filter((h) => h && !LI_REQUIRED.includes(h) && !LI_OPTIONAL.includes(h));
+  const errors = unknown.length ? [{ line: 1, error: `unknown column(s) ignored: ${unknown.join(', ')}`, warning: true }] : [];
+  const allowedHost = source.base_url ? new URL(source.base_url).host : null;
+  const rows = [];
+  all.slice(1).forEach((cells, i) => {
+    const line = i + 2;
+    const r = Object.fromEntries(header.map((h, j) => [h, String(cells[j] == null ? '' : cells[j]).trim()]));
+    if (!Object.values(r).some(Boolean)) return;
+    const e = [];
+    let url = null; try { url = new URL(r.source_url); } catch (_) { /* reported below */ }
+    if (!url || url.protocol !== 'https:') e.push('source_url must be the https address the row was copied from');
+    else if (allowedHost && url.host !== allowedHost) e.push(`source_url must be on ${allowedHost} for this source`);
+    if (!isDate(r.observed_on)) e.push('observed_on must be YYYY-MM-DD');
+    else if (r.observed_on > today) e.push('observed_on is in the future');
+    if (!LISTING_TYPES.includes(r.listing_type)) e.push(`listing_type must be one of ${LISTING_TYPES.join(', ')}`);
+    if (!LISTING_STATUSES.includes(r.status)) e.push(`status must be one of ${LISTING_STATUSES.join(', ')}`);
+    if (!r.address) e.push('address is required');
+    if (!r.city) e.push('city is required');
+    if (!LI_COUNTIES.includes(r.county)) e.push(`county must be one of ${LI_COUNTIES.join(', ')}`);
+    const price = money(r.asking_price);
+    if (price == null || Number.isNaN(price) || price <= 0) e.push('asking_price must be a positive amount');
+    if (r.zip && !/^\d{5}(-\d{4})?$/.test(r.zip)) e.push('zip must be 5 digits');
+    for (const k of ['listed_on', 'investor_eligible_on']) if (r[k] && !isDate(r[k])) e.push(`${k} must be YYYY-MM-DD`);
+    if (r.pin && !normalizePin(r.pin)) e.push('pin is not a parcel number');
+    if (e.length) errors.push({ line, error: e.join('; ') }); else rows.push({ line, ...r });
+  });
+  return { rows, errors };
+}
+
+async function importListingCsv(q, { sourceKey, csvText, filename, importedBy }) {
+  const source = await ingest.getSource(q, sourceKey);
+  if (!LI_ALLOWED_ACCESS.includes(source.access_status)) {
+    throw new Error(`source ${sourceKey} is ${source.access_status}; listing imports need an access review of authorized or manual_only`);
+  }
+  const { rows, errors } = validateListingCsv(csvText, source);
+  const hash = ingest.sha256(String(csvText));
+  const dup = (await q('SELECT id, imported_at FROM estatenex_external_reports WHERE content_sha256 = $1', [hash])).rows[0];
+  if (dup) return { duplicate: true, report_id: dup.id, imported_at: dup.imported_at, imported: 0, errors: [] };
+  const { run } = await ingest.startRun(q, source.id, { trigger: 'import', idempotencyKey: `import:${hash}`, startedBy: importedBy });
+  const report = (await q(`INSERT INTO estatenex_external_reports (source_id, run_id, original_filename, content_sha256, imported_by, status, row_count, raw_content, rejection_reason)
+                           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
+  [source.id, run.id, filename || null, hash, importedBy, rows.length ? 'parsed' : 'rejected', rows.length, String(csvText),
+    rows.length ? null : (errors[0] && errors[0].error) || 'no valid rows'])).rows[0];
+  const stats = { records_seen: 0, records_new: 0, records_changed: 0, properties_created: 0, price_changes: 0, delisted: 0 };
+  for (const r of rows) {
+    const state = 'IL';
+    const street = normalizeStreet(r.address);
+    const city = r.city.toUpperCase().replace(/\s+/g, ' ').trim();
+    const address = canonicalAddress({ street, municipality: city, state, zip: r.zip || null });
+    const pin = r.pin ? normalizePin(r.pin) : null;
+    const price = money(r.asking_price);
+    const externalId = r.listing_id ? `listing:${r.listing_id}` : `listing:${r.listing_type}|${address}`;
+    const rec = await ingest.upsertRecord(q, { sourceId: source.id, runId: run.id, externalId, recordKind: 'listing', sourceUrl: r.source_url,
+      payload: { ...r, line: undefined, imported_from: filename || null }, statusAtSource: r.status, externalReportId: report.id });
+    const prop = await ingest.resolveProperty(q, { state, county: r.county, pin, address, municipality: city, zip: r.zip || null });
+    await q('UPDATE estatenex_source_records SET property_id = $2 WHERE id = $1', [rec.record.id, prop.id]);
+    const ev = (type, detail) => ingest.addEvent(q, { propertyId: prop.id, type, sourceId: source.id, recordId: rec.record.id, runId: run.id, by: importedBy, detail });
+    if (prop.created) { stats.properties_created++; await ev('first_seen', { via: 'manual_listing_import' }); }
+    const prev = (await q('SELECT id, asking_price, listing_status FROM estatenex_listings WHERE source_record_id = $1', [rec.record.id])).rows[0];
+    const ended = ['sold', 'withdrawn', 'expired'].includes(r.status);
+    if (!prev) {
+      await q(`INSERT INTO estatenex_listings (property_id, source_id, source_record_id, listing_type, listing_status, asking_price, listed_on, delisted_on, listing_url, contact_name, contact_phone)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+      [prop.id, source.id, rec.record.id, r.listing_type, r.status, price, r.listed_on || null, ended ? r.observed_on : null, r.source_url, r.broker_name || null, r.broker_phone || null]);
+      await ev('listed', { listing_type: r.listing_type, asking_price: price });
+    } else {
+      if (Number(prev.asking_price) !== price) { stats.price_changes++; await ev('price_changed', { from: Number(prev.asking_price), to: price }); }
+      if (ended && !['sold', 'withdrawn', 'expired'].includes(prev.listing_status)) { stats.delisted++; await ev('delisted', { status: r.status }); }
+      await q(`UPDATE estatenex_listings SET listing_status=$2, asking_price=$3, listed_on=COALESCE($4, listed_on), delisted_on=CASE WHEN $5 THEN COALESCE(delisted_on, $6::date) ELSE NULL END,
+                 listing_url=$7, contact_name=COALESCE($8, contact_name), contact_phone=COALESCE($9, contact_phone), updated_at=NOW() WHERE id=$1`,
+      [prev.id, r.status, price, r.listed_on || null, ended, r.observed_on, r.source_url, r.broker_name || null, r.broker_phone || null]);
+    }
+    await ingest.recordFact(q, { propertyId: prop.id, sourceId: source.id, recordId: rec.record.id, factClass: 'monetary', field: 'asking_price',
+      valueNumeric: price, currency: 'USD', asOf: r.observed_on, note: 'asking price from a listing page (manual import) — not a value or a sale price' });
+    if (r.investor_eligible_on) await ingest.recordFact(q, { propertyId: prop.id, sourceId: source.id, recordId: rec.record.id, factClass: 'date',
+      field: 'investor_eligible_on', valueDate: r.investor_eligible_on, asOf: r.observed_on, note: 'as stated on the listing page — unverified' });
+    stats.records_seen++;
+    if (rec.status === 'new') stats.records_new++;
+    if (rec.status === 'changed') stats.records_changed++;
+  }
+  const finished = await ingest.finishRun(q, run.id, { records_seen: stats.records_seen, records_new: stats.records_new, records_changed: stats.records_changed,
+    status: rows.length ? (errors.some((e) => !e.warning) ? 'partial' : 'succeeded') : 'failed',
+    error_count: errors.filter((e) => !e.warning).length, error_summary: errors.filter((e) => !e.warning).slice(0, 20).map((e) => `line ${e.line}: ${e.error}`).join(' | ') || null });
+  return { duplicate: false, report_id: report.id, run_id: finished.id, imported: rows.length, errors, ...stats };
+}
+
 module.exports = { parseCsv, validateAuctionCsv, importAuctionCsv, importExternalReport, REQUIRED, OPTIONAL, chicagoTimestamp,
-  validateLisPendensCsv, importLisPendensCsv, LP_REQUIRED, LP_OPTIONAL, LP_ALLOWED_ACCESS };
+  validateLisPendensCsv, importLisPendensCsv, LP_REQUIRED, LP_OPTIONAL, LP_ALLOWED_ACCESS,
+  validateListingCsv, importListingCsv, LI_REQUIRED, LI_OPTIONAL, LI_ALLOWED_ACCESS, LI_COUNTIES };
