@@ -97,6 +97,124 @@ const STATUSES = ['pending', 'active', 'paused', 'revoked', 'superseded'];
 // that cannot be stopped by name must not become autonomous: K8's rule applied to authorization.
 const AUTHORIZABLE_CAPABILITIES = Object.freeze(['email.send', 'whatsapp.send', 'llm.call']);
 
+// ── THE BUSINESS KIND AND THE CAPABILITY ARE NOT THE SAME WORD ──────────────
+//
+// Found 2026-12-15 by building the end-to-end acceptance and watching `proposePolicy` refuse:
+//
+//     proposePolicy refuses action kinds the kill switch cannot stop by name:
+//       send_prospect_outreach_email (stoppable: email.send, whatsapp.send, llm.call)
+//
+// That refusal is RIGHT — a standing authorization over something the emergency stop cannot reach
+// would be an authority nobody can withdraw. But every approval this system actually creates carries
+// a BUSINESS kind: send_rfq_email, send_prospect_outreach_email, supplier_email, buyer_email,
+// authorize_campaign, federal_*. Not one of them is a stoppable capability. So the two vocabularies
+// never met, and NO POLICY COULD EVER COVER ANY REAL APPROVAL. The mechanism was complete,
+// connected, and able to authorize precisely nothing.
+//
+// THE SECOND HALF, WHICH IS THE SAFETY HALF. `stopFor` passed the action kind straight through as
+// `capability`, so the policy path asked the kill switch about `capability:send_prospect_outreach_email`
+// — a scope nothing else in the system sets or reads. An operator holding external communication
+// sets `capability:email.send`, which the transport checks. Had a business kind ever been
+// authorizable, the policy path's stop check would have looked in the wrong place and missed the
+// hold. Only `proposePolicy`'s refusal kept that unreachable.
+//
+// So a business kind resolves to the capability that the kill switch AND the transport both use,
+// and that one capability is used for the policy match and the stop check alike. The guarantee
+// `proposePolicy` enforces is preserved rather than relaxed: policies are still declared over
+// stoppable capabilities only, and what they authorize is still stoppable by the name an operator
+// actually uses.
+//
+// A CLOSED TABLE, AND AN UNKNOWN KIND IS REFUSED. A default of 'email.send' would silently place
+// every future action kind under any email policy — including kinds that are not email at all.
+const CAPABILITY_FOR_ACTION_KIND = Object.freeze({
+  send_rfq_email: 'email.send',
+  send_prospect_outreach_email: 'email.send',
+  supplier_email: 'email.send',
+  buyer_email: 'email.send',
+});
+
+/**
+ * The capability a business action kind acts through, or null when there is no declared answer.
+ *
+ * A kind that IS already a capability resolves to itself, so a policy may be written over
+ * `email.send` directly and an approval carrying that kind still matches.
+ */
+function capabilityForActionKind(actionKind) {
+  if (!actionKind) return null;
+  const k = String(actionKind);
+  if (AUTHORIZABLE_CAPABILITIES.includes(k)) return k;
+  return Object.prototype.hasOwnProperty.call(CAPABILITY_FOR_ACTION_KIND, k)
+    ? CAPABILITY_FOR_ACTION_KIND[k]
+    : null;
+}
+
+// ── AN UNBOUNDED POLICY AUTHORIZES NOTHING ──────────────────────────────────
+//
+// Directive 2026-12-15: "Do not permit unbounded policies or unrestricted agent authority. Missing
+// mandatory commercial limits must cause authorization to refuse."
+//
+// This is a REFUSAL, not a default. Supplying a default ceiling would be worse than refusing: a
+// policy would then carry a limit nobody chose, and whoever read it later would have no way to tell
+// an authorized ceiling from one this file invented. The whole point of a standing authorization is
+// that a human decided the rule, so a rule missing its numbers has not been decided.
+//
+// Found as a governance fact while building acceptance stage 14: a policy with `bounds: {}`
+// authorized correctly and claimed nothing, because there is no unit to claim when no limit is
+// configured. Correct behaviour, and an unbounded standing authority.
+//
+// WHY `agents` IS ON THIS LIST. `agents: null` means "any agent", and withinBounds reads it as an
+// absent restriction rather than a failed one. That is the unrestricted agent authority the
+// directive forbids, and it is the exact workaround it forbids reaching for.
+//
+// WHY `expires_at` IS ON IT. A standing authority with no end is one nobody has to revisit. The
+// revocation path exists, but revocation is an act somebody must remember to perform; an expiry is
+// the same decision taken in advance.
+//
+// RECIPIENT DOMAINS ARE REQUIRED ONLY FOR THE CAPABILITIES THAT REACH A PERSON. `llm.call` has no
+// recipient, and demanding one of it would be a limit that cannot be satisfied — the always-refusing
+// guard this repository keeps finding, introduced on purpose.
+const EXTERNAL_COMMUNICATION_CAPABILITIES = Object.freeze(['email.send', 'whatsapp.send']);
+
+const MANDATORY_COMMERCIAL_LIMITS = Object.freeze([
+  'agents', 'expires_at', 'bounds.max_per_day', 'bounds.max_total',
+  'bounds.max_ai_spend_usd_per_day',
+]);
+
+/**
+ * Which mandatory commercial limits a policy is missing. Empty array means none.
+ *
+ * Pure, and exported so the proposal script and its config test can refuse the same policy this
+ * module would refuse to authorize — one definition, three enforcement points.
+ */
+function missingCommercialLimits(policy) {
+  const p = policy || {};
+  const b = p.bounds && typeof p.bounds === 'object' ? p.bounds : {};
+  const kinds = Array.isArray(p.action_kinds) ? p.action_kinds
+    : (Array.isArray(p.actionKinds) ? p.actionKinds : []);
+  // STATED, not positive. A deliberate `max_per_day: 0` is a limit somebody chose — a policy that
+  // authorizes nothing — and `withinBounds` already refuses against it by exhaustion, with an
+  // existing test covering exactly that. Calling zero "missing" would conflate a decided ceiling
+  // with an undecided one and would report the wrong reason for the same refusal.
+  //
+  // A string "10" is NOT stated: the claim compares `used < cap` in SQL, where a string would
+  // compare as text, and a limit that silently means something else is worse than one that is
+  // absent. Negative is not stated either — there is no such ceiling.
+  const stated = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+
+  const missing = [];
+  if (!Array.isArray(p.agents) || p.agents.length === 0) missing.push('agents');
+  if (!p.expires_at) missing.push('expires_at');
+  if (!stated(b.max_per_day)) missing.push('bounds.max_per_day');
+  if (!stated(b.max_total)) missing.push('bounds.max_total');
+  if (!stated(b.max_ai_spend_usd_per_day)) missing.push('bounds.max_ai_spend_usd_per_day');
+
+  if (kinds.some((k) => EXTERNAL_COMMUNICATION_CAPABILITIES.includes(k))
+      && !(Array.isArray(b.recipient_domains) && b.recipient_domains.length > 0)) {
+    missing.push('bounds.recipient_domains');
+  }
+  return missing;
+}
+
 // Enacting a policy is itself an approved action, and it has its own action kind so that no
 // unrelated approval can be presented as authority for autonomy.
 const ENACT_ACTION_KIND = 'autonomy.policy.enact';
@@ -517,8 +635,16 @@ function withinBounds({ actionKind, payload, policy, agent = null, now = Date.no
     if (now >= exp) return { within: false, reason: 'policy_expired' };
   }
 
+  // Matched on the CAPABILITY the kind acts through, not the kind's own word — policies are
+  // declared over stoppable capabilities (proposePolicy enforces that) while approvals carry
+  // business kinds, so comparing the two words directly could never match. An undeclared kind
+  // resolves to null and is refused by name rather than being folded into some default.
   const kinds = Array.isArray(policy.action_kinds) ? policy.action_kinds : [];
-  if (!kinds.includes(actionKind)) return { within: false, reason: 'action_kind_not_declared' };
+  const capability = capabilityForActionKind(actionKind);
+  if (!capability) {
+    return { within: false, reason: `action_kind_has_no_declared_capability:${actionKind}` };
+  }
+  if (!kinds.includes(capability)) return { within: false, reason: 'action_kind_not_declared' };
 
   // Agent restriction. A policy naming agents and an action with no agent supplied cannot be shown
   // to be inside the restriction, so it refuses rather than assuming.
@@ -1174,6 +1300,15 @@ async function considerForAutoApproval(ctx, { approvalId, agent = null }, deps =
   for (const p of policies) {
     // Terms that disagree with their own digest are not terms a human approved.
     if (digestOfRow(p) !== p.terms_digest) { rejections.push(`${p.id}:terms_digest_mismatch`); continue; }
+    // Checked BEFORE withinBounds, so a policy missing its limits is refused for that and not for
+    // whichever bound it happens to fail first — the refusal names what the author must supply.
+    // Applied to STORED policies as well as proposed ones: rows written before this rule existed
+    // are inert rather than grandfathered, which is the point of enforcing it at authorization.
+    const incomplete = missingCommercialLimits(p);
+    if (incomplete.length) {
+      rejections.push(`${p.id}:missing_mandatory_limits:${incomplete.join('+')}`);
+      continue;
+    }
     const v = withinBounds({ actionKind, payload: row.action_payload, policy: p, agent, now });
     if (v.within) covering.push(p); else rejections.push(`${p.id}:${v.reason}`);
   }
@@ -1363,10 +1498,18 @@ async function considerForAutoApproval(ctx, { approvalId, agent = null }, deps =
   };
 }
 
+// THE CAPABILITY, NOT THE KIND. This passed the action kind straight through as `capability`, so a
+// business kind made the policy path ask about `capability:send_prospect_outreach_email` — a scope
+// nothing in this system sets. An operator holding external communication sets
+// `capability:email.send`, which is what the transport checks, so the policy path would have looked
+// in the wrong place and found nothing. A kind with no declared capability falls back to the kind
+// itself, which cannot be authorized anyway (withinBounds refuses it first) and is the stricter of
+// the two possible fallbacks.
 async function stopFor(ctx, actionKind, deps) {
   try {
+    const capability = capabilityForActionKind(actionKind) || actionKind;
     return await autonomy.checkStopped(
-      { company: ctx.companyId, capability: actionKind, agent: 'autonomy-policy', workflow: 'policy-authorization' },
+      { company: ctx.companyId, capability, agent: 'autonomy-policy', workflow: 'policy-authorization' },
       { consequential: true, deps }
     );
   } catch (e) {
@@ -1496,6 +1639,8 @@ async function revalidateForRelease(ctx, { approvalId }, deps = {}) {
 
 module.exports = {
   STATUSES, AUTHORIZABLE_CAPABILITIES, AMOUNT_KEYS, RECIPIENT_KEYS, KNOWN_BOUNDS,
+  CAPABILITY_FOR_ACTION_KIND, capabilityForActionKind,
+  MANDATORY_COMMERCIAL_LIMITS, EXTERNAL_COMMUNICATION_CAPABILITIES, missingCommercialLimits,
   RECIPIENT_DESTINATION_KEYS, RECIPIENT_NON_DESTINATION_KEYS, RECIPIENT_OBJECT_ADDRESS_FIELDS,
   RECIPIENT_SHAPED,
   ENFORCED_BOUNDS, ADVISORY_BOUNDS, BUSINESS_ACTION_BOUNDS, BUSINESS_ACTION_UNITS,

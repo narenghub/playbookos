@@ -49,7 +49,51 @@ const MONEY_TABLES = [
 // becomes an outage.
 const CONTROL_TABLES = ['office_cost_ledger', 'office_approvals'];
 
-const ALL = [...MONEY_TABLES, ...CONTROL_TABLES];
+// ── THE STANDING-POLICY TABLES, ASSERTED RATHER THAN REPORTED ───────────────
+//
+// Added 2026-12-15, when standing-policy autonomy was wired into the approval path and put these
+// two on the UNIVERSAL route: `listPolicies` runs on every approval creation and the authorization
+// provenance is read on every release, human-approved included. Both reads fail closed, correctly —
+// so if either table is absent, boot succeeds and then EVERY consequential release refuses. They
+// were promoted into schema-ready's REQUIRED_TABLES in the same change, which is what makes that
+// failure loud at boot instead of silent at run time.
+//
+// ASSERTED, not merely reported, for exactly that reason: a required table whose absence stops all
+// releases is not an open question the way office_cost_ledger still is.
+//
+// office_autonomy_policy_usage is REPORTED only. A unit is claimed just once a policy covers an
+// action, so it is one step off the universal path — the same reasoning that kept it out of
+// REQUIRED_TABLES.
+const POLICY_TABLES = ['office_autonomy_policies', 'office_autonomy_policy_events'];
+const POLICY_REPORTED = ['office_autonomy_policy_usage'];
+
+// ── THE CAMPAIGN TABLES, REPORTED BECAUSE READINESS DOES NOT COVER THEM ──────
+//
+// The founder's limits — 20 total, 5/day, 2 touches per recipient, a 14-day window — are enforced
+// in campaign.js, and enforced properly: the three sequence numbers are computed inside the single
+// claiming statement and each is UNIQUE, so two concurrent sends cannot both take the last slot.
+//
+// But all four tables sit in NOT_REQUIRED_TABLES, so boot does NOT refuse when they are missing
+// and `/health` still answers `schema: ready`. That is the trap worth naming: a green readiness
+// check on an environment with no office_campaign_sends proves the caps are enforceable there, and
+// it proves nothing of the kind — the enforcing read would fail, and a cap that cannot be
+// evaluated is not a cap. campaign.js knows this and returns send_history_unreadable rather than
+// sending, so the failure is safe; it is simply invisible to readiness.
+//
+// REPORTED rather than ASSERTED: their absence stops the campaign, not the application, and this
+// script is also run on environments where no campaign has ever been created. The report states
+// plainly what their absence means.
+const CAMPAIGN_TABLES = [
+  'office_campaigns', 'office_campaign_sends', 'office_campaign_events',
+  'office_campaign_suppressions',
+];
+
+// ASSERTED = the money tables plus the two standing-policy tables promoted into REQUIRED_TABLES on
+// 2026-12-15. Both groups share one exit status because both stop the system when absent: the money
+// tables lose a confirmed order, the policy tables refuse every consequential release.
+const ASSERTED = [...MONEY_TABLES, ...POLICY_TABLES];
+
+const ALL = [...ASSERTED, ...CONTROL_TABLES, ...POLICY_REPORTED, ...CAMPAIGN_TABLES];
 
 // The ledger rows for the two steps that create the money tables. migrate-all records each step
 // under its own `name`, so these strings are the versions — kept here verbatim rather than derived,
@@ -63,6 +107,9 @@ const ALL = [...MONEY_TABLES, ...CONTROL_TABLES];
 const LEDGER_VERSIONS = [
   'office commercial records (invoice, payment, fulfillment)',
   'office financial ownership (agent mapping, reconciliation tasks)',
+  // The step that creates the standing-policy tables. Its name is taken verbatim from
+  // migrate-all's SCHEMA_STEPS, where it carries required: true.
+  'office autonomy policies',
 ];
 
 async function main() {
@@ -101,17 +148,37 @@ async function main() {
     process.exit(2);
   }
 
-  console.log('\n  Required by the commercial lifecycle:');
+  console.log('\n  Required by the commercial lifecycle and the approval path:');
   const absent = [];
-  for (const t of MONEY_TABLES) {
+  for (const t of ASSERTED) {
     const here = found.has(t);
     if (!here) absent.push(t);
     console.log(`    ${here ? 'present' : 'ABSENT '}  ${t}`);
   }
 
   console.log('\n  Reported for the open required-table decision (not asserted here):');
-  for (const t of CONTROL_TABLES) {
+  for (const t of [...CONTROL_TABLES, ...POLICY_REPORTED]) {
     console.log(`    ${found.has(t) ? 'present' : 'ABSENT '}  ${t}`);
+  }
+
+  // The campaign tables, with what their absence actually costs stated in the output rather than
+  // left to a reader who may be looking at this on a day when `schema: ready` says otherwise.
+  console.log('\n  Campaign enforcement (20 total / 5 per day / 2 touches / 14 days):');
+  const campaignAbsent = CAMPAIGN_TABLES.filter((t) => !found.has(t));
+  for (const t of CAMPAIGN_TABLES) {
+    console.log(`    ${found.has(t) ? 'present' : 'ABSENT '}  ${t}`);
+  }
+  if (campaignAbsent.length) {
+    console.log('    ──');
+    console.log('    These are NOT on the boot-required list, so this environment can answer');
+    console.log('    `schema: ready` without them. While they are absent the caps are NOT');
+    console.log('    enforceable here: the frequency read fails and campaign.js refuses with');
+    console.log('    send_history_unreadable. Safe, but no campaign can run.');
+  } else {
+    console.log('    ──');
+    console.log('    All four present: the caps are enforceable in this environment. The limits');
+    console.log('    themselves live on the office_campaigns ROW, so the figures still have to be');
+    console.log('    read off the campaign once it exists — presence is not the same as 20/5/2/14.');
   }
 
   // The migration RECORD, as a second and independent fact.
@@ -157,7 +224,7 @@ async function main() {
   // somebody to re-run a migration that had already worked.
   if (absent.length === 0) {
     const counts = [];
-    for (const t of MONEY_TABLES) {
+    for (const t of ASSERTED) {
       try {
         // eslint-disable-next-line no-await-in-loop
         const r = await query(`SELECT count(*)::int AS n FROM ${t}`);
@@ -177,7 +244,7 @@ async function main() {
     process.exit(0);
   }
 
-  console.log(`\nFAIL  ${absent.length} of ${MONEY_TABLES.length} required tables absent: `
+  console.log(`\nFAIL  ${absent.length} of ${ASSERTED.length} required tables absent: `
     + `${absent.join(', ')}`);
   console.log('      The migration has NOT been applied to this database, whatever any transport');
   console.log('      or readiness check reported. Apply it, as its own command:');

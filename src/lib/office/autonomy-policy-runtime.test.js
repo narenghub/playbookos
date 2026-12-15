@@ -66,12 +66,59 @@ const isRelease = (sql) => /UPDATE office_autonomy_policy_usage SET used = used 
 
 const ADMIN = { id: 'u-naren', name: 'Naren B', email: 'naren@abiozen.com', role: 'admin', is_active: 1 };
 
+// THE ACTING AGENT, SUPPLIED EXPLICITLY. Since 2026-12-15 a policy must name the agents it
+// authorizes — `agents: null` is the unrestricted authority the directive forbids — so every
+// authorization here names one, as a real caller does by reading it from its run. Without it
+// withinBounds refuses with `agent_not_supplied_so_restriction_unprovable`, which is correct and
+// would make every test in this file measure that one refusal.
+const AGENT = 'procurement-agent';
+
+const MANDATORY_BOUNDS_FLOOR = Object.freeze({
+  max_per_day: 50, max_total: 500, max_ai_spend_usd_per_day: 2,
+  recipient_domains: ['x.com', 'acme.com', 'abiozen.com', 'supplier.com',
+    'spectrumchemical.com', 'example.test', 'supplier.test'],
+});
+
 function makePolicy(over = {}) {
   const base = {
-    id: 'pol-rfq', status: 'active', version: 1, action_kinds: ['email.send'], agents: null,
-    bounds: {}, expires_at: null, reason: 'routine supplier RFQs',
+    // COMPLETE BY DEFAULT since 2026-12-15: an unbounded policy no longer authorizes anything
+    // (missingCommercialLimits), so a fixture without limits would refuse for being incomplete and
+    // every test here would measure that one refusal instead of the thing it was written for. A
+    // test that overrides `bounds` replaces this object wholesale, which is what the withinBounds
+    // tests want — they probe one bound at a time and never reach the completeness gate.
+    id: 'pol-rfq', status: 'active', version: 1, action_kinds: ['email.send'],
+    agents: ['procurement-agent'], expires_at: '2027-12-31T00:00:00Z',
+    bounds: {
+      max_per_day: 50, max_total: 500, max_ai_spend_usd_per_day: 2,
+      // The domains these suites legitimately send to. `evil.com` and `elsewhere.net` are
+      // DELIBERATELY ABSENT — they are the negative controls for the recipient allowlist, and
+      // adding them to make a fixture convenient would delete the tests that use them.
+      recipient_domains: ['x.com', 'acme.com', 'abiozen.com', 'supplier.com',
+        'spectrumchemical.com', 'example.test', 'supplier.test'],
+    },
+    reason: 'routine supplier RFQs',
     enacted_by: 'naren@abiozen.com', approval_id: 'ap-policy-1', ...over,
   };
+  // BOUNDS ARE MERGED HERE, not replaced. Tests in this file override one cap at a time
+  // (`{ max_per_day: 1 }`) to drive a race or an exhaustion, and since 2026-12-15 a policy missing
+  // any mandatory limit authorizes nothing — so a wholesale override would make every one of them
+  // refuse for incompleteness instead of for the cap under test. autonomy-policy.test.js keeps
+  // REPLACEMENT semantics on purpose: its withinBounds tests probe a single bound in isolation and
+  // never reach the completeness gate.
+  if (over.bounds) base.bounds = { ...MANDATORY_BOUNDS_FLOOR, ...over.bounds };
+  // recipient_domains ONLY for the capabilities that reach a person — the same condition the
+  // mandatory rule itself uses. Applied unconditionally it broke every llm.call test: a recipient
+  // restriction cannot be satisfied by a payload that has no recipient, so withinBounds refused and
+  // the failures read as `no_policy_covers_this_action`.
+  // ONLY the floor's own injection is removed, never a restriction the test asked for. Deleting it
+  // unconditionally also stripped it from tests that deliberately pair a recipient-shaped key with a
+  // non-sending kind to prove it STILL refuses — which silently deleted the property they exist to
+  // keep. The test's own `recipient_domains` always wins.
+  const askedForDomains = !!(over.bounds && over.bounds.recipient_domains);
+  const kindsOf = Array.isArray(base.action_kinds) ? base.action_kinds : [];
+  if (!askedForDomains && !kindsOf.some((k) => ['email.send', 'whatsapp.send'].includes(k))) {
+    delete base.bounds.recipient_domains;
+  }
   return { ...base, terms_digest: over.terms_digest || policy.digestOfRow(base) };
 }
 
@@ -201,8 +248,8 @@ async function raceForLastUnit(extra = {}) {
     ...extra,
   });
 
-  const a = policy.considerForAutoApproval(CTX, { approvalId: 'ap-A' }, db.deps);
-  const b = policy.considerForAutoApproval(CTX, { approvalId: 'ap-B' }, db.deps);
+  const a = policy.considerForAutoApproval(CTX, { approvalId: 'ap-A', agent: AGENT }, db.deps);
+  const b = policy.considerForAutoApproval(CTX, { approvalId: 'ap-B', agent: AGENT }, db.deps);
   await bothArrived;         // neither has read `used` yet
   release();
   const [ra, rb] = await Promise.all([a, b]);
@@ -226,7 +273,12 @@ test('TWO CONCURRENT AUTHORIZATIONS RACING FOR THE LAST UNIT: EXACTLY ONE WINS',
 
   // Both calls genuinely reached the claim — otherwise the race never happened and this test
   // would be measuring two sequential calls.
-  assert.equal(claimsIn(db.calls).length, 2, 'both authorizations must have attempted the claim');
+  // COUNTED ON THE DAY BUCKET, which is the cap being raced for. The fixture now also carries the
+  // mandatory `max_total`, so each authorization claims two buckets and the loser stops after the
+  // daily claim fails — three claims in total, not two. Counting every claim measured the number of
+  // CAPS, not the number of racers.
+  assert.equal(claimsIn(db.calls).filter((c) => c.params[2] === DAY).length, 2,
+    'both authorizations must have attempted the daily claim');
 });
 
 test('THE LIMIT LIVES IN THE WHERE CLAUSE — a read-then-write could not do this', async () => {
@@ -271,8 +323,8 @@ test('a concurrent race for a cumulative limit behaves the same way', async () =
       await gate;
     },
   });
-  const a = policy.considerForAutoApproval(CTX, { approvalId: 'ap-A' }, db.deps);
-  const b = policy.considerForAutoApproval(CTX, { approvalId: 'ap-B' }, db.deps);
+  const a = policy.considerForAutoApproval(CTX, { approvalId: 'ap-A', agent: AGENT }, db.deps);
+  const b = policy.considerForAutoApproval(CTX, { approvalId: 'ap-B', agent: AGENT }, db.deps);
   await both; release();
   const [ra, rb] = await Promise.all([a, b]);
   const winners = [ra, rb].filter((r) => r.autoApproved);
@@ -301,7 +353,7 @@ async function authorizeThen(mutate) {
     policies: [live],
     authEvent: AUTH_EVENT,
   });
-  const authz = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps);
+  const authz = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1', agent: AGENT }, db.deps);
   assert.equal(authz.autoApproved, true, `authorization must succeed first: ${authz.reason}`);
 
   // Now the world changes, in the gap.
@@ -405,7 +457,7 @@ test('A DECISION THAT THROWS RELEASES EVERY UNIT IT CLAIMED', async () => {
     policies: [makePolicy({ bounds: { max_per_day: 5, max_total: 50 } })],
     onDecide: () => { throw new Error('connection terminated unexpectedly'); },
   });
-  const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps);
+  const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1', agent: AGENT }, db.deps);
   assert.equal(r.autoApproved, false);
   assert.equal(r.reason, 'decision_failed');
   assert.equal(db.used[`pol-rfq|${DAY}`] || 0, 0, 'the daily unit must be given back');
@@ -421,7 +473,7 @@ test('A LOST RACE ON THE DECISION WRITE RELEASES EVERY UNIT IT CLAIMED', async (
     policies: [makePolicy({ bounds: { max_per_day: 5, max_total: 50 } })],
     onDecide: () => ({ rows: [] }),
   });
-  const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps);
+  const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1', agent: AGENT }, db.deps);
   assert.equal(r.reason, 'no_longer_pending');
   assert.equal(db.used[`pol-rfq|${DAY}`] || 0, 0);
   assert.equal(db.used['pol-rfq|total'] || 0, 0);
@@ -440,7 +492,7 @@ test('WHEN THE RELEASE ITSELF FAILS, THE ERROR IS OVER-COUNTING — NEVER UNDER-
     onDecide: () => { throw new Error('process terminated'); },
     failReleaseOn: /^day:/,
   });
-  const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps);
+  const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1', agent: AGENT }, db.deps);
 
   assert.equal(r.autoApproved, false, 'an unrecoverable release failure is still a refusal');
   assert.equal(r.reason, 'decision_failed');
@@ -456,7 +508,7 @@ test('WHEN THE RELEASE ITSELF FAILS, THE ERROR IS OVER-COUNTING — NEVER UNDER-
     policies: [makePolicy({ bounds: { max_per_day: 1 } })],
     usage: { [`pol-rfq|${DAY}`]: 1 },
   });
-  const after = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-2' }, db2.deps);
+  const after = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-2', agent: AGENT }, db2.deps);
   assert.equal(after.autoApproved, false);
   assert.equal(after.reason, 'limit_reached');
 });
@@ -469,7 +521,7 @@ test('A CLAIM THAT CANNOT BE MADE AT ALL IS A REFUSAL, NOT AN UNMETERED APPROVAL
     policies: [makePolicy({ bounds: { max_per_day: 5 } })],
     failOn: /INSERT INTO office_autonomy_policy_usage/,
   });
-  const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps);
+  const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1', agent: AGENT }, db.deps);
   assert.equal(r.reason, 'usage_accounting_unavailable');
   assert.equal(decisionsIn(db.calls).length, 0, 'no decision may be written when the meter is unreadable');
 });
@@ -490,7 +542,7 @@ test('A BUSINESS-ACTION MARKER THAT CANNOT BE RELEASED LEAVES ITS COUNTER STANDI
     onDecide: () => { throw new Error('process terminated'); },
     failReleaseOn: /^bkey:/,
   });
-  const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps);
+  const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1', agent: AGENT }, db.deps);
   assert.equal(r.autoApproved, false);
 
   const marker = policy.businessActionBuckets(NOW, 'prospect', 'p-1').marker;
@@ -526,7 +578,7 @@ for (const [name, onDecide, expected] of AMBIGUOUS) {
       policies: [makePolicy({ bounds: { max_per_day: 5 } })],
       onDecide,
     });
-    const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps);
+    const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1', agent: AGENT }, db.deps);
     assert.notEqual(r.autoApproved, true,
       `${name} must not be reported as an approval — a caller would proceed to release() believing `
       + 'it had an answer');
@@ -543,7 +595,7 @@ test('an ambiguous response never throws out of the function', async () => {
       approvals: [approvalRow('ap-1', { to: 'a@x.com' })],
       policies: [makePolicy({ bounds: { max_per_day: 5 } })], onDecide,
     });
-    const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps);
+    const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1', agent: AGENT }, db.deps);
     assert.equal(typeof r, 'object');
     assert.equal(typeof r.reason, 'string');
     autonomy.resetForTests();
@@ -559,11 +611,11 @@ test('TWO AUTHORIZATIONS OF THE SAME APPROVAL CONSUME ONE UNIT AND WRITE ONE DEC
     approvals: [approvalRow('ap-1', { to: 'a@x.com' })],
     policies: [makePolicy({ bounds: { max_per_day: 5, max_total: 50 } })],
   });
-  const first = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps);
+  const first = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1', agent: AGENT }, db.deps);
   assert.equal(first.autoApproved, true, first.reason);
 
   autonomy.resetForTests();
-  const second = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps);
+  const second = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1', agent: AGENT }, db.deps);
 
   assert.equal(second.autoApproved, false);
   assert.equal(second.reason, 'not_pending:approved',
@@ -584,8 +636,8 @@ test('TWO CONCURRENT AUTHORIZATIONS OF THE SAME APPROVAL PRODUCE ONE DECISION', 
     policies: [makePolicy({ bounds: { max_per_day: 5 } })],
   });
   const [ra, rb] = await Promise.all([
-    policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps),
-    policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps),
+    policy.considerForAutoApproval(CTX, { approvalId: 'ap-1', agent: AGENT }, db.deps),
+    policy.considerForAutoApproval(CTX, { approvalId: 'ap-1', agent: AGENT }, db.deps),
   ]);
   const winners = [ra, rb].filter((r) => r.autoApproved);
   assert.equal(winners.length, 1, 'one human decision must never become two');
@@ -612,7 +664,7 @@ test('SEVERAL AUTHORIZATIONS FOR ONE PROSPECT CONSUME ONE BUSINESS-ACTION UNIT',
   const out = [];
   for (const id of ['ap-1', 'ap-2', 'ap-3']) {
     autonomy.resetForTests();
-    out.push(await policy.considerForAutoApproval(CTX, { approvalId: id }, db.deps));
+    out.push(await policy.considerForAutoApproval(CTX, { approvalId: id, agent: AGENT }, db.deps));
   }
   assert.deepEqual(out.map((r) => r.autoApproved), [true, true, true],
     out.map((r) => r.reason).join(' | '));
@@ -648,7 +700,7 @@ test('A REPEAT AUTHORIZATION IS PERMITTED EVEN WHEN THE BUSINESS-ACTION CEILING 
     usage: { [`pol-rfq|${counter}`]: 1,
       [`pol-rfq|${policy.businessActionBuckets(NOW, 'prospect', 'p-7').marker}`]: 1 },
   });
-  const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-late' }, db.deps);
+  const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-late', agent: AGENT }, db.deps);
   assert.equal(r.autoApproved, true,
     `a further authorization for a prospect already counted today must be permitted at the `
     + `ceiling, or the hundredth prospect can be started and never finished: ${r.reason}`);
@@ -676,7 +728,7 @@ test('THE ONE IRREDUCIBLE SKEW IS REPORTED, NOT HIDDEN', async () => {
     usage: { [`pol-rfq|${policy.businessActionBuckets(NOW, 'prospect', 'p-7').counter}`]: 1 },
     failReleaseOn: /^bkey:/,
   });
-  const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-new' }, db.deps);
+  const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-new', agent: AGENT }, db.deps);
   assert.equal(r.autoApproved, false, 'the action over the ceiling is still refused');
   assert.equal(r.reason, 'business_action_limit_reached');
   assert.equal(r.markerOrphaned, true, 'the skew must be reported on the result');
@@ -696,9 +748,9 @@ test('A DIFFERENT PROSPECT ON A FULL DAY IS REFUSED', async () => {
       approvalRow('ap-2', { prospect_id: 'P-8' }, { action_kind: 'llm.call' })],
     policies: [makePolicy({ action_kinds: ['llm.call'], bounds })],
   });
-  assert.equal((await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps)).autoApproved, true);
+  assert.equal((await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1', agent: AGENT }, db.deps)).autoApproved, true);
   autonomy.resetForTests();
-  const second = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-2' }, db.deps);
+  const second = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-2', agent: AGENT }, db.deps);
   assert.equal(second.autoApproved, false);
   assert.equal(second.reason, 'business_action_limit_reached');
   assert.equal(second.businessActionUnit, 'prospect');
@@ -722,12 +774,12 @@ test('ONE SUPPLIER WRITTEN TWO WAYS IS ONE INQUIRY, NOT TWO', async () => {
       approvalRow('ap-2', { to: '  RFQ@Supplier.com ', subject: 'RFQ again' })],
     policies: [makePolicy({ bounds })],
   });
-  const first = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps);
+  const first = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1', agent: AGENT }, db.deps);
   assert.equal(first.autoApproved, true, first.reason);
   assert.equal(first.businessAction.counted, true);
 
   autonomy.resetForTests();
-  const second = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-2' }, db.deps);
+  const second = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-2', agent: AGENT }, db.deps);
   assert.equal(second.autoApproved, true, second.reason);
   assert.equal(second.businessAction.counted, false,
     'the same supplier under a different capitalisation must not consume a second inquiry');
@@ -747,7 +799,7 @@ test('AN ACTION WHOSE BUSINESS IDENTITY CANNOT BE READ IS REFUSED, NOT COUNTED A
     approvals: [approvalRow('ap-1', { note: 'researching somebody' }, { action_kind: 'llm.call' })],
     policies: [makePolicy({ action_kinds: ['llm.call'], bounds })],
   });
-  const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps);
+  const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1', agent: AGENT }, db.deps);
   assert.equal(r.autoApproved, false);
   assert.match(r.detail, /business_action_key_missing:prospect_id/);
   assert.equal(decisionsIn(db.calls).length, 0);
@@ -777,7 +829,7 @@ for (const [kind, stop] of STOPS) {
       policies: [makePolicy({ bounds: { max_per_day: 5 } })],
       stops: [stop],
     });
-    const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps);
+    const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1', agent: AGENT }, db.deps);
     assert.equal(r.autoApproved, false);
     assert.equal(r.reason, 'stopped', `a ${kind} stop must halt this module`);
     assert.equal(r.stop.scope_type, kind);
@@ -812,7 +864,7 @@ test('A STOP NAMING A KEY THIS MODULE NEVER PASSES DOES NOT HALT IT — and the 
       { scope_type: 'company', scope_key: 'another-company', reason: 'unrelated' },
       { scope_type: 'capability', scope_key: 'whatsapp.send', reason: 'unrelated' }],
   });
-  const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps);
+  const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1', agent: AGENT }, db.deps);
   assert.equal(r.autoApproved, true, `an unrelated stop must not halt this action: ${r.reason}`);
 
   assert.ok(autonomy.knownScopeKeys('agent').includes('autonomy-policy'),
@@ -831,7 +883,7 @@ test('AN UNREADABLE STOP TABLE IS A REFUSAL — the fail-closed path', async () 
     policies: [makePolicy({ bounds: { max_per_day: 5 } })],
     failOn: /FROM autonomy_stops/,
   });
-  const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps);
+  const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1', agent: AGENT }, db.deps);
   assert.equal(r.reason, 'kill_state_unknown');
   assert.equal(decisionsIn(db.calls).length, 0);
   assert.equal(claimsIn(db.calls).length, 0, 'no unit may be spent on an action refused for an unknown kill state');
@@ -851,7 +903,7 @@ test('A MALFORMED STOP ROW IS A REFUSAL — the defensive path, which nothing el
     policies: [makePolicy({ bounds: { max_per_day: 5 } })],
     stops: [null],
   });
-  const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps);
+  const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1', agent: AGENT }, db.deps);
   assert.equal(r.autoApproved, false, 'an unreadable kill state must never be read as permission');
   assert.equal(r.reason, 'kill_state_unknown');
   assert.equal(decisionsIn(db.calls).length, 0);
@@ -884,7 +936,7 @@ test('THE DAILY AND CUMULATIVE LIMITS INTERACT: either can be the binding one', 
       policies: [makePolicy({ bounds: { max_per_day: 1, max_total: 100 } })],
       usage: { [`pol-rfq|${DAY}`]: 1 },
     });
-    const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps);
+    const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1', agent: AGENT }, db.deps);
     assert.equal(r.limit, 'max_per_day');
     assert.equal(db.used['pol-rfq|total'] || 0, 0, 'the cumulative bucket must not have been touched');
   }
@@ -897,7 +949,7 @@ test('THE DAILY AND CUMULATIVE LIMITS INTERACT: either can be the binding one', 
       policies: [makePolicy({ bounds: { max_per_day: 100, max_total: 1 } })],
       usage: { 'pol-rfq|total': 1 },
     });
-    const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps);
+    const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1', agent: AGENT }, db.deps);
     assert.equal(r.limit, 'max_total');
     assert.equal(db.used[`pol-rfq|${DAY}`] || 0, 0, 'the daily unit must be given back');
   }
@@ -921,7 +973,7 @@ test('A CAP OF ZERO AUTHORIZES NOTHING, IN EVERY DIMENSION', async () => {
       approvals: [approvalRow('ap-1', { to: 'a@x.com', prospect_id: 'P-1' })],
       policies: [makePolicy({ bounds })],
     });
-    const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps);
+    const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1', agent: AGENT }, db.deps);
     assert.equal(r.autoApproved, false, `${name}: a cap of 0 must authorize nothing`);
     assert.equal(r.reason, expected, name);
     assert.equal(decisionsIn(db.calls).length, 0, name);
@@ -943,7 +995,7 @@ test("THE FOUNDER'S DAILY SPEND CEILING REFUSES ONCE MEASURED SPEND REACHES IT",
       policies: [makePolicy({ bounds })],
       spend: { usd: 19.999, calls: 400, unknown_calls: 0 },
     });
-    const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps);
+    const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1', agent: AGENT }, db.deps);
     assert.equal(r.autoApproved, true, r.reason);
     assert.equal(r.aiSpendCapUsd, 20);
     assert.ok(db.calls.some((c) => isSpendRead(c.sql)),
@@ -957,7 +1009,7 @@ test("THE FOUNDER'S DAILY SPEND CEILING REFUSES ONCE MEASURED SPEND REACHES IT",
       policies: [makePolicy({ bounds })],
       spend: { usd: 20, calls: 400, unknown_calls: 0 },
     });
-    const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps);
+    const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1', agent: AGENT }, db.deps);
     assert.equal(r.autoApproved, false);
     assert.equal(r.reason, 'ai_spend_cap_reached');
     assert.equal(r.capUsd, 20);
@@ -975,7 +1027,7 @@ test('SPEND THAT CANNOT BE PROVEN UNDER THE CEILING IS REFUSED, NOT ASSUMED UNDE
     policies: [makePolicy({ bounds: { max_per_day: 100, max_ai_spend_usd_per_day: 20 } })],
     spend: { usd: 3, calls: 50, unknown_calls: 7 },
   });
-  const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps);
+  const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1', agent: AGENT }, db.deps);
   assert.equal(r.autoApproved, false);
   assert.equal(r.reason, 'ai_spend_unprovable');
   assert.match(r.detail, /LOWER BOUND|unmeasured/i);
@@ -987,23 +1039,47 @@ test('AN UNREADABLE SPEND LEDGER IS NOT PERMISSION TO SPEND', async () => {
     policies: [makePolicy({ bounds: { max_per_day: 100, max_ai_spend_usd_per_day: 20 } })],
     failOn: /COALESCE\(SUM\(cost_usd\) FILTER/,
   });
-  const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps);
+  const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1', agent: AGENT }, db.deps);
   assert.equal(r.autoApproved, false);
   assert.equal(r.reason, 'ai_spend_unreadable');
   assert.equal(decisionsIn(db.calls).length, 0);
 });
 
-test('A POLICY WITH NO SPEND BOUND READS THE LEDGER NOT AT ALL', async () => {
-  // The negative control for the three tests above: if the ledger were consulted unconditionally,
-  // they could be passing for a reason unrelated to the bound.
+test('A POLICY WITH NO SPEND BOUND AUTHORIZES NOTHING, AND READS THE LEDGER NOT AT ALL', async () => {
+  // ── THE PREMISE CHANGED ON 2026-12-15, AND THE PROPERTY DID NOT ──────────
+  //
+  // This was the negative control for the three spend tests above: if the ledger were consulted
+  // unconditionally, they could be passing for a reason unrelated to the bound. It asserted that a
+  // policy WITHOUT a spend bound authorizes and skips the ledger.
+  //
+  // `max_ai_spend_usd_per_day` is now a mandatory limit — directive 2026-12-15, "missing mandatory
+  // commercial limits must cause authorization to refuse" — so such a policy no longer authorizes
+  // at all. The observable property this test was written to protect is unchanged and is still
+  // asserted: THE LEDGER IS NOT READ. It is now not read for a stronger reason, because the policy
+  // is refused before anything is claimed or spent.
+  //
+  // The consequence worth stating: within the authorization path, `aiSpendGate`'s no-bound
+  // short-circuit is now unreachable, because a policy that reaches it always carries a bound. It is
+  // retained for direct callers of the bounds-level API.
+  //
+  // `bounds` is spelled out rather than taken from the floor, since the floor supplies the very
+  // limit this test removes.
   const db = fakeDb({
     approvals: [approvalRow('ap-1', { to: 'a@x.com' })],
-    policies: [makePolicy({ bounds: { max_per_day: 5 } })],
+    policies: [makePolicy({
+      // `undefined` rather than omission: makePolicy MERGES bounds onto the mandatory floor, so
+      // leaving the key out would let the floor supply the very ceiling this test removes.
+      bounds: { max_per_day: 5, max_total: 50, recipient_domains: ['x.com'],
+        max_ai_spend_usd_per_day: undefined },
+      agents: [AGENT], expires_at: '2027-12-31T00:00:00Z',
+    })],
   });
-  const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps);
-  assert.equal(r.autoApproved, true, r.reason);
-  assert.equal(r.aiSpendCapUsd, null);
-  assert.equal(db.calls.filter((c) => isSpendRead(c.sql)).length, 0);
+  const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1', agent: AGENT }, db.deps);
+  assert.equal(r.autoApproved, false, 'a policy with no spend ceiling authorized an action');
+  assert.match(String(r.detail), /missing_mandatory_limits:.*max_ai_spend_usd_per_day/,
+    `refused, but not for the missing ceiling: ${r.detail}`);
+  assert.equal(db.calls.filter((c) => isSpendRead(c.sql)).length, 0,
+    'the ledger was read for a policy that was refused before it could spend');
 });
 
 test('THE SPEND CEILING IS RECHECKED IMMEDIATELY BEFORE RELEASE — the day only moves upward', async () => {
@@ -1017,7 +1093,7 @@ test('THE SPEND CEILING IS RECHECKED IMMEDIATELY BEFORE RELEASE — the day only
     authEvent: AUTH_EVENT,
     spend: { usd: 1, calls: 20, unknown_calls: 0 },
   });
-  const authz = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps);
+  const authz = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1', agent: AGENT }, db.deps);
   assert.equal(authz.autoApproved, true, authz.reason);
   const unitsAfterAuth = db.used[`pol-rfq|${DAY}`];
   assert.equal(unitsAfterAuth, 1);
@@ -1071,7 +1147,7 @@ test('THE AUDIT RECORDS THE THREE DIMENSIONS SEPARATELY', async () => {
     policies: [makePolicy({ bounds })],
     spend: { usd: 4.5, calls: 90, unknown_calls: 0 },
   });
-  const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps);
+  const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1', agent: AGENT }, db.deps);
   assert.equal(r.autoApproved, true, r.reason);
 
   assert.equal(r.authorizationsClaimed, 2, 'two authorization buckets: daily and cumulative');
@@ -1168,7 +1244,7 @@ for (const [shape, payload] of Object.entries(FROZEN_PAYLOADS)) {
       approvals: [approvalRow('ap-1', payload)],
       policies: [makePolicy({ bounds: sendingBounds() })],
     });
-    const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps);
+    const r = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1', agent: AGENT }, db.deps);
     assert.equal(r.autoApproved, true,
       `the ${shape} payload must be authorizable — a recipient allowlist that refuses every real `
       + `payload is an outage wearing the shape of a boundary: ${r.reason} ${r.detail || ''}`);
@@ -1180,7 +1256,7 @@ test('THE REPORTED DEFECT, AS A NAMED REGRESSION TEST', () => {
   // The exact shape that was refused: buyer_email, reply_to and signed_by_email are all
   // recipient-shaped and none was a known key, so the bound returned
   // `unreadable_recipient_field:buyer_email,reply_to,signed_by_email` for every live buyer email.
-  const r = policy.withinBounds({
+  const r = policy.withinBounds({ agent: AGENT,
     actionKind: 'email.send', now: NOW,
     payload: { buyer_email: 'buyer@acme.com', reply_to: 'sales@abiozen.com',
       signed_by_email: 'naren@abiozen.com', subject: 'Quotation', html: '<p>x</p>',
@@ -1210,7 +1286,7 @@ test('A SENDER-SIDE KEY IS NEVER A DESTINATION, AND THE TWO LISTS ARE DISJOINT',
   // And the property that depends on it, measured rather than asserted structurally: the allowlist
   // names ONLY the supplier domain, and a payload whose sender side is entirely abiozen.com is
   // still authorized. This is what fails if somebody "fixes" the bound by widening it.
-  const r = policy.withinBounds({
+  const r = policy.withinBounds({ agent: AGENT,
     actionKind: 'email.send', payload: FROZEN_PAYLOADS.send_rfq_email, now: NOW,
     policy: makePolicy({ bounds: { recipient_domains: [SUPPLIER_DOMAIN] } }),
   });
@@ -1256,7 +1332,7 @@ test('AN UNRECOGNISED RECIPIENT-SHAPED KEY STILL REFUSES — the property worth 
   // allowlist prove nothing about where the message actually goes.
   for (const key of ['bcc_list', 'extra_recipient', 'deliver_to_address', 'alt_emails']) {
     const payload = { ...FROZEN_PAYLOADS.supplier_email, [key]: ['leak@elsewhere.net'] };
-    const r = policy.withinBounds({
+    const r = policy.withinBounds({ agent: AGENT,
       actionKind: 'email.send', payload, now: NOW,
       policy: makePolicy({ bounds: { recipient_domains: [SUPPLIER_DOMAIN] } }),
     });
@@ -1272,7 +1348,7 @@ test('A STRUCTURED RECIPIENT LIST IS READ, NOT STRINGIFIED', () => {
   // most carefully built payload in the repository was refused twice over.
   const bounds = { recipient_domains: [SUPPLIER_DOMAIN] };
 
-  const clean = policy.withinBounds({
+  const clean = policy.withinBounds({ agent: AGENT,
     actionKind: 'email.send', payload: FROZEN_PAYLOADS.send_rfq_email, now: NOW,
     policy: makePolicy({ bounds }),
   });
@@ -1282,7 +1358,7 @@ test('A STRUCTURED RECIPIENT LIST IS READ, NOT STRINGIFIED', () => {
   // AND IT IS GENUINELY CHECKED, not merely tolerated: an out-of-allowlist address inside a
   // structured entry must be caught. Without this the "fix" could have been to ignore objects,
   // which would be the decorative-allowlist failure once more.
-  const leaky = policy.withinBounds({
+  const leaky = policy.withinBounds({ agent: AGENT,
     actionKind: 'email.send', now: NOW, policy: makePolicy({ bounds }),
     payload: { ...FROZEN_PAYLOADS.send_rfq_email,
       recipients: [{ kind: 'to', email: `rfq@${SUPPLIER_DOMAIN}` },
@@ -1296,7 +1372,7 @@ test('A STRUCTURED RECIPIENT LIST IS READ, NOT STRINGIFIED', () => {
   for (const entry of [{ kind: 'to', name: 'Spectrum', why: 'no address recorded' },
     { kind: 'to', email: { nested: `rfq@${SUPPLIER_DOMAIN}` } },
     { kind: 'to', email: '   ' }]) {
-    const r = policy.withinBounds({
+    const r = policy.withinBounds({ agent: AGENT,
       actionKind: 'email.send', now: NOW, policy: makePolicy({ bounds }),
       payload: { ...FROZEN_PAYLOADS.send_rfq_email, recipients: [entry] },
     });
@@ -1309,7 +1385,7 @@ test('THE ALLOWLIST BEHAVIOUR IS UNCHANGED FOR THE CASES IT ALREADY GOT RIGHT', 
   // Regression guard on the half that worked: a bcc outside the allowlist, a wildcard, a
   // display-name list, and no recipient at all.
   const bounds = { recipient_domains: [SUPPLIER_DOMAIN] };
-  const w = (payload, b = bounds) => policy.withinBounds({
+  const w = (payload, b = bounds) => policy.withinBounds({ agent: AGENT,
     actionKind: 'email.send', payload, now: NOW, policy: makePolicy({ bounds: b }) }).reason;
 
   assert.equal(w({ to: `a@${SUPPLIER_DOMAIN}`, bcc: 'leak@elsewhere.net' }),
@@ -1334,9 +1410,9 @@ test('A REPEAT AUTHORIZATION IS RECORDED AS A REPEAT, NOT AS A NEW BUSINESS ACTI
       approvalRow('ap-2', { prospect_id: 'P-1' }, { action_kind: 'llm.call' })],
     policies: [makePolicy({ action_kinds: ['llm.call'], bounds })],
   });
-  await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1' }, db.deps);
+  await policy.considerForAutoApproval(CTX, { approvalId: 'ap-1', agent: AGENT }, db.deps);
   autonomy.resetForTests();
-  const second = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-2' }, db.deps);
+  const second = await policy.considerForAutoApproval(CTX, { approvalId: 'ap-2', agent: AGENT }, db.deps);
   assert.equal(second.autoApproved, true, second.reason);
   assert.equal(second.businessAction.counted, false);
 

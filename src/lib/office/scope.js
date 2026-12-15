@@ -440,7 +440,7 @@ async function resolveException(ctx, { id, resolvedBy, resolution }, deps = {}) 
 // supplied ('agent_not_supplied_so_restriction_unprovable'). A caller that omits it gets the
 // refusal, not an exemption.
 async function requestApproval(
-  ctx, { id, runId, actionKind, actionPayload, reason, ownerUserId, agent = null }, deps = {}
+  ctx, { id, runId, actionKind, actionPayload, reason, ownerUserId }, deps = {}
 ) {
   assertContext(ctx);
   const res = await q(deps)(
@@ -451,6 +451,28 @@ async function requestApproval(
      JSON.stringify(actionPayload ?? {}), reason, ownerUserId ?? null]
   );
   const row = res.rows[0];
+
+  // ── WHO IS ACTING IS READ, NOT ACCEPTED ───────────────────────────────────
+  //
+  // The agent comes from the run row via context.agentForRun, never from a parameter and never
+  // from a field on ctx — see the long note in context.js for why both of those are forgeable. The
+  // `agent` parameter this function briefly accepted was removed rather than left as a shadowed
+  // fallback: a parameter that is silently ignored is a false affordance, and the next caller to
+  // pass it would believe it had taken effect.
+  //
+  // ctx.runId, not the caller's runId. The INSERT above records the caller's runId because that is
+  // what the approval belongs to, but identity is resolved against the run the CONTEXT was built
+  // from. Where a caller passes a runId that is not its own, the authorization is still decided on
+  // the context's own run.
+  let agent = null;
+  try {
+    // eslint-disable-next-line global-require
+    agent = await require('./context').agentForRun(
+      { runId: ctx.runId || null, companyId: ctx.companyId }, deps
+    );
+  } catch (_) {
+    agent = null; // unestablished, therefore unrestricted-policy-ineligible
+  }
 
   let policy = { autoApproved: false, reason: 'not_considered' };
   try {

@@ -110,6 +110,51 @@ async function main() {
       say('            allowlist would refuse every action while looking like an active policy.');
       continue;
     }
+    // ── MANDATORY COMMERCIAL LIMITS ──────────────────────────────────────────
+    //
+    // Judged by the SAME function the authorization path uses
+    // (autonomy-policy.missingCommercialLimits), so this script cannot propose a policy that would
+    // then refuse every action for being incomplete. One definition, enforced here and at
+    // authorization; a second copy of the rule is a second thing to drift.
+    //
+    // Held rather than refused outright: the policy is a draft in a config file, and naming what is
+    // missing is more use than a non-zero exit.
+    // ── A POLICY MAY NOT PROMISE MORE SPEND THAN THE ENVIRONMENT PERMITS ────
+    //
+    // Every policy in this file declared max_ai_spend_usd_per_day: 20 against a production aggregate
+    // ceiling of $18/day. Not a safety hole — aiSpendGate enforces BOTH and the tighter one binds —
+    // but a stated allowance above the environment's own is a number that becomes real the moment
+    // the aggregate ceiling is raised, and until then it misdescribes what the policy can do.
+    //
+    // Read from the environment rather than hard-coded, so staging's $2 governs staging. Unset is
+    // not treated as unlimited: poolCapState already refuses every metered call in a deployed
+    // environment with no ceiling, so there is nothing to compare against and nothing to hold.
+    // Number('') is 0, NOT NaN — so an unset ceiling read as zero and would have held every policy
+    // in the file. Caught by probing the comparison before trusting it.
+    const aggRaw = process.env.LLM_AGGREGATE_DAILY_CAP_USD;
+    const aggregate = (aggRaw === undefined || aggRaw === null || String(aggRaw).trim() === '')
+      ? NaN : Number(aggRaw);
+    const declared = Number((p.terms.bounds || {}).max_ai_spend_usd_per_day);
+    if (Number.isFinite(aggregate) && Number.isFinite(declared) && declared > aggregate) {
+      // REPORTED, NOT HELD. The $20/day per-policy figure is the founder's own Phase B number,
+      // recorded in _founder_phase_b_limits and asserted by autonomy-policies-config.test.js; the
+      // $18/day aggregate came later. Holding every policy against a figure he set would block the
+      // flow over a reconciliation that is his to make, and the aggregate gate binds first in any
+      // case — so the policy simply cannot reach its own number. Said plainly, once, per policy.
+      say(`NOTE      ${p.id} declares $${declared}/day AI spend; this environment's aggregate`);
+      say(`            ceiling is $${aggregate}/day, so the aggregate binds first and the policy`);
+      say('            cannot reach its own figure. Both numbers are the founder\'s, set at'); 
+      say('            different times — reconciling them is his decision.');
+    }
+
+    const incomplete = POLICY.missingCommercialLimits({ ...p.terms, expires_at: p.terms.expiresAt || p.terms.expires_at });
+    if (incomplete.length) {
+      say(`HOLD      ${p.id} (${p.letter}. ${p.title})`);
+      say(`            missing mandatory limits: ${incomplete.join(', ')}`);
+      say('            An unbounded policy authorizes nothing — authorization refuses it by name.');
+      say('            Supply these in data/autonomy-policies-initial.json; there is no default.');
+      continue;
+    }
     ready.push(p);
   }
   for (const b of doc.blocked_pending_capability || []) {
