@@ -231,6 +231,8 @@ const INTERNAL = [
   // workforce, not a product feature. It was added because nothing exposed any CEO status except
   // 'active', so autonomous work could be started through the application and not stopped.
   'POST /api/office/mandate/objectives/:id/status',
+  // Decision A — grants or revokes unattended policy-authorized release on one objective.
+  'POST /api/office/mandate/objectives/:id/release-mode',
   'POST /api/office/commercial/import-first20',
   'POST /api/office/commercial/attest-first20',
   'POST /api/office/commercial/discovery/run',

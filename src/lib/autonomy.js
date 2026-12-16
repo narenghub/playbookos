@@ -419,6 +419,30 @@ async function history({ limit = 50, deps = {} } = {}) {
 // Fire-and-forget: a refusal must never throw into the caller it is protecting. When the database is
 // the thing that is down, the console line is the last channel there is, and it is tagged so it can
 // be found.
+// ── A GOVERNED CHANGE THAT IS NOT A STOP ────────────────────────────────────
+//
+// autonomy_stops gets its audit from a TRIGGER, so even break-glass SQL is recorded. Decision A
+// changes objectives.release_mode instead, which that trigger cannot see — so an authorization to
+// release without a human would otherwise leave no trace of who granted it or what it was before.
+//
+// Awaited, unlike recordRefusal. A refusal has already happened and its audit is best-effort; this
+// records an authorization being GRANTED, and the caller needs to know whether the record landed
+// before reporting success.
+async function recordAutonomyDecision({
+  action, scopeType, scopeKey, reason, actor, detail = {}, deps = {},
+}) {
+  const query = deps.query || require('./db').query;
+  if (!actor) throw new Error('an autonomy decision needs an actor');
+  if (!reason || String(reason).trim().length < MIN_REASON) {
+    throw new Error(`an autonomy decision needs a reason of at least ${MIN_REASON} characters`);
+  }
+  await query(
+    `INSERT INTO autonomy_events (action, scope_type, scope_key, reason, actor, detail)
+     VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
+    [action, scopeType, scopeKey || '', reason, actor, JSON.stringify(detail)],
+  );
+}
+
 function recordRefusal({ stop: s, what, detail = {}, deps = {} }) {
   const query = deps.query || require('./db').query;
   try {
@@ -547,7 +571,7 @@ module.exports = {
   SCOPE_TYPES, CAPABILITIES, CRON_SCOPES,
   TTL_CONSEQUENTIAL_MS, TTL_READONLY_MS, QUERY_TIMEOUT_MS, MIN_REASON,
   migrateAutonomy, checkStopped, stop, resume, listStops, history,
-  recordRefusal, scopesForCron, validate, matchStop,
+  recordRefusal, recordAutonomyDecision, scopesForCron, validate, matchStop,
   registerScopes, knownScopeKeys,
   resetForTests,
 };
