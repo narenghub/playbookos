@@ -355,7 +355,9 @@ function validateListingCsv(csvText, source, today = new Date().toISOString().sl
     if (!r.city) e.push('city is required');
     if (!LI_COUNTIES.includes(r.county)) e.push(`county must be one of ${LI_COUNTIES.join(', ')}`);
     const price = money(r.asking_price);
-    if (price == null || Number.isNaN(price) || price <= 0) e.push('asking_price must be a positive amount');
+    // A price may be left blank only when none is published (status 'unknown'): nothing is invented.
+    if (price == null && r.status === 'unknown') { /* unpriced: recorded without an asking price */ }
+    else if (price == null || Number.isNaN(price) || price <= 0) e.push('asking_price must be a positive amount (or blank with status unknown when no price is published)');
     if (r.zip && !/^\d{5}(-\d{4})?$/.test(r.zip)) e.push('zip must be 5 digits');
     for (const k of ['listed_on', 'investor_eligible_on']) if (r[k] && !isDate(r[k])) e.push(`${k} must be YYYY-MM-DD`);
     if (r.pin && !normalizePin(r.pin)) e.push('pin is not a parcel number');
@@ -401,13 +403,13 @@ async function importListingCsv(q, { sourceKey, csvText, filename, importedBy })
       [prop.id, source.id, rec.record.id, r.listing_type, r.status, price, r.listed_on || null, ended ? r.observed_on : null, r.source_url, r.broker_name || null, r.broker_phone || null]);
       await ev('listed', { listing_type: r.listing_type, asking_price: price });
     } else {
-      if (Number(prev.asking_price) !== price) { stats.price_changes++; await ev('price_changed', { from: Number(prev.asking_price), to: price }); }
+      if (price != null && prev.asking_price != null && Number(prev.asking_price) !== price) { stats.price_changes++; await ev('price_changed', { from: Number(prev.asking_price), to: price }); }
       if (ended && !['sold', 'withdrawn', 'expired'].includes(prev.listing_status)) { stats.delisted++; await ev('delisted', { status: r.status }); }
       await q(`UPDATE estatenex_listings SET listing_status=$2, asking_price=$3, listed_on=COALESCE($4, listed_on), delisted_on=CASE WHEN $5 THEN COALESCE(delisted_on, $6::date) ELSE NULL END,
                  listing_url=$7, contact_name=COALESCE($8, contact_name), contact_phone=COALESCE($9, contact_phone), updated_at=NOW() WHERE id=$1`,
       [prev.id, r.status, price, r.listed_on || null, ended, r.observed_on, r.source_url, r.broker_name || null, r.broker_phone || null]);
     }
-    await ingest.recordFact(q, { propertyId: prop.id, sourceId: source.id, recordId: rec.record.id, factClass: 'monetary', field: 'asking_price',
+    if (price != null) await ingest.recordFact(q, { propertyId: prop.id, sourceId: source.id, recordId: rec.record.id, factClass: 'monetary', field: 'asking_price',
       valueNumeric: price, currency: 'USD', asOf: r.observed_on, note: 'asking price from a listing page (manual import) — not a value or a sale price' });
     if (r.investor_eligible_on) await ingest.recordFact(q, { propertyId: prop.id, sourceId: source.id, recordId: rec.record.id, factClass: 'date',
       field: 'investor_eligible_on', valueDate: r.investor_eligible_on, asOf: r.observed_on, note: 'as stated on the listing page — unverified' });

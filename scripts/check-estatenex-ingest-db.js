@@ -272,6 +272,16 @@ async function main() {
     const liEnd = (await q(`SELECT l.listing_status, l.delisted_on::text AS d FROM estatenex_listings l JOIN estatenex_source_records r ON r.id = l.source_record_id WHERE r.external_id = 'listing:FX-1'`)).rows[0];
     if (li3.delisted === 1 && li3.price_changes === 0 && liEnd.listing_status === 'sold' && liEnd.d === '2026-12-15') ok('a sold listing is marked delisted on the day it was observed'); else bad(`delist: ${JSON.stringify(li3)} ${JSON.stringify(liEnd)}`);
 
+    // ── 8b. an unpriced listing (no published price, status unknown) is recorded without inventing one ──
+    const liU = await imports.importListingCsv(q, { sourceKey: 'us_fannie_homepath', filename: 'fx-liu.csv', importedBy: user,
+      csvText: LH + 'https://homepath.example/p/u1,2026-12-16,land_bank,31 Fixture Ct,Oak Lawn,Cook,60453,,unknown,FX-U1,,\n'
+        + 'https://homepath.example/p/u2,2026-12-16,land_bank,32 Fixture Ct,Oak Lawn,Cook,60453,,active,FX-U2,,\n' });
+    const uRow = (await q(`SELECT l.asking_price, l.listing_status, l.property_id FROM estatenex_listings l JOIN estatenex_source_records r ON r.id = l.source_record_id WHERE r.external_id = 'listing:FX-U1'`)).rows[0];
+    const uFacts = uRow ? await n(`SELECT COUNT(*)::int n FROM estatenex_property_facts WHERE property_id=$1 AND field='asking_price'`, [uRow.property_id]) : -1;
+    if (liU.imported === 1 && uRow && uRow.asking_price === null && uRow.listing_status === 'unknown' && uFacts === 0 && /asking_price must be a positive amount/.test(JSON.stringify(liU.errors)))
+      ok('an unpriced listing with status unknown is stored with no asking price and no price fact; a blank price on an active listing is rejected');
+    else bad(`unpriced listing: ${JSON.stringify(liU)} ${JSON.stringify(uRow)} facts ${uFacts}`);
+
     // ── 9. county-record facts for an existing property, matched by PIN only ──
     await imports.importListingCsv(q, { sourceKey: 'us_fannie_homepath', filename: 'fx-li9.csv', importedBy: user,
       csvText: 'source_url,observed_on,listing_type,address,city,county,zip,asking_price,status,listing_id,pin\nhttps://homepath.example/p/9,2026-12-15,gse,19 Fixture Ct,Lansing,Cook,60438,200000,active,FX-9,29-36-999-001-0000\n' });
