@@ -22,6 +22,8 @@ const pilot = require('./pilot');
 const { politeClient } = require('./http');
 
 const ACTOR = 'cron:estatenex-daily-collection';
+// estatenex_collection_runs.trigger accepts 'schedule' | 'manual' | 'import' (the daily-runs table says 'scheduled').
+const RUN_TRIGGER = 'schedule';
 const MATCH_LIMIT = 40;   // properties matched per day (each is 1–2 requests at the source's rate limit)
 const RESEARCH_LIMIT = 10; // properties researched per day (each is several requests)
 
@@ -44,7 +46,7 @@ async function withSourceRun({ query, key, today, env, makeClient = clientFor },
   let client;
   try { client = makeClient(source, env); }
   catch (e) { return { source: key, attempted: false, reason: e.message, at }; }
-  const { run, duplicate } = await ingest.startRun(query, source.id, { trigger: 'scheduled', idempotencyKey: `${key}:daily:${today}`, startedBy: ACTOR });
+  const { run, duplicate } = await ingest.startRun(query, source.id, { trigger: RUN_TRIGGER, idempotencyKey: `${key}:daily:${today}`, startedBy: ACTOR });
   if (duplicate) return { source: key, attempted: false, reason: `already collected for ${today} (run ${run.id})`, at };
   try {
     const stats = await work({ source, client, run });
@@ -135,13 +137,15 @@ async function discoverSheriffSales({ query, withTransaction, today, env, makeCl
 
 async function collectEnabled({ query, withTransaction, today, env = process.env, makeClient }) {
   const started_at = new Date().toISOString();
+  let recovered_runs = [];
+  try { recovered_runs = await ingest.recoverInterrupted(query); } catch (e) { recovered_runs = [`recovery failed: ${e.message}`]; }
   const discovery = await discoverSheriffSales({ query, withTransaction, today, env, makeClient });
   const parcels = await matchParcels({ query, withTransaction, today, env, makeClient });
   const research = await researchParcels({ query, withTransaction, today, env, makeClient });
   let tasks_created = 0;
   try { tasks_created = await openIdentityTasks({ withTransaction, unresolved: parcels.unresolved || [], today }); }
   catch (e) { parcels.task_error = e.message; }
-  return { started_at, finished_at: new Date().toISOString(), sources: [discovery, parcels, research], research_tasks_created: tasks_created };
+  return { started_at, finished_at: new Date().toISOString(), sources: [discovery, parcels, research], recovered_runs, research_tasks_created: tasks_created };
 }
 
 // THE 06:30 SCHEDULED CYCLE, end to end: one transaction holds a transaction-scoped advisory lock for the
@@ -164,4 +168,4 @@ async function runScheduledCycle({ query, withTransaction, today, env = process.
   });
 }
 
-module.exports = { discoverSheriffSales, collectEnabled, runScheduledCycle, matchParcels, researchParcels, openIdentityTasks, MATCH_LIMIT, RESEARCH_LIMIT, ACTOR, CYCLE_LOCK_CLASS };
+module.exports = { RUN_TRIGGER, discoverSheriffSales, collectEnabled, runScheduledCycle, matchParcels, researchParcels, openIdentityTasks, MATCH_LIMIT, RESEARCH_LIMIT, ACTOR, CYCLE_LOCK_CLASS };

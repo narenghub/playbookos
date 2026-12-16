@@ -307,6 +307,21 @@ async function main() {
         && Object.values(pfFacts).filter((f) => f.vs !== 'unverified').length === 0 && pfIdent === 'provisional')
       ok('county facts land on the existing property by PIN, unverified; an unknown PIN creates nothing; a foreign host is rejected; a zero count is not a fact; identity stays provisional');
     else bad(`parcel facts: ${JSON.stringify(pf1)} facts ${JSON.stringify(pfFacts)} identity ${pfIdent} props ${propsBefore}->${propsAfter}`);
+
+    // ── 10. interrupted runs: an old 'running' run is closed with the reason; a fresh one is untouched; the day can run again ──
+    const irSrc = (await q(`SELECT id FROM estatenex_sources WHERE key='il_lake_parcels'`)).rows[0].id;
+    const oldRun = (await ingest.startRun(q, irSrc, { trigger: require('../src/lib/estatenex/collect').RUN_TRIGGER, idempotencyKey: 'fx-ir:daily:2026-12-17', startedBy: user })).run;
+    const newRun = (await ingest.startRun(q, irSrc, { trigger: 'manual', idempotencyKey: 'fx-ir:fresh', startedBy: user })).run;
+    await q(`UPDATE estatenex_collection_runs SET started_at = NOW() - INTERVAL '3 hours' WHERE id=$1`, [oldRun.id]);
+    const recovered = await ingest.recoverInterrupted(q);
+    const oldAfter = (await q(`SELECT status, finished_at IS NOT NULL AS fin, error_summary FROM estatenex_collection_runs WHERE id=$1`, [oldRun.id])).rows[0];
+    const newAfter = (await q(`SELECT status FROM estatenex_collection_runs WHERE id=$1`, [newRun.id])).rows[0];
+    const retry = await ingest.startRun(q, irSrc, { trigger: require('../src/lib/estatenex/collect').RUN_TRIGGER, idempotencyKey: 'fx-ir:daily:2026-12-17', startedBy: user });
+    if (recovered.map(String).includes(String(oldRun.id)) && oldAfter.status === 'failed' && oldAfter.fin && /^interrupted/.test(oldAfter.error_summary)
+        && newAfter.status === 'running' && retry.duplicate === false)
+      ok('an interrupted run is closed as failed with the reason, a fresh run is untouched, and the same day can collect again');
+    else bad(`interrupted runs: ${JSON.stringify({ recovered, oldAfter, newAfter, retryDup: retry.duplicate })}`);
+    for (const id of [oldRun.id, newRun.id, retry.run.id]) await q(`DELETE FROM estatenex_collection_runs WHERE id=$1`, [id]).catch(() => {});
   } finally { await pool.end(); }
 }
 
