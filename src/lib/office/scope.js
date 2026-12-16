@@ -273,6 +273,79 @@ async function setObjectiveStatus(ctx, { id, status }, deps = {}) {
 // Returns null when no ACTIVE objective with that id exists for this company — a caller must not
 // read that as success. Scoped by company AND id, so a correct id under the wrong company matches
 // nothing rather than reaching another tenant's row.
+/**
+ * Objectives a schedule may consider, with the company facts needed to judge eligibility.
+ *
+ * ── WHY THIS LIVES HERE AND NOT IN THE INITIATOR ──────────────────────────
+ *
+ * The office kernel tables are reachable in SQL only from this module, which
+ * `check-office-scope-discipline.js` enforces. §6's initiator needs to SWEEP objectives across
+ * companies before any context exists — it is the thing that finds the work — so it cannot take a
+ * resolved context as the accessor rule normally requires.
+ *
+ * That is the same exception `bootstrapObjectiveForContext` above takes, and for the same reason: a
+ * function whose job is to ESTABLISH which company is involved cannot require one first. The honest
+ * resolution is to put the query where kernel SQL belongs rather than to exempt a second module
+ * from the discipline — an exemption list that grows one reasonable entry at a time is how a
+ * discipline stops being one.
+ *
+ * READ ONLY, and it decides nothing. Every eligibility rule stays in the initiator, where it is
+ * tested; this returns rows.
+ */
+async function bootstrapObjectivesForInitiation(companyId = null, deps = {}) {
+  const res = await q(deps)(
+    `SELECT o.id, o.company_id, o.objective, o.status, o.autonomy_tier, o.budget_usd,
+            c.status AS company_status
+       FROM objectives o
+       JOIN companies c ON c.id = o.company_id
+      WHERE ($1::text IS NULL OR o.company_id = $1)
+      ORDER BY o.priority, o.id`,
+    [companyId]
+  );
+  return res.rows;
+}
+
+// Objective-level spend, measured and unmeasured, for the whole life of the objective. The
+// enterprise cap is per DAY; an objective's budget is a TOTAL — a $10 objective that has spent
+// $10 is finished whether that happened today or last week.
+/**
+ * The ACTIVE budget exception for one objective, or null. B2.5a.
+ *
+ * "Active" means: not revoked, and now is inside its window. All three conditions are in the SQL
+ * rather than split between SQL and JavaScript, because a half-expressed predicate is how an
+ * expired exception keeps authorizing spend.
+ *
+ * `NOW()` rather than a client timestamp, for the reason measured on 2026-11-24 in the identity
+ * accessors: `effective_from` is written by Postgres with microsecond precision, a JavaScript Date
+ * carries milliseconds, and comparing one clock's write against another clock's read hid a row
+ * from its own creator in 142 of 200 trials. An exception granted and immediately consulted — which
+ * is exactly how an operator would use it — would have appeared not to exist.
+ *
+ * Returns null for "no active exception" and throws for "could not tell". A caller must not read an
+ * outage as permission; that is why this does not swallow.
+ */
+async function activeBudgetException(ctx, objectiveId, deps = {}) {
+  assertContext(ctx);
+  if (!objectiveId) return null;
+  const res = await q(deps)(
+    `SELECT id, granted_by, reason, effective_from, effective_to
+       FROM office_budget_exceptions
+      WHERE company_id = $1
+        AND objective_id = $2
+        AND revoked_at IS NULL
+        AND effective_from <= NOW()
+        AND effective_to   >  NOW()
+      LIMIT 1`,
+    [ctx.companyId, objectiveId]
+  );
+  if (!res.rows.length) return null;
+  const r = res.rows[0];
+  return Object.freeze({
+    id: r.id, grantedBy: r.granted_by, reason: r.reason,
+    effectiveFrom: r.effective_from, effectiveTo: r.effective_to,
+  });
+}
+
 // ── WHICH OBJECTIVES MAY RECEIVE WORK ────────────────────────────────────────
 //
 // Added 2026-12-16 with objective-scoped worker tasks. A company-scoped task must name an objective,
@@ -1675,7 +1748,7 @@ module.exports = {
   bootstrapObjectiveForContext, bootstrapApprovalForExecution, bootstrapApprovalOwner,
   rfqApprovalsForEligibility,
   createObjective, setObjectiveStatus, ceoSetObjectiveStatus, setObjectiveReleaseMode,
-  activeObjectivesForCompany,
+  activeObjectivesForCompany, bootstrapObjectivesForInitiation, activeBudgetException,
   activeObjectivesForApproval,
   listObjectives, getObjective, listOpenExceptions, listPendingApprovals, spendToday, listOutcomes,
   recordCost, openException, resolveException, requestApproval, decideApproval, supersedeApproval,

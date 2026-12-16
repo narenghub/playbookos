@@ -446,6 +446,114 @@ let server = null;
       JSON.stringify(second).slice(0, 200));
   }
 
+  // ── 2c. THE LOOP RUNS ITSELF ────────────────────────────────────────────
+  //
+  // Owner directive 2026-12-16: the agent scheduler initiates, the worker executes, the office
+  // remembers, and the next task follows — without founder intervention. Sections 2a and 2b proved
+  // the middle of that chain with tasks this check enqueued by hand. This proves the START is a
+  // schedule and not a person.
+  //
+  // THE OBJECTIVE NEEDS A TIER AND A BUDGET. initiator.AUTHORIZED_TIER is 'supervised', not
+  // 'bounded', and an objective with no finite budget is SKIPPED rather than funded (B2.5a). The
+  // 2a fixture is 'bounded' with no budget, so it is deliberately NOT eligible — which is why this
+  // section makes its own, and why that is worth knowing before expecting a live objective to be
+  // picked up.
+  head('2c. a schedule starts the work, and the queue governs what it may start');
+
+  const CYCLE = require('../src/lib/office/worker-cycle');
+  const CYCCO = 'co-runtime-cycle';
+  const CYCOBJ = 'obj-runtime-cycle';
+  await query(
+    `INSERT INTO companies (id, slug, display_name, status)
+     VALUES ($1,'runtime-cycle','Runtime Cycle','active') ON CONFLICT (id) DO NOTHING`, [CYCCO]);
+  await query(
+    `INSERT INTO objectives (id, company_id, objective, priority, autonomy_tier, approval_policy,
+                             status, budget_usd, created_by)
+     VALUES ($1,$2,'Runtime cycle fixture','P1','supervised','all_consequential','active',25.00,
+             'runtime-check') ON CONFLICT (id) DO NOTHING`, [CYCOBJ, CYCCO]);
+
+  const cyc1 = await CYCLE.runWorkerCycle({ companyId: CYCCO }, { query });
+  if (cyc1.ok && cyc1.queued.length === 1 && cyc1.queued[0].objectiveId === CYCOBJ) {
+    ok(`the schedule initiated the objective and queued its task (${cyc1.queued[0].taskId})`);
+  } else bad('the cycle did not queue work for an eligible objective', JSON.stringify(cyc1).slice(0, 300));
+
+  // The queued task carries BOTH identities, so its outcome will be rememberable — the whole point
+  // of routing initiation through the governed queue rather than straight at the worker.
+  if (cyc1.queued.length === 1) {
+    const qt = await one(
+      `SELECT company_id, objective_id, task_type, workflow FROM worker_tasks WHERE id = $1`,
+      [cyc1.queued[0].taskId]);
+    if (qt && qt.company_id === CYCCO && qt.objective_id === CYCOBJ
+        && qt.task_type === CYCLE.CYCLE_TASK_TYPE) {
+      ok(`and it is company- and objective-scoped, of the least consequential type (${qt.task_type})`);
+    } else bad('the queued task is not properly scoped', JSON.stringify(qt));
+  }
+
+  // DUPLICATE PREVENTION IS STRUCTURAL. A second firing on the same business day must decline, and
+  // it must decline because the DATABASE declined it — uq_worker_tasks_intent over a derived
+  // business-day intent key — not because this module remembered to look.
+  const cyc2 = await CYCLE.runWorkerCycle({ companyId: CYCCO }, { query });
+  const declinedOrIdle = cyc2.ok
+    && cyc2.queued.length === 0
+    && (cyc2.declined.length === 1 || cyc2.duplicateRuns >= 1);
+  if (declinedOrIdle) {
+    ok(`a second firing the same business day queues nothing `
+      + `(declined=${cyc2.declined.length} duplicateRuns=${cyc2.duplicateRuns})`);
+  } else bad('a second firing queued a second task for one objective',
+    JSON.stringify(cyc2).slice(0, 300));
+
+  // THE KILL SWITCH STOPS THE LOOP AT ITS SOURCE. Not only at claim — a halt must also stop work
+  // being queued, or the halt merely defers it to the moment the halt lifts.
+  await query(
+    `INSERT INTO autonomy_stops (scope_type, scope_key, reason, set_by)
+     VALUES ('capability','worker.execute','runtime check: the loop must refuse','runtime-check')
+     ON CONFLICT (scope_type, scope_key) DO UPDATE SET reason = EXCLUDED.reason`);
+  if (autonomy.resetForTests) autonomy.resetForTests();
+  const cycStopped = await CYCLE.runWorkerCycle({ companyId: CYCCO }, { query });
+  if (!cycStopped.ok && cycStopped.code === 'worker_execution_stopped') {
+    ok(`a STOP on capability:worker.execute refuses the cycle at its source (${cycStopped.stoppedBy})`);
+  } else bad('the cycle ran while worker execution was stopped', JSON.stringify(cycStopped).slice(0, 220));
+  await query(`DELETE FROM autonomy_stops WHERE scope_type='capability' AND scope_key='worker.execute'`);
+  if (autonomy.resetForTests) autonomy.resetForTests();
+
+  // AUTOMATIC RECONCILIATION, through the scheduled function rather than by hand. 2b proved the
+  // query and the repair; this proves the thing the cron actually calls does both.
+  const victim2 = await one(
+    `SELECT id, source_run_id FROM agent_memory
+      WHERE company_id = $1 AND source_run_id IS NOT NULL ORDER BY created_at DESC LIMIT 1`, [MEMCO]);
+  if (victim2) {
+    await query(`DELETE FROM agent_memory WHERE id = $1`, [victim2.id]);
+    const rec = await CYCLE.reconcileMemory({}, { query });
+    const closed = await one(
+      `SELECT COUNT(*)::int AS n FROM agent_memory
+        WHERE source_run_id = $1 AND superseded_at IS NULL`, [victim2.source_run_id]);
+    if (rec.ok && rec.repaired >= 1 && Number(closed.n) === 1) {
+      ok(`scheduled reconciliation found ${rec.found} gap(s) and repaired ${rec.repaired}`);
+    } else bad('scheduled reconciliation did not repair the gap',
+      JSON.stringify({ rec, live: closed.n }).slice(0, 240));
+
+    // Running it twice must not double-count: the unique index refuses, which is what makes an
+    // unattended sweep safe rather than merely convenient.
+    const rec2 = await CYCLE.reconcileMemory({}, { query });
+    const still = await one(
+      `SELECT COUNT(*)::int AS n FROM agent_memory
+        WHERE source_run_id = $1 AND superseded_at IS NULL`, [victim2.source_run_id]);
+    if (rec2.ok && Number(still.n) === 1) {
+      ok('and running it again leaves exactly one live memory for that run');
+    } else bad(`a second reconciliation produced ${still.n} live memories`, JSON.stringify(rec2).slice(0, 200));
+  } else bad('no memory with a source run to reconcile');
+
+  // CLEAN UP WHAT THIS SECTION QUEUED, BY ID. Section 4 claims from the queue generically, so a
+  // task left sitting here is one it will claim instead of its own fixture — which is exactly what
+  // happened the first time this section ran. Delete only the ids recorded above.
+  const cycleTaskIds = cyc1.queued.map((q) => q.taskId);
+  for (const tid of cycleTaskIds) await query(`DELETE FROM worker_tasks WHERE id = $1`, [tid]);
+  const leftOver = await one(
+    `SELECT COUNT(*)::int AS n FROM worker_tasks WHERE id = ANY($1)`, [cycleTaskIds]);
+  if (Number(leftOver.n) === 0) {
+    ok(`and the ${cycleTaskIds.length} task(s) it queued are removed, so later sections claim their own`);
+  } else bad(`${leftOver.n} cycle task(s) survived cleanup`);
+
   // ── 3. NO INBOUND SOCKET ────────────────────────────────────────────────
   head('3. the worker opens no listening socket');
   const afterClient = listeningSockets();

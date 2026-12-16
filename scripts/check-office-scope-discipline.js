@@ -80,6 +80,13 @@ const EXEMPT = new Set([
   // pairing by hand, and the accessor exists precisely to make that unrepresentable. Same category
   // as the validators below: they test the database, not the application, and neither runs against
   // production.
+  // §6's initiator check, ported with the initiator. Same category and the same reason the worker
+  // branch gave it: it SEEDS companies and objectives into a DISPOSABLE cluster so the initiator has
+  // work to discover, then deletes them by recorded id. The kernel rows are the fixture; what it
+  // measures is which objectives the initiator judges startable. The initiator ITSELF reaches no
+  // kernel table — its sweep is scope.bootstrapObjectivesForInitiation, which this very check caught
+  // it not using on its first attempt, and which is why that accessor exists.
+  path.join('scripts', 'check-office-initiator-db.js'),
   path.join('scripts', 'check-worker-runtime-db.js'),
   path.join('scripts', 'check-worker-capability-authority-db.js'),
   // The Cloud Office operational acceptance (directive 2026-12-12 §6). Same category and the same

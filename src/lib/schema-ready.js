@@ -130,6 +130,12 @@ const NOT_REQUIRED_TABLES = Object.freeze([
   // verified check that the table is present on both databases, not an assumption made inside a
   // release candidate. That check is a release-coordinator decision, and this comment is the
   // record that it is outstanding.
+  // office_budget_exceptions (B2.5a) sits with them, and its absence fails in the SAFE direction:
+  // activeBudgetException throws rather than returning null, and the initiator treats an unreadable
+  // exception as NOT an exception — so an objective with no finite budget is SKIPPED rather than
+  // funded. A database without the table starts, serves, and initiates less work, which is the
+  // direction a missing authorization record should err in.
+  'office_budget_exceptions',
   'office_cost_ledger', 'office_approvals', 'office_exceptions', 'office_outcomes',
   'office_assignments', 'office_appointments', 'office_workforce', 'research_prospects',
   // Agent coordination. A missing claim table stops work being claimed; it does not stop the
