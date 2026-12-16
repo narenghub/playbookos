@@ -8,6 +8,8 @@ const assert = require('node:assert');
 
 const ingest = require('./ingest');
 const lakeParcels = require('./connectors/lake-parcels');
+const lakeSheriff = require('./connectors/lake-sheriff');
+const src = (r, key) => r.sources.find((x) => x.source === key);
 const pilot = require('./pilot');
 const collect = require('./collect');
 
@@ -47,8 +49,8 @@ test('C1 — a source that is not enabled is reported NOT ATTEMPTED with its rea
   const h = harness({ sources: { il_lake_parcels: OFF, il_lake_tax_parcel_info: OFF } });
   try {
     const r = await collect.collectEnabled({ query: h.query, withTransaction: h.withTransaction, today: '2026-12-09', makeClient: h.makeClient });
-    assert.deepStrictEqual(r.sources.map((s) => s.attempted), [false, false]);
-    assert.match(r.sources[0].reason, /not enabled \(access status: pending_review\)/);
+    assert.deepStrictEqual(r.sources.map((s) => s.attempted), [false, false, false]);
+    assert.match(src(r,'il_lake_parcels').reason, /not enabled \(access status: pending_review\)/);
     assert.strictEqual(h.calls.startRun.length, 0);
     assert.strictEqual(h.calls.clients, 0);
   } finally { h.restore(); }
@@ -58,8 +60,8 @@ test('C2 — without ESTATENEX_CONTACT_EMAIL the real client refuses, so nothing
   const h = harness({ sources: { il_lake_parcels: ON, il_lake_tax_parcel_info: ON } });
   try {
     const r = await collect.collectEnabled({ query: h.query, withTransaction: h.withTransaction, today: '2026-12-09', env: {} });
-    assert.deepStrictEqual(r.sources.map((s) => s.attempted), [false, false]);
-    assert.match(r.sources[0].reason, /ESTATENEX_CONTACT_EMAIL/);
+    assert.deepStrictEqual(r.sources.map((s) => s.attempted), [false, false, false]);
+    assert.match(src(r,'il_lake_parcels').reason, /ESTATENEX_CONTACT_EMAIL/);
     assert.strictEqual(h.calls.startRun.length, 0);
   } finally { h.restore(); }
 });
@@ -69,7 +71,7 @@ test('C3 — an enabled source is collected: every provisional property matched,
     provisional: [{ id: 1, outcome: 'verified' }, { id: 2, outcome: 'unresolved' }, { id: 3, outcome: 'conflict' }, { id: 4, outcome: 'candidate' }] });
   try {
     const r = await collect.collectEnabled({ query: h.query, withTransaction: h.withTransaction, today: '2026-12-09', makeClient: h.makeClient });
-    const parcels = r.sources[0];
+    const parcels = src(r,'il_lake_parcels');
     assert.strictEqual(parcels.attempted, true);
     assert.deepStrictEqual(h.calls.matched, [1, 2, 3, 4]);
     assert.deepStrictEqual(parcels.outcomes, { verified: 1, unresolved: 1, conflict: 1, candidate: 1 });
@@ -85,8 +87,8 @@ test('C4 — the same day is never collected twice: a second run for the day is 
     runExists: new Set(['il_lake_parcels:daily:2026-12-09']) });
   try {
     const r = await collect.collectEnabled({ query: h.query, withTransaction: h.withTransaction, today: '2026-12-09', makeClient: h.makeClient });
-    assert.strictEqual(r.sources[0].attempted, false);
-    assert.match(r.sources[0].reason, /already collected for 2026-12-09/);
+    assert.strictEqual(src(r,'il_lake_parcels').attempted, false);
+    assert.match(src(r,'il_lake_parcels').reason, /already collected for 2026-12-09/);
     assert.deepStrictEqual(h.calls.matched, [], 'no property was matched a second time');
   } finally { h.restore(); }
 });
@@ -97,7 +99,7 @@ test('C5 — research runs only for properties with exactly one candidate PIN, a
   try {
     const r = await collect.collectEnabled({ query: h.query, withTransaction: h.withTransaction, today: '2026-12-09', makeClient: h.makeClient });
     assert.deepStrictEqual(h.calls.researched, [10]);
-    assert.deepStrictEqual(r.sources[1].screened, [{ property_id: 10, comps_used: 3, preliminary_value: 210000, analysis_status: 'incomplete', max_allowable_offer: null }]);
+    assert.deepStrictEqual(src(r,'il_lake_tax_parcel_info').screened, [{ property_id: 10, comps_used: 3, preliminary_value: 210000, analysis_status: 'incomplete', max_allowable_offer: null }]);
   } finally { h.restore(); }
 });
 
@@ -108,8 +110,8 @@ test('C6 — a connector error on one property does not stop the others, and is 
   lakeParcels.matchProperty = async (q, o) => { if (o.property.outcome === 'boom') throw new Error('parcel service returned 500'); return m(q, o); };
   try {
     const r = await collect.collectEnabled({ query: h.query, withTransaction: h.withTransaction, today: '2026-12-09', makeClient: h.makeClient });
-    assert.strictEqual(r.sources[0].errors, 1);
-    assert.deepStrictEqual(r.sources[0].outcomes, { verified: 2 });
+    assert.strictEqual(src(r,'il_lake_parcels').errors, 1);
+    assert.deepStrictEqual(src(r,'il_lake_parcels').outcomes, { verified: 2 });
   } finally { h.restore(); }
 });
 
@@ -140,4 +142,33 @@ test('C8 — a day already recorded is skipped before any collection', async () 
   const r = await collect.runScheduledCycle({ query, withTransaction: t.withTransaction, today: '2026-12-09', env: { ESTATENEX_DAILY_CYCLE_ENABLED: '1' } });
   assert.deepStrictEqual(r, { id: 41, skipped: 'already_ran_today' });
   assert.strictEqual(collected, false);
+});
+
+test('C9 — discovery: the sheriff list is collected first when authorised; refused and reported when not', async () => {
+  let called = 0; const realCollect = lakeSheriff.collect;
+  lakeSheriff.collect = async () => { called++; return { records_seen: 74, records_new: 2, records_changed: 3, records_removed: 1, error_count: 0, errors: [], missing_fields: {} }; };
+  try {
+    const off = harness({ sources: { il_lake_sheriff_sales: OFF, il_lake_parcels: OFF, il_lake_tax_parcel_info: OFF } });
+    try {
+      const r = await collect.collectEnabled({ query: off.query, withTransaction: off.withTransaction, today: '2026-12-17', makeClient: off.makeClient });
+      assert.strictEqual(r.sources[0].source, 'il_lake_sheriff_sales');
+      assert.strictEqual(r.sources[0].attempted, false);
+      assert.match(r.sources[0].reason, /not enabled/);
+      assert.strictEqual(called, 0);
+    } finally { off.restore(); }
+    const on = harness({ sources: { il_lake_sheriff_sales: ON, il_lake_parcels: OFF, il_lake_tax_parcel_info: OFF } });
+    try {
+      const r = await collect.collectEnabled({ query: on.query, withTransaction: on.withTransaction, today: '2026-12-17', makeClient: on.makeClient });
+      const d = r.sources[0];
+      assert.strictEqual(called, 1);
+      assert.deepStrictEqual([d.attempted, d.records_new, d.records_changed, d.records_removed], [true, 2, 3, 1]);
+      assert.ok(on.calls.startRun.includes('il_lake_sheriff_sales:daily:2026-12-17'));
+    } finally { on.restore(); }
+    const again = harness({ sources: { il_lake_sheriff_sales: ON, il_lake_parcels: OFF, il_lake_tax_parcel_info: OFF }, runExists: new Set(['il_lake_sheriff_sales:daily:2026-12-17']) });
+    try {
+      const r = await collect.collectEnabled({ query: again.query, withTransaction: again.withTransaction, today: '2026-12-17', makeClient: again.makeClient });
+      assert.match(r.sources[0].reason, /already collected for 2026-12-17/);
+      assert.strictEqual(called, 1);
+    } finally { again.restore(); }
+  } finally { lakeSheriff.collect = realCollect; }
 });

@@ -17,6 +17,7 @@
 
 const ingest = require('./ingest');
 const lakeParcels = require('./connectors/lake-parcels');
+const lakeSheriff = require('./connectors/lake-sheriff');
 const pilot = require('./pilot');
 const { politeClient } = require('./http');
 
@@ -121,14 +122,26 @@ async function openIdentityTasks({ withTransaction, unresolved, today }) {
   return created;
 }
 
+// 0. il_lake_sheriff_sales: DISCOVERY. New sales, status and opening-bid changes, sales gone from the list.
+// The existing connector, unchanged; refused unless the source has an authorised review and is enabled.
+async function discoverSheriffSales({ query, withTransaction, today, env, makeClient }) {
+  return withSourceRun({ query, key: 'il_lake_sheriff_sales', today, env, makeClient }, async ({ source, client, run }) => {
+    const stats = await asAgent(withTransaction, (q) => lakeSheriff.collect(q, { source, client, runId: run.id, by: ACTOR }));
+    return { run: { records_seen: stats.records_seen, records_new: stats.records_new, records_changed: stats.records_changed, error_count: stats.error_count,
+      missing_fields: stats.missing_fields }, errors: stats.errors,
+      report: { records_seen: stats.records_seen, records_new: stats.records_new, records_changed: stats.records_changed, records_removed: stats.records_removed } };
+  });
+}
+
 async function collectEnabled({ query, withTransaction, today, env = process.env, makeClient }) {
   const started_at = new Date().toISOString();
+  const discovery = await discoverSheriffSales({ query, withTransaction, today, env, makeClient });
   const parcels = await matchParcels({ query, withTransaction, today, env, makeClient });
   const research = await researchParcels({ query, withTransaction, today, env, makeClient });
   let tasks_created = 0;
   try { tasks_created = await openIdentityTasks({ withTransaction, unresolved: parcels.unresolved || [], today }); }
   catch (e) { parcels.task_error = e.message; }
-  return { started_at, finished_at: new Date().toISOString(), sources: [parcels, research], research_tasks_created: tasks_created };
+  return { started_at, finished_at: new Date().toISOString(), sources: [discovery, parcels, research], research_tasks_created: tasks_created };
 }
 
 // THE 06:30 SCHEDULED CYCLE, end to end: one transaction holds a transaction-scoped advisory lock for the
@@ -151,4 +164,4 @@ async function runScheduledCycle({ query, withTransaction, today, env = process.
   });
 }
 
-module.exports = { collectEnabled, runScheduledCycle, matchParcels, researchParcels, openIdentityTasks, MATCH_LIMIT, RESEARCH_LIMIT, ACTOR, CYCLE_LOCK_CLASS };
+module.exports = { discoverSheriffSales, collectEnabled, runScheduledCycle, matchParcels, researchParcels, openIdentityTasks, MATCH_LIMIT, RESEARCH_LIMIT, ACTOR, CYCLE_LOCK_CLASS };
