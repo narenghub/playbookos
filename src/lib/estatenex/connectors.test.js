@@ -136,3 +136,9 @@ test('no EstateNex connector calls fetch directly — every request goes through
     .filter((f) => /\bfetch\s*\(|require\(['"](https?|axios|node-fetch|undici)['"]\)/.test(fs.readFileSync(path.join(dir, f), 'utf8')));
   assert.deepEqual(offenders, []);
 });
+
+test('the contact address is normalised: angle brackets, quotes and mailto: are stripped; a placeholder-free invalid value still refuses', () => {
+  assert.match(userAgent({ ESTATENEX_CONTACT_EMAIL: '<ops@example.com>' }), /contact: ops@example\.com\)$/);
+  assert.match(userAgent({ ESTATENEX_CONTACT_EMAIL: ' "mailto:ops@example.com" ' }), /contact: ops@example\.com\)$/);
+  assert.strictEqual(userAgent({ ESTATENEX_CONTACT_EMAIL: '<not an email>' }), null);
+});

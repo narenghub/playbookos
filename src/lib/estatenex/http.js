@@ -15,7 +15,8 @@
 // Identifying, with a real contact. The address comes from configuration (ESTATENEX_CONTACT_EMAIL),
 // never a placeholder: a run refuses to start without it, so no request ever goes out anonymous.
 function userAgent(env = process.env) {
-  const contact = String(env.ESTATENEX_CONTACT_EMAIL || '').trim();
+  // Tolerates the address pasted as <name@example.com> or with surrounding quotes or a mailto: prefix.
+  const contact = String(env.ESTATENEX_CONTACT_EMAIL || '').trim().replace(/^[<"']+|[>"']+$/g, '').trim().replace(/^mailto:/i, '').trim();
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contact)) return null;
   return `PlayNexaOne-EstateNex/1.0 (internal property research; contact: ${contact})`;
 }

@@ -40,6 +40,21 @@ async function startRun(q, sourceId, { trigger, idempotencyKey, startedBy }) {
   return { run: existing, duplicate: true };
 }
 
+// A run still 'running' long after it started was cut off (a redeploy or restart ends the process mid-run).
+// Close it as failed with the reason, keeping everything it committed (each property is its own transaction),
+// and free its idempotency key so the same day's collection can run again. Touches only runs that old.
+const INTERRUPTED_AFTER_MINUTES = 90;
+async function recoverInterrupted(q, { olderThanMinutes = INTERRUPTED_AFTER_MINUTES } = {}) {
+  const r = await q(`UPDATE estatenex_collection_runs
+                        SET status = 'failed', finished_at = NOW(),
+                            error_count = GREATEST(error_count, 1),
+                            error_summary = 'interrupted: the process ended before the run finished (e.g. a redeploy); records committed before then are kept',
+                            idempotency_key = idempotency_key || ':interrupted:' || id
+                      WHERE status = 'running' AND started_at < NOW() - ($1::int * INTERVAL '1 minute')
+                      RETURNING id`, [olderThanMinutes]);
+  return r.rows.map((x) => x.id);
+}
+
 async function finishRun(q, runId, stats) {
   const status = stats.status || (stats.error_count ? (stats.records_seen ? 'partial' : 'failed') : 'succeeded');
   const r = (await q(`UPDATE estatenex_collection_runs SET finished_at = NOW(), status = $2, http_requests = $3,
@@ -200,4 +215,4 @@ async function reconcileRemoved(q, { sourceId, runId, recordKind, seenExternalId
   return gone.length;
 }
 
-module.exports = { sha256, canonicalJson, getSource, startRun, finishRun, upsertRecord, resolveProperty, recordFact, addEvent, upsertAuction, reconcileRemoved };
+module.exports = { recoverInterrupted, INTERRUPTED_AFTER_MINUTES, sha256, canonicalJson, getSource, startRun, finishRun, upsertRecord, resolveProperty, recordFact, addEvent, upsertAuction, reconcileRemoved };

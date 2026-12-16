@@ -220,3 +220,21 @@ test('acquisition classification: one stage each, with the reason and the eviden
   // auction-only properties leave the listing pipeline for the judicial-sale one (sheriff-sale-screening.test.js)
   assert.equal(classify({ ...base, listing: null, ownership: { verified_owner: {}, auction: { status: 'scheduled' } } }).pipeline, 'judicial_sale');
 });
+
+test('daily screen: a sheriff-sale property is screened ONLY on the cash-only judicial policy, capped by capital; never a financed or standard ceiling', () => {
+  const R = require('./readiness');
+  const P = require('./policy');
+  const inputs = { arv_cents: 30600000, renovation_cents: 4000000, holding_months: 4, holding_monthly_cents: 93400, closing_cents: 300000, resale_bps: 700, financing: null };
+  const J = P.judicialSaleScreen(inputs);
+  const judicial = { property_id: 17, address: 'x', policy_inputs: inputs, judicial_sale_screen: J, decision: 'research',
+    capital_screen: { status: 'compatible', max_offer_cents: 99900000, cash_required_at_ceiling_cents: 1, downside_max_offer_cents: 99900000 } };
+  const s = R.dailyScreen(judicial);
+  assert.strictEqual(s.basis, 'cash only — judicial sale');
+  assert.strictEqual(s.financed_ceiling_cents, null);
+  assert.notStrictEqual(s.max_offer_cents, 99900000);                       // the standard ceiling is never used
+  assert.ok(s.max_offer_cents <= J.max_bid_cents && s.max_offer_cents <= s.capital_limited_bid_cents);
+  assert.ok(s.cash_required_at_ceiling_cents <= R.CAPITAL_SCREEN.capital_cents.max);
+  const listed = { ...judicial, judicial_sale_screen: null };
+  assert.strictEqual(R.dailyScreen(listed).max_offer_cents, 99900000);    // a listed property keeps its own ceiling
+  assert.strictEqual(R.dailyScreen({ ...listed, capital_screen: { status: 'above_capital' } }), null);
+});
