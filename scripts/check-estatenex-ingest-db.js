@@ -271,6 +271,32 @@ async function main() {
       csvText: LH + 'https://homepath.example/p/1,2026-12-15,gse,9 Fixture Ct,Riverdale,Cook,60827,135000,sold,FX-1,,\n' });
     const liEnd = (await q(`SELECT l.listing_status, l.delisted_on::text AS d FROM estatenex_listings l JOIN estatenex_source_records r ON r.id = l.source_record_id WHERE r.external_id = 'listing:FX-1'`)).rows[0];
     if (li3.delisted === 1 && li3.price_changes === 0 && liEnd.listing_status === 'sold' && liEnd.d === '2026-12-15') ok('a sold listing is marked delisted on the day it was observed'); else bad(`delist: ${JSON.stringify(li3)} ${JSON.stringify(liEnd)}`);
+
+    // ── 9. county-record facts for an existing property, matched by PIN only ──
+    await imports.importListingCsv(q, { sourceKey: 'us_fannie_homepath', filename: 'fx-li9.csv', importedBy: user,
+      csvText: 'source_url,observed_on,listing_type,address,city,county,zip,asking_price,status,listing_id,pin\nhttps://homepath.example/p/9,2026-12-15,gse,19 Fixture Ct,Lansing,Cook,60438,200000,active,FX-9,29-36-999-001-0000\n' });
+    const pfProp = (await q(`SELECT id FROM estatenex_properties WHERE parcel_id='29369990010000'`)).rows[0];
+    const PH = 'source_url,observed_on,county,pin,bedrooms,full_baths,half_baths,living_sqft,year_built,property_class,assessed_value,assessment_year,tax_amount,tax_year,tax_status\n';
+    let pfRefused = '';
+    try { await imports.importParcelFactsCsv(q, { sourceKey: 'il_cook_assessor_characteristics', filename: 'fx-pf0.csv', importedBy: user, csvText: PH + 'https://datacatalog.cookcountyil.gov/resource/x54s-btds.json?pin=29369990010000,2026-12-15,Cook,29-36-999-001-0000,4,3,0,2699,1985,278,,,,,\n' }); } catch (e) { pfRefused = e.message; }
+    if (/need an access review of authorized or manual_only/.test(pfRefused)) ok('county-record import refuses a source still pending review'); else bad(`parcel-facts source gate: ${pfRefused}`);
+    await q(`UPDATE estatenex_sources SET access_status='authorized' WHERE key='il_cook_assessor_characteristics'`);
+    const propsBefore = await n(`SELECT COUNT(*)::int n FROM estatenex_properties`);
+    const pf1 = await imports.importParcelFactsCsv(q, { sourceKey: 'il_cook_assessor_characteristics', filename: 'fx-pf1.csv', importedBy: user, csvText: PH
+      + 'https://datacatalog.cookcountyil.gov/resource/x54s-btds.json?pin=29369990010000,2026-12-15,Cook,29-36-999-001-0000,4,3,0,2699,1985,278,31000,2025,6100.50,2025,paid\n'
+      + 'https://datacatalog.cookcountyil.gov/resource/x54s-btds.json?pin=29369990020000,2026-12-15,Cook,29-36-999-002-0000,3,1,,1200,1950,,,,,,\n'
+      + 'https://evil.example/x,2026-12-15,Cook,29-36-999-001-0000,4,,,,,,,,,,\n' });
+    const pfFacts = Object.fromEntries((await q(`SELECT field, value_numeric::float AS v, value_text AS t, verification_status AS vs FROM estatenex_property_facts
+                                                  WHERE property_id=$1 AND verification_status <> 'superseded'`, [pfProp.id])).rows.map((r) => [r.field, r]));
+    const pfIdent = (await q(`SELECT identity_status FROM estatenex_properties WHERE id=$1`, [pfProp.id])).rows[0].identity_status;
+    const propsAfter = await n(`SELECT COUNT(*)::int n FROM estatenex_properties`);
+    const pfErr = JSON.stringify(pf1.errors);
+    if (pf1.imported === 1 && pf1.unmatched === 1 && propsAfter === propsBefore && /source_url must be on datacatalog/.test(pfErr) && /no EstateNex property carries PIN/.test(pfErr)
+        && pfFacts.bedrooms && pfFacts.bedrooms.v === 4 && pfFacts.living_sqft.v === 2699 && pfFacts.year_built.v === 1985 && pfFacts.assessed_value.v === 31000
+        && pfFacts.tax_bill_amount.v === 6100.5 && pfFacts.tax_status.t === 'paid' && !pfFacts.half_baths
+        && Object.values(pfFacts).filter((f) => f.vs !== 'unverified').length === 0 && pfIdent === 'provisional')
+      ok('county facts land on the existing property by PIN, unverified; an unknown PIN creates nothing; a foreign host is rejected; a zero count is not a fact; identity stays provisional');
+    else bad(`parcel facts: ${JSON.stringify(pf1)} facts ${JSON.stringify(pfFacts)} identity ${pfIdent} props ${propsBefore}->${propsAfter}`);
   } finally { await pool.end(); }
 }
 

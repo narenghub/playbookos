@@ -3071,6 +3071,18 @@ module.exports = {
     defaultDeny: false,
   },
   {
+    key: 'estatenex.imports.parcel_facts',
+    label: "Import county-record facts for existing properties (CSV) — POST /api/estatenex/imports/parcel-facts",
+    domain: 'estatenex',
+    surface: 'api_route',
+    ref: "POST /api/estatenex/imports/parcel-facts",
+    cost: 'free',
+    spend: [],
+    dangerous: false,
+    implies: [],
+    defaultDeny: true,
+  },
+  {
     key: 'estatenex.imports.listings',
     label: "Import listed bank/agency inventory (CSV) — POST /api/estatenex/imports/listings",
     domain: 'estatenex',

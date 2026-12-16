@@ -421,6 +421,90 @@ async function importListingCsv(q, { sourceKey, csvText, filename, importedBy })
   return { duplicate: false, report_id: report.id, run_id: finished.id, imported: rows.length, errors, ...stats };
 }
 
+// County-record facts for a property ALREADY in EstateNex, matched by parcel number only (never creates one).
+// For authorised county sources read by a person or by me (assessor characteristics, assessed values, tax bills).
+// Every value is recorded unverified, with its source page; nothing here changes parcel identity.
+const PF_REQUIRED = ['source_url', 'observed_on', 'county', 'pin'];
+const PF_NUMERIC = ['bedrooms', 'full_baths', 'half_baths', 'living_sqft', 'year_built', 'lot_sqft', 'assessed_value', 'assessment_year', 'tax_year', 'tax_amount'];
+const PF_OPTIONAL = [...PF_NUMERIC, 'property_class', 'tax_status', 'notes'];
+
+function validateParcelFactsCsv(csvText, source, today = new Date().toISOString().slice(0, 10)) {
+  const all = parseCsv(csvText);
+  if (!all.length) return { rows: [], errors: [{ line: 1, error: 'the file is empty' }] };
+  const header = all[0].map((h) => h.trim().toLowerCase());
+  const missingCols = PF_REQUIRED.filter((c) => !header.includes(c));
+  if (missingCols.length) return { rows: [], errors: [{ line: 1, error: `missing required column(s): ${missingCols.join(', ')}` }] };
+  const unknown = header.filter((h) => h && !PF_REQUIRED.includes(h) && !PF_OPTIONAL.includes(h));
+  const errors = unknown.length ? [{ line: 1, error: `unknown column(s) ignored: ${unknown.join(', ')}`, warning: true }] : [];
+  const allowedHost = source.base_url ? new URL(source.base_url).host : null;
+  const rows = [];
+  all.slice(1).forEach((cells, i) => {
+    const line = i + 2;
+    const r = Object.fromEntries(header.map((h, j) => [h, String(cells[j] == null ? '' : cells[j]).trim()]));
+    if (!Object.values(r).some(Boolean)) return;
+    const e = [];
+    let url = null; try { url = new URL(r.source_url); } catch (_) { /* reported below */ }
+    if (!url || url.protocol !== 'https:') e.push('source_url must be the https address the row was read from');
+    else if (allowedHost && url.host !== allowedHost) e.push(`source_url must be on ${allowedHost} for this source`);
+    if (!isDate(r.observed_on)) e.push('observed_on must be YYYY-MM-DD');
+    else if (r.observed_on > today) e.push('observed_on is in the future');
+    if (!LI_COUNTIES.includes(r.county)) e.push(`county must be one of ${LI_COUNTIES.join(', ')}`);
+    if (!normalizePin(r.pin)) e.push('pin is not a parcel number');
+    for (const k of PF_NUMERIC) if (r[k] && Number.isNaN(money(r[k]))) e.push(`${k} must be a non-negative number`);
+    if (!PF_OPTIONAL.some((k) => k !== 'notes' && r[k])) e.push('the row carries no fact');
+    if (e.length) errors.push({ line, error: e.join('; ') }); else rows.push({ line, ...r });
+  });
+  return { rows, errors };
+}
+
+async function importParcelFactsCsv(q, { sourceKey, csvText, filename, importedBy }) {
+  const source = await ingest.getSource(q, sourceKey);
+  if (!LI_ALLOWED_ACCESS.includes(source.access_status)) {
+    throw new Error(`source ${sourceKey} is ${source.access_status}; county-record imports need an access review of authorized or manual_only`);
+  }
+  const { rows, errors } = validateParcelFactsCsv(csvText, source);
+  const hash = ingest.sha256(String(csvText));
+  const dup = (await q('SELECT id, imported_at FROM estatenex_external_reports WHERE content_sha256 = $1', [hash])).rows[0];
+  if (dup) return { duplicate: true, report_id: dup.id, imported_at: dup.imported_at, imported: 0, errors: [] };
+  const { run } = await ingest.startRun(q, source.id, { trigger: 'import', idempotencyKey: `import:${hash}`, startedBy: importedBy });
+  const report = (await q(`INSERT INTO estatenex_external_reports (source_id, run_id, original_filename, content_sha256, imported_by, status, row_count, raw_content, rejection_reason)
+                           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
+  [source.id, run.id, filename || null, hash, importedBy, rows.length ? 'parsed' : 'rejected', rows.length, String(csvText),
+    rows.length ? null : (errors[0] && errors[0].error) || 'no valid rows'])).rows[0];
+  const stats = { records_seen: 0, records_new: 0, records_changed: 0, facts_recorded: 0, unmatched: 0 };
+  for (const r of rows) {
+    const pin = normalizePin(r.pin);
+    const prop = (await q(`SELECT id FROM estatenex_properties WHERE state='IL' AND county=$1 AND parcel_id=$2
+                             AND identity_status IN ('verified','provisional') ORDER BY (identity_status='verified') DESC, id LIMIT 1`, [r.county, pin.pin])).rows[0];
+    if (!prop) { stats.unmatched++; errors.push({ line: r.line, error: `no EstateNex property carries PIN ${pin.display}; nothing recorded` }); continue; }
+    const rec = await ingest.upsertRecord(q, { sourceId: source.id, runId: run.id, externalId: `parcel_facts:${pin.pin}:${r.observed_on}`, recordKind: 'assessment',
+      sourceUrl: r.source_url, payload: { ...r, line: undefined, imported_from: filename || null }, externalReportId: report.id });
+    await q('UPDATE estatenex_source_records SET property_id = $2 WHERE id = $1 AND property_id IS NULL', [rec.record.id, prop.id]);
+    const note = 'county record, manual import — unverified';
+    const fact = async (factClass, field, extra) => { await ingest.recordFact(q, { propertyId: prop.id, sourceId: source.id, recordId: rec.record.id, factClass, field, asOf: r.observed_on, note, ...extra }); stats.facts_recorded++; };
+    for (const k of ['bedrooms', 'full_baths', 'half_baths', 'living_sqft', 'year_built', 'lot_sqft']) {
+      // A zero count is "not recorded" in county data, never a fact.
+      if (money(r[k])) await fact('characteristic', k, { valueNumeric: money(r[k]) });
+    }
+    if (r.property_class) await fact('characteristic', 'property_class', { valueText: r.property_class });
+    if (money(r.assessed_value)) await fact('monetary', 'assessed_value', { valueNumeric: money(r.assessed_value), currency: 'USD',
+      note: `assessed value${r.assessment_year ? ` (${r.assessment_year})` : ''} — an assessment, not market value; unverified` });
+    if (money(r.tax_amount)) await fact('status', 'tax_bill_amount', { valueNumeric: money(r.tax_amount), currency: 'USD',
+      note: `property tax bill${r.tax_year ? ` for ${r.tax_year}` : ''}${r.tax_status ? `, ${r.tax_status}` : ''} — county record, unverified` });
+    if (r.tax_status) await fact('status', 'tax_status', { valueText: r.tax_status });
+    await ingest.addEvent(q, { propertyId: prop.id, type: 'external_report_imported', sourceId: source.id, recordId: rec.record.id, runId: run.id, by: importedBy, detail: { via: 'parcel_facts_import' } });
+    stats.records_seen++;
+    if (rec.status === 'new') stats.records_new++;
+    if (rec.status === 'changed') stats.records_changed++;
+  }
+  const hard = errors.filter((e) => !e.warning);
+  const finished = await ingest.finishRun(q, run.id, { records_seen: stats.records_seen, records_new: stats.records_new, records_changed: stats.records_changed,
+    status: stats.records_seen ? (hard.length ? 'partial' : 'succeeded') : 'failed',
+    error_count: hard.length, error_summary: hard.slice(0, 20).map((e) => `line ${e.line}: ${e.error}`).join(' | ') || null });
+  return { duplicate: false, report_id: report.id, run_id: finished.id, imported: stats.records_seen, errors, ...stats };
+}
+
 module.exports = { parseCsv, validateAuctionCsv, importAuctionCsv, importExternalReport, REQUIRED, OPTIONAL, chicagoTimestamp,
   validateLisPendensCsv, importLisPendensCsv, LP_REQUIRED, LP_OPTIONAL, LP_ALLOWED_ACCESS,
-  validateListingCsv, importListingCsv, LI_REQUIRED, LI_OPTIONAL, LI_ALLOWED_ACCESS, LI_COUNTIES };
+  validateListingCsv, importListingCsv, LI_REQUIRED, LI_OPTIONAL, LI_ALLOWED_ACCESS, LI_COUNTIES,
+  validateParcelFactsCsv, importParcelFactsCsv, PF_REQUIRED, PF_OPTIONAL };

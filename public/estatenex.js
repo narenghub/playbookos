@@ -309,7 +309,14 @@ window.enShowProperty = async function enShowProperty(id) {
     : arv && arv.conservative != null ? [enMoney(arv.conservative) + '–' + enMoney(arv.optimistic), 'Preliminary, from comparable sales'] : [unknown, 'Not valued yet'];
   const A = r && r.strategies && r.strategies.A;
   const maoCents = A ? (A.policy_max_offer_cents != null ? A.policy_max_offer_cents : A.max_offer_cents) : null; // the lower of base and downside: what the policy actually allows
-  const mao = A && maoCents != null && A.viable !== false ? [enMoney(Math.round(maoCents / 100)), 'Preliminary, policy rules incl. downside'] : [unknown, A && A.viable === false ? 'No viable price at policy rules' : 'Needs a valuation'];
+  // Two different ceilings, never confused: a SCREENING ceiling (no inspection) and a CONDITION-ADJUSTED one, which exists
+  // only when the valuation is reviewed and the renovation scope is complete from an inspection with quotes.
+  const reno = r && r.renovation;
+  const conditionAdjusted = !!(reno && reno.basis === 'inspected' && reno.status === 'complete' && r.valuation && r.valuation.after_repair && r.valuation.after_repair.status === 'reviewed');
+  const mao = A && maoCents != null && A.viable !== false
+    ? [enMoney(Math.round(maoCents / 100)), conditionAdjusted ? 'Condition-adjusted: inspected scope, reviewed value' : 'Screening only, not condition-adjusted (no inspection)']
+    : [unknown, A && A.viable === false ? 'No viable price at policy rules' : 'Needs a valuation'];
+  const adj = conditionAdjusted ? null : [unknown, 'Needs an inspection with quotes and a reviewed value'];
 
   // Discovery and sources.
   const recs = d.records || [];
@@ -345,7 +352,7 @@ window.enShowProperty = async function enShowProperty(id) {
     + '<div><span>Foreclosure</span><b class="en-badge ' + stCls + '">' + enEsc(stLabel) + '</b></div>'
     + '<div><span>Market</span><b class="en-badge">' + enEsc(enMarket(row)) + '</b></div>'
     + '<div><span>Qualification</span><b class="en-badge">' + enEsc(r && r.decision ? (READY[r.decision] || enWords(r.decision)) : 'Not screened') + '</b></div></div>'
-    + '<div class="en-keys">' + key(price[1], price[0]) + key('Est. value', value[0], value[1]) + key('Max offer', mao[0], mao[1])
+    + '<div class="en-keys">' + key(price[1], price[0]) + key('Est. value', value[0], value[1]) + key(conditionAdjusted ? 'Acquisition ceiling' : 'Screening ceiling', mao[0], mao[1]) + (adj ? key('Condition-adjusted ceiling', adj[0], adj[1]) : '')
     + key('Beds', beds != null ? beds : unknown) + key('Baths', baths != null ? baths : unknown) + key('Sq ft', sqft != null ? sqft.toLocaleString() : unknown) + key('Built', built != null ? built : unknown) + '</div>'
     + '<div class="en-sec">Facts</div><div class="en-facts">'
     + kv('Home type', fact('property_class') != null ? enEsc(enHomeType(fact('property_class'))) : null)
