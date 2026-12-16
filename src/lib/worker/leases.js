@@ -169,30 +169,19 @@ async function enqueueTask({
       + 'concerns nobody\'s data names neither.');
   }
 
-  // The objective must exist AND belong to this company. The composite FK enforces both, but it
-  // reports them as one constraint name; asking first lets the caller be told which it was. Fails
-  // closed on an unreadable answer, the same direction as the company check above.
-  if (companyId && objectiveId) {
-    let objective;
-    try {
-      const r = await q(deps)(
-        'SELECT id, company_id, status FROM objectives WHERE id = $1', [String(objectiveId)]);
-      objective = r.rows[0] || null;
-    } catch (e) {
-      return refuse('objective_unverifiable',
-        `whether objective ${objectiveId} belongs to company ${companyId} could not be established `
-        + `(${e.message}) — refusing rather than enqueuing work against an unverified objective`);
-    }
-    if (!objective) {
-      return refuse('unknown_objective', `objective ${objectiveId} does not exist`);
-    }
-    if (objective.company_id !== companyId) {
-      return refuse('objective_not_this_company',
-        `objective ${objectiveId} belongs to ${objective.company_id}, not ${companyId}. A task may `
-        + 'not borrow another company\'s objective.');
-    }
-  }
-
+  // ── WHY THE OBJECTIVE IS NOT VERIFIED BY A QUERY HERE ───────────────────
+  //
+  // The first version read `objectives` to check the objective exists and belongs to this company,
+  // so the refusal could be named. check-office-scope-discipline.js refused that, correctly: kernel
+  // tables are reached only through src/lib/office/scope.js, because "a predicate written at the
+  // call site is a predicate somebody can forget." Routing the worker layer into the office accessor
+  // to ask one question would have been the other way to satisfy it, and a worse one — it puts a
+  // kernel dependency inside the worker module for a check the DATABASE already performs.
+  //
+  // fk_worker_tasks_objective_company enforces both halves: MATCH FULL rejects a company without an
+  // objective, and the composite target means the objective must belong to THAT company. So the
+  // constraint is the check, and the catch below turns its violation into a named refusal rather
+  // than an exception — which is what the query was really for.
   const id = newTaskId();
   try {
     await q(deps)(
@@ -202,6 +191,15 @@ async function enqueueTask({
       [id, taskType, JSON.stringify(payload), String(intentKey), companyId, objectiveId,
         workflow, createdBy]);
   } catch (e) {
+    if (/fk_worker_tasks_objective_company/.test(e.message)) {
+      // The database refused the pairing. Named here so the caller is told which rule it broke
+      // instead of receiving a constraint string: either the objective does not exist, or it
+      // belongs to another company. Both are the same answer to the caller — this task is not
+      // authorized for that objective — and neither is distinguishable without a kernel read.
+      return refuse('objective_not_authorized',
+        `objective ${objectiveId} is not an objective of company ${companyId}. A task may not name `
+        + 'an objective that does not exist, nor borrow another company\'s.');
+    }
     if (/uq_worker_tasks_intent/.test(e.message)) {
       return refuse('duplicate_intent',
         'a task already exists for that intent key; two tasks sharing one would be serialised '

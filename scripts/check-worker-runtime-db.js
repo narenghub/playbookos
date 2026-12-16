@@ -239,16 +239,20 @@ let server = null;
   const crossObj = await LEASES.enqueueTask(
     { taskType: 'synthetic.echo', payload: {}, intentKey: 'rt-crossobj',
       companyId: MEMCO, objectiveId: OTHEROBJ }, deps);
-  if (crossObj.ok === false && crossObj.code === 'objective_not_this_company') {
-    ok('one company cannot borrow another company\'s objective (objective_not_this_company)');
+  // The refusal now comes from fk_worker_tasks_objective_company rather than from a pre-read: the
+  // scope-discipline rule forbids the worker layer reading `objectives`, and the composite FK already
+  // enforces both halves. Mapped to one named code because "does not exist" and "belongs to someone
+  // else" are the same answer to the caller and are not distinguishable without a kernel read.
+  if (crossObj.ok === false && crossObj.code === 'objective_not_authorized') {
+    ok('one company cannot borrow another company\'s objective (objective_not_authorized)');
   } else bad('a cross-company objective was accepted', JSON.stringify(crossObj));
 
   // REFUSAL 3 — an objective that does not exist at all.
   const ghostObj = await LEASES.enqueueTask(
     { taskType: 'synthetic.echo', payload: {}, intentKey: 'rt-ghostobj',
       companyId: MEMCO, objectiveId: 'obj-does-not-exist' }, deps);
-  if (ghostObj.ok === false && ghostObj.code === 'unknown_objective') {
-    ok('an objective that does not exist is refused (unknown_objective)');
+  if (ghostObj.ok === false && ghostObj.code === 'objective_not_authorized') {
+    ok('an objective that does not exist is refused (objective_not_authorized)');
   } else bad('an unknown objective was accepted', JSON.stringify(ghostObj));
 
   // THE AUTHORIZED TASK
@@ -346,6 +350,101 @@ let server = null;
     ok('and the duplicate was accepted and recognised as one, so the count above is not vacuous');
   } else bad(`the duplicate report did not reach the duplicate guard (HTTP ${dupRes.status})`,
     JSON.stringify(dupJson).slice(0, 200));
+
+  // ── 2b. A LOST MEMORY WRITE IS OBSERVABLE AND RECOVERABLE ───────────────
+  //
+  // The result route writes memory OUTSIDE the transaction and NON-FATALLY, on purpose: the result
+  // is already committed, and a memory write that could roll it back would trade a durable outcome
+  // for a note about it. The owner asked the right question about that trade — is a failed write
+  // silently lost?
+  //
+  // It is not, and this is the proof rather than the claim. Every input is retained independently:
+  // agent_runs holds the company and objective, worker_tasks the task type, worker_results the
+  // status. remember() stamps source_run_id, so the gap is EXACTLY detectable — not inferred from a
+  // log line — and recovery re-derives the row through the same accessor.
+  //
+  // The console.error in the route remains the immediate signal. What is asserted here is that the
+  // signal is not the only trace.
+  head('2b. a lost memory write is detectable and repairable, not silently lost');
+
+  const gapSql = `
+    SELECT r.run_id, r.company_id, r.objective_id, t.task_type
+      FROM agent_runs r
+      JOIN worker_tasks t ON t.intent_key = r.intent_key
+     WHERE r.trigger = 'worker' AND r.state = 'SUCCEEDED'
+       AND r.company_id IS NOT NULL AND r.objective_id IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM agent_memory m
+                        WHERE m.source_run_id = r.run_id::text AND m.superseded_at IS NULL)`;
+  // ::text because agent_memory.source_run_id is TEXT and agent_runs.run_id is UUID. Postgres
+  // refuses the comparison outright rather than coercing, which is how this was found.
+
+  const cleanGaps = await query(gapSql);
+  if (cleanGaps.rows.length === 0) {
+    ok('with every outcome remembered, the reconciliation query reports no gap');
+  } else bad(`${cleanGaps.rows.length} executed run(s) already have no memory`,
+    JSON.stringify(cleanGaps.rows[0]));
+
+  // MUTATION CONTROL — remove one memory and prove the query SEES it. Without this the clean result
+  // above is indistinguishable from a query that can never find anything.
+  const victim = await one(
+    `SELECT id, source_run_id FROM agent_memory
+      WHERE company_id = $1 AND source_run_id IS NOT NULL ORDER BY created_at DESC LIMIT 1`, [MEMCO]);
+  if (!victim) {
+    bad('no memory row carries a source run, so the reconciliation query cannot key on anything');
+  } else {
+    await query(`DELETE FROM agent_memory WHERE id = $1`, [victim.id]);
+    const withGap = await query(gapSql);
+    const found = withGap.rows.find((r) => r.run_id === victim.source_run_id);
+    if (found) {
+      ok(`a deleted memory is DETECTED as a gap against its run (${found.run_id.slice(0, 8)}…)`);
+    } else bad('the reconciliation query did not see the missing memory',
+      JSON.stringify(withGap.rows).slice(0, 200));
+
+    // RECOVERY — re-derived from the retained facts, through the same accessor and a context
+    // resolved from the run. Nothing is reconstructed by hand and no new write path exists.
+    let repaired = null;
+    try {
+      const rctx = await CONTEXT.resolveCompanyContext({ runId: victim.source_run_id }, { query });
+      repaired = await MEMORY.remember(rctx, {
+        kind: 'outcome',
+        subject: found ? found.task_type : 'worker task',
+        body: `Recovered: a worker executed ${found ? found.task_type : 'a task'} and reported `
+          + 'SUCCEEDED; the original memory write did not land.',
+        author: `agent:worker:${W.workerId}`,
+        confidence: 'stated',
+      }, { query });
+    } catch (e) { repaired = { error: e.message }; }
+
+    if (repaired && repaired.id) ok(`and it is repairable from the retained facts (${repaired.id})`);
+    else bad('the memory could not be re-derived', JSON.stringify(repaired).slice(0, 200));
+
+    const afterRepair = await query(gapSql);
+    if (!afterRepair.rows.some((r) => r.run_id === victim.source_run_id)) {
+      ok('and the gap closes once it is repaired, so the query is the whole loop');
+    } else bad('the gap persisted after repair');
+
+    // IDEMPOTENT RECOVERY. uq on (source_run_id, subject) for live rows means a repair run twice
+    // cannot double-count an outcome — which is what makes an unattended sweep safe to write later.
+    let second = null;
+    try {
+      const rctx2 = await CONTEXT.resolveCompanyContext({ runId: victim.source_run_id }, { query });
+      second = await MEMORY.remember(rctx2, {
+        kind: 'outcome',
+        subject: found ? found.task_type : 'worker task',
+        body: 'Recovered again — this must not become a second memory of one outcome.',
+        author: `agent:worker:${W.workerId}`,
+        confidence: 'stated',
+      }, { query });
+    } catch (e) { second = { refused: e.message }; }
+    const liveForRun = await one(
+      `SELECT COUNT(*)::int AS n FROM agent_memory
+        WHERE source_run_id = $1 AND superseded_at IS NULL`, [victim.source_run_id]);
+    if (Number(liveForRun.n) === 1) {
+      ok(`repeating the repair leaves exactly one live memory for that run `
+        + `(${second && second.refused ? 'refused' : 'deduplicated'})`);
+    } else bad(`repeating the repair produced ${liveForRun.n} live memories for one run`,
+      JSON.stringify(second).slice(0, 200));
+  }
 
   // ── 3. NO INBOUND SOCKET ────────────────────────────────────────────────
   head('3. the worker opens no listening socket');

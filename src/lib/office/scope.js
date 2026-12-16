@@ -273,6 +273,28 @@ async function setObjectiveStatus(ctx, { id, status }, deps = {}) {
 // Returns null when no ACTIVE objective with that id exists for this company — a caller must not
 // read that as success. Scoped by company AND id, so a correct id under the wrong company matches
 // nothing rather than reaching another tenant's row.
+// ── WHICH OBJECTIVES MAY RECEIVE WORK ────────────────────────────────────────
+//
+// Added 2026-12-16 with objective-scoped worker tasks. A company-scoped task must name an objective,
+// so a caller has to ask which of them are ACTIVE — and check-office-scope-discipline.js is right to
+// refuse that question being asked in SQL at the call site: "a predicate written at the call site is
+// a predicate somebody can forget." The first version of the mandate route asked it directly and
+// that check caught it.
+//
+// Scoped by company AND status. A draft or paused objective is not a licence to execute, so it is
+// not offered here — the same rule setObjectiveReleaseMode applies by refusing anything but ACTIVE.
+async function activeObjectivesForCompany({ companyId }, deps = {}) {
+  if (!companyId) throw new Error('activeObjectivesForCompany requires a companyId');
+  const res = await q(deps)(
+    `SELECT id, objective, priority, release_mode, created_at
+       FROM objectives
+      WHERE company_id = $1 AND status = 'active'
+      ORDER BY created_at ASC`,
+    [companyId]
+  );
+  return res.rows;
+}
+
 async function setObjectiveReleaseMode({ companyId, id, releaseMode, actor }, deps = {}) {
   if (!companyId) throw new Error('setObjectiveReleaseMode requires a companyId: see K2 above');
   if (!id) throw new Error('setObjectiveReleaseMode requires an objective id');
@@ -1653,6 +1675,7 @@ module.exports = {
   bootstrapObjectiveForContext, bootstrapApprovalForExecution, bootstrapApprovalOwner,
   rfqApprovalsForEligibility,
   createObjective, setObjectiveStatus, ceoSetObjectiveStatus, setObjectiveReleaseMode,
+  activeObjectivesForCompany,
   activeObjectivesForApproval,
   listObjectives, getObjective, listOpenExceptions, listPendingApprovals, spendToday, listOutcomes,
   recordCost, openException, resolveException, requestApproval, decideApproval, supersedeApproval,

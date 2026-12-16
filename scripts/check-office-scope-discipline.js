@@ -72,6 +72,16 @@ const EXEMPT = new Set([
   // and reads nothing through a scoped query it could have used instead. Same category as the
   // validators below: a measurement harness, not product code.
   path.join('scripts', 'acceptance-e2e.js'),
+  // The worker runtime check and the worker capability-authority check (2026-12-16). Both SEED a
+  // company and an objective into a DISPOSABLE cluster they create and destroy, because a worker
+  // task must now name an objective and the kernel rows are the fixture, not the subject. The
+  // runtime check additionally seeds a SECOND company and objective in order to attack the boundary
+  // — proving that one company cannot borrow another's objective requires building the cross-company
+  // pairing by hand, and the accessor exists precisely to make that unrepresentable. Same category
+  // as the validators below: they test the database, not the application, and neither runs against
+  // production.
+  path.join('scripts', 'check-worker-runtime-db.js'),
+  path.join('scripts', 'check-worker-capability-authority-db.js'),
   // The Cloud Office operational acceptance (directive 2026-12-12 §6). Same category and the same
   // reason: it seeds office_approvals BY HAND into a disposable cluster — an unrelated approval, an
   // approval bound to another campaign, one bound to an older version — because the binding gate

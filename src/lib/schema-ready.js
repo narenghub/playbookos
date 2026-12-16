@@ -135,6 +135,16 @@ const NOT_REQUIRED_TABLES = Object.freeze([
   // Agent coordination. A missing claim table stops work being claimed; it does not stop the
   // server answering, and the shell does not read it on page load.
   'office_agent_sessions', 'office_work_claims', 'office_work_events',
+  // Persistent agent memory (src/lib/office/memory.js), registered in the chain 2026-12-16. NOT
+  // required to serve: nothing on the serving path reads it, and the one writer — the worker result
+  // route — is deliberately non-fatal, so a database without it answers every request and records
+  // every result. What is lost is the office's recollection of what was done, which is a degraded
+  // capability rather than a dead server.
+  //
+  // Classified here rather than in REQUIRED_TABLES because the test is "can the application serve
+  // without it", not "do we want it". Promoting it would make boot refuse on a database where the
+  // memory step has not yet run, which is exactly the sequence a first deploy goes through.
+  'agent_memory',
   // Autonomy policy. The stop controls read these, and their absence is reported by the advisory
   // rows rather than by refusing to boot — deliberately: a server that will not start cannot be
   // told to stop, so the kill switch must not depend on its own table being present.

@@ -938,10 +938,10 @@ router.post('/office/worker/tasks', authMiddleware, adminOnly, async (req, res) 
   if (!objectiveId) {
     let actives;
     try {
-      const r = await query(
-        `SELECT id, objective FROM objectives WHERE company_id = $1 AND status = 'active'
-          ORDER BY created_at ASC`, [companyId]);
-      actives = r.rows;
+      // Through the accessor, never a predicate here. check-office-scope-discipline.js caught the
+      // first version of this asking `objectives` directly, and it was right to: company scoping
+      // lives in one file so that it cannot be forgotten at one call site out of many.
+      actives = await scope.activeObjectivesForCompany({ companyId }, { query });
     } catch (e) {
       return res.status(500).json({ ok: false, code: 'objectives_unreadable', error: e.message });
     }
