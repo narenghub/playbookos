@@ -1099,3 +1099,68 @@ test('the refusal function is pure and covers every binding in one place', () =>
   assert.equal(typeof C.campaignAuthorizationRefusal, 'function');
   assert.equal(C.CAMPAIGN_AUTHORIZATION_KIND, 'authorize_campaign');
 });
+
+// ── THE CLAIM ALLOCATION SERIALISES BY RETRYING, NOT BY COLLIDING ───────────
+//
+// recordSend counts committed rows and adds one. Under READ COMMITTED concurrent callers all take
+// their snapshot at statement start, so they allocate the SAME sequence number and the unique index
+// admits one — the cap held, but legitimate claims were discarded. The operational acceptance
+// states the property as "allocated without collision and the cap is never exceeded", and
+// allocation by collision fails the first half.
+//
+// These pin the retry so it cannot be removed silently. They are unit tests on purpose: the
+// end-to-end proof is scripts/acceptance-cloud-office.js, which races three real claims against a
+// real Postgres; what a stub can pin is the CONTRACT — retry on collision, never on a refusal.
+
+test('a transient collision is retried and the claim is then recorded', async () => {
+  let calls = 0;
+  const deps = { query: async () => {
+    calls += 1;
+    if (calls === 1) throw new Error('duplicate key value violates unique constraint "uq_sends"');
+    return { rows: [{ id: 's1', touch_no: 2, day_seq: 2, total_seq: 2, at: '2026-12-16T00:00:00Z' }] };
+  } };
+  const r = await C.recordSend(ctx,
+    { campaignId: 'camp-x', address: TARGET, claimedBy: 'racer-a', contentDigest: DIGEST }, deps);
+  assert.equal(r.recorded, true);
+  // touch_no 2, not 1: the retry read a committed view and allocated the NEXT number. That is the
+  // whole point — the first attempt's number was taken by somebody who was equally entitled to it.
+  assert.equal(r.touch_no, 2);
+  assert.equal(r.attempts, 2);
+  assert.equal(calls, 2);
+});
+
+test('persistent collision exhausts bounded attempts and keeps the original refusal', async () => {
+  let calls = 0;
+  const deps = { query: async () => {
+    calls += 1;
+    throw new Error('duplicate key value violates unique constraint "uq_sends"');
+  } };
+  const r = await C.recordSend(ctx,
+    { campaignId: 'camp-x', address: TARGET, claimedBy: 'racer-b', contentDigest: DIGEST }, deps);
+  assert.equal(r.recorded, false);
+  assert.equal(r.reason, 'slot_taken_concurrently');
+  // Bounded. An unbounded loop under contention would be a different fault.
+  assert.ok(calls > 1 && calls <= 8, `expected a bounded number of attempts, saw ${calls}`);
+});
+
+test('a cap refusal is NOT retried — zero rows means the cap decided, not a race', async () => {
+  // This is the half that must not change. A retry on a refusal would hammer the database for a
+  // send the campaign has already declined, and could only ever reach the same answer.
+  let calls = 0;
+  const deps = { query: async () => { calls += 1; return { rows: [] }; } };
+  const r = await C.recordSend(ctx,
+    { campaignId: 'camp-x', address: TARGET, claimedBy: 'racer-c', contentDigest: DIGEST }, deps);
+  assert.equal(r.recorded, false);
+  assert.equal(r.reason, 'slot_refused');
+  assert.equal(calls, 1, 'a refusal on the merits was retried');
+});
+
+test('a non-collision error is not retried either', async () => {
+  let calls = 0;
+  const deps = { query: async () => { calls += 1; throw new Error('connection terminated'); } };
+  const r = await C.recordSend(ctx,
+    { campaignId: 'camp-x', address: TARGET, claimedBy: 'racer-d', contentDigest: DIGEST }, deps);
+  assert.equal(r.recorded, false);
+  assert.equal(r.reason, 'slot_unrecordable');
+  assert.equal(calls, 1);
+});
