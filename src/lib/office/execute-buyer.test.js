@@ -40,9 +40,10 @@ function releasedOk(over = {}) {
 }
 function harness({ row = approvalRow(), release = releasedOk(), stop = null, stopThrows = false,
   mail = { ok: true, id: 'prov-9', provider: 'resend', phase: 'provider_accepted' },
-  attemptThrows = false, recordThrows = false } = {}) {
+  attemptThrows = false, recordThrows = false,
+  recheck = { ok: true, commercial: { total: 1425, quote_ref: 'QT-1' } } } = {}) {
   const calls = { mail: [], release: [], attempted: [], succeeded: [], failed: [], exceptions: [],
-    stops: [], recorded: [] };
+    stops: [], recorded: [], recheck: [], quoteSent: [] };
   const deps = {
     query: async (sql) => {
       if (/office_approvals/.test(sql)) return { rows: row ? [row] : [] };
@@ -55,6 +56,10 @@ function harness({ row = approvalRow(), release = releasedOk(), stop = null, sto
     },
     mailer: { sendEmailDetailed: async (m) => { calls.mail.push(m); return mail; } },
     releaseBuyerEmail: async (ctx, args) => { calls.release.push({ ctx, args }); return release; },
+    inquiryAgent: {
+      currentQuoteCommercial: async (frozen, inquiryId) => { calls.recheck.push({ frozen, inquiryId }); return recheck; },
+    },
+    markQuoteSent: async (id) => { calls.quoteSent.push(id); },
     recordDeliveredBuyerEmail: async (id, m) => {
       if (recordThrows) throw new Error('thread write failed');
       calls.recorded.push({ id, m });
@@ -103,17 +108,71 @@ for (const [name, over, refusal] of [
   });
 }
 
+function quotationRow(commercial = { total: 1425, quote_ref: 'QT-1', valid_until: '2027-01-15' }) {
+  const row = approvalRow();
+  row.action_payload = { ...row.action_payload, commercial };
+  return row;
+}
+
 for (const commercial of [{ total: 48150, currency: 'USD' }, { quote_ref: 'QT-1' }, { unit_price: 4000 }]) {
-  test(`a quotation (${Object.keys(commercial)[0]}) is refused before the claim: no price leaves unchecked`, async () => {
-    const row = approvalRow();
-    row.action_payload = { ...row.action_payload, commercial };
-    const { deps, calls } = harness({ row });
+  test(`a quotation (${Object.keys(commercial)[0]}) is re-checked against live data before the claim`, async () => {
+    const { deps, calls } = harness({ row: quotationRow(commercial) });
     const r = await run(deps);
-    assert.equal(r.refusal, 'quotation_release_not_enabled');
-    assert.equal(calls.release.length, 0, 'a quotation approval was spent');
+    assert.equal(calls.recheck.length, 1, 'the quotation was not re-checked');
+    assert.equal(calls.recheck[0].inquiryId, 'inq-1');
+    assert.deepStrictEqual(calls.release[0].args.currentCommercial, { total: 1425, quote_ref: 'QT-1' },
+      'the live terms were not handed to the release, so it could not compare them');
+    assert.equal(r.sent, true);
+  });
+}
+
+test('a reply (no commercial terms) is not re-checked and does not become quote_sent', async () => {
+  const { deps, calls } = harness();
+  await run(deps);
+  assert.equal(calls.recheck.length, 0);
+  assert.equal(calls.release[0].args.currentCommercial, null);
+  assert.equal(calls.quoteSent.length, 0);
+});
+
+for (const reason of ['quotation_expired', 'pricing_row_missing', 'identity_cas_conflict']) {
+  test(`a quotation whose live re-check fails (${reason}) is refused before the claim`, async () => {
+    const { deps, calls } = harness({ row: quotationRow(), recheck: { ok: false, reason, detail: 'x' } });
+    const r = await run(deps);
+    assert.equal(r.refusal, reason);
+    assert.equal(r.claimWritten, false);
+    assert.equal(calls.release.length, 0, 'a quotation that failed its re-check was claimed');
     assert.equal(calls.mail.length, 0);
   });
 }
+
+test('a quotation whose terms moved is refused by the release, nothing sent, the change reported', async () => {
+  const changed = [{ field: 'unit_price', approved: 85, now: 90 }];
+  const { deps, calls } = harness({ row: quotationRow(),
+    release: { released: false, reason: 'quotation_changed', changed } });
+  const r = await run(deps);
+  assert.equal(r.refusal, 'quotation_changed');
+  assert.deepStrictEqual(r.changed, changed);
+  assert.equal(calls.mail.length, 0);
+  assert.equal(calls.quoteSent.length, 0);
+});
+
+test('a re-check that throws refuses rather than releasing an unchecked price', async () => {
+  const { deps, calls } = harness({ row: quotationRow() });
+  deps.inquiryAgent.currentQuoteCommercial = async () => { throw new Error('db down'); };
+  const r = await run(deps);
+  assert.equal(r.refusal, 'quotation_recheck_failed');
+  assert.equal(calls.release.length, 0); assert.equal(calls.mail.length, 0);
+});
+
+test('an accepted quotation marks the enquiry quote_sent; a rejected one does not', async () => {
+  const ok = harness({ row: quotationRow() });
+  const r = await run(ok.deps);
+  assert.equal(r.inquiryStatus, 'quote_sent');
+  assert.deepStrictEqual(ok.calls.quoteSent, ['inq-1']);
+  const bad = harness({ row: quotationRow(), mail: { ok: false, phase: 'provider_rejected', error: 'bad' } });
+  await run(bad.deps);
+  assert.equal(bad.calls.quoteSent.length, 0, 'a quotation the provider rejected was marked sent');
+});
 
 test('a policy stop refuses BEFORE the claim, so the approved reply is not spent', async () => {
   const { deps, calls } = harness({ stop: { scope_type: 'capability', scope_key: 'email.send', reason: 'hold' } });

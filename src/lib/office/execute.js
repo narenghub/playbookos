@@ -882,9 +882,9 @@ async function executeApprovedSupplierEmail(approvalId, {
 // (workflow legacy-inquiry-buyer-email, agent inquiry-agent), and does so BEFORE the claim: release
 // spends the approval, so a release attempted while stopped must refuse without spending it.
 //
-// QUOTATIONS ARE REFUSED HERE. A payload carrying commercial terms must be re-checked against live
-// pricing before it is released (releaseQuote's currentCommercial). No caller can compute that yet,
-// so releasing one would send a price nobody re-checked. Replies carry no commercial terms.
+// QUOTATIONS (a payload carrying commercial terms) are recomputed from live data with the same
+// arithmetic generateQuote used, and releaseBuyerEmail refuses BEFORE the claim if any approved term
+// has moved or the quotation has expired. On provider acceptance the inquiry becomes quote_sent.
 const BUYER_EMAIL_KIND = 'buyer_email';
 const BUYER_EMAIL_WORKFLOW = 'legacy-inquiry-buyer-email';
 const BUYER_EMAIL_AGENT = 'inquiry-agent';
@@ -928,11 +928,8 @@ async function executeApprovedBuyerEmail(approvalId, {
     return { ...report, ok: false, refusal: 'already_claimed', sent: false,
       detail: 'one decision authorises one release; the first attempt\'s outcome is what needs resolving' };
   }
-  if (carriesCommercialTerms(payload)) {
-    return { ...report, ok: false, refusal: 'quotation_release_not_enabled', sent: false,
-      detail: 'this approval carries commercial terms; a quotation is released only after its terms '
-        + 'are re-checked against live pricing, which no release path performs yet. Nothing was claimed.' };
-  }
+  const isQuotation = carriesCommercialTerms(payload);
+  report.quotation = isQuotation;
   if (row.objective_status !== 'active') {
     return { ...report, ok: false, refusal: 'objective_not_active', sent: false,
       detail: `objective ${row.objective_id} is "${row.objective_status}", not active`,
@@ -959,15 +956,38 @@ async function executeApprovedBuyerEmail(approvalId, {
     return { ...report, ok: false, refusal: 'killswitch_unreadable', detail: e.message, claimWritten: false, sent: false };
   }
 
+  // A QUOTATION IS RE-CHECKED AGAINST LIVE DATA BEFORE THE CLAIM. Price row, quantity, CAS
+  // identity, product type, lead time and validity are recomputed exactly as generateQuote computes
+  // them; releaseBuyerEmail compares every field with the approved terms and refuses on any
+  // difference — before claiming, so a moved price does not spend the decision.
+  const agent = (deps && deps.inquiryAgent) || null;
+  let currentCommercial = null;
+  if (isQuotation) {
+    let cur;
+    try {
+      const IA = agent || require('../agents/inquiry-agent');
+      cur = await IA.currentQuoteCommercial(payload.commercial, payload.inquiry_id, { now });
+    } catch (e) {
+      return { ...report, ok: false, refusal: 'quotation_recheck_failed', detail: e && e.message,
+        claimWritten: false, sent: false };
+    }
+    if (!cur || !cur.ok) {
+      return { ...report, ok: false, refusal: (cur && cur.reason) || 'quotation_recheck_failed',
+        detail: (cur && cur.detail) || null, claimWritten: false, sent: false };
+    }
+    currentCommercial = cur.commercial;
+  }
+
   let rel;
   try {
-    rel = await release(ctx, { approvalId, releasedBy, now }, deps);
+    rel = await release(ctx, { approvalId, releasedBy, now, currentCommercial }, deps);
   } catch (e) {
     return { ...report, ok: false, refusal: 'release_threw', detail: e && e.message, sent: false,
       note: 'whether the claim was written is unknown and must be established before any further attempt' };
   }
   if (!rel.released) {
-    return { ...report, ok: false, refusal: rel.reason, detail: rel.detail || null, sent: false };
+    return { ...report, ok: false, refusal: rel.reason, detail: rel.detail || null,
+      ...(rel.changed ? { changed: rel.changed } : {}), sent: false };
   }
   report.releaseClaimedBy = releasedBy;
 
@@ -1014,6 +1034,16 @@ async function executeApprovedBuyerEmail(approvalId, {
       // The provider accepted it; failing to write the thread must not turn a send into a "failure"
       // that someone would retry. It is reported so the thread can be corrected by hand.
       report.threadNotRecorded = e.message;
+    }
+    if (isQuotation) {
+      // Only on provider acceptance: a released-but-undelivered quotation is not "quote_sent".
+      try {
+        const mark = (deps && deps.markQuoteSent) || require('../agents/inquiry-agent').markQuoteSent;
+        await mark(rel.inquiryId);
+        report.inquiryStatus = 'quote_sent';
+      } catch (e) {
+        report.statusNotRecorded = e.message;
+      }
     }
     return { ...report, ok: true, sent: true, providerAccepted: true,
       note: 'the provider ACCEPTED the message. That is not delivery and not a read.' };

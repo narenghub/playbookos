@@ -618,7 +618,7 @@ async function releaseQuote({ approvalId, releasedBy, currentCommercial = null }
     return r;
   }
 
-  await query(`UPDATE inquiries SET status='quote_sent', updated_at=NOW() WHERE id=$1`, [r.inquiryId]);
+  await markQuoteSent(r.inquiryId);
   return { ...r, status: 'quote_sent' };
 }
 
@@ -1117,6 +1117,74 @@ async function handleAcceptance(inquiryId) {
 }
 
 // ── Function 4 — generate + send a formal quote ───────────────────────────────
+// ── THE QUOTATION ARITHMETIC, IN ONE PLACE ──────────────────────────────────
+//
+// Extracted unchanged from generateQuote (2026-12-16) so that releasing a quotation can recompute
+// the same figures from LIVE inputs and refuse if they moved since the decision. Two copies of
+// this arithmetic would be two prices waiting to disagree.
+function quoteTerms(inq, pricing) {
+  const qty = Number(inq.quantity_requested) || (pricing.min_quantity_g || 1000) / 1000;
+  const qtyKg = inq.quantity_unit === 'kg' ? qty : qty / 1000;
+  const grams = qtyKg * 1000;
+  // Quantity discount tiers.
+  let mult = 1, tier = 'small';
+  let needsApproval = false;
+  if (grams <= 10) { mult = 1.5; tier = 'sample'; }
+  else if (grams <= 100) { mult = 1.0; tier = 'small'; }
+  else if (grams < 1000) { mult = 0.9; tier = 'medium'; }
+  else { mult = 0.85; tier = 'bulk'; if (qtyKg > 10) needsApproval = true; }
+  const unitPrice = Math.round(Number(pricing.price_per_kg_usd) * mult);
+  const apiTotal = Math.round(unitPrice * qtyKg);
+  const total = apiTotal + DOC_FEE;
+  return { qtyKg, grams, mult, tier, needsApproval, unitPrice, total };
+}
+
+const QUOTE_PAYMENT_TERMS = '50% advance, 50% before shipment';
+
+// ── WHAT A FROZEN QUOTATION WOULD SAY IF IT WERE PREPARED NOW ────────────────
+//
+// Release-time recomputation for releaseBuyerEmail's commercial check. Every field that comes from
+// data is read live (inquiry, pricing row, CAS identity); the fields that are the quotation's own
+// identity — its reference and its validity date — are the frozen ones, and an EXPIRED quotation
+// is refused here rather than released.
+async function currentQuoteCommercial(frozen = {}, inquiryId, { now = new Date() } = {}) {
+  if (!inquiryId) return { ok: false, reason: 'quotation_without_inquiry' };
+  const inq = (await query('SELECT * FROM inquiries WHERE id=$1', [inquiryId])).rows[0];
+  if (!inq) return { ok: false, reason: 'inquiry_not_found' };
+  const validUntil = frozen.valid_until ? String(frozen.valid_until).slice(0, 10) : null;
+  if (!validUntil || validUntil < now.toISOString().slice(0, 10)) {
+    return { ok: false, reason: 'quotation_expired',
+      detail: `the quotation was valid until ${validUntil || 'an unrecorded date'}; prepare a new one` };
+  }
+  const pricing = await findPricing(inq.molecule_name, inq.cas_number);
+  if (!pricing) {
+    return { ok: false, reason: 'pricing_row_missing',
+      detail: 'the pricing row this quotation was computed from no longer resolves' };
+  }
+  const identity = QUOTE_IDENTITY.assessQuoteIdentity({ inquiry: inq, pricing });
+  if (!identity.ok) return { ok: false, reason: `identity_${identity.reason}`, detail: identity.detail };
+  const t = quoteTerms(inq, pricing);
+  const isResearch = productType(pricing, inq.molecule_name) === 'research_chemical';
+  return { ok: true, commercial: {
+    product_name: inq.molecule_name || null,
+    cas_number: identity.cas || null,
+    product_type: isResearch ? 'Research Chemical' : 'GMP API',
+    quantity: t.qtyKg, quantity_unit: 'kg',
+    unit_price: t.unitPrice, total: t.total, currency: 'USD',
+    payment_terms: QUOTE_PAYMENT_TERMS,
+    lead_time_days: pricing.lead_time_days ?? null,
+    valid_until: frozen.valid_until ?? null,
+    quote_ref: frozen.quote_ref ?? null,
+    incoterms: null,
+  } };
+}
+
+// The single place `quote_sent` is written (releaseQuote and the release executor both use it).
+async function markQuoteSent(inquiryId) {
+  if (!inquiryId) return;
+  await query(`UPDATE inquiries SET status='quote_sent', updated_at=NOW() WHERE id=$1`, [inquiryId]);
+}
+
 async function generateQuote(inquiryId) {
   const inq = (await query('SELECT * FROM inquiries WHERE id=$1', [inquiryId])).rows[0];
   if (!inq) return { error: 'inquiry not found' };
@@ -1141,19 +1209,7 @@ async function generateQuote(inquiryId) {
       identity_unresolved: true, prepared: false, sent: false };
   }
 
-  const qty = Number(inq.quantity_requested) || (pricing.min_quantity_g || 1000) / 1000;
-  const qtyKg = inq.quantity_unit === 'kg' ? qty : qty / 1000;
-  const grams = qtyKg * 1000;
-  // Quantity discount tiers.
-  let mult = 1, tier = 'small';
-  let needsApproval = false;
-  if (grams <= 10) { mult = 1.5; tier = 'sample'; }
-  else if (grams <= 100) { mult = 1.0; tier = 'small'; }
-  else if (grams < 1000) { mult = 0.9; tier = 'medium'; }
-  else { mult = 0.85; tier = 'bulk'; if (qtyKg > 10) needsApproval = true; }
-  const unitPrice = Math.round(Number(pricing.price_per_kg_usd) * mult);
-  const apiTotal = Math.round(unitPrice * qtyKg);
-  const total = apiTotal + DOC_FEE;
+  const { qtyKg, mult, tier, needsApproval, unitPrice, total } = quoteTerms(inq, pricing);
   const validUntil = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
 
   // The quote is a commercial record whose cas_number feeds the customer-visible document, so a
@@ -1231,7 +1287,7 @@ ${signatory}`;
     product_type: isResearch ? 'Research Chemical' : 'GMP API',
     quantity: qtyKg, quantity_unit: 'kg',
     unit_price: unitPrice, total, currency: 'USD',
-    payment_terms: '50% advance, 50% before shipment',
+    payment_terms: QUOTE_PAYMENT_TERMS,
     lead_time_days: pricing.lead_time_days ?? null,
     valid_until: validUntil, quote_ref: ref,
     incoterms: null,
@@ -2129,4 +2185,5 @@ module.exports = {
   // releaseQuote and sendApprovedBuyerEmail are the only functions here that can reach a buyer.
   sendAndLog, buildBuyerEmail, sendApprovedBuyerEmail, releaseQuote, prepareReviewedReply,
   recordDeliveredBuyerEmail, buyerEmailContext, accountableSignatory,
+  quoteTerms, currentQuoteCommercial, markQuoteSent,
 };
