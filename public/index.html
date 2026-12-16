@@ -2726,6 +2726,7 @@ window.cwAct = async function cwAct(what, fn) {
   }
   window._cwState.busy = null;
   await window.cwLoad();
+  await window.faLoad();
   window.cwRender();
 };
 
@@ -3109,12 +3110,175 @@ window.cwRender = function cwRender() {
     + 'autonomous commercial workforce. Every control here calls a route that already existed.</p>'
     + (st.busy ? '<div style="font-size:13px;margin-bottom:12px">Working: ' + E(st.busy) + '…</div>' : '')
     + last
-    + card('0 · What is blocking commercial execution', commHtml)
-    + card('1 · Commercial objective', objHtml)
-    + card('2 · External communication HOLD', holdHtml)
-    + card('3 · Effective expenditure limits', spendHtml)
-    + card('4 · Workforce execution and findings', candHtml)
-    + card('5 · Revenue, collections and fulfillment (read-only)', finHtml);
+    + card('0 \u00b7 Founder activation', window.faRender())
+    + card('1 \u00b7 What is blocking commercial execution', commHtml)
+    + card('2 · Commercial objective', objHtml)
+    + card('3 · External communication HOLD', holdHtml)
+    + card('4 · Effective expenditure limits', spendHtml)
+    + card('5 · Workforce execution and findings', candHtml)
+    + card('6 · Revenue, collections and fulfillment (read-only)', finHtml);
+};
+
+// ── FOUNDER ACTIVATION, WITHOUT A CONSOLE ───────────────────────────────────
+//
+// The four activation actions existed only as JavaScript the founder had to paste into a browser
+// console. Asking the person who carries the legal weight of an attestation to type commands is
+// how the wrong thing gets authorized by accident, and it made the recipient evidence something he
+// had to take on trust from chat rather than read on the screen where he acts.
+//
+// Each action here calls a route that already existed and is already admin-gated server-side. The
+// buttons are an interface onto those routes, never a second authority: nothing is unlocked here
+// that was not already reachable, and the server re-checks every guard regardless of what the
+// page sends.
+window._faState = { data: null, err: null, busy: null, last: null, confirm: null };
+
+window.faLoad = async function faLoad() {
+  const r = await API('/office/commercial/first20-preview?dataset=medchem');
+  if (window.cwFailed(r)) { window._faState.err = window.cwFailed(r); window._faState.data = null; }
+  else { window._faState.data = r; window._faState.err = null; }
+};
+
+// Every action is confirm-then-act. The confirm step states the CONSEQUENCE, not the mechanism —
+// "12 addresses become sendable" rather than "sets email_status".
+window.faAct = async function faAct(kind) {
+  const st = window._faState;
+  const d = st.data || {};
+  const steps = {
+    attest: {
+      label: 'attesting ' + (d.recipient_count || 0) + ' addresses',
+      run: () => API('/office/commercial/attest-first20', { method: 'POST',
+        body: JSON.stringify({ dataset: 'medchem', confirm: d.attestation_sentence }) }),
+    },
+    decisionA: {
+      label: 'granting unattended release',
+      run: () => API('/office/mandate/objectives/obj-abiozen-commercial-pipeline/release-mode', {
+        method: 'POST',
+        body: JSON.stringify({ release_mode: 'on_approval',
+          reason: 'Founder Decision A, authorized from the Commercial Workforce surface' }) }),
+    },
+    revokeA: {
+      label: 'revoking unattended release',
+      run: () => API('/office/mandate/objectives/obj-abiozen-commercial-pipeline/release-mode', {
+        method: 'POST',
+        body: JSON.stringify({ release_mode: 'explicit',
+          reason: 'Founder revoked unattended release from the Commercial Workforce surface' }) }),
+    },
+  };
+  const step = steps[kind];
+  if (!step) return;
+  st.busy = step.label; st.confirm = null; window.cwRender();
+  try {
+    const r = await step.run();
+    st.last = { kind: kind, failed: window.cwFailed(r), body: r };
+  } catch (e) {
+    st.last = { kind: kind, failed: String(e && e.message || e), body: null };
+  }
+  st.busy = null;
+  await window.faLoad();
+  await window.cwLoad();
+  window.cwRender();
+};
+
+window.faAsk = function faAsk(kind) { window._faState.confirm = kind; window.cwRender(); };
+window.faCancel = function faCancel() { window._faState.confirm = null; window.cwRender(); };
+
+window.faRender = function faRender() {
+  const st = window._faState;
+  if (st.err) {
+    return '<div style="font-size:13px;color:var(--gray)">The activation evidence is '
+      + '<strong>unreadable</strong>: ' + E(st.err) + '. Nothing is presented for authorization '
+      + 'until it can be read — an empty panel must not read as "nothing to approve".</div>';
+  }
+  const d = st.data;
+  if (!d) return '<div style="font-size:13px;color:var(--gray)">Reading the activation evidence…</div>';
+
+  var h = '';
+  if (st.busy) h += '<div style="font-size:13px;margin-bottom:10px">Working: ' + E(st.busy) + '…</div>';
+  if (st.last) {
+    h += '<div style="font-size:13px;margin-bottom:10px;padding:8px;border-radius:6px;background:'
+      + (st.last.failed ? '#fff4f4' : '#f3fbf4') + '">'
+      + (st.last.failed ? '<strong>Refused:</strong> ' + E(st.last.failed)
+        : '<strong>Done:</strong> ' + E(st.last.kind))
+      + '</div>';
+  }
+
+  // THE EVIDENCE, on the screen where he authorizes it.
+  h += '<div style="font-size:13px;margin-bottom:6px"><strong>' + d.recipient_count
+    + ' recipients</strong> &middot; every one published on its institution\'s own domain: '
+    + (d.every_recipient_on_own_domain ? '<strong>yes</strong>' : '<strong style="color:#b00">NO</strong>')
+    + (d.withheld_count ? ' &middot; ' + d.withheld_count + ' withheld' : '') + '</div>';
+  h += '<table style="width:100%;border-collapse:collapse;font-size:12px"><tr style="text-align:left">'
+    + '<th>Address</th><th>Organisation</th><th>Source evidence</th><th>Own domain</th></tr>'
+    + (d.recipients || []).map(function (r) {
+      return '<tr><td style="padding:3px 6px 3px 0">' + E(r.email) + '</td>'
+        + '<td style="padding:3px 6px 3px 0">' + E(r.organization || '') + '</td>'
+        + '<td style="padding:3px 6px 3px 0"><a href="' + E(r.source) + '" target="_blank" rel="noopener">'
+        + E(r.source_host || 'no source') + '</a></td>'
+        + '<td style="padding:3px 0">' + (r.published_on_own_domain ? 'yes' : '<strong style="color:#b00">no</strong>')
+        + '</td></tr>';
+    }).join('') + '</table>';
+
+  if (d.withheld_count) {
+    h += '<details style="margin-top:8px"><summary style="font-size:12px;cursor:pointer">'
+      + d.withheld_count + ' withheld from this attestation</summary>'
+      + '<table style="width:100%;border-collapse:collapse;font-size:12px;margin-top:6px">'
+      + (d.withheld || []).map(function (r) {
+        return '<tr><td style="padding:3px 6px 3px 0">' + E(r.email) + '</td>'
+          + '<td style="padding:3px 6px 3px 0">' + E(r.source_host || '') + '</td>'
+          + '<td style="padding:3px 0;color:var(--gray)">' + E(r.withheld_because || '') + '</td></tr>';
+      }).join('') + '</table></details>';
+  }
+
+  // The content, verbatim. He is authorizing these words.
+  if (d.sample_draft) {
+    h += '<details style="margin-top:10px"><summary style="font-size:12px;cursor:pointer">'
+      + 'The approved content (sample of ' + d.recipient_count + ', each individually written)</summary>'
+      + '<div style="font-size:12px;margin-top:6px;white-space:pre-wrap;background:#fafafa;padding:8px;border-radius:6px">'
+      + '<strong>' + E(d.sample_draft.subject) + '</strong>\n\n' + E(d.sample_draft.body)
+      + '\n\n' + E(d.sample_draft.footer || '') + '</div></details>';
+  }
+
+  if (d.campaign_terms) {
+    var t = d.campaign_terms;
+    h += '<div style="font-size:12px;color:var(--gray);margin-top:10px">Terms: '
+      + E(String(t.maxTotal)) + ' total &middot; ' + E(String(t.maxPerDay)) + '/day &middot; '
+      + E(String(t.maxTouchesPerRecipient)) + ' touches &middot; ' + E(String(t.durationDays))
+      + ' days &middot; ' + (t.businessDaysOnly ? 'business days only' : 'any day')
+      + ' &middot; signed ' + E(String(t.senderName || '') + ', ' + String(t.senderTitle || ''))
+      + '</div>';
+  }
+
+  // WHAT STAYS HELD. Measured with the same helper the send path uses.
+  h += '<div style="font-size:12px;margin-top:10px">';
+  Object.keys(d.holds || {}).forEach(function (k) {
+    var x = d.holds[k];
+    h += '<div>' + E(k.replace(/_/g, ' ')) + ': '
+      + (x.held === null ? '<strong>unknown</strong>' : (x.held ? '<strong>HELD</strong> by ' + E(x.by || '') : 'not held'))
+      + '</div>';
+  });
+  h += '</div>';
+
+  // The actions.
+  h += '<div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">';
+  if (st.confirm === 'attest') {
+    h += '<div style="font-size:13px;padding:8px;border-radius:6px;background:#fffbe6;width:100%">'
+      + '<div style="margin-bottom:6px">You are attesting, in your own name: <em>&ldquo;'
+      + E(d.attestation_sentence) + '&rdquo;</em></div>'
+      + '<div style="margin-bottom:6px;color:var(--gray)">This makes ' + d.recipient_count
+      + ' addresses eligible to receive mail. It sends nothing — external email stays held.</div>'
+      + btn('Attest', "window.faAct('attest')", st.busy)
+      + ' ' + btn('Cancel', 'window.faCancel()', st.busy) + '</div>';
+  } else {
+    h += btn('Attest ' + d.recipient_count + ' addresses', "window.faAsk('attest')", st.busy);
+  }
+  h += btn('Grant unattended release (Decision A)', "window.faAct('decisionA')", st.busy);
+  h += btn('Revoke unattended release', "window.faAct('revokeA')", st.busy);
+  h += '</div>';
+  h += '<div style="font-size:12px;color:var(--gray);margin-top:8px">Campaign authorization and the '
+    + 'scoped lift of external email are deliberately not buttons here: the first is an approval '
+    + 'decision bound to a content digest, and the second is the last gate before real mail leaves. '
+    + 'Both belong on the Approvals and HOLD surfaces where their consequence is the subject.</div>';
+  return h;
 };
 
 window.commercialWorkforcePage = async function commercialWorkforcePage() {
