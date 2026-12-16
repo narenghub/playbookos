@@ -457,6 +457,9 @@ router.post('/approvals/:id/release', authMiddleware, adminOnly, async (req, res
     } else if (row.action_kind && row.action_kind === EXEC.SUPPLIER_EMAIL_KIND) {
       // Supplier and laboratory letters prepared through POST /office/mandate/supplier-letters.
       r = await EXEC.executeApprovedSupplierEmail(id, { releasedBy, requireExplicitRelease: true });
+    } else if (row.action_kind && row.action_kind === EXEC.BUYER_EMAIL_KIND) {
+      // Replies to enquiries prepared by the inquiry agent (founder directive 2026-12-16).
+      r = await EXEC.executeApprovedBuyerEmail(id, { releasedBy, requireExplicitRelease: true });
     } else {
       return res.status(409).json({
         ok: false, sent: false, approval_id: id, refusal: 'unsupported_action_kind',
