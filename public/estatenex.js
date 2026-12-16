@@ -16,7 +16,13 @@ const enEsc = (x) => (typeof apEsc === 'function' ? apEsc(x)
   : String(x == null ? '' : x).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])));
 const enDash = '<span class="sn-dash">—</span>';
 const enMoney = (v) => v == null ? enDash : '$' + Number(v).toLocaleString('en-US', { maximumFractionDigits: 0 });
-const enDate = (v) => v ? new Date(v).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'America/Chicago' }) : enDash;
+// A DATE column arrives as midnight UTC ('2025-12-10' or '2025-12-10T00:00:00.000Z'); showing it in Chicago time
+// would print the day before. Calendar dates are shown as the calendar date; real timestamps in Chicago time.
+const enDate = (v) => {
+  if (!v) return enDash;
+  const dateOnly = typeof v === 'string' && /^\d{4}-\d{2}-\d{2}(T00:00:00(\.000)?Z)?$/.test(v);
+  return new Date(v).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: dateOnly ? 'UTC' : 'America/Chicago' });
+};
 const enWhen = (v) => v ? new Date(v).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: 'America/Chicago' }) : enDash;
 const enLink = (u, label) => u ? '<a href="' + enEsc(u) + '" target="_blank" rel="noopener noreferrer">' + enEsc(label || 'source ↗') + '</a>' : enDash;
 async function enSend(method, path, body) {
@@ -302,7 +308,8 @@ window.enShowProperty = async function enShowProperty(id) {
   const value = val ? [enMoney(val.amount), (val.verified ? 'Verified ' : 'Preliminary ') + enWords(val.valuation_type || 'valuation').toLowerCase()]
     : arv && arv.conservative != null ? [enMoney(arv.conservative) + '–' + enMoney(arv.optimistic), 'Preliminary, from comparable sales'] : [unknown, 'Not valued yet'];
   const A = r && r.strategies && r.strategies.A;
-  const mao = A && A.max_offer_cents != null && A.viable !== false ? [enMoney(Math.round(A.max_offer_cents / 100)), 'Preliminary, policy rules'] : [unknown, A && A.viable === false ? 'No viable price at policy rules' : 'Needs a valuation'];
+  const maoCents = A ? (A.policy_max_offer_cents != null ? A.policy_max_offer_cents : A.max_offer_cents) : null; // the lower of base and downside: what the policy actually allows
+  const mao = A && maoCents != null && A.viable !== false ? [enMoney(Math.round(maoCents / 100)), 'Preliminary, policy rules incl. downside'] : [unknown, A && A.viable === false ? 'No viable price at policy rules' : 'Needs a valuation'];
 
   // Discovery and sources.
   const recs = d.records || [];
