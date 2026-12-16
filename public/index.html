@@ -2706,11 +2706,13 @@ window.cwLoad = async function cwLoad() {
   out.candidates = await read('/office/commercial/discovery/candidates?limit=25');
   out.finance = await read('/office/commercial/finance');
   out.commissioning = await read('/office/commercial/commissioning');
+  out.worker = await read('/office/worker/status');
   window._cwState.mandate = out.mandate;
   window._cwState.stops = out.stops;
   window._cwState.candidates = out.candidates;
   window._cwState.finance = out.finance;
   window._cwState.commissioning = out.commissioning;
+  window._cwState.worker = out.worker;
   return out;
 };
 
@@ -3116,7 +3118,8 @@ window.cwRender = function cwRender() {
     + card('3 · External communication HOLD', holdHtml)
     + card('4 · Effective expenditure limits', spendHtml)
     + card('5 · Workforce execution and findings', candHtml)
-    + card('6 · Revenue, collections and fulfillment (read-only)', finHtml);
+    + card('6 · Revenue, collections and fulfillment (read-only)', finHtml)
+    + card('7 \u00b7 Execution node (office iMac)', window.wkRender());
 };
 
 // ── FOUNDER ACTIVATION, WITHOUT A CONSOLE ───────────────────────────────────
@@ -3181,6 +3184,178 @@ window.faAct = async function faAct(kind) {
 
 window.faAsk = function faAsk(kind) { window._faState.confirm = kind; window.cwRender(); };
 window.faCancel = function faCancel() { window._faState.confirm = null; window.cwRender(); };
+
+// ── THE EXECUTION NODE, FROM THE APPLICATION ────────────────────────────────
+//
+// Enrolling the office iMac and assigning it work are authenticated founder actions, so they are
+// buttons here rather than console commands. The data comes from GET /office/worker/status, read in
+// cwLoad alongside everything else, so an unreadable response is REPORTED and not rendered as an
+// idle office.
+//
+// `_wkState` holds only what this panel needs between renders: the minted token, which is returned
+// exactly once by the server and is deliberately NOT persisted anywhere — not in localStorage, not
+// in the status route, nowhere. If it is lost before `workerctl enroll` runs, the correct recovery
+// is to mint another, which is why that is cheap and single-use.
+window._wkState = { busy: null, last: null, confirm: null, token: null, label: '', taskType: '' };
+
+window.wkAsk = function wkAsk(kind) { window._wkState.confirm = kind; window.cwRender(); };
+window.wkCancel = function wkCancel() { window._wkState.confirm = null; window.cwRender(); };
+window.wkField = function wkField(name, value) { window._wkState[name] = value; };
+
+window.wkAct = async function wkAct(kind) {
+  const st = window._wkState;
+  const steps = {
+    mint: {
+      label: 'minting an enrollment token',
+      run: function () {
+        return API('/office/worker/enrollment-token', { method: 'POST', body: JSON.stringify({
+          label: st.label || 'office-imac',
+          // Left RESTRICTED. Widening a worker to touch real company data is a separate decision
+          // and is not taken by clicking the enrol button.
+          synthetic_only: true,
+          reason: 'Founder enrolled the office iMac execution node from the Commercial Workforce surface',
+        }) });
+      },
+    },
+    assign: {
+      label: 'assigning a task to the execution node',
+      run: function () {
+        return API('/office/worker/tasks', { method: 'POST', body: JSON.stringify({
+          task_type: st.taskType,
+          reason: 'Founder assigned work to the execution node from the Commercial Workforce surface',
+        }) });
+      },
+    },
+  };
+  const step = steps[kind];
+  if (!step) return;
+  st.busy = step.label; st.confirm = null; window.cwRender();
+  try {
+    const r = await step.run();
+    const bad = window.cwFailed(r);
+    st.last = { kind: kind, failed: bad, body: r };
+    // Held in memory for this render only, and only when the server actually returned one.
+    if (!bad && kind === 'mint' && r && r.enrollment_token) st.token = r.enrollment_token;
+  } catch (e) {
+    st.last = { kind: kind, failed: String((e && e.message) || e), body: null };
+  }
+  st.busy = null;
+  await window.cwLoad();
+  window.cwRender();
+};
+
+window.wkRender = function wkRender() {
+  const E = window.cwEsc;
+  const st = window._wkState;
+  const w = (window._cwState && window._cwState.worker) || null;
+
+  if (w && w.unreadable) {
+    return '<div style="color:#9A2B2A;font-size:13px">unreadable — ' + E(w.unreadable) + '</div>';
+  }
+  if (!w) return '<div style="font-size:13px;color:var(--gray)">not loaded yet</div>';
+
+  const B = function (label, call, disabled) {
+    return '<button onclick="' + call + ';return false"' + (disabled ? ' disabled' : '')
+      + ' style="padding:7px 12px;margin-right:8px;border:1px solid var(--line);border-radius:6px;'
+      + 'background:' + (disabled ? 'var(--line)' : '#fff') + ';cursor:' + (disabled ? 'default' : 'pointer')
+      + ';font-size:13px">' + E(label) + '</button>';
+  };
+
+  var h = '';
+
+  // ── IS EXECUTION STOPPED ─────────────────────────────────────────────────
+  // Three states, and `null` is shown as its own thing. "The stop table could not be read" must
+  // never render as "not stopped".
+  const stop = w.execution_stop || {};
+  if (stop.stopped === true) {
+    h += '<div style="background:#FDF2F2;border:1px solid #E3B3B2;border-radius:6px;padding:10px;'
+      + 'margin-bottom:12px;font-size:13px"><strong>Execution STOPPED</strong> by '
+      + E(stop.by || '') + ' — ' + E(stop.reason || '') + '. No new work is assigned while this holds.</div>';
+  } else if (stop.stopped === null) {
+    h += '<div style="background:#FFF8E6;border:1px solid #E6CF8B;border-radius:6px;padding:10px;'
+      + 'margin-bottom:12px;font-size:13px"><strong>Stop state unknown</strong> — '
+      + E(stop.detail || '') + '. Assignment refuses while this is unknown.</div>';
+  }
+
+  // ── THE MACHINES ─────────────────────────────────────────────────────────
+  const workers = Array.isArray(w.workers) ? w.workers : [];
+  if (!workers.length) {
+    h += '<div style="font-size:13px;margin-bottom:12px">No worker is enrolled. The execution node '
+      + 'has no identity yet, so nothing can claim work.</div>';
+  } else {
+    const TH = 'style="text-align:left;padding:6px 10px;border-bottom:1px solid var(--line);font-size:11px;color:var(--gray);text-transform:uppercase"';
+    const TD = 'style="padding:6px 10px;border-bottom:1px solid var(--line);font-size:13px"';
+    h += '<table style="width:100%;border-collapse:collapse;margin-bottom:12px"><tr>'
+      + '<th ' + TH + '>Label</th><th ' + TH + '>State</th><th ' + TH + '>Last seen</th></tr>';
+    for (var i = 0; i < workers.length; i++) {
+      const m = workers[i];
+      // Four words, four meanings. "never_connected" is not "silent" and neither is "revoked".
+      const colour = m.liveness === 'current' ? '#1C7C3F'
+        : m.liveness === 'revoked' ? '#9A2B2A' : '#8A6A1F';
+      h += '<tr><td ' + TD + '>' + E(m.label || m.id) + '</td>'
+        + '<td ' + TD + '><span style="color:' + colour + '">' + E(m.liveness) + '</span></td>'
+        + '<td ' + TD + '>' + E(m.last_seen_at || 'never') + '</td></tr>';
+    }
+    h += '</table>';
+  }
+
+  // ── THE BACKLOG ──────────────────────────────────────────────────────────
+  const tasks = w.tasks || {};
+  const keys = Object.keys(tasks);
+  h += '<div style="font-size:13px;margin-bottom:12px">Tasks: '
+    + (keys.length ? keys.map(function (k) { return E(k) + ' ' + E(String(tasks[k])); }).join(' · ')
+      : 'none for this company')
+    + '</div>';
+
+  // ── ENROL ────────────────────────────────────────────────────────────────
+  if (st.token) {
+    h += '<div style="background:#F2F7F3;border:1px solid #BBD6C2;border-radius:6px;padding:10px;'
+      + 'margin-bottom:12px;font-size:13px"><strong>Enrollment token (shown once)</strong>'
+      + '<div style="font-family:ui-monospace,Menlo,monospace;font-size:12px;word-break:break-all;'
+      + 'margin:8px 0">' + E(st.token) + '</div>'
+      + 'Run <code>workerctl enroll</code> in the worker account\u2019s own login session on the iMac. '
+      + 'It is single-use and is not stored in readable form \u2014 if it is lost, mint another.</div>';
+  }
+  if (st.confirm === 'mint') {
+    h += '<div style="font-size:13px;margin-bottom:8px">Mint a single-use enrollment token for '
+      + '<strong>' + E(st.label || 'office-imac') + '</strong>? It is shown once, and it is minted '
+      + 'RESTRICTED \u2014 synthetic-only work, which is a separate decision to widen.</div>'
+      + '<div style="margin-bottom:12px">' + B('Mint', "window.wkAct('mint')", st.busy)
+      + B('Cancel', 'window.wkCancel()', st.busy) + '</div>';
+  } else {
+    h += '<div style="margin-bottom:8px"><input value="' + E(st.label) + '" placeholder="office-imac" '
+      + 'oninput="window.wkField(\'label\',this.value)" '
+      + 'style="padding:6px 8px;border:1px solid var(--line);border-radius:6px;font-size:13px;margin-right:8px"/>'
+      + B('Mint enrollment token', "window.wkAsk('mint')", st.busy) + '</div>';
+  }
+
+  // ── ASSIGN ───────────────────────────────────────────────────────────────
+  // The options come from the server's own allowlist, which is computed from task-types.js. A type
+  // that writes cannot appear here by someone forgetting this list exists.
+  const types = Array.isArray(w.enqueueable_task_types) ? w.enqueueable_task_types : [];
+  var opts = '<option value="">choose work\u2026</option>';
+  for (var j = 0; j < types.length; j++) {
+    opts += '<option value="' + E(types[j]) + '"' + (st.taskType === types[j] ? ' selected' : '')
+      + '>' + E(types[j]) + '</option>';
+  }
+  h += '<div><select onchange="window.wkField(\'taskType\',this.value)" '
+    + 'style="padding:6px 8px;border:1px solid var(--line);border-radius:6px;font-size:13px;margin-right:8px">'
+    + opts + '</select>'
+    + B('Assign to execution node', "window.wkAct('assign')", st.busy || !st.taskType)
+    + '</div>';
+
+  if (st.last) {
+    h += '<div style="margin-top:12px;font-size:13px;color:'
+      + (st.last.failed ? '#9A2B2A' : '#1C7C3F') + '">'
+      + E(st.last.kind) + ': ' + E(st.last.failed ? st.last.failed : 'done') + '</div>';
+  }
+
+  h += '<div style="margin-top:12px;font-size:12px;color:var(--gray)">Assignment refuses while '
+    + 'worker execution is stopped, and refuses if the stop table cannot be read. Queued work waits '
+    + 'for a worker rather than failing \u2014 a silent machine shows as silent above.</div>';
+
+  return h;
+};
 
 window.faRender = function faRender() {
   const st = window._faState;

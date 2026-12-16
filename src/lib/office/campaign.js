@@ -1020,6 +1020,45 @@ async function recordSend(ctx, { campaignId, address, claimedBy, approvalId = nu
   if (!isWellFormed(addr)) return { recorded: false, reason: 'address_unparseable' };
   const at = now ? new Date(now) : new Date(clock(deps));
 
+  // ── WHY THIS RETRIES, AND WHY A LOCK WOULD NOT HAVE WORKED ────────────────
+  //
+  // The allocation below counts committed rows and adds one. Under READ COMMITTED, concurrent
+  // callers all take their snapshot at statement start, so three claims for the same recipient all
+  // read zero sends, all compute "touch_no = 1", and the unique index admits exactly ONE. The other
+  // two come back as a duplicate key.
+  //
+  // The cap was therefore enforced BY COLLISION. That is safe in the over-send direction — it can
+  // never exceed the cap — but it also discards claims that were entirely legitimate: with a
+  // two-touch cap, two concurrent senders are both permitted, and only one was recorded. The
+  // operational acceptance states the property as "the sequence numbers are allocated without
+  // collision and the cap is never exceeded, however many callers race", and allocation by
+  // collision does not meet the first half.
+  //
+  // This went unnoticed because the outcome depends on commit timing rather than on logic: the same
+  // acceptance passed three runs in a row on one build and failed consistently on another, with
+  // this function byte-identical in both. A test whose verdict is decided by scheduling is not
+  // evidence that the allocation serialises.
+  //
+  // SELECT ... FOR UPDATE on the campaign row was the obvious fix and it is the wrong one. In
+  // READ COMMITTED, a statement that blocks on a row lock re-reads THE LOCKED ROW against a newer
+  // snapshot when the lock clears, but every other subquery in that statement keeps the snapshot
+  // taken at statement start. The three COUNT(*) reads would still see the pre-lock view, so the
+  // claims would serialise and then allocate the same number anyway — a lock that looks like a fix
+  // and changes nothing.
+  //
+  // A fresh STATEMENT is what gets a fresh snapshot, so a collision is retried instead. The retry
+  // is safe because a unique violation means nothing was written: there is no partial row to undo
+  // and no send to double-count. The cap is untouched — it is still the three "<=" tests in the
+  // WHERE clause below that bound every attempt, so a retry that would exceed the cap inserts no
+  // row and is refused as slot_refused, by the cap, exactly as a first attempt would be.
+  //
+  // Bounded on purpose. An unbounded loop under heavy contention would be a different fault, and
+  // exhausting the attempts returns the same slot_taken_concurrently this function has always
+  // returned, so the caller's contract does not change.
+  const MAX_CLAIM_ATTEMPTS = 4;
+  let collisions = 0;
+
+  for (let attempt = 1; attempt <= MAX_CLAIM_ATTEMPTS; attempt += 1) {
   try {
     const res = await q(deps)(
       `WITH c AS (
@@ -1074,14 +1113,25 @@ async function recordSend(ctx, { campaignId, address, claimedBy, approvalId = nu
         detail: 'the campaign is not active, has expired, is at a cap, carries different permitted '
           + 'content, or the address is suppressed. evaluateSendEligibility names which.' };
     }
-    return { recorded: true, ...res.rows[0] };
+    return { recorded: true, ...res.rows[0], attempts: attempt };
   } catch (e) {
     if (/duplicate key|unique constraint/i.test(e.message || '')) {
-      return { recorded: false, reason: 'slot_taken_concurrently',
-        detail: 'another sender claimed this sequence number first; the cap held' };
+      // Another caller took this sequence number. Nothing was written, so the next attempt reads a
+      // committed view and allocates the NEXT number — or is refused by the cap, which is the same
+      // refusal a first attempt would have received. Falling through to the next iteration.
+      collisions += 1;
+      continue;
     }
     return { recorded: false, reason: 'slot_unrecordable', detail: e && e.message };
   }
+  }
+
+  // Every attempt collided. Same reason and the same caller contract as before the retry existed:
+  // under this much contention the honest answer is that the slot was taken, not that the send was
+  // refused on its merits.
+  return { recorded: false, reason: 'slot_taken_concurrently',
+    detail: `another sender claimed this sequence number first; the cap held `
+      + `(${collisions} collision(s) over ${MAX_CLAIM_ATTEMPTS} attempts)` };
 }
 
 // ── COUNTS, FOR THE FOUNDER'S BRIEFING ──────────────────────────────────────

@@ -350,6 +350,92 @@ async function bootAndWatch({ waitMs = 12000, pollMs = 20, sha = SHA, railway = 
       ? ok('CASE F · recording the release brings the application back — the gate is recoverable')
       : bad(`CASE F · the application did not recover (status ${f.servedStatus}, exited `
         + `${f.exited ? f.exited.code : 'no'})`, f.out.slice(-1200));
+    // ── CASES G AND H · THE SECOND ENTRY POINT ──────────────────────────────
+    //
+    // scripts/worker-api-server.js serves /api/worker/* as its own Railway service and does NOT go
+    // through server.js, so none of CASE A–F reaches it. Until it called checkRelease it could have
+    // served four endpoints that lease executable work on a commit no migration had cleared.
+    //
+    // Asserted HERE rather than in a new checker, because there must be one clearance rule and one
+    // place that proves it applies. These run after CASE F, so the release is already recorded —
+    // CASE H is the positive control and CASE G un-records it again.
+    //
+    // THE POINT OF CASE G IS THE CREDENTIAL IT DOES NOT HOLD. The worker API refuses to start when
+    // MIGRATION_DATABASE_URL is set, so if clearance needed a migration credential the two rules
+    // would contradict each other and the service could never both ask and run. It asks with the
+    // application credential alone, and the env below sets no migration URL — deliberately, as the
+    // thing under test.
+    const WORKERPORT = APPPORT + 1;
+    const workerEnv = (sha) => {
+      const e = {
+        PATH: process.env.PATH,
+        HOME: process.env.HOME || '/tmp',
+        NODE_ENV: 'test',
+        DATABASE_URL: dbUrl,
+        PORT: String(WORKERPORT),
+        WORKER_API_SERVICE: 'yes',
+        WORKER_API_ENABLED: 'true',
+        WORKER_SECRET_SEAL_KEY: require('crypto').randomBytes(32).toString('hex'),
+        RAILWAY_ENVIRONMENT_NAME: 'bootgate-harness',
+      };
+      if (sha) e.RELEASE_COMMIT_SHA = sha;
+      return e;
+    };
+    const workerProbe = (timeoutMs = 400) => new Promise((resolve) => {
+      const req = http.get({ host: '127.0.0.1', port: WORKERPORT, path: '/health', timeout: timeoutMs },
+        (res) => { res.resume(); resolve({ status: res.statusCode }); });
+      req.on('error', (e) => resolve({ error: e.code || e.message }));
+      req.on('timeout', () => { req.destroy(); resolve({ error: 'timeout' }); });
+    });
+    const bootWorker = async (sha, waitMs = 12000) => {
+      const child = spawn(process.execPath, [path.join(ROOT, 'scripts/worker-api-server.js')],
+        { cwd: ROOT, env: workerEnv(sha), stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      child.stdout.on('data', (d) => { out += d; });
+      child.stderr.on('data', (d) => { out += d; });
+      let exited = null;
+      child.on('exit', (code, signal) => { exited = { code, signal }; });
+      const t0 = Date.now();
+      let servedStatus = null;
+      while (Date.now() - t0 < waitMs) {
+        const r = await workerProbe();
+        if (r.status && servedStatus === null) servedStatus = r.status;
+        if (exited) break;
+        await sleep(20);
+      }
+      const exitedOnItsOwn = !!exited;
+      let stillUp = false;
+      if (!exited) {
+        for (let i = 0; i < 5 && !stillUp; i += 1) {
+          const last = await workerProbe(2000);
+          stillUp = last.status === 200;
+          if (!stillUp) await sleep(250);
+        }
+        child.kill('SIGKILL');
+        await new Promise((r) => { child.on('exit', r); setTimeout(r, 2000); });
+      }
+      return { exited, exitedOnItsOwn, out, servedStatus, stillUp };
+    };
+
+    const gUp = await bootWorker(SHA);
+    (gUp.servedStatus === 200 && !gUp.exitedOnItsOwn && gUp.stillUp)
+      ? ok('CASE H · the worker API serves when the commit IS cleared — so CASE G is not vacuous')
+      : bad(`CASE H · the worker API did not serve on a cleared commit (status ${gUp.servedStatus}, `
+        + `exited ${gUp.exited ? gUp.exited.code : 'no'})`, gUp.out.slice(-1200));
+
+    // Un-record it. The ledger row is the only thing that changes between H and G.
+    await q('DELETE FROM release_migrations WHERE commit_sha = $1', [SHA]);
+    const g = await bootWorker(SHA);
+    (g.exitedOnItsOwn && g.exited.code === 2 && g.servedStatus === null)
+      ? ok(`CASE G · the worker API refuses an uncleared commit and never serves (exit ${g.exited.code})`)
+      : bad(`CASE G · the worker API served or did not refuse on an uncleared commit `
+        + `(status ${g.servedStatus}, exited ${g.exited ? g.exited.code : 'no'})`, g.out.slice(-1200));
+    /not cleared to run/.test(g.out)
+      ? ok('CASE G · and it says which refusal it is, so the operator is not told to re-run a migration that was fine')
+      : bad('CASE G · the refusal did not name the clearance verdict', g.out.slice(-600));
+
+    // Restore, so this checker leaves the ledger as CASE F left it.
+    await recordRelease(q, { commitSha: SHA, kind: 'schema', schemaVerified: true, migrator: 'boot-gate-harness' });
   } catch (err) {
     bad('the harness threw', (err && err.message) || String(err));
   } finally {

@@ -307,11 +307,19 @@ test('every mandate route is behind authMiddleware and adminOnly', () => {
   // and have nowhere to record it. It grants and revokes the HUMAN-IN-THE-LOOP requirement only;
   // the kill switch still decides whether anything sends at all, and the response states which
   // stop is holding external email so a grant can never read as an activation.
-  assert.equal(routes.length, 16,
-    'sixteen routes: two creates, two activations, one status change, one release-mode decision, '
+  // THE SIXTEENTH, SEVENTEENTH AND EIGHTEENTH DOORS are the execution node, added 2026-12-16 with
+  // the worker port: GET /office/worker/status, POST /office/worker/enrollment-token and
+  // POST /office/worker/tasks. The third one exists because `enqueueTask` had no caller anywhere in
+  // the application — every caller in the repository was a check script — so the worker would have
+  // enrolled, authenticated, polled and found an empty queue for ever, with the chain broken at its
+  // first hop while every component passed its own tests. The second exists because minting an
+  // enrollment token was a library call and a CLI wrapper, and enrolling the office iMac is a
+  // founder action that belongs in the application rather than in a console command.
+  assert.equal(routes.length, 19,
+    'nineteen routes: two creates, two activations, one status change, one release-mode decision, '
     + 'one founder-activation preview (read-only), '
     + 'four reads, one import, one supplier-letter prepare, one discovery run-now, one attestation, '
-    + 'one campaign prepare');
+    + 'one campaign prepare, and three for the execution node (status, enrollment token, assign)');
   for (const r of routes) {
     const names = r.stack.map((s) => s.handle.name);
     assert.ok(names.length >= 3,
