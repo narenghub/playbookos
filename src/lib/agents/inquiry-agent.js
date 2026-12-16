@@ -217,7 +217,11 @@ function productType(pricing, molecule) {
   if (pricing) return pricing.gmp_certified ? 'gmp_api' : 'research_chemical';
   const t = String(molecule || '').toLowerCase();
   if (/research grade|\bruo\b|\bcatalyst\b|grubbs|xphos|sphos|phosphine|palladium|pd\(|pt\/|ligand|fmoc-|boc-|cbz-|dicarbonate|malonate|boc2o|reagent|building block/.test(t)) return 'research_chemical';
-  return 'gmp_api';
+  // UNCLASSIFIED, not 'gmp_api' (founder directive 2026-12-16, correct product classification).
+  // With no staff-entered pricing row nothing is known about the product, and the old fallback put
+  // "Pharmaceutical API" on a 2-Aminothiophenol enquiry. Callers treat 'unclassified' as neither
+  // research nor GMP: a neutral label and the broadest qualification questions.
+  return 'unclassified';
 }
 // molecule_name is null whenever the buyer never named a product — a vague
 // "send me your pricing" mail. Interpolating it straight into a subject produced
@@ -247,8 +251,9 @@ async function logMessage(inquiryId, m) {
 // says gmp_certified. productType() FALLS BACK to 'gmp_api' for any unpriced molecule, which is a
 // tone choice, not evidence: on 2026-12-12 that fallback printed "GMP API" for a molecule nobody
 // had sourced (founder directive 2026-12-12 §3).
+const NEUTRAL_PRODUCT_LABEL = 'Product enquiry';
 const labelFor = (pricing, isResearch) => (isResearch ? 'Research Chemical'
-  : (pricing && pricing.gmp_certified ? 'GMP API' : 'Pharmaceutical API'));
+  : (pricing && pricing.gmp_certified ? 'GMP API' : NEUTRAL_PRODUCT_LABEL));
 const productTypeLabelFor = (pricing, molecule) => labelFor(pricing, productType(pricing, molecule) === 'research_chemical');
 // Shared persona + voice for all AI-written inquiry emails.
 const VOICE = `You are writing on behalf of the Abiozen LLC sales team. Write as the company ("we", "Abiozen"), not as a named individual, and never invent an employee name, title or signature. Do not claim to be a person, and do not deny being automated: if the buyer asks whether they are dealing with a person or a system, say plainly that this is Abiozen's automated sales assistant and that a colleague can pick the conversation up.
@@ -338,7 +343,7 @@ function renderEmail({ moleculeName, cas: filedCas, productTypeLabel, bodyHtml, 
 <tr>
 <td><p style="margin:0;font-size:11px;color:#64748b;text-transform:uppercase;letter-spacing:0.5px">Inquiry Reference</p>
 <p style="margin:4px 0 0;font-size:20px;font-weight:700;color:#1B3A6B">${esc(moleculeName)}</p>
-<p style="margin:4px 0 0;font-size:13px;color:#64748b">CAS: ${esc(cas || 'To be confirmed')} &nbsp;|&nbsp; ${esc(productTypeLabel || 'Pharmaceutical API')}</p></td>
+<p style="margin:4px 0 0;font-size:13px;color:#64748b">CAS: ${esc(cas || 'To be confirmed')} &nbsp;|&nbsp; ${esc(productTypeLabel || NEUTRAL_PRODUCT_LABEL)}</p></td>
 <td align="right"><span style="background:#EEF2F7;color:#1B3A6B;padding:6px 14px;border-radius:20px;font-size:12px;font-weight:600">Enquiry received</span></td>
 </tr></table>
 </td></tr>` : '';
@@ -353,7 +358,7 @@ function renderEmail({ moleculeName, cas: filedCas, productTypeLabel, bodyHtml, 
 <!-- Header -->
 <tr><td style="background:linear-gradient(135deg,#1B3A6B 0%,#0D7377 100%);padding:32px 40px;text-align:center">
 <div style="font-family:Arial,sans-serif;font-size:24px;font-weight:700;color:#ffffff;letter-spacing:2px;margin:0 0 4px">ABIOZEN</div>
-<p style="color:rgba(255,255,255,0.85);font-size:13px;margin:0;letter-spacing:1px;text-transform:uppercase">Pharmaceutical API Marketplace</p>
+<p style="color:rgba(255,255,255,0.85);font-size:13px;margin:0;letter-spacing:1px;text-transform:uppercase">Research Chemicals &middot; Specialty Chemicals &middot; APIs</p>
 </td></tr>
 ${hero}
 <!-- Body -->
@@ -831,6 +836,8 @@ async function sendFirstResponse(inquiryId) {
   // pricing row a person entered — and that quotation is itself held for approval.
   const askBlock = isResearch
     ? `organisation name, address and website; their role and research application; required purity and documentation (COA, NMR, HPLC); quantity and pack size; delivery country; timeline`
+    : type === 'unclassified'
+    ? `organisation name, address and website; the application (research, development or manufacturing); required purity or specification, and any pharmacopoeial grade; documentation needed (for example COA and SDS); quantity and whether this is a one-off or recurring; delivery country; timeline`
     : `the company's legal name, address and website, and the end user and manufacturing site if different; intended use (research / development / commercial manufacturing); required specification and pharmacopoeial grade (USP / EP / other); documentation needed (COA, DMF or CEP access, other); quantity and whether this is a one-off or recurring; delivery country and any import-licence requirement; timeline`;
   const prompt = `Write a professional first-response email for a chemical/API enquiry received by Abiozen LLC.
 
