@@ -2291,7 +2291,13 @@ router.post('/inquiry/receive', async (req, res) => {
   if (!secret) return res.status(503).json({ error: 'PLAYBOOKOS_WEBHOOK_SECRET not configured' });
   if (!provided || provided !== secret) return res.status(401).json({ error: 'Invalid or missing X-PlaybookOS-Secret header' });
   const b = req.body || {};
-  if (!b.buyer_email || !b.molecule_name) return res.status(400).json({ error: 'buyer_email and molecule_name required' });
+  // A molecule OR a message (2026-12-16): storefront contact-form and CRO study requests name no
+  // molecule, and the agent already handles an enquiry that names none (the sales@ mailbox delivers
+  // them that way). An enquiry with neither carries nothing to qualify and is still refused.
+  const hasMessage = typeof b.message === 'string' && b.message.trim().length > 0;
+  if (!b.buyer_email || (!b.molecule_name && !hasMessage)) {
+    return res.status(400).json({ error: 'buyer_email and either molecule_name or message required' });
+  }
   // ── KILL SWITCH — found by the 27 Oct unauthenticated-endpoint sweep ───────
   //
   // This was not in the original P0.2 scope. It returns 202 and then runs receiveInquiry() in the

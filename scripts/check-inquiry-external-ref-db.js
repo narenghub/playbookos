@@ -258,6 +258,24 @@ async function main() {
     const r9 = await post(enquiry('abiozen:rfq:1; DROP TABLE inquiries'));
     if (r9.status === 400) ok('a malformed ref is refused with 400');
     else bad(`malformed: ${JSON.stringify(r9)}`);
+
+    // ── 10. CONTACT-FORM / CRO ENQUIRIES NAME NO MOLECULE (2026-12-16) ───────
+    const c10a = await settle();
+    const r10 = await post(enquiry('abiozen:webinquiry:cro-check-1', { molecule_name: undefined,
+      cas_number: undefined, message: 'CRO study request: stability study for a small molecule' }));
+    const c10b = await settle();
+    const row10 = (await q(`SELECT molecule_name FROM inquiries WHERE external_ref='abiozen:webinquiry:cro-check-1'`)).rows;
+    if (r10.status === 202 && r10.body.status === 'accepted' && c10b.inquiries === c10a.inquiries + 1
+        && row10.length === 1 && row10[0].molecule_name === null) {
+      ok('an enquiry with a message and no molecule (contact form, CRO) is recorded, molecule NULL');
+    } else bad(`no-molecule: ${JSON.stringify(r10)} rows=${JSON.stringify(row10)}`);
+    const r10b = await post(enquiry('abiozen:webinquiry:cro-check-1', { molecule_name: undefined,
+      cas_number: undefined, message: 'CRO study request: stability study for a small molecule' }));
+    if (r10b.status === 202 && r10b.body.status === 'duplicate') ok('its retry is a duplicate, not a second enquiry');
+    else bad(`no-molecule retry: ${JSON.stringify(r10b)}`);
+    const r11 = await post(enquiry('abiozen:webinquiry:empty-1', { molecule_name: undefined, message: '  ' }));
+    if (r11.status === 400) ok('an enquiry with neither a molecule nor a message is still refused');
+    else bad(`empty enquiry: ${JSON.stringify(r11)}`);
   } catch (e) {
     bad(`check aborted: ${e.stack || e.message}`);
   } finally {
