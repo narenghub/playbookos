@@ -51,7 +51,23 @@ const SCOPE_TYPES = ['global', 'company', 'agent', 'workflow', 'capability'];
 // Stable capability identifiers, not implementation function names. Reserved but NOT implemented in
 // P0.2: deployment.execute, quote.send, payment.execute, external.post. The namespace is preserved
 // so adding one later is a row, not a migration.
-const CAPABILITIES = ['email.send', 'whatsapp.send', 'llm.call'];
+// `worker.execute` — the capability the macOS worker acts under (M7.1, ported 2026-12-16). It is
+// DELIBERATELY separate from the reserved `deployment.execute`: running a bounded worker task must
+// never implicitly grant permission to deploy software. The two are never aliased and never
+// collapsed for convenience; src/lib/worker/auth.js throws outright if asked to act under the
+// latter, rather than absorbing it as a routine denial.
+//
+// Adding the name HERE is what makes a stop on it expressible. src/lib/worker/auth.js, leases.js and
+// identity-schema.js all already pass 'worker.execute', and matchStop() matches a capability stop
+// against that string — so before this registration a `capability:worker.execute` stop could not be
+// created at all, and the kill switch for the execution node read as protection while halting
+// nothing. That is the same defect shape as a guard whose field never existed.
+//
+// It is NOT added to autonomy-policy's AUTHORIZABLE_CAPABILITIES, and that asymmetry is the point:
+// a STOP on worker execution should always be available, while a standing policy granting an agent
+// unattended worker execution is a materially larger authorization than one granting an email, and
+// belongs to a separate decision rather than arriving as a side effect of making the stop work.
+const CAPABILITIES = ['email.send', 'whatsapp.send', 'llm.call', 'worker.execute'];
 
 const TTL_CONSEQUENTIAL_MS = 1000;
 const TTL_READONLY_MS = 15000;
