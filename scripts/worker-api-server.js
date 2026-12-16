@@ -204,7 +204,67 @@ function measureArtifact() {
 
 const port = Number(process.env.PORT) || 3100;
 
-function start() {
+/**
+ * The SAME release-clearance gate the main API boots behind — src/lib/schema-ready.js::checkRelease,
+ * reused rather than restated.
+ *
+ * ── WHY THIS ENTRY POINT NEEDED IT TOO ──────────────────────────────────────
+ *
+ * server.js binds its port only after assertReadyOrExit resolves, so an uncleared build never
+ * serves. This process does not go through server.js — that is the whole point of it — so until now
+ * it could have served four endpoints that lease executable work on a commit no migration had ever
+ * cleared. The endpoints are behind per-request signatures, so this was never an open door; it was
+ * a service that could hand out work against a schema nobody had confirmed it matched.
+ *
+ * ── WHY IT NEEDS NO MIGRATION CREDENTIAL ────────────────────────────────────
+ *
+ * The clearance verdict is a SELECT on release_migrations. Reading a ledger is not writing a schema,
+ * so this holds with the application credential alone — which matters here, because this process
+ * REFUSES to start if MIGRATION_DATABASE_URL is present. The two requirements agree rather than
+ * conflict: it can ask whether the commit is cleared, and it cannot clear one.
+ *
+ * ── WHAT IT DOES NOT DO ─────────────────────────────────────────────────────
+ *
+ * It does not run the full schema-readiness check. That gate belongs to the API that owns those
+ * tables; duplicating it here would mean a worker API refusing to start over an advisory about a
+ * surface it never touches. Clearance is the property that applies to any process serving a build.
+ */
+async function assertReleaseClearedOrRefuse() {
+  let verdict;
+  try {
+    verdict = await require('../src/lib/schema-ready').checkRelease(query);
+  } catch (e) {
+    // checkRelease is written not to throw for an absent table or row. Reaching here means the
+    // check itself could not run, which is not the same as a clear verdict, so it refuses.
+    refuse(`the release-clearance check could not be run: ${e.message}`,
+      'An entry point that cannot establish which build it is running must not serve work.');
+    return;
+  }
+
+  if (verdict.applicable === false) {
+    console.log(`[worker-api] release check: not applicable — ${verdict.reason}`);
+    return;
+  }
+  if (verdict.cleared === true) {
+    const row = verdict.row || {};
+    console.log(`[worker-api] release check: commit ${verdict.sha} cleared — ${row.kind} migration `
+      + `recorded by ${row.migrator}`);
+    return;
+  }
+
+  // Unreadable and absent are both refusals, and both say which they were: "no row exists" means
+  // run the migration, "the question could not be asked" means fix the connection. Printing the
+  // same advice for both was a real defect in this gate's history.
+  refuse(`this commit is not cleared to run: ${verdict.reason}`,
+    verdict.unreadable
+      ? 'The ledger could not be READ. That is a connection or permission problem, not a missing\n'
+        + 'migration — do not re-run a migration to resolve it.'
+      : 'Deploy the API service first: its pre-deploy applies the migration chain and records the\n'
+        + 'release. This service never migrates, by design, so it cannot clear itself.');
+}
+
+async function start() {
+  await assertReleaseClearedOrRefuse();
   BOOT.artifact = measureArtifact();
   const server = app.listen(port, () => {
     console.log(`[worker-api] listening on ${port}`);
@@ -226,6 +286,15 @@ function start() {
   process.on('SIGINT', () => stop('SIGINT'));
 }
 
-if (require.main === module) start();
+if (require.main === module) {
+  // start() is async now because the clearance verdict is a database read. An unhandled rejection
+  // here would leave the process alive with no listener and no message, which is the one outcome
+  // worse than refusing: refuse() exits 2 for every known refusal, so reaching this catch means
+  // something unanticipated, and it exits rather than lingering.
+  start().catch((e) => {
+    process.stderr.write(`REFUSED: the worker API failed to start: ${e && e.stack ? e.stack : e}\n`);
+    process.exit(2);
+  });
+}
 
 module.exports = { app, start, PROVIDER_VARS };

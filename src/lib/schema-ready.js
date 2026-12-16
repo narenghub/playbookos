@@ -479,5 +479,11 @@ async function assertReadyOrExit(q, { log = console.log, err = console.error, ex
   return r;
 }
 
-module.exports = { check, assertReadyOrExit, REQUIRED_TABLES, NOT_REQUIRED_TABLES, REQUIRED_COLUMNS,
-  REQUIRED_CHECK_VALUES, REQUIRED_TRIGGERS, ADVISORY_ROWS };
+// `checkRelease` is exported so a SECOND entry point can reuse this clearance rule rather than
+// restate it. scripts/worker-api-server.js runs in its own process and needs the same answer, and
+// the thing that must not be duplicated is the IDENTITY rule: on Railway, with no commit identity,
+// the verdict is refusal — a copy of that logic is a second place for it to drift out of agreement
+// with this one. Reading it needs SELECT on release_migrations and nothing more, so an entry point
+// that holds no migration credential can still ask.
+module.exports = { check, checkRelease, assertReadyOrExit, REQUIRED_TABLES, NOT_REQUIRED_TABLES,
+  REQUIRED_COLUMNS, REQUIRED_CHECK_VALUES, REQUIRED_TRIGGERS, ADVISORY_ROWS };
