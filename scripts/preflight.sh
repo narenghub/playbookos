@@ -1220,5 +1220,71 @@ pf_step "the tracked tree holds nothing vendored, machine-specific or credential
 # …and the checker is itself checked. A validator nobody has watched fail is an assumption.
 pf_step "the artifact checker refuses every violation it claims to" node scripts/check-repo-artifacts.js --self-test
 
+# ── THE iMac EXECUTION NODE (M7, ported onto this release 2026-12-16) ───────
+#
+# Each of these brings its OWN disposable Postgres cluster — none reads DATABASE_URL, and none
+# touches staging or production. They exit 3 (NOT EXECUTED) where no Postgres binary is available,
+# so the aggregator reports INCOMPLETE rather than a pass on a machine that proved nothing.
+#
+# macOS is SYNTAX-VERIFIED ONLY here. This container is Linux: launchctl, security and the Keychain
+# do not exist, and keychain.js refuses off-darwin rather than offering a file fallback — precisely
+# so these checks cannot pass through a code path that then exists on the iMac.
+
+# M7.1. The unit tests drive a fake database, which is right for the ORDER of the checks and wrong
+# for everything Postgres arbitrates: the nonce's uniqueness and the enrollment token's single use.
+# Both are proven three ways — sequentially, concurrently, and by CONTROL, where the constraint is
+# DROPPED and the test re-run, so a guarantee that survives the removal of its own mechanism is
+# reported as a FAILURE rather than a pass.
+pf_step "a worker identity cannot be replayed, reused or revived" node scripts/check-worker-identity-db.js
+
+# M7.2. A lease is an agent_runs row, so its arbiter is a partial unique index rather than code.
+# Twelve concurrent claims produce one winner; a result is counted once; revoking a worker closes
+# the lease it HOLDS; and an expired lease leaves the task NEEDS_RESOLUTION, never PENDING — expiry
+# means the outcome is UNKNOWN, not that the work did not happen. The expiry case runs the REAL
+# reaper from office/recovery.js rather than setting ABANDONED by hand.
+pf_step "one worker lease per task, and an expired lease is not a reset" node scripts/check-worker-leasing-db.js
+
+# M7.3. The API over a real socket: that the signature the worker computes is the one the server
+# checks (express reports the path as originalUrl, and a mismatch fails every request as
+# bad_signature); that a nonce COMMITS even when the operation it authenticated rolls back, which is
+# the whole argument for authenticating outside the transaction; and that every refusal leaves an
+# audit row — an audit sink that can only record successes is silent about every attack. It also
+# asserts the API CANNOT be mounted by accident: the module exports a factory rather than a router,
+# the factory refuses unless WORKER_API_ENABLED is exactly 'true', and server.js does not mention
+# the file. THAT LAST ASSERTION IS LOAD-BEARING FOR THIS RELEASE: mounting the worker API inside
+# server.js fails this step by design. The worker API belongs to its own service.
+pf_step "the worker API refuses, cancels, audits, and cannot be mounted by accident" node scripts/check-worker-api-db.js
+
+# The worker RUNS: a real WorkerClient over a real socket against the real API. It enrols, executes
+# synthetic.echo, is cancelled mid-execution, STOPped mid-execution, revoked mid-execution, and in
+# every one of those reports NOTHING rather than guessing an outcome. Two sections carry controls,
+# because "aborted and reported nothing" and "found nothing to do" are both satisfied by a worker
+# that does nothing at all.
+pf_step "a real worker executes, is cancellable mid-flight, and never re-executes" node scripts/check-worker-runtime-db.js
+
+# Decision 4 (2026-11-25). A worker's execution capabilities are SERVER-AUTHORIZED: they travel on
+# an operator-issued enrollment token, the enrollment path has no parameter a worker could use to
+# declare its own, and no module updates the column afterwards — with a planted-write control so
+# that last verdict is not vacuous.
+pf_step "a worker cannot declare its own capabilities" node scripts/check-worker-capability-authority-db.js
+
+# The worker PROCESS, started as a container starts it, with its credential from the environment.
+# The runtime check above injects the secret into the client library and never runs run.js, which is
+# where the Linux blocker lived unseen. Its §6 is also the only step that exercises a
+# `capability:worker.execute` STOP end to end — it failed on this branch until that capability was
+# registered in the kill switch's vocabulary, which is exactly the failure it exists to catch.
+pf_step "the worker process runs in a container and is governed there" node scripts/check-cloud-worker-process-db.js
+
+# Found on the FIRST run of `workerctl doctor` on real hardware: with no plist present, PlistBuddy
+# writes "File Doesn't Exist, Will Create: …" to STDOUT and exits 0, and that sentence was captured
+# as both the API base URL and the worker id. Nothing crashed; the diagnostic reported
+# baseUrlConfigured: true for a URL that was an error message. This drives plist_value directly with
+# a stubbed PlistBuddy, so it verifies the shell logic rather than inspecting it.
+pf_step "workerctl doctor cannot report a tool's chatter as a configured value" node scripts/check-workerctl-doctor.js
+
+# NOT HERE, DELIBERATELY: scripts/check-worker-availability.js. It reads DATABASE_URL and refuses
+# (exit 2) without one — it is an operational liveness probe against a real environment, not a gate
+# on the code, and wiring it here would make the gate depend on a worker being switched on.
+
 pf_verdict
 exit $?

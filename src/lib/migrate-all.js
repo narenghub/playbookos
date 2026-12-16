@@ -652,6 +652,87 @@ const SCHEMA_STEPS = [
     run: (q) => require('./office/commercial-lifecycle').migrateCommercialLifecycle({ query: q }),
   },
 
+  // ── THE iMac WORKER SURFACE (owner decision 2026-12-16, selective integration) ─────────────────
+  //
+  // Eleven tables across three modules, plus three columns and three triggers on tables that
+  // already exist. Registered here for the same reason as everything above (ENG-003): the
+  // application must not hold DDL, so a table the worker surface needs comes from the migrator.
+  //
+  // ADDITIVE, AND MEASURED AS SUCH rather than asserted. Every statement in the three registered DDL
+  // lists is CREATE TABLE / CREATE INDEX IF NOT EXISTS — 17 of them (identity 5, tasks 6, m76 6),
+  // zero DROP, zero ALTER COLUMN, zero ALTER TYPE, zero DELETE. (The four modules together hold 21;
+  // the other four statements are dev-operators, which is not registered here — see the note at the
+  // end of this block.) The only objects these steps touch that ALREADY carry production data are
+  // named here so nobody has to discover them:
+  //
+  //   · companies      — ADD COLUMN IF NOT EXISTS is_synthetic BOOLEAN NOT NULL DEFAULT false.
+  //                      The default is the safe one: every existing company is NOT synthetic, so a
+  //                      restricted worker is handed nothing until somebody deliberately says
+  //                      otherwise through setCompanySynthetic against a database.
+  //   · agent_runs     — CREATE INDEX IF NOT EXISTS idx_agent_runs_worker_live, a partial index over
+  //                      columns it already has. No lease table of its own: a lease IS an agent_runs
+  //                      row (see task-schema.js).
+  //
+  // The three DROP TRIGGER IF EXISTS statements in the guard and immutability installers are the
+  // repo's existing idempotency idiom for triggers — each is immediately followed by its CREATE
+  // TRIGGER, exactly as the Phase B block above describes for its five append-only triggers.
+  //
+  // THE GUARD COVERS ONE TABLE HERE, NOT TWO, and it is worth writing down because the code reads
+  // otherwise. `active-company-guard.GUARDED_TABLES` is ['worker_tasks', 'office_plans'], but
+  // NOTHING IN THIS REPOSITORY CREATES office_plans — measured, not assumed: no CREATE TABLE for it
+  // exists in src/, and after migrateOffice + migrateWorkerTasks on a disposable cluster the only
+  // active-company trigger present was trg_worker_tasks_company_active. office_plans belongs to the
+  // divergent branch's office module, which is deliberately NOT part of this selective integration.
+  // The installer asks `to_regclass` per table, so the absent one is skipped silently and no error
+  // is raised — which is exactly why this would otherwise go unnoticed. Nothing in this release
+  // gains a trigger on a table that already carries production data.
+  //
+  // Measured on a disposable cluster, 2026-12-16, by applying run ledger + office kernel + these
+  // three steps and enumerating: 9 tables present, 3 columns present with the defaults above, and
+  // 3 triggers — two write-once grant triggers on worker_identities and one on worker_tasks.
+  //
+  // ORDER WITHIN THE GROUP IS LOAD-BEARING, and not for the usual reason. `installSyntheticIsolation`
+  // is a both-ends installer: it adds `synthetic_only` to worker_identities and
+  // worker_enrollment_tokens only if those tables exist. migrateWorkerTasks calls it too, but
+  // migrateWorkerTasks does not CREATE the identity tables — so with the task step first, both calls
+  // would correctly skip the identity half and the column would be silently absent. identity.js says
+  // so in its own words: "the both-ends pattern working exactly as designed and simply not having
+  // enough ends." Identity first.
+  //
+  // ORDER AGAINST THE REST OF THE CHAIN: after 'run ledger' (agent_runs, for the partial index) and
+  // after 'AI office kernel (K1)' (companies, for the guard and for is_synthetic). Both are far
+  // above, so this position satisfies them; it is recorded because a future reordering would not.
+  //
+  // APPLYING THESE CANNOT MAKE THE WORKER REACHABLE. The API is a factory that throws unless
+  // WORKER_API_ENABLED === 'true', it is mounted by no process in this release, and a worker holds
+  // no credential until an operator mints an enrollment token. These tables are somewhere to write.
+  //
+  // NOT REGISTERED HERE, DELIBERATELY: dev-operators-schema.js. Its own header explains that it
+  // exists because the isolated DEVELOPMENT database has no `users` table to authorize an operator
+  // against — "Preserve the absence of production business tables, including `users`." Production
+  // has `users`, so the authenticated enrollment path works there without it, and creating a
+  // parallel operator registry in production would add a second authorization surface for no gain.
+  // It belongs to the development migrator.
+  {
+    name: 'worker machine identity',
+    required: true,
+    run: (q) => require('./worker/identity').migrateWorkerIdentity(q),
+  },
+  {
+    // AFTER identity, per the both-ends note above. Brings the active-company guard and the
+    // synthetic-isolation columns with it; both are idempotent and to_regclass-guarded.
+    name: 'worker task queue (leases are agent_runs rows)',
+    required: true,
+    run: (q) => require('./worker/leases').migrateWorkerTasks(q),
+  },
+  {
+    // The M7.6 pilot's four tables. Removable in one step by design (its own ROLLBACK), and inert:
+    // it holds no credentials, no destinations and no recipients, so it cannot address anything.
+    name: 'm76 pilot (goals, plans, steps, reports)',
+    required: true,
+    run: (q) => require('./m76/schema').migrate({ query: q }),
+  },
+
   {
     // LAST on purpose, and it stays last through every merge. This creates the table boot reads to
     // decide whether a build may run, and the row recording a release is written only after every
