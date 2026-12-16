@@ -867,6 +867,183 @@ async function executeApprovedSupplierEmail(approvalId, {
 }
 
 // Deterministic id, so a repeated attempt for the same claim does not multiply incidents (§13).
+// ── THE BUYER-EMAIL EXECUTOR (founder directive 2026-12-16) ────────────────────
+//
+// buyer_email approvals — replies to enquiries prepared through prepareReviewedReply / sendAndLog —
+// could be prepared and approved but had no executor: POST /approvals/:id/release answered
+// unsupported_action_kind, so an approved reply to a real buyer could never leave. This is the same
+// executor as the supplier one, reusing the existing pieces only:
+//
+//   releaseBuyerEmail (agents/buyer-email-approval)  atomic claim, TTL, payload digest re-check
+//   mailer.sendEmailDetailed                          every STOP again + approval-bound ledger claim
+//   recordDeliveredBuyerEmail (agents/inquiry-agent)  thread + counters, on provider acceptance only
+//
+// It checks the stops under the SAME scopes the buyer-email transport uses
+// (workflow legacy-inquiry-buyer-email, agent inquiry-agent), and does so BEFORE the claim: release
+// spends the approval, so a release attempted while stopped must refuse without spending it.
+//
+// QUOTATIONS ARE REFUSED HERE. A payload carrying commercial terms must be re-checked against live
+// pricing before it is released (releaseQuote's currentCommercial). No caller can compute that yet,
+// so releasing one would send a price nobody re-checked. Replies carry no commercial terms.
+const BUYER_EMAIL_KIND = 'buyer_email';
+const BUYER_EMAIL_WORKFLOW = 'legacy-inquiry-buyer-email';
+const BUYER_EMAIL_AGENT = 'inquiry-agent';
+
+function carriesCommercialTerms(payload) {
+  const c = (payload && payload.commercial) || {};
+  return ['quote_ref', 'total', 'unit_price'].some((k) => c[k] !== undefined && c[k] !== null && c[k] !== '');
+}
+
+async function executeApprovedBuyerEmail(approvalId, {
+  releasedBy, requireExplicitRelease = true, now = new Date(),
+} = {}, deps = {}) {
+  if (!approvalId) return { ok: false, refusal: 'no_approval_id' };
+  if (!releasedBy) return { ok: false, refusal: 'no_releasing_actor' };
+  const mailer = (deps && deps.mailer) || defaultMailer;
+  const autonomy = (deps && deps.autonomy) || require('../autonomy');
+  const release = (deps && deps.releaseBuyerEmail)
+    || require('../agents/buyer-email-approval').releaseBuyerEmail;
+
+  const row = await scope.bootstrapApprovalForExecution(approvalId, deps);
+  if (!row) return { ok: false, refusal: 'no_such_approval', approvalId };
+  if (row.action_kind !== BUYER_EMAIL_KIND) {
+    return { ok: false, refusal: 'unsupported_action_kind', detail: row.action_kind,
+      note: `this executor performs ${BUYER_EMAIL_KIND} only` };
+  }
+  const ctx = Object.freeze({
+    companyId: row.company_id, objectiveId: row.objective_id, runId: row.run_id,
+  });
+  assertContext(ctx);
+  const payload = row.action_payload || {};
+  const report = {
+    approvalId, objectiveId: row.objective_id, runId: row.run_id,
+    actionKind: row.action_kind, releaseMode: row.release_mode,
+    approvedBy: row.resolved_by, approvedAt: row.resolved_at,
+    destination: payload.to || null, inquiryId: payload.inquiry_id || null,
+  };
+  if (row.status !== 'approved') {
+    return { ...report, ok: false, refusal: 'not_approved', detail: `status is "${row.status}"`, sent: false };
+  }
+  if (row.release_claimed_at || row.released_at) {
+    return { ...report, ok: false, refusal: 'already_claimed', sent: false,
+      detail: 'one decision authorises one release; the first attempt\'s outcome is what needs resolving' };
+  }
+  if (carriesCommercialTerms(payload)) {
+    return { ...report, ok: false, refusal: 'quotation_release_not_enabled', sent: false,
+      detail: 'this approval carries commercial terms; a quotation is released only after its terms '
+        + 'are re-checked against live pricing, which no release path performs yet. Nothing was claimed.' };
+  }
+  if (row.objective_status !== 'active') {
+    return { ...report, ok: false, refusal: 'objective_not_active', sent: false,
+      detail: `objective ${row.objective_id} is "${row.objective_status}", not active`,
+      objective_status: row.objective_status };
+  }
+  if (row.release_mode === 'explicit' && !requireExplicitRelease) {
+    return { ...report, ok: false, refusal: 'explicit_release_required', sent: false };
+  }
+  if (row.release_mode !== 'explicit' && row.release_mode !== 'on_approval') {
+    return { ...report, ok: false, refusal: 'unknown_release_mode', detail: row.release_mode, sent: false };
+  }
+
+  try {
+    const blocked = await autonomy.checkStopped(
+      { capability: 'email.send', workflow: BUYER_EMAIL_WORKFLOW, agent: BUYER_EMAIL_AGENT, company: row.company_id },
+      { consequential: true });
+    if (blocked) {
+      const reason = `STOPPED_BY_POLICY: ${blocked.scope_type}`
+        + `${blocked.scope_key ? `:${blocked.scope_key}` : ''} — ${blocked.reason}`;
+      try { autonomy.recordRefusal({ stop: blocked, what: 'office/execute buyer_email', detail: { approvalId } }); } catch (_) {}
+      return { ...report, ok: false, refusal: 'stopped_by_policy', detail: reason, claimWritten: false, sent: false };
+    }
+  } catch (e) {
+    return { ...report, ok: false, refusal: 'killswitch_unreadable', detail: e.message, claimWritten: false, sent: false };
+  }
+
+  let rel;
+  try {
+    rel = await release(ctx, { approvalId, releasedBy, now }, deps);
+  } catch (e) {
+    return { ...report, ok: false, refusal: 'release_threw', detail: e && e.message, sent: false,
+      note: 'whether the claim was written is unknown and must be established before any further attempt' };
+  }
+  if (!rel.released) {
+    return { ...report, ok: false, refusal: rel.reason, detail: rel.detail || null, sent: false };
+  }
+  report.releaseClaimedBy = releasedBy;
+
+  const ledger = (deps && deps.ledger)
+    || require('../run-ledger').ledger({ query: (deps && deps.query) || undefined });
+  const subjectRef = `${rel.inquiryId || 'inquiry'}:${approvalId}`;
+  try {
+    await ledger.actionAttempted(row.run_id, {
+      actionKind: BUYER_EMAIL_KIND, subjectType: 'buyer_email', subjectRef,
+      detail: { approval_id: approvalId, to: rel.message.to, released_by: releasedBy },
+    });
+  } catch (e) {
+    const exId = await fileSendException(ctx, {
+      id: `ex-buyer-send-${approvalId}`, runId: row.run_id, severity: 'critical',
+      reason: `buyer email ${approvalId}: ACTION_ATTEMPTED could not be persisted (${e.message}), `
+        + 'so NOTHING WAS SENT. The approval is claimed and stays spent. NO AUTOMATIC RETRY.',
+    }, deps);
+    return { ...report, ok: false, refusal: 'attempt_evidence_not_persisted', detail: e.message,
+      sent: false, exception_id: exId };
+  }
+
+  const m = rel.message;
+  const mailResult = await mailer.sendEmailDetailed({
+    to: m.to, subject: m.subject, html: m.html, from: m.from,
+    ...(m.replyTo ? { replyTo: m.replyTo } : {}),
+    ...(m.cc ? { cc: m.cc } : {}),
+    capability: 'email.send', workflow: BUYER_EMAIL_WORKFLOW, agent: BUYER_EMAIL_AGENT,
+    approvalId,
+    expectedDigest: rel.expectedDigest,
+  });
+  report.provider = mailResult.provider || 'resend';
+  report.providerPhase = mailResult.phase || (mailResult.ok ? 'provider_accepted' : 'unknown');
+  report.providerMessageId = mailResult.id || null;
+  if (mailResult.ok) {
+    await ledger.actionSucceeded(row.run_id, {
+      actionKind: BUYER_EMAIL_KIND, subjectType: 'buyer_email', subjectRef,
+      detail: { approval_id: approvalId, provider: report.provider, provider_message_id: mailResult.id || null },
+    });
+    try {
+      const record = (deps && deps.recordDeliveredBuyerEmail)
+        || require('../agents/inquiry-agent').recordDeliveredBuyerEmail;
+      await record(rel.inquiryId, { subject: m.subject, body: m.body, html: m.html });
+    } catch (e) {
+      // The provider accepted it; failing to write the thread must not turn a send into a "failure"
+      // that someone would retry. It is reported so the thread can be corrected by hand.
+      report.threadNotRecorded = e.message;
+    }
+    return { ...report, ok: true, sent: true, providerAccepted: true,
+      note: 'the provider ACCEPTED the message. That is not delivery and not a read.' };
+  }
+  const definite = mailResult.phase === 'provider_rejected'
+    || mailResult.phase === 'refused_before_request'
+    || mailResult.phase === 'stopped_by_policy'
+    || mailResult.phase === 'digest_mismatch';
+  if (definite) {
+    await ledger.actionFailed(row.run_id, {
+      actionKind: BUYER_EMAIL_KIND, subjectType: 'buyer_email', subjectRef,
+      error: mailResult.error || mailResult.phase,
+    }).catch(() => {});
+    const exId = await fileSendException(ctx, {
+      id: `ex-buyer-send-${approvalId}`, runId: row.run_id, severity: 'critical',
+      reason: `buyer email ${approvalId} DEFINITIVELY FAILED before provider acceptance `
+        + `(${mailResult.phase}): ${mailResult.error}. The approval stays spent. NO AUTOMATIC RETRY.`,
+    }, deps);
+    return { ...report, ok: false, refusal: 'send_failed_definitively', detail: mailResult.error,
+      sent: false, exception_id: exId };
+  }
+  const exId = await fileSendException(ctx, {
+    id: `ex-buyer-send-${approvalId}`, runId: row.run_id, severity: 'critical',
+    reason: `buyer email ${approvalId} outcome is UNKNOWN (${mailResult.phase}): ${mailResult.error}. `
+      + 'It may have been accepted. NO AUTOMATIC RETRY. A human must establish what the buyer received.',
+  }, deps);
+  return { ...report, ok: false, refusal: 'send_outcome_unknown', detail: mailResult.error,
+    sent: null, providerAccepted: null, knownUnknown: true, exception_id: exId };
+}
+
 async function fileSendException(ctx, { id: explicitId, approvalId, claimId, runId, reason, severity }, deps = {}) {
   // `ex-send-${claimId}` is the deterministic id for a failure AFTER a claim exists. A refusal
   // BEFORE the claim has no claimId, so it must supply its own id — the first version ignored the
@@ -894,4 +1071,5 @@ module.exports = {
   executeApprovedAction, WORKFLOW, AGENT, ACTION_KIND,
   executeApprovedProspectOutreach, PROSPECT_WORKFLOW, PROSPECT_AGENT, PROSPECT_ACTION_KIND,
   executeApprovedSupplierEmail, SUPPLIER_EMAIL_KIND,
+  executeApprovedBuyerEmail, BUYER_EMAIL_KIND,
 };
