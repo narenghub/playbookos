@@ -925,6 +925,40 @@ router.post('/office/worker/tasks', authMiddleware, adminOnly, async (req, res) 
       detail: 'worker execution is stopped, so no new work is assigned to the execution node' });
   }
 
+  // ── WHICH OBJECTIVE THIS WORK BELONGS TO ─────────────────────────────────
+  //
+  // Owner decision 2026-12-16: a business task belongs to an authorized company AND objective, and
+  // enqueueTask now refuses a company without one. So the objective is resolved here rather than
+  // left to fail downstream with a message about a foreign key.
+  //
+  // Named explicitly when the caller names it; otherwise the company's single ACTIVE objective. If
+  // several are active the caller must choose — guessing which objective a piece of work belongs to
+  // is the kind of silent attribution that makes an audit trail worthless.
+  let objectiveId = String((req.body && req.body.objective_id) || '').trim() || null;
+  if (!objectiveId) {
+    let actives;
+    try {
+      const r = await query(
+        `SELECT id, objective FROM objectives WHERE company_id = $1 AND status = 'active'
+          ORDER BY created_at ASC`, [companyId]);
+      actives = r.rows;
+    } catch (e) {
+      return res.status(500).json({ ok: false, code: 'objectives_unreadable', error: e.message });
+    }
+    if (actives.length === 0) {
+      return res.status(409).json({ ok: false, code: 'no_active_objective',
+        detail: 'this company has no ACTIVE objective, so there is nothing for a task to belong to. '
+          + 'Activate an objective first — a draft or paused objective is not a licence to execute.' });
+    }
+    if (actives.length > 1) {
+      return res.status(409).json({ ok: false, code: 'objective_ambiguous',
+        detail: `${actives.length} objectives are active; name one as objective_id so the work is `
+          + 'attributed to the objective it actually belongs to',
+        objectives: actives.map((o) => ({ id: o.id, objective: o.objective })) });
+    }
+    objectiveId = actives[0].id;
+  }
+
   try {
     // The intent key is the task's identity for run arbitration, so it carries the actor and a
     // random suffix: two assignments of the same type for the same company are different intents,
@@ -936,6 +970,7 @@ router.post('/office/worker/tasks', authMiddleware, adminOnly, async (req, res) 
         ? req.body.payload : {},
       intentKey,
       companyId,
+      objectiveId,
       workflow: 'office-mandate',
       createdBy: actor,
     }, { query });
@@ -960,7 +995,8 @@ router.post('/office/worker/tasks', authMiddleware, adminOnly, async (req, res) 
         scopeKey: 'worker.execute',
         reason,
         actor,
-        detail: { task_type: taskType, company_id: companyId, task_id: (out && out.taskId) || null },
+        detail: { task_type: taskType, company_id: companyId, objective_id: objectiveId,
+          task_id: (out && out.taskId) || null },
         deps: { query },
       });
     } catch (_) {
@@ -975,6 +1011,7 @@ router.post('/office/worker/tasks', authMiddleware, adminOnly, async (req, res) 
       task: out,
       company_id: companyId,
       assigned_by: actor,
+      objective_id: objectiveId,
       note: 'Queued. The worker claims it on its next poll; nothing here hands out work. If no '
         + 'worker is current, this task waits rather than failing — check /office/worker/status.',
     });

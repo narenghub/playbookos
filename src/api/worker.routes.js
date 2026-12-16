@@ -355,6 +355,59 @@ function createWorkerRouter(deps = {}) {
       return deny(res, req, { status: httpStatus, code, detail: out.detail, workerId: who.workerId, runId });
     }
 
+    // ── THE OUTCOME IS REMEMBERED ─────────────────────────────────────────
+    //
+    // The acceptance chain is execution, outcome, persistent memory, next task. Without this the
+    // chain stopped one link short: a worker reported, worker_results held the run, and nothing the
+    // office could recall later knew it had happened. worker_results is a per-run record;
+    // agent_memory is what a SUBSEQUENT task reads.
+    //
+    // THE COMPANY IS READ FROM THE RUN, NEVER PASSED IN. memory.js refuses any context that is not
+    // the frozen object resolveCompanyContext returns, and context.js takes no company parameter at
+    // all — the scope of a memory cannot be supplied by its writer. An earlier draft passed
+    // `{ companyId }` and was refused outright, which is the design working. out.companyId decides
+    // only WHETHER to attempt a write; the authority to write under that company comes from the run.
+    //
+    // DELIBERATELY OUTSIDE THE TRANSACTION, AND NON-FATAL. The result is already committed here. A
+    // memory write that could roll it back would trade a durable outcome for a note about it, and a
+    // worker re-reporting after a memory failure would re-run work that had already succeeded. So a
+    // failure is logged and the result stands — the weaker guarantee is the correct one, and saying
+    // which way it fails is the point of writing it down.
+    //
+    // A DIAGNOSTIC TASK REACHES NONE OF THIS. synthetic.echo and its siblings carry neither company
+    // nor objective, so the claim wrote a run with neither, out.companyId is null, and no memory is
+    // attempted — requirement 7 obtained from the data rather than from a rule somewhere.
+    //
+    // Only a FIRST report writes one: a duplicate report is the same outcome arriving twice and must
+    // not become two memories of one event.
+    if (!out.duplicate && out.companyId) {
+      try {
+        const ctx = await require('../lib/office/context')
+          .resolveCompanyContext({ runId }, { query });
+        await require('../lib/office/memory').remember(
+          ctx,
+          {
+            kind: 'outcome',
+            subject: out.taskType || 'worker task',
+            body: `A worker executed ${out.taskType || 'a task'} (${out.taskId}) and reported `
+              + `${out.status}.`,
+            // The author is the machine that did the work, not whoever assigned it: memory carries
+            // who is accountable, and for an executed task that is the worker.
+            author: `agent:worker:${who.workerId}`,
+            confidence: 'stated',
+          },
+          { query },
+        );
+      } catch (e) {
+        // Logged, not audited. An earlier draft called AUDIT.note(), which this module does not
+        // export — an optional-chained call to a method that does not exist reads as a record and
+        // writes nothing, which is the failure shape this integration kept finding. AUDIT.record's
+        // contract belongs to the request outcomes around it and a memory miss is not one of those,
+        // so this says plainly where it went instead of pretending.
+        console.error(`[worker-api] the outcome of ${out.taskId} was not remembered: ${e.message}`);
+      }
+    }
+
     // A result is a PROPOSAL. Nothing here transmits, and the response says so, because a worker
     // author reading only the API could otherwise reasonably assume reporting is acting.
     return grant(res, req, {

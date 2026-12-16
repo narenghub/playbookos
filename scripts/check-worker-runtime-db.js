@@ -117,6 +117,10 @@ let server = null;
   await IDENTITY.migrateWorkerIdentity(query);
   await LEASES.migrateWorkerTasks(query);
   await AUDIT.migrateWorkerAudit(query);
+  // Persistent agent memory. Without this table the result route's memory write throws and is
+  // swallowed by design, so section 2a would assert nothing — the check would pass while the link
+  // it covers did not exist.
+  await require('../src/lib/office/memory').migrateMemory(query);
   autonomy.resetForTests && autonomy.resetForTests();
 
   const beforeSockets = listeningSockets();
@@ -192,6 +196,156 @@ let server = null;
   if (runRow.state === 'SUCCEEDED' && runRow.trigger === 'worker' && runRow.trigger_detail === W.workerId) {
     ok('the agent_run is SUCCEEDED and attributed to this exact worker identity');
   } else bad('the run is not attributed correctly', JSON.stringify(runRow));
+
+  // ── 2a. OBJECTIVE-SCOPED WORK, AND THE OUTCOME THAT IS REMEMBERED ───────
+  //
+  // Owner decision 2026-12-16: every business task an AI employee executes belongs to an authorized
+  // company AND objective. That rule is what makes the outcome rememberable — office/context.js
+  // reads a company FROM THE RUN, agent_runs welds (objective_id, company_id) to objectives
+  // MATCH FULL, and MATCH FULL rejects any mixed-NULL state, so a run carries both or neither.
+  //
+  // Section 2's echo carries NEITHER, which is why this needs its own fixtures rather than
+  // asserting against t1: a company-less task writes no memory by design, and an assertion placed
+  // on it would report the link broken when it is working.
+  head('2a. objective-scoped execution reaches persistent memory');
+
+  const MEMCO = 'co-runtime-memory';
+  const MEMOBJ = 'obj-runtime-memory';
+  const OTHERCO = 'co-runtime-other';
+  const OTHEROBJ = 'obj-runtime-other';
+  const mkObjective = async (co, obj, slug) => {
+    await query(
+      `INSERT INTO companies (id, slug, display_name, status)
+       VALUES ($1, $2, $3, 'active') ON CONFLICT (id) DO NOTHING`, [co, slug, slug]);
+    await query(
+      `INSERT INTO objectives (id, company_id, objective, priority, autonomy_tier,
+                               approval_policy, status, created_by)
+       VALUES ($1, $2, 'Runtime memory fixture', 'P1', 'bounded', 'all_consequential', 'active',
+               'runtime-check') ON CONFLICT (id) DO NOTHING`, [obj, co]);
+  };
+  await mkObjective(MEMCO, MEMOBJ, 'runtime-memory');
+  await mkObjective(OTHERCO, OTHEROBJ, 'runtime-other');
+
+  // REFUSAL 1 — a company without an objective. The owner's rule, refused by name so the caller is
+  // told which rule it broke rather than receiving a two-column constraint violation.
+  const noObj = await LEASES.enqueueTask(
+    { taskType: 'synthetic.echo', payload: {}, intentKey: 'rt-noobj', companyId: MEMCO }, deps);
+  if (noObj.ok === false && noObj.code === 'no_objective') {
+    ok('a company-scoped task with no objective is refused (no_objective)');
+  } else bad('a company without an objective was accepted', JSON.stringify(noObj));
+
+  // REFUSAL 2 — cross-objective isolation. Another company's objective may not be borrowed, and
+  // this is refused BEFORE the composite FK would catch it, so the message names the boundary.
+  const crossObj = await LEASES.enqueueTask(
+    { taskType: 'synthetic.echo', payload: {}, intentKey: 'rt-crossobj',
+      companyId: MEMCO, objectiveId: OTHEROBJ }, deps);
+  if (crossObj.ok === false && crossObj.code === 'objective_not_this_company') {
+    ok('one company cannot borrow another company\'s objective (objective_not_this_company)');
+  } else bad('a cross-company objective was accepted', JSON.stringify(crossObj));
+
+  // REFUSAL 3 — an objective that does not exist at all.
+  const ghostObj = await LEASES.enqueueTask(
+    { taskType: 'synthetic.echo', payload: {}, intentKey: 'rt-ghostobj',
+      companyId: MEMCO, objectiveId: 'obj-does-not-exist' }, deps);
+  if (ghostObj.ok === false && ghostObj.code === 'unknown_objective') {
+    ok('an objective that does not exist is refused (unknown_objective)');
+  } else bad('an unknown objective was accepted', JSON.stringify(ghostObj));
+
+  // THE AUTHORIZED TASK
+  const tOk = await LEASES.enqueueTask(
+    { taskType: 'synthetic.echo', payload: { hello: 'memory' }, intentKey: 'rt-echo-mem',
+      companyId: MEMCO, objectiveId: MEMOBJ }, deps);
+  if (tOk.ok) ok(`an authorized company+objective task was enqueued (${tOk.taskId})`);
+  else bad('the authorized task was refused', JSON.stringify(tOk));
+
+  const rMem = await mkClient().runOnce();
+  if (rMem.did === 'reported' && rMem.status === 'SUCCEEDED') ok('and the worker executed and reported it');
+  else bad('the authorized task did not execute', JSON.stringify(rMem));
+
+  // The run carries BOTH identities — which is what the MATCH FULL weld requires and what makes the
+  // company readable from the run rather than suppliable by a caller.
+  const memRun = await one(
+    `SELECT company_id, objective_id FROM agent_runs WHERE run_id = $1`, [rMem.runId]);
+  if (memRun && memRun.company_id === MEMCO && memRun.objective_id === MEMOBJ) {
+    ok('the execution run carries the verified company AND objective identity');
+  } else bad('the run does not carry both identities', JSON.stringify(memRun));
+
+  const mem = await one(
+    `SELECT id, kind, subject, body, author, company_id FROM agent_memory
+      WHERE company_id = $1 ORDER BY created_at DESC LIMIT 1`, [MEMCO]);
+  if (mem && mem.kind === 'outcome') ok(`the outcome was remembered as kind=outcome (${mem.id})`);
+  else bad('no outcome memory was written for the executed task', JSON.stringify(mem));
+
+  if (mem && mem.author === `agent:worker:${W.workerId}`) {
+    ok('and it is attributed to the worker that executed it, not to whoever assigned the task');
+  } else bad('the memory is not attributed to the executing worker', JSON.stringify(mem && mem.author));
+
+  if (mem && mem.subject === 'synthetic.echo') {
+    ok('and its subject is the task type, so a later task can recall it by what was done');
+  } else bad('the memory does not name the kind of work', JSON.stringify(mem && mem.subject));
+
+  // REQUIREMENT 7 — a diagnostic task writes NO company-scoped memory. Section 2's echo carried
+  // neither identity; this is the control that the route is not simply writing a memory for
+  // everything, which would mean memories escaping their isolation boundary.
+  const unscoped = await one(`SELECT COUNT(*)::int AS n FROM agent_memory WHERE company_id IS NULL`);
+  const otherCo = await one(
+    `SELECT COUNT(*)::int AS n FROM agent_memory WHERE company_id = $1`, [OTHERCO]);
+  if (Number(unscoped.n) === 0 && Number(otherCo.n) === 0) {
+    ok('a diagnostic task wrote no memory, and no memory reached the other company');
+  } else bad(`memory escaped its boundary (null-company ${unscoped.n}, other-company ${otherCo.n})`);
+
+  // REQUIREMENT 6 — a SUBSEQUENT authorized task retrieves it, through the module's own accessor and
+  // a context resolved from a run, not by knowing the table.
+  const tNext = await LEASES.enqueueTask(
+    { taskType: 'synthetic.echo', payload: { hello: 'again' }, intentKey: 'rt-echo-mem-2',
+      companyId: MEMCO, objectiveId: MEMOBJ }, deps);
+  const rNext = await mkClient().runOnce();
+  if (tNext.ok && rNext.did === 'reported') ok('a subsequent authorized task executed under the same objective');
+  else bad('the subsequent task did not execute', JSON.stringify({ tNext, rNext }));
+
+  const MEMORY = require('../src/lib/office/memory');
+  const CONTEXT = require('../src/lib/office/context');
+  let recalled = null;
+  try {
+    const ctx2 = await CONTEXT.resolveCompanyContext({ runId: rNext.runId }, { query });
+    recalled = await MEMORY.recall(ctx2, { query: 'executed', kind: 'outcome', limit: 10 }, { query });
+  } catch (e) { recalled = { error: e.message }; }
+  const rows = Array.isArray(recalled) ? recalled : (recalled && recalled.rows) || [];
+  // The accessor returns camelCase (companyId), not the column name. Asserting company_id here
+  // reported 'could not recall' while the rows were right there in the failure payload.
+  if (rows.length >= 1 && rows.some((r) => r.companyId === MEMCO)) {
+    ok(`and it recalls the earlier outcome through the memory accessor (${rows.length} row(s))`);
+  } else bad('a subsequent task could not recall the outcome', JSON.stringify(recalled).slice(0, 220));
+
+  // REQUIREMENT 8 — duplicate outcome handling. The same run reported TWICE must not become two
+  // memories of one event. Signed and sent exactly as a worker would, because the guard being
+  // tested lives in the route and not in submitResult.
+  const beforeDup = await one(
+    `SELECT COUNT(*)::int AS n FROM agent_memory WHERE company_id = $1`, [MEMCO]);
+  const dupBody = { runId: rNext.runId, status: 'SUCCEEDED', output: { echoed: 'again' } };
+  const dupRaw = JSON.stringify(dupBody);
+  const dupReq = { workerId: W.workerId, method: 'POST', path: '/api/worker/result',
+    timestamp: String(Date.now()), // 16 bytes: auth.js requires exactly 32 lowercase hex characters, and 12 bytes gave 24 —
+    // caught by the non-vacuity control below rather than by the unchanged count above.
+    nonce: require('crypto').randomBytes(16).toString('hex'),
+    body: dupRaw };
+  const dupHeaders = require('../src/lib/worker/auth').signRequest(W.secret, dupReq);
+  const dupRes = await fetch(`${baseUrl}/api/worker/result`,
+    { method: 'POST', headers: { ...dupHeaders, 'content-type': 'application/json' }, body: dupRaw });
+  const dupJson = await dupRes.json().catch(() => null);
+  const afterDup = await one(
+    `SELECT COUNT(*)::int AS n FROM agent_memory WHERE company_id = $1`, [MEMCO]);
+  if (Number(afterDup.n) === Number(beforeDup.n)) {
+    ok(`a duplicate report writes no second memory (${afterDup.n} before and after, `
+      + `response ${dupRes.status} ${JSON.stringify(dupJson).slice(0, 120)})`);
+  } else bad(`re-reporting one run produced another memory (${beforeDup.n} -> ${afterDup.n})`,
+    JSON.stringify(dupJson).slice(0, 200));
+  // NON-VACUITY: an unchanged count proves nothing if the request never authenticated. A duplicate
+  // report must be ACCEPTED and recognised as a duplicate, not rejected at the door.
+  if (dupRes.status === 200 && dupJson && dupJson.duplicate === true) {
+    ok('and the duplicate was accepted and recognised as one, so the count above is not vacuous');
+  } else bad(`the duplicate report did not reach the duplicate guard (HTTP ${dupRes.status})`,
+    JSON.stringify(dupJson).slice(0, 200));
 
   // ── 3. NO INBOUND SOCKET ────────────────────────────────────────────────
   head('3. the worker opens no listening socket');
