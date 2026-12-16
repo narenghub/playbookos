@@ -200,6 +200,28 @@ function gatesFor(d) {
       capital: 'available capital and the protected reserve are not confirmed by the founder (set them in underwriting)' } };
 }
 
+// The daily capital-compatible list. A property with a scheduled or postponed sheriff sale is screened ONLY on the
+// cash-only judicial policy (no financing at a judicial sale), capped by capital; a financed or standard ceiling is
+// never shown for it. Every other property keeps the standard cash ceiling.
+function dailyScreen(x) {
+  const J = x.judicial_sale_screen;
+  if (J) {
+    if (J.max_bid_cents == null || !x.policy_inputs) return null;
+    const a = J.assumptions;
+    const costs = Math.round(a.renovation_cents * (1 + a.contingency_bps / 10000)) + (x.policy_inputs.closing_cents || 0) + a.possession_allowance_cents
+      + (x.policy_inputs.holding_monthly_cents || 0) * a.holding_months;
+    const capitalBid = CAPITAL_SCREEN.capital_cents.max - costs;
+    const ceiling = Math.min(J.max_bid_cents, capitalBid);
+    if (!(ceiling > 0)) return null;
+    return { property_id: x.property_id, address: x.address, basis: 'cash only — judicial sale', max_offer_cents: ceiling,
+      judicial_max_bid_cents: J.max_bid_cents, capital_limited_bid_cents: capitalBid, binding: ceiling === capitalBid ? 'capital' : (J.binding || 'policy'),
+      cash_required_at_ceiling_cents: ceiling + costs, financed_ceiling_cents: null, bidding_enabled: false, decision: x.decision };
+  }
+  if (x.capital_screen.status !== 'compatible') return null;
+  return { property_id: x.property_id, address: x.address, basis: 'cash ceiling — listed or negotiated', max_offer_cents: x.capital_screen.max_offer_cents,
+    cash_required_at_ceiling_cents: x.capital_screen.cash_required_at_ceiling_cents, downside_max_offer_cents: x.capital_screen.downside_max_offer_cents, decision: x.decision };
+}
+
 async function dossier(q, propertyId, opts = {}) {
   const d = await dossierCore(q, propertyId, opts);
   if (d) {
@@ -305,8 +327,7 @@ async function dailySummary(q, { today }) {
   for (const id of researched) { const x = await dossier(q, id, { today }); if (x) dossiers.push(x); }
   const valuation = { researched: dossiers.length, reviewed_arv: dossiers.filter((x) => x.valuation.after_repair.status === 'reviewed').length,
     comps_awaiting_review: (await one(`SELECT COUNT(*)::int n FROM estatenex_comparable_sales s WHERE NOT EXISTS (SELECT 1 FROM estatenex_comp_reviews r WHERE r.comp_id = s.id)`)).n };
-  const compatible = dossiers.filter((x) => x.capital_screen.status === 'compatible').map((x) => ({ property_id: x.property_id, address: x.address,
-    max_offer_cents: x.capital_screen.max_offer_cents, cash_required_at_ceiling_cents: x.capital_screen.cash_required_at_ceiling_cents, downside_max_offer_cents: x.capital_screen.downside_max_offer_cents, decision: x.decision }));
+  const compatible = dossiers.map(dailyScreen).filter(Boolean);
   const gatesOff = (await all(`SELECT jurisdiction, activity FROM estatenex_jurisdiction_gates WHERE status='disabled' ORDER BY jurisdiction, activity`)).map((g) => `${g.jurisdiction} ${g.activity}`);
   const compliance = { disabled_gates: gatesOff, properties_without_compliance_review: dossiers.filter((x) => x.gates.compliance !== 'pass').length };
   const corr = { awaiting_approval: (await one(`SELECT COUNT(*)::int n FROM estatenex_correspondence WHERE status='draft'`)).n,
@@ -382,4 +403,4 @@ async function runDailyCycle(q, { today, by, trigger = 'manual', env = process.e
   return { id: row.id, created_at: row.created_at, status, summary };
 }
 
-module.exports = { financedMaxOffer, capitalPlan, capitalScreen, CAPITAL_SCREEN, dossier, valuationFor, compInputs, subjectOf, renovationFor, gatesFor, load, dailySummary, runDailyCycle, cycleEnabled, BASE, OPERATING_RADIUS_MILES };
+module.exports = { dailyScreen, financedMaxOffer, capitalPlan, capitalScreen, CAPITAL_SCREEN, dossier, valuationFor, compInputs, subjectOf, renovationFor, gatesFor, load, dailySummary, runDailyCycle, cycleEnabled, BASE, OPERATING_RADIUS_MILES };
