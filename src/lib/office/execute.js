@@ -883,8 +883,9 @@ async function executeApprovedSupplierEmail(approvalId, {
 // spends the approval, so a release attempted while stopped must refuse without spending it.
 //
 // QUOTATIONS (a payload carrying commercial terms) are recomputed from live data with the same
-// arithmetic generateQuote used, and releaseBuyerEmail refuses BEFORE the claim if any approved term
-// has moved or the quotation has expired. On provider acceptance the inquiry becomes quote_sent.
+// arithmetic generateQuote used, refused here if that cannot be done (expired, pricing gone), and
+// then handed to the existing releaseQuote, which compares every approved term with the live ones
+// before its claim, sends, and is the one place the inquiry becomes quote_sent.
 const BUYER_EMAIL_KIND = 'buyer_email';
 const BUYER_EMAIL_WORKFLOW = 'legacy-inquiry-buyer-email';
 const BUYER_EMAIL_AGENT = 'inquiry-agent';
@@ -978,9 +979,51 @@ async function executeApprovedBuyerEmail(approvalId, {
     currentCommercial = cur.commercial;
   }
 
+  // A QUOTATION IS SENT BY THE EXISTING releaseQuote, the one place `quote_sent` is written,
+  // after a delivered send and never before. The executor has already refused everything that
+  // must be refused before a claim (status, claim, stops, live re-check); releaseQuote claims,
+  // compares the live terms with the approved ones, sends and advances the inquiry.
+  if (isQuotation) {
+    let q;
+    try {
+      const IA = agent || require('../agents/inquiry-agent');
+      q = await IA.releaseQuote({ approvalId, releasedBy, currentCommercial, ctx }, deps);
+    } catch (e) {
+      return { ...report, ok: false, refusal: 'release_threw', detail: e && e.message, sent: null,
+        knownUnknown: true,
+        note: 'whether the quotation was claimed or sent is unknown and must be established before any further attempt' };
+    }
+    report.providerMessageId = q.providerMessageId || null;
+    if (q.ok === true && q.delivered === true) {
+      return { ...report, ok: true, sent: true, providerAccepted: true, inquiryStatus: q.status || 'quote_sent',
+        note: 'the provider ACCEPTED the quotation. That is not delivery and not acceptance by the buyer.' };
+    }
+    if (!q.released) {
+      return { ...report, ok: false, refusal: q.reason || 'release_refused', detail: q.detail || null,
+        ...(q.changed ? { changed: q.changed } : {}), sent: false };
+    }
+    report.providerPhase = q.phase || null;
+    if (q.phase === 'transport_unknown') {
+      const exId = await fileSendException(ctx, {
+        id: `ex-buyer-send-${approvalId}`, runId: row.run_id, severity: 'critical',
+        reason: `quotation ${approvalId} outcome is UNKNOWN: ${q.error}. It may have been accepted. `
+          + 'NO AUTOMATIC RETRY. A human must establish what the buyer received.',
+      }, deps);
+      return { ...report, ok: false, refusal: 'send_outcome_unknown', detail: q.error,
+        sent: null, providerAccepted: null, knownUnknown: true, exception_id: exId };
+    }
+    const exId = await fileSendException(ctx, {
+      id: `ex-buyer-send-${approvalId}`, runId: row.run_id, severity: 'critical',
+      reason: `quotation ${approvalId} DEFINITIVELY FAILED (${q.phase}): ${q.error}. The approval stays `
+        + 'spent. NO AUTOMATIC RETRY.',
+    }, deps);
+    return { ...report, ok: false, refusal: 'send_failed_definitively', detail: q.error,
+      sent: false, exception_id: exId };
+  }
+
   let rel;
   try {
-    rel = await release(ctx, { approvalId, releasedBy, now, currentCommercial }, deps);
+    rel = await release(ctx, { approvalId, releasedBy, now }, deps);
   } catch (e) {
     return { ...report, ok: false, refusal: 'release_threw', detail: e && e.message, sent: false,
       note: 'whether the claim was written is unknown and must be established before any further attempt' };
@@ -1034,16 +1077,6 @@ async function executeApprovedBuyerEmail(approvalId, {
       // The provider accepted it; failing to write the thread must not turn a send into a "failure"
       // that someone would retry. It is reported so the thread can be corrected by hand.
       report.threadNotRecorded = e.message;
-    }
-    if (isQuotation) {
-      // Only on provider acceptance: a released-but-undelivered quotation is not "quote_sent".
-      try {
-        const mark = (deps && deps.markQuoteSent) || require('../agents/inquiry-agent').markQuoteSent;
-        await mark(rel.inquiryId);
-        report.inquiryStatus = 'quote_sent';
-      } catch (e) {
-        report.statusNotRecorded = e.message;
-      }
     }
     return { ...report, ok: true, sent: true, providerAccepted: true,
       note: 'the provider ACCEPTED the message. That is not delivery and not a read.' };

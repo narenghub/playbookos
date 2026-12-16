@@ -609,8 +609,8 @@ async function sendApprovedBuyerEmail({ approvalId, releasedBy, currentCommercia
 // `currentCommercial` is recomputed by the caller from live pricing and compared against the
 // approved terms before the approval is claimed. If a pricing row moved between the decision and
 // the release, this refuses rather than sending the buyer a number nobody approved.
-async function releaseQuote({ approvalId, releasedBy, currentCommercial = null }, deps = {}) {
-  const r = await sendApprovedBuyerEmail({ approvalId, releasedBy, currentCommercial }, deps);
+async function releaseQuote({ approvalId, releasedBy, currentCommercial = null, ctx = null }, deps = {}) {
+  const r = await sendApprovedBuyerEmail({ approvalId, releasedBy, currentCommercial, ctx }, deps);
 
   if (!r.ok) {
     // The status is NOT advanced. A released-but-undelivered quote stays awaiting approval, which
@@ -618,7 +618,7 @@ async function releaseQuote({ approvalId, releasedBy, currentCommercial = null }
     return r;
   }
 
-  await markQuoteSent(r.inquiryId);
+  await query(`UPDATE inquiries SET status='quote_sent', updated_at=NOW() WHERE id=$1`, [r.inquiryId]);
   return { ...r, status: 'quote_sent' };
 }
 
@@ -1177,12 +1177,6 @@ async function currentQuoteCommercial(frozen = {}, inquiryId, { now = new Date()
     quote_ref: frozen.quote_ref ?? null,
     incoterms: null,
   } };
-}
-
-// The single place `quote_sent` is written (releaseQuote and the release executor both use it).
-async function markQuoteSent(inquiryId) {
-  if (!inquiryId) return;
-  await query(`UPDATE inquiries SET status='quote_sent', updated_at=NOW() WHERE id=$1`, [inquiryId]);
 }
 
 async function generateQuote(inquiryId) {
@@ -2185,5 +2179,5 @@ module.exports = {
   // releaseQuote and sendApprovedBuyerEmail are the only functions here that can reach a buyer.
   sendAndLog, buildBuyerEmail, sendApprovedBuyerEmail, releaseQuote, prepareReviewedReply,
   recordDeliveredBuyerEmail, buyerEmailContext, accountableSignatory,
-  quoteTerms, currentQuoteCommercial, markQuoteSent,
+  quoteTerms, currentQuoteCommercial,
 };
