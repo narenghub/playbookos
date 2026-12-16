@@ -507,6 +507,93 @@ router.post('/office/mandate/objectives/:id/activate', authMiddleware, adminOnly
   }
 });
 
+// ── EVERYTHING THE FOUNDER NEEDS TO SEE BEFORE AUTHORIZING, IN ONE READ ─────
+//
+// Until now the four activation actions were only reachable by typing JavaScript into a browser
+// console. That is not an interface, and asking the person who carries the legal weight of an
+// attestation to paste commands is how a wrong thing gets authorized by accident.
+//
+// Read-only. It writes nothing, authorizes nothing and sends nothing. It answers one question:
+// what exactly am I about to attest to, and what stays held afterwards.
+//
+// THE OWN-DOMAIN VERDICT IS COMPUTED HERE, not trusted from the dataset. The attestation says the
+// institution published the address on ITS OWN pages, so the only honest evidence is the source
+// URL's host measured against the organisation's declared domain. On 2026-12-15 two addresses
+// failed exactly that test (a conference-hosted CV, a journal author-info tab) and were withheld.
+router.get('/office/commercial/first20-preview', authMiddleware, adminOnly, async (req, res) => {
+  const companyId = await resolveCompany(res);
+  if (!companyId) return;
+  const dataset = String((req.query && req.query.dataset) || 'medchem');
+
+  try {
+    const ATT = require('../lib/research/first20-attest');
+    const DS = dataset === 'medchem'
+      ? require('../lib/research/first20-medchem-dataset')
+      : require('../lib/research/first20-dataset');
+
+    const attestable = ATT.attestableContacts(dataset);
+    const byEmail = new Map(attestable.map((c) => [String(c.email).toLowerCase(), c]));
+
+    const registrable = (h) => h.split('.').slice(-2).join('.');
+    const recipients = [];
+    const withheld = [];
+    for (const org of (DS.ORGS || [])) {
+      for (const c of (org.contacts || [])) {
+        let host = null;
+        try { host = new URL(String(org.source)).hostname.toLowerCase(); } catch (e) { host = null; }
+        const domain = String(org.domain || '').toLowerCase();
+        const ownDomain = !!host && (host === domain || host.endsWith(`.${domain}`)
+          || registrable(host) === registrable(domain));
+        const row = {
+          email: c.email,
+          name: c.name || c.full_name || null,
+          title: c.title || null,
+          organization: org.name,
+          domain,
+          source: org.source,
+          source_host: host,
+          published_on_own_domain: ownDomain,
+          how: c.how || null,
+        };
+        if (byEmail.has(String(c.email).toLowerCase())) recipients.push(row);
+        else withheld.push({ ...row, withheld_because: ownDomain ? 'not marked sendable' : 'source is a third-party host' });
+      }
+    }
+
+    const sample = (DS.sendable()[0] || {}).draft || null;
+
+    // What stays held AFTER all four actions. Asked with the same helper the send path uses, so
+    // this is the real answer rather than a list of what we believe is configured.
+    const AUT = require('../lib/autonomy');
+    const holds = {};
+    for (const [label, scopes] of Object.entries({
+      external_email: { company: 'abiozen', workflow: 'governed-rfq-release', capability: 'email.send' },
+      whatsapp: { company: 'abiozen', capability: 'whatsapp.send' },
+    })) {
+      const r = await AUT.checkStopped(scopes, { consequential: true, deps: { query } }).catch(() => null);
+      holds[label] = r && r.unknown
+        ? { held: null, by: null, note: 'the kill state could not be determined' }
+        : { held: !!r, by: r ? `${r.scope_type}:${r.scope_key}` : null, reason: (r && r.reason) || null };
+    }
+
+    return res.json({
+      ok: true,
+      dataset,
+      attestation_sentence: ATT.ATTESTATION,
+      recipients,
+      recipient_count: recipients.length,
+      every_recipient_on_own_domain: recipients.every((r) => r.published_on_own_domain),
+      withheld,
+      withheld_count: withheld.length,
+      campaign_terms: DS.CAMPAIGN || null,
+      sample_draft: sample ? { subject: sample.subject, body: sample.body, footer: DS.FOOTER } : null,
+      holds,
+    });
+  } catch (e) {
+    return res.status(500).json({ ok: false, code: 'preview_failed', error: e.message });
+  }
+});
+
 // ── DECISION A: UNATTENDED RELEASE, GRANTED AND REVOKED FROM THE APPLICATION ─
 //
 // release_mode had READ SITES ONLY. The founder authorized Decision A on 2026-12-11 and there was

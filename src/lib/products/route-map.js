@@ -233,6 +233,9 @@ const INTERNAL = [
   'POST /api/office/mandate/objectives/:id/status',
   // Decision A — grants or revokes unattended policy-authorized release on one objective.
   'POST /api/office/mandate/objectives/:id/release-mode',
+  // Read-only evidence behind the founder's activation decision: recipients, their source URLs,
+  // the approved content and what stays held. Writes nothing.
+  'GET /api/office/commercial/first20-preview',
   'POST /api/office/commercial/import-first20',
   'POST /api/office/commercial/attest-first20',
   'POST /api/office/commercial/discovery/run',

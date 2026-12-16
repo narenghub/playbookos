@@ -307,8 +307,9 @@ test('every mandate route is behind authMiddleware and adminOnly', () => {
   // and have nowhere to record it. It grants and revokes the HUMAN-IN-THE-LOOP requirement only;
   // the kill switch still decides whether anything sends at all, and the response states which
   // stop is holding external email so a grant can never read as an activation.
-  assert.equal(routes.length, 15,
-    'fifteen routes: two creates, two activations, one status change, one release-mode decision, '
+  assert.equal(routes.length, 16,
+    'sixteen routes: two creates, two activations, one status change, one release-mode decision, '
+    + 'one founder-activation preview (read-only), '
     + 'four reads, one import, one supplier-letter prepare, one discovery run-now, one attestation, '
     + 'one campaign prepare');
   for (const r of routes) {
@@ -1352,4 +1353,58 @@ test('Decision A fails the request when the audit row cannot be written', async 
   assert.equal(r.statusCode, 500);
   assert.equal(r.body.code, 'decision_not_recorded');
   assert.match(r.body.detail, /unrecorded authorization/);
+});
+
+// ── THE FOUNDER MUST BE ABLE TO SEE WHAT HE IS ATTESTING TO ─────────────────
+//
+// The four activation actions were reachable only by pasting JavaScript into a browser console,
+// which made the recipient evidence something the founder took on trust from a chat message rather
+// than read on the screen where he acts. This route is the evidence; these tests are its contract.
+
+test('the activation preview is admin-gated and writes nothing', async () => {
+  reset({});
+  const r = await call('get', '/office/commercial/first20-preview', { user: FOUNDER, query: { dataset: 'medchem' } });
+  assert.equal(r.statusCode, 200);
+  assert.equal(r.body.ok, true);
+  // No write of any kind reached the scoped layer.
+  const writes = state.calls.filter((c) => /^(createObjective|setObjective|ceoSet|recordAutonomyDecision|setObjectiveReleaseMode)/.test(c.fn));
+  assert.deepEqual(writes, [], 'a preview must not write');
+});
+
+test('the preview carries the attestation sentence it will submit, verbatim', async () => {
+  reset({});
+  const r = await call('get', '/office/commercial/first20-preview', { user: FOUNDER, query: { dataset: 'medchem' } });
+  const ATT = require('../lib/research/first20-attest');
+  // If these ever diverge the button submits a sentence the founder never read.
+  assert.equal(r.body.attestation_sentence, ATT.ATTESTATION);
+});
+
+test('every presented recipient is on its institution\'s own domain, and withheld ones say why', async () => {
+  reset({});
+  const r = await call('get', '/office/commercial/first20-preview', { user: FOUNDER, query: { dataset: 'medchem' } });
+  assert.ok(r.body.recipient_count > 0);
+  assert.equal(r.body.every_recipient_on_own_domain, true);
+  for (const x of r.body.recipients) {
+    assert.equal(x.published_on_own_domain, true, `${x.email} is presented but not on its own domain`);
+    assert.ok(x.source, `${x.email} is presented with no source evidence`);
+  }
+  for (const w of r.body.withheld) {
+    assert.ok(w.withheld_because, `${w.email} is withheld with no stated reason`);
+  }
+});
+
+// The panel's whole purpose is that attesting does not send. If the preview ever reported external
+// email as unheld while a stop is in force, the founder would be reading the opposite of the truth.
+test('the preview reports the external-email hold from the same helper the send path uses', async () => {
+  reset({ checkStopped: { scope_type: 'capability', scope_key: 'email.send', reason: 'HELD until founder activation' } });
+  const r = await call('get', '/office/commercial/first20-preview', { user: FOUNDER, query: { dataset: 'medchem' } });
+  assert.equal(r.body.holds.external_email.held, true);
+  assert.equal(r.body.holds.external_email.by, 'capability:email.send');
+});
+
+test('an unknowable hold is reported as unknown, never as unheld', async () => {
+  reset({ checkStopped: { scope_type: 'global', scope_key: '', reason: 'kill-state unknown', unknown: true } });
+  const r = await call('get', '/office/commercial/first20-preview', { user: FOUNDER, query: { dataset: 'medchem' } });
+  assert.equal(r.body.holds.external_email.held, null);
+  assert.notEqual(r.body.holds.external_email.held, false);
 });
