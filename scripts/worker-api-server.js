@@ -101,8 +101,10 @@ if (!WR.isMountEnabled(process.env)) {
 
 if (!/^[0-9a-f]{64}$/i.test(String(process.env.WORKER_SECRET_SEAL_KEY || ''))) {
   refuse('WORKER_SECRET_SEAL_KEY must be 64 hex characters (32 bytes).',
-    'This key seals the per-worker secrets in the database. Generate it with Railway\'s own variable\n'
-    + 'generator, or `openssl rand -hex 32`, and set it directly in the service\'s variables.\n'
+    'This key seals the per-worker secrets in the database. Generate it with `openssl rand -hex 32`\n'
+    + 'and set it directly in the service\'s variables. Railway\'s plain `secret(32)` generator does NOT\n'
+    + 'produce a valid value — it returns 32 alphanumeric characters, not 64 hex — so from the\n'
+    + 'generator it must be `secret(64, "0123456789abcdef")`.\n'
     + 'Do not paste it into a chat, a commit, or a log.');
 }
 
