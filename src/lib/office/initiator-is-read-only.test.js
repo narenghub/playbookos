@@ -16,6 +16,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');
+const path = require('node:path');
 const { blankCommentsOnly } = require('../../../scripts/js-lex');
 
 const FILE = require.resolve('./initiator.js');
@@ -97,4 +98,51 @@ test('8. the day slot is a BUSINESS day, not the UTC default', () => {
   // decline the second business day's run as a duplicate.
   assert.match(code, /businessToday\s*\(/);
   assert.match(code, /bd=/, 'the business day is not part of the intent key');
+});
+
+test('9. a budget exception can reach ONLY initiation eligibility', () => {
+  // FOUNDER CONDITION 6, 2026-12-16: "An exception to the measured-budget requirement must not
+  // bypass platform spending limits, communication restrictions, approval requirements or emergency
+  // stops." The guarantee is structural rather than a promise: nothing outside scope.js reads the
+  // table, and the one accessor is called from one place — the initiator's eligibility branch. A
+  // second reader is how an exception would start meaning something broader than it says.
+  //
+  // NOTE, recorded as a choice and not an oversight: office_budget_exceptions is deliberately NOT
+  // in KERNEL_TABLES, so check-office-scope-discipline.js does not enforce this for it. Adding it
+  // there is the stronger mechanism and would also force EXEMPT entries for the two production
+  // validators that name the table; that is a change to a shared structural list, left for a
+  // release that is not already under review. This test is the narrow substitute.
+  const root = path.join(__dirname, '..', '..', '..');
+  const dirs = ['src', 'scripts'];
+  const files = [];
+  const walk = (d) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const f = path.join(d, e.name);
+      if (e.isDirectory()) { if (e.name !== 'node_modules') walk(f); }
+      else if (e.name.endsWith('.js')) files.push(f);
+    }
+  };
+  for (const d of dirs) walk(path.join(root, d));
+
+  const ALLOWED_SQL = new Set([
+    path.join(root, 'src/lib/office/scope.js'),      // the single accessor
+    path.join(root, 'src/lib/office/schema.js'),     // creates it
+    path.join(root, 'src/lib/schema-ready.js'),      // classifies it, in a comment and a string
+  ]);
+  const sqlOffenders = files.filter((f) => {
+    if (ALLOWED_SQL.has(f)) return false;
+    if (f.includes(`${path.sep}scripts${path.sep}`)) return false;   // validators and checks
+    if (f.endsWith('.test.js')) return false;
+    return /\b(FROM|INTO|UPDATE)\s+office_budget_exceptions\b/i.test(fs.readFileSync(f, 'utf8'));
+  });
+  assert.deepStrictEqual(sqlOffenders.map((f) => path.relative(root, f)), [],
+    'these modules write SQL against office_budget_exceptions directly, outside the single accessor');
+
+  const callers = files.filter((f) => !f.endsWith('.test.js')
+    && !f.includes(`${path.sep}scripts${path.sep}`)
+    && f !== path.join(root, 'src/lib/office/scope.js')
+    && /scope\.activeBudgetException\s*\(/.test(fs.readFileSync(f, 'utf8')));
+  assert.deepStrictEqual(callers.map((f) => path.relative(root, f)),
+    ['src/lib/office/initiator.js'],
+    'the exception accessor must be called from the initiator and nowhere else');
 });

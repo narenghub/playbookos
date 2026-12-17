@@ -197,6 +197,94 @@ watchdog.unref?.();
       if (!e.eligible.some((x) => x.objectiveId === exObj)) {
         ok('an EXPIRED exception does not either — the window is evaluated by the database');
       } else bad('an expired exception still funded an objective');
+      // ── FOUNDER-AUTHORIZED SCOPE EXPANSION, 2026-12-16: the conditions, asserted ──
+      //
+      // The founder authorized office_budget_exceptions into K1's AUTHORIZED_COMPANY_ID_TABLES on
+      // the strength of the composite foreign key and company isolation. These assertions are what
+      // make that justification checkable rather than a claim in a comment — if the welding is ever
+      // loosened, this check goes red instead of the authorization quietly becoming untrue.
+
+      // CONDITION 2 — the constraints the authorization rests on exist IN THE LIVE SCHEMA, not just
+      // in the DDL that was reviewed. Read from the catalog, because a migration that silently
+      // skipped a constraint looks identical to one that applied it.
+      const nn = await q(
+        `SELECT column_name, is_nullable FROM information_schema.columns
+          WHERE table_name = 'office_budget_exceptions'
+            AND column_name IN ('company_id','objective_id')
+          ORDER BY column_name`);
+      const allNotNull = nn.rows.length === 2 && nn.rows.every((r) => r.is_nullable === 'NO');
+      if (allNotNull) {
+        ok('company_id and objective_id are both NOT NULL — a MATCH-style FK cannot be evaded by a null');
+      } else bad('the exception table lost a NOT NULL', JSON.stringify(nn.rows));
+
+      const fk = await q(
+        `SELECT conname, pg_get_constraintdef(oid) AS def FROM pg_constraint
+          WHERE conrelid = 'office_budget_exceptions'::regclass AND contype = 'f'
+            AND conname = 'office_budget_exceptions_same_company'`);
+      if (fk.rows.length === 1 && /\(objective_id,\s*company_id\)/i.test(fk.rows[0].def)
+          && /objectives\(id,\s*company_id\)/i.test(fk.rows[0].def.replace(/\s+/g, ' '))) {
+        ok('the composite FK (objective_id, company_id) → objectives(id, company_id) is present');
+      } else bad('the composite FK is missing or no longer composite',
+        JSON.stringify(fk.rows.map((r) => r.def)));
+
+      // CONDITION 3 — cross-company exceptions are refused BY THE DATABASE. Not by the accessor's
+      // WHERE clause, which an application could forget: the insert itself must fail. Proven by
+      // attempting it, in a savepoint, and reading the SQLSTATE.
+      const XCO = uid('co-x');
+      await q(`INSERT INTO companies (id, slug, display_name, status)
+               VALUES ($1,$1,$1,'active')`, [XCO]);
+      ids.companies.push(XCO);
+      // A FRESH objective with no exception of its own. The first version of this probe reused
+      // exObj and got 23505, not 23503: the partial unique index `one_active (objective_id) WHERE
+      // revoked_at IS NULL` still held exObj's row and refused first, so the foreign key was never
+      // reached. A refusal is not evidence for the constraint you meant to test — read the SQLSTATE.
+      const fkObj = await mkObjective({ label: 'fk-probe', budgetUsd: null });
+      // NO SAVEPOINT: this check runs on pooled autocommit connections, where each statement is its
+      // own transaction. A refused INSERT therefore leaves nothing to roll back — and SAVEPOINT
+      // outside a transaction block is itself an error, which is how this was found.
+      let refusedCode = null;
+      try {
+        await q(`INSERT INTO office_budget_exceptions
+                   (id, company_id, objective_id, granted_by, reason, effective_from, effective_to)
+                 VALUES ($1,$2,$3,'naren@fixture.invalid','cross-company attempt',
+                         NOW() - INTERVAL '1 minute', NOW() + INTERVAL '1 hour')`,
+        [uid('ex-x'), XCO, fkObj]);
+      } catch (err) { refusedCode = err.code; }
+      if (refusedCode === '23503') {
+        ok('an exception naming ANOTHER company against this objective is refused by the database (23503)');
+      } else {
+        bad('a cross-company budget exception was NOT refused at the database level',
+          refusedCode === null ? 'the INSERT SUCCEEDED' : `SQLSTATE ${refusedCode}`);
+      }
+
+      // CONDITION 5 — the audit trail is complete and populated: who authorized it, why, the window
+      // it covers, when it was recorded, and — when revoked — who revoked it and why, together.
+      // The revocation CHECK is asserted by attempting a half-recorded revocation.
+      const aud = await q(
+        `SELECT granted_by, reason, effective_from, effective_to, created_at
+           FROM office_budget_exceptions WHERE id = $1`, [exId]);
+      const a0 = aud.rows[0];
+      if (a0 && a0.granted_by && a0.reason && a0.effective_from && a0.effective_to && a0.created_at) {
+        ok('the audit trail records who granted it, why, the effective window and when it was filed');
+      } else bad('the exception audit trail is incomplete', JSON.stringify(a0));
+
+      let halfRevCode = null;
+      try {
+        await q(`UPDATE office_budget_exceptions SET revoked_at = NOW() WHERE id = $1`, [exId]);
+      } catch (err) { halfRevCode = err.code; }
+      // If the CHECK is gone the UPDATE lands, so undo it rather than leaving a half-revoked row
+      // behind for the cleanup proof to trip over. Undoing a write that should have been refused is
+      // not tidying — it keeps the FAILURE reportable instead of cascading into unrelated noise.
+      if (halfRevCode === null) {
+        await q(`UPDATE office_budget_exceptions SET revoked_at = NULL WHERE id = $1`, [exId]);
+      }
+      if (halfRevCode === '23514') {
+        ok('a revocation without a revoker is refused (23514) — revocation cannot be recorded anonymously');
+      } else {
+        bad('an anonymous revocation was accepted',
+          halfRevCode === null ? 'the UPDATE SUCCEEDED' : `SQLSTATE ${halfRevCode}`);
+      }
+
       await q(`DELETE FROM office_budget_exceptions WHERE id = $1`, [exId]);
       await q(`DELETE FROM objectives WHERE id = $1`, [exObj]);
       ids.objectives = ids.objectives.filter((x) => x !== exObj);

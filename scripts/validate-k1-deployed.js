@@ -110,6 +110,24 @@ const AUTHORIZED_COMPANY_ID_TABLES = new Set([
   'office_assignments', 'office_appointments',
   'research_prospects', 'research_outreach',
   'office_workforce',
+  // B2.5a — SPECIFICALLY FOUNDER-AUTHORIZED SCOPE EXPANSION, 2026-12-16. The founder authorized
+  // this ONE named table, in the same narrow form as the entries above, and explicitly not any
+  // weakening of this validator or expansion of any other scope: "I explicitly authorize adding
+  // office_budget_exceptions to K1's AUTHORIZED_COMPANY_ID_TABLES list for the stated composite
+  // foreign key and company-isolation requirement."
+  //
+  // A named, time-bounded, audited exception that lets ONE objective be initiated without a
+  // measured budget. company_id is carried for one reason only — the composite foreign key
+  // `(objective_id, company_id) REFERENCES objectives (id, company_id)`, with both columns NOT
+  // NULL, makes the DATABASE refuse an exception granted for another company's objective. The
+  // column is therefore part of the welding, not a scope filter the application could get wrong.
+  //
+  // WHY THIS LINE EXISTS AT ALL, recorded because the repo has now paid for it three times: the
+  // table was ported without this entry, and a freshly migrated database then read as drift — an
+  // approved change reporting as a security regression. The `shared_mailboxes` entry says the same
+  // thing about the same omission four days apart. The list carries a reason per entry for exactly
+  // this reason.
+  'office_budget_exceptions',
 ]);
 const REAL_CONSTRAINT_CODES = new Set(['23503', '23502', '23514', '23505']);
 const SENTINEL = '__k1_validation_rollback__';
