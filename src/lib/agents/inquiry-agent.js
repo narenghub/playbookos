@@ -56,6 +56,9 @@ const quoteRef = inqId => `QT-${new Date().getUTCFullYear()}-${String(inqId).rep
 // Create a Stripe Payment Link for a one-off charge (the 50% advance). Returns
 // { url, id } or { error }; never throws.
 async function createStripePaymentLink({ amountCents, productName, metadata = {} }) {
+  // Defence in depth (2026-12-16): the switch is checked here too, so no caller — today's or a
+  // future one — can create a live card payment link while card payments are not authorized.
+  if (!cardPaymentLinksEnabled()) return { error: 'card payment links are disabled (PLAYNEXA_CARD_PAYMENT_LINKS)' };
   const key = process.env.STRIPE_SECRET_KEY;
   if (!stripeConfigured()) return { error: 'STRIPE_SECRET_KEY not configured' };
   const form = new URLSearchParams();
@@ -217,7 +220,11 @@ function productType(pricing, molecule) {
   if (pricing) return pricing.gmp_certified ? 'gmp_api' : 'research_chemical';
   const t = String(molecule || '').toLowerCase();
   if (/research grade|\bruo\b|\bcatalyst\b|grubbs|xphos|sphos|phosphine|palladium|pd\(|pt\/|ligand|fmoc-|boc-|cbz-|dicarbonate|malonate|boc2o|reagent|building block/.test(t)) return 'research_chemical';
-  return 'gmp_api';
+  // UNCLASSIFIED, not 'gmp_api' (founder directive 2026-12-16, correct product classification).
+  // With no staff-entered pricing row nothing is known about the product, and the old fallback put
+  // "Pharmaceutical API" on a 2-Aminothiophenol enquiry. Callers treat 'unclassified' as neither
+  // research nor GMP: a neutral label and the broadest qualification questions.
+  return 'unclassified';
 }
 // molecule_name is null whenever the buyer never named a product — a vague
 // "send me your pricing" mail. Interpolating it straight into a subject produced
@@ -247,8 +254,9 @@ async function logMessage(inquiryId, m) {
 // says gmp_certified. productType() FALLS BACK to 'gmp_api' for any unpriced molecule, which is a
 // tone choice, not evidence: on 2026-12-12 that fallback printed "GMP API" for a molecule nobody
 // had sourced (founder directive 2026-12-12 §3).
+const NEUTRAL_PRODUCT_LABEL = 'Product enquiry';
 const labelFor = (pricing, isResearch) => (isResearch ? 'Research Chemical'
-  : (pricing && pricing.gmp_certified ? 'GMP API' : 'Pharmaceutical API'));
+  : (pricing && pricing.gmp_certified ? 'GMP API' : NEUTRAL_PRODUCT_LABEL));
 const productTypeLabelFor = (pricing, molecule) => labelFor(pricing, productType(pricing, molecule) === 'research_chemical');
 // Shared persona + voice for all AI-written inquiry emails.
 const VOICE = `You are writing on behalf of the Abiozen LLC sales team. Write as the company ("we", "Abiozen"), not as a named individual, and never invent an employee name, title or signature. Do not claim to be a person, and do not deny being automated: if the buyer asks whether they are dealing with a person or a system, say plainly that this is Abiozen's automated sales assistant and that a colleague can pick the conversation up.
@@ -338,7 +346,7 @@ function renderEmail({ moleculeName, cas: filedCas, productTypeLabel, bodyHtml, 
 <tr>
 <td><p style="margin:0;font-size:11px;color:#64748b;text-transform:uppercase;letter-spacing:0.5px">Inquiry Reference</p>
 <p style="margin:4px 0 0;font-size:20px;font-weight:700;color:#1B3A6B">${esc(moleculeName)}</p>
-<p style="margin:4px 0 0;font-size:13px;color:#64748b">CAS: ${esc(cas || 'To be confirmed')} &nbsp;|&nbsp; ${esc(productTypeLabel || 'Pharmaceutical API')}</p></td>
+<p style="margin:4px 0 0;font-size:13px;color:#64748b">CAS: ${esc(cas || 'To be confirmed')} &nbsp;|&nbsp; ${esc(productTypeLabel || NEUTRAL_PRODUCT_LABEL)}</p></td>
 <td align="right"><span style="background:#EEF2F7;color:#1B3A6B;padding:6px 14px;border-radius:20px;font-size:12px;font-weight:600">Enquiry received</span></td>
 </tr></table>
 </td></tr>` : '';
@@ -353,7 +361,7 @@ function renderEmail({ moleculeName, cas: filedCas, productTypeLabel, bodyHtml, 
 <!-- Header -->
 <tr><td style="background:linear-gradient(135deg,#1B3A6B 0%,#0D7377 100%);padding:32px 40px;text-align:center">
 <div style="font-family:Arial,sans-serif;font-size:24px;font-weight:700;color:#ffffff;letter-spacing:2px;margin:0 0 4px">ABIOZEN</div>
-<p style="color:rgba(255,255,255,0.85);font-size:13px;margin:0;letter-spacing:1px;text-transform:uppercase">Pharmaceutical API Marketplace</p>
+<p style="color:rgba(255,255,255,0.85);font-size:13px;margin:0;letter-spacing:1px;text-transform:uppercase">Research Chemicals &middot; Specialty Chemicals &middot; APIs</p>
 </td></tr>
 ${hero}
 <!-- Body -->
@@ -604,8 +612,8 @@ async function sendApprovedBuyerEmail({ approvalId, releasedBy, currentCommercia
 // `currentCommercial` is recomputed by the caller from live pricing and compared against the
 // approved terms before the approval is claimed. If a pricing row moved between the decision and
 // the release, this refuses rather than sending the buyer a number nobody approved.
-async function releaseQuote({ approvalId, releasedBy, currentCommercial = null }, deps = {}) {
-  const r = await sendApprovedBuyerEmail({ approvalId, releasedBy, currentCommercial }, deps);
+async function releaseQuote({ approvalId, releasedBy, currentCommercial = null, ctx = null }, deps = {}) {
+  const r = await sendApprovedBuyerEmail({ approvalId, releasedBy, currentCommercial, ctx }, deps);
 
   if (!r.ok) {
     // The status is NOT advanced. A released-but-undelivered quote stays awaiting approval, which
@@ -627,9 +635,69 @@ async function recordDeliveredBuyerEmail(inquiryId, { subject, body, html }) {
   await query(`UPDATE inquiries SET total_emails_sent=COALESCE(total_emails_sent,0)+1, last_email_at=NOW(), updated_at=NOW() WHERE id=$1`, [inquiryId]);
 }
 
+// ── STOREFRONT DELIVERY IS EXACTLY-ONCE (founder directive 2026-12-14 §2) ────
+//
+// The storefront forwards each enquiry through an outbox that RETRIES until it sees a 2xx. A
+// retry after a lost response, or two deliveries racing, used to create a second inquiry (and a
+// second prepared first-response approval), because every receipt minted a fresh UUID.
+//
+// Each storefront delivery now carries `external_ref` ("abiozen:rfq:123"). It is stored on the
+// inquiry, and a PARTIAL UNIQUE INDEX on (source, external_ref) makes the second insert a no-op
+// inside Postgres — atomic under concurrency, not a check-then-insert. The repeat is acknowledged
+// (202) with the original inquiry id, and nothing downstream runs for it: no inbound message, no
+// first-response approval, no WhatsApp, no activity entry.
+//
+// ADDITIVE ONLY. One nullable column and one partial index; existing rows keep NULL and the index
+// ignores them. Deliveries without a ref (inbound email, older storefront builds) behave exactly
+// as before.
+const EXTERNAL_REF_DDL = `
+  ALTER TABLE inquiries ADD COLUMN IF NOT EXISTS external_ref TEXT;
+  CREATE UNIQUE INDEX IF NOT EXISTS uq_inquiries_source_external_ref
+    ON inquiries (source, external_ref) WHERE external_ref IS NOT NULL;
+`;
+const EXTERNAL_REF_RE = /^[A-Za-z0-9:_.-]{1,200}$/;
+const INQUIRY_SOURCES = ['abiozen_form', 'email', 'apollo', 'manual'];
+const inquirySource = (s) => (INQUIRY_SOURCES.includes(s) ? s : 'abiozen_form');
+
+// The same reference with a DIFFERENT enquiry is not a retry: it is a sender bug or a reused id,
+// and acknowledging it would silently drop the second buyer's request. Compared on what the
+// inquiry row stores from the payload.
+function externalRefConflicts(existing, data) {
+  const norm = (v) => (v == null ? '' : String(v).trim().toLowerCase());
+  const diffs = [];
+  if (norm(existing.buyer_email) !== norm(data.buyer_email)) diffs.push('buyer_email');
+  if (norm(existing.molecule_name) !== norm(data.molecule_name)) diffs.push('molecule_name');
+  const qty = Number(data.quantity) || null;
+  const had = existing.quantity_requested == null ? null : Number(existing.quantity_requested);
+  if (qty !== had) diffs.push('quantity');
+  if (qty !== null && (existing.quantity_unit || 'g') !== (data.quantity_unit === 'kg' ? 'kg' : 'g')) {
+    diffs.push('quantity_unit');
+  }
+  if (data.cas_number && norm(existing.cas_number) !== norm(data.cas_number)) diffs.push('cas_number');
+  if (norm(existing.buyer_company) !== norm(data.buyer_company)) diffs.push('buyer_company');
+  return diffs;
+}
+
 // ── Function 1 — receive an inquiry ───────────────────────────────────────────
-async function receiveInquiry(data) {
+//
+// Split in two so the storefront route can RECORD synchronously (and so know, before it
+// acknowledges, whether this is a first delivery, a repeat or a conflict) and run the slow part —
+// the AI first response — in the background, as before.
+//
+// recordInquiry: the row, the inbound message, the spam verdict. Fast; no model call.
+// Returns { id, duplicate, conflict: [fields], spam }.
+async function recordInquiry(data) {
   const molecule = data.molecule_name || null;
+  const source = inquirySource(data.source);
+  const externalRef = data.external_ref || null;
+  if (externalRef !== null && !EXTERNAL_REF_RE.test(externalRef)) {
+    throw Object.assign(new Error('invalid external_ref'), { status: 400 });
+  }
+  if (externalRef !== null) {
+    const seen = (await query(
+      'SELECT * FROM inquiries WHERE source=$1 AND external_ref=$2', [source, externalRef])).rows[0];
+    if (seen) return { id: seen.id, duplicate: true, conflict: externalRefConflicts(seen, data), spam: seen.status === 'spam' };
+  }
   const pricing = await findPricing(molecule, data.cas_number);
   const buyerType = data.buyer_type || classifyBuyer(data.buyer_company, data.buyer_email);
   const qty = Number(data.quantity) || null;
@@ -655,27 +723,46 @@ async function receiveInquiry(data) {
   });
 
   const id = crypto.randomUUID();
-  await query(
+  const params = [id, molecule, data.cas_number || pricing?.cas_number || null, data.buyer_name || null, data.buyer_email || null,
+    data.buyer_company || null, buyerType, data.country || null, data.intended_use || null, qty, unit,
+    priority, source, externalRef];
+  // ON CONFLICT only when a ref is present: a delivery without one never touches the index.
+  const inserted = (await query(
     `INSERT INTO inquiries (id, molecule_name, cas_number, buyer_name, buyer_email, buyer_company, buyer_type,
-       country, intended_use, quantity_requested, quantity_unit, status, priority, source, created_at, updated_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,${verdict.spam ? "'spam'" : "'new'"},$12,$13,NOW(),NOW())`,
-    [id, molecule, data.cas_number || pricing?.cas_number || null, data.buyer_name || null, data.buyer_email || null,
-     data.buyer_company || null, buyerType, data.country || null, data.intended_use || null, qty, unit,
-     priority, ['abiozen_form', 'email', 'apollo', 'manual'].includes(data.source) ? data.source : 'abiozen_form']);
+       country, intended_use, quantity_requested, quantity_unit, status, priority, source, external_ref, created_at, updated_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,${verdict.spam ? "'spam'" : "'new'"},$12,$13,$14,NOW(),NOW())
+     ${externalRef !== null ? 'ON CONFLICT (source, external_ref) WHERE external_ref IS NOT NULL DO NOTHING' : ''}
+     RETURNING id`,
+    params)).rows[0];
+  if (!inserted) {
+    // Lost the race to a concurrent delivery of the same ref. That one owns every side effect.
+    const seen = (await query(
+      'SELECT * FROM inquiries WHERE source=$1 AND external_ref=$2', [source, externalRef])).rows[0];
+    return { id: seen.id, duplicate: true, conflict: externalRefConflicts(seen, data), spam: seen.status === 'spam' };
+  }
 
-  // Log the buyer's inbound message (the form message).
-  if (data.message) await logMessage(id, { direction: 'inbound', sender_name: data.buyer_name, sender_email: data.buyer_email, subject: `Inquiry: ${molecule || 'GMP API'}`, body_text: data.message });
+  // Log the buyer's inbound message (the form message). Best-effort: the inquiry is recorded, and
+  // failing the delivery here would make the sender retry into the duplicate path above.
+  if (data.message) {
+    await logMessage(id, { direction: 'inbound', sender_name: data.buyer_name, sender_email: data.buyer_email, subject: `Inquiry: ${molecule || 'GMP API'}`, body_text: data.message })
+      .catch((e) => console.error(`[inquiry] inbound message not logged for ${id}:`, e.message));
+  }
 
   if (verdict.spam) {
     await logAgentActivity({ agent_name: AGENT, action_type: 'inquiry_spam_blocked', user_id: null,
       reasoning: `Blocked inbound as spam from ${data.buyer_email}: ${verdict.reasons.join(', ')}. No reply sent, no escalation.`,
       source_kpi: 'kpi-sg-sales', output_summary: `inquiry=${id} status=spam reasons=${verdict.reasons.join('|')}`.slice(0, 300) }).catch(() => {});
     console.log(`[inquiry] spam blocked ${data.buyer_email} — ${verdict.reasons.join(', ')}`);
-    return id;
   }
+  return { id, duplicate: false, conflict: [], spam: !!verdict.spam, priority };
+}
 
+// followUpInquiry: what a NEW, non-spam inquiry triggers. Never called for a repeat delivery.
+async function followUpInquiry(id, data, { priority } = {}) {
+  const molecule = data.molecule_name || null;
+  const qty = Number(data.quantity) || null;
+  const unit = data.quantity_unit === 'kg' ? 'kg' : 'g';
   // Immediate first response (satisfies the "within 5 minutes" SLA).
-  const inquiry = (await query('SELECT * FROM inquiries WHERE id=$1', [id])).rows[0];
   await sendFirstResponse(id).catch(e => console.error('[inquiry] first response failed:', e.message));
 
   // WhatsApp Naresh.
@@ -686,9 +773,16 @@ async function receiveInquiry(data) {
       { user_id: naresh.id || null, message_type: 'inquiry' }).catch(() => {});
   }
   await logAgentActivity({ agent_name: AGENT, action_type: 'inquiry_received', user_id: null,
-    reasoning: `New inquiry from ${data.buyer_company || data.buyer_email} for ${molecule} (${priority}).`,
-    source_kpi: 'kpi-sg-sales', output_summary: `inquiry=${id} molecule=${molecule} priority=${priority}` }).catch(() => {});
+    reasoning: `New inquiry from ${data.buyer_company || data.buyer_email} for ${molecule} (${priority || 'medium'}).`,
+    source_kpi: 'kpi-sg-sales', output_summary: `inquiry=${id} molecule=${molecule} priority=${priority || 'medium'}` }).catch(() => {});
   return id;
+}
+
+// The whole receipt, in one call — the contract every other caller (inbound email) relies on.
+async function receiveInquiry(data) {
+  const rec = await recordInquiry(data);
+  if (rec.duplicate || rec.spam) return rec.id;
+  return followUpInquiry(rec.id, data, rec);
 }
 
 // ── Function 2 — first response ───────────────────────────────────────────────
@@ -745,6 +839,8 @@ async function sendFirstResponse(inquiryId) {
   // pricing row a person entered — and that quotation is itself held for approval.
   const askBlock = isResearch
     ? `organisation name, address and website; their role and research application; required purity and documentation (COA, NMR, HPLC); quantity and pack size; delivery country; timeline`
+    : type === 'unclassified'
+    ? `organisation name, address and website; the application (research, development or manufacturing); required purity or specification, and any pharmacopoeial grade; documentation needed (for example COA and SDS); quantity and whether this is a one-off or recurring; delivery country; timeline`
     : `the company's legal name, address and website, and the end user and manufacturing site if different; intended use (research / development / commercial manufacturing); required specification and pharmacopoeial grade (USP / EP / other); documentation needed (COA, DMF or CEP access, other); quantity and whether this is a one-off or recurring; delivery country and any import-licence requirement; timeline`;
   const prompt = `Write a professional first-response email for a chemical/API enquiry received by Abiozen LLC.
 
@@ -973,6 +1069,10 @@ async function handleNegotiation(inquiryId, text) {
 // Stage 6 — acceptance: create a Stripe payment link for the 50% advance and send
 // the secure-payment email. Order creation + team notifications happen on the
 // Stripe webhook (confirmPayment) when the payment actually clears.
+// Exactly 'enabled'. Anything else — unset, 'true', '1', a typo — is off: a switch that money moves
+// through fails closed.
+const cardPaymentLinksEnabled = (env = process.env) => env.PLAYNEXA_CARD_PAYMENT_LINKS === 'enabled';
+
 async function handleAcceptance(inquiryId) {
   const inq = (await query('SELECT * FROM inquiries WHERE id=$1', [inquiryId])).rows[0];
   if (!inq) return { error: 'inquiry not found' };
@@ -986,17 +1086,32 @@ async function handleAcceptance(inquiryId) {
   const ptl = productTypeLabelFor(pricing, inq.molecule_name);
   const qtyStr = `${inq.quantity_requested || ''}${inq.quantity_unit || ''}`;
 
-  // Stripe Payment Link for the 50% advance.
-  const link = await createStripePaymentLink({
-    amountCents: advance * 100,
-    productName: `Abiozen — ${inq.molecule_name} ${qtyStr} — Order ${ref}`,
-    metadata: { inquiry_id: inquiryId, quote_ref: ref, buyer_email: inq.buyer_email || '', molecule_name: inq.molecule_name || '' },
-  });
+  // ── CARD PAYMENT LINKS ARE OFF UNLESS SEPARATELY AUTHORIZED (founder directive 2026-12-16) ──
+  //
+  // A buyer replying "ACCEPTED" used to create a live Stripe Payment Link here automatically, with
+  // PlayNexa's own key — outside Abiozen's card controls (storefront kill switch, pilot buyers and
+  // packs, Stripe business review). No link is created unless PLAYNEXA_CARD_PAYMENT_LINKS is exactly
+  // 'enabled'. Acceptance, the order record, invoicing on payment (markPaymentReceived), non-card
+  // payment collection, reconciliation and fulfilment are unchanged.
+  const cardLinks = cardPaymentLinksEnabled();
+  const link = cardLinks
+    ? await createStripePaymentLink({
+      amountCents: advance * 100,
+      productName: `Abiozen — ${inq.molecule_name} ${qtyStr} — Order ${ref}`,
+      metadata: { inquiry_id: inquiryId, quote_ref: ref, buyer_email: inq.buyer_email || '', molecule_name: inq.molecule_name || '' },
+    })
+    : { url: null, disabled: true };
 
   const orderDetails = `Order details:\n- Molecule: ${inq.molecule_name}${inq.cas_number ? ` (${inq.cas_number})` : ''}\n- Quantity: ${qtyStr}\n- Advance payment (50%): $${advance.toLocaleString()}\n- Balance due before shipment: $${balance.toLocaleString()}\n- Estimated lead time: ${lead} days from payment confirmation`;
-  const security = `Our payment portal is secured by Stripe — your payment information is never stored on our servers. We accept all major credit cards, ACH bank transfer, and wire transfer.`;
+  // Only what is true of the link itself. The old line also promised ACH and wire, which nobody had
+  // configured.
+  const security = 'The payment page is hosted by Stripe; your card details are never stored on our servers.';
   let body, ctaLabel, ctaUrl;
-  if (link.url) {
+  if (!cardLinks) {
+    body = `Dear ${inq.buyer_name || 'Customer'},\n\nThank you for accepting our quotation ${ref}. We will send you a formal invoice for the 50% advance, with payment instructions, so that we can confirm your order.\n\n${orderDetails}\n\nIf you need the invoice addressed to a specific entity or purchase-order number, just reply to this email with the details.\n\nKind regards,\n${REP_NAME}, Abiozen LLC`;
+    ctaLabel = 'Reply to Continue &rarr;';
+    ctaUrl = null;
+  } else if (link.url) {
     body = `Dear ${inq.buyer_name || 'Customer'},\n\nThank you for accepting our quotation. To confirm your order and initiate production, please complete the 50% advance payment via our secure payment portal using the button below.\n\n${orderDetails}\n\n${security}\n\nOnce payment is confirmed, you'll receive an order confirmation within 2 hours and production will begin immediately.\n\nIf you have any questions, just reply to this email.\n\nWarm regards,\n${REP_NAME}\n${REP_TITLE}, Abiozen LLC`;
     ctaLabel = `Pay Now — $${advance.toLocaleString()} &rarr;`;
     ctaUrl = link.url;
@@ -1008,22 +1123,87 @@ async function handleAcceptance(inquiryId) {
   }
   await sendAndLog(inq, { subject: `Payment Instructions — Order ${ref} | Abiozen LLC`, body, productTypeLabel: ptl, ctaLabel, ctaUrl });
 
-  await query(`UPDATE inquiries SET status='payment_link_sent', accepted_at=NOW(), advance_amount=$2, order_value_usd=$3, quote_ref=$4, payment_link_url=$5, updated_at=NOW() WHERE id=$1`,
+  // payment_pending, never payment_link_sent: the email above is only PREPARED (it waits for
+  // approval), so nothing has been sent at this point, and no status may say otherwise.
+  await query(`UPDATE inquiries SET status='payment_pending', accepted_at=NOW(), advance_amount=$2, order_value_usd=$3, quote_ref=$4, payment_link_url=$5, updated_at=NOW() WHERE id=$1`,
     [inquiryId, advance, total, ref, link.url || null]);
 
   // Keep Naresh in the loop that a deal is at the payment stage.
   const naresh = await getNaresh();
   if (naresh.whatsapp_number) await sendWhatsApp(naresh.whatsapp_number,
-    `✅ QUOTE ACCEPTED — ${inq.buyer_name || 'Buyer'} at ${inq.buyer_company || '?'}\nMolecule: ${inq.molecule_name} | Qty: ${qtyStr}\nValue: $${total.toLocaleString()} | Quote ref: ${ref}\nStripe link sent — awaiting 50% advance $${advance.toLocaleString()}${link.error ? `\n⚠️ Stripe link FAILED (${link.error}) — send a link manually` : ''}`,
+    `✅ QUOTE ACCEPTED — ${inq.buyer_name || 'Buyer'} at ${inq.buyer_company || '?'}\nMolecule: ${inq.molecule_name} | Qty: ${qtyStr}\nValue: $${total.toLocaleString()} | Quote ref: ${ref}\n${cardLinks ? (link.url ? 'Card payment link created; email awaiting approval' : `⚠️ Stripe link FAILED (${link.error})`) : 'Card links disabled: invoice the 50% advance'} — awaiting $${advance.toLocaleString()}`,
     { user_id: naresh.id || null, message_type: 'quote_accepted' }).catch(() => {});
 
   await logAgentActivity({ agent_name: AGENT, action_type: 'quote_accepted', user_id: null,
-    reasoning: `Quote accepted: ${inq.buyer_company || inq.buyer_email} — ${inq.molecule_name} ${qtyStr} = $${total.toLocaleString()} (ref ${ref}). Stripe link ${link.url ? 'sent' : 'FAILED: ' + link.error}.`,
-    source_kpi: 'kpi-sg-sales', output_summary: `inquiry=${inquiryId} ref=${ref} total=${total} advance=${advance} stripe=${link.url ? 'ok' : 'err'}` }).catch(() => {});
-  return { accepted: true, ref, total, advance, payment_link: link.url || null, stripe_error: link.error };
+    reasoning: `Quote accepted: ${inq.buyer_company || inq.buyer_email} — ${inq.molecule_name} ${qtyStr} = $${total.toLocaleString()} (ref ${ref}). ${cardLinks ? (link.url ? 'Card payment link created (email awaiting approval).' : 'Card payment link FAILED: ' + link.error) : 'Card payment links disabled; advance to be invoiced.'}`,
+    source_kpi: 'kpi-sg-sales', output_summary: `inquiry=${inquiryId} ref=${ref} total=${total} advance=${advance} card_link=${cardLinks ? (link.url ? 'created' : 'err') : 'disabled'}` }).catch(() => {});
+  return { accepted: true, status: 'payment_pending', ref, total, advance, payment_link: link.url || null,
+    card_links: cardLinks ? 'enabled' : 'disabled', stripe_error: link.error };
 }
 
 // ── Function 4 — generate + send a formal quote ───────────────────────────────
+// ── THE QUOTATION ARITHMETIC, IN ONE PLACE ──────────────────────────────────
+//
+// Extracted unchanged from generateQuote (2026-12-16) so that releasing a quotation can recompute
+// the same figures from LIVE inputs and refuse if they moved since the decision. Two copies of
+// this arithmetic would be two prices waiting to disagree.
+function quoteTerms(inq, pricing) {
+  const qty = Number(inq.quantity_requested) || (pricing.min_quantity_g || 1000) / 1000;
+  const qtyKg = inq.quantity_unit === 'kg' ? qty : qty / 1000;
+  const grams = qtyKg * 1000;
+  // Quantity discount tiers.
+  let mult = 1, tier = 'small';
+  let needsApproval = false;
+  if (grams <= 10) { mult = 1.5; tier = 'sample'; }
+  else if (grams <= 100) { mult = 1.0; tier = 'small'; }
+  else if (grams < 1000) { mult = 0.9; tier = 'medium'; }
+  else { mult = 0.85; tier = 'bulk'; if (qtyKg > 10) needsApproval = true; }
+  const unitPrice = Math.round(Number(pricing.price_per_kg_usd) * mult);
+  const apiTotal = Math.round(unitPrice * qtyKg);
+  const total = apiTotal + DOC_FEE;
+  return { qtyKg, grams, mult, tier, needsApproval, unitPrice, total };
+}
+
+const QUOTE_PAYMENT_TERMS = '50% advance, 50% before shipment';
+
+// ── WHAT A FROZEN QUOTATION WOULD SAY IF IT WERE PREPARED NOW ────────────────
+//
+// Release-time recomputation for releaseBuyerEmail's commercial check. Every field that comes from
+// data is read live (inquiry, pricing row, CAS identity); the fields that are the quotation's own
+// identity — its reference and its validity date — are the frozen ones, and an EXPIRED quotation
+// is refused here rather than released.
+async function currentQuoteCommercial(frozen = {}, inquiryId, { now = new Date() } = {}) {
+  if (!inquiryId) return { ok: false, reason: 'quotation_without_inquiry' };
+  const inq = (await query('SELECT * FROM inquiries WHERE id=$1', [inquiryId])).rows[0];
+  if (!inq) return { ok: false, reason: 'inquiry_not_found' };
+  const validUntil = frozen.valid_until ? String(frozen.valid_until).slice(0, 10) : null;
+  if (!validUntil || validUntil < now.toISOString().slice(0, 10)) {
+    return { ok: false, reason: 'quotation_expired',
+      detail: `the quotation was valid until ${validUntil || 'an unrecorded date'}; prepare a new one` };
+  }
+  const pricing = await findPricing(inq.molecule_name, inq.cas_number);
+  if (!pricing) {
+    return { ok: false, reason: 'pricing_row_missing',
+      detail: 'the pricing row this quotation was computed from no longer resolves' };
+  }
+  const identity = QUOTE_IDENTITY.assessQuoteIdentity({ inquiry: inq, pricing });
+  if (!identity.ok) return { ok: false, reason: `identity_${identity.reason}`, detail: identity.detail };
+  const t = quoteTerms(inq, pricing);
+  const isResearch = productType(pricing, inq.molecule_name) === 'research_chemical';
+  return { ok: true, commercial: {
+    product_name: inq.molecule_name || null,
+    cas_number: identity.cas || null,
+    product_type: isResearch ? 'Research Chemical' : 'GMP API',
+    quantity: t.qtyKg, quantity_unit: 'kg',
+    unit_price: t.unitPrice, total: t.total, currency: 'USD',
+    payment_terms: QUOTE_PAYMENT_TERMS,
+    lead_time_days: pricing.lead_time_days ?? null,
+    valid_until: frozen.valid_until ?? null,
+    quote_ref: frozen.quote_ref ?? null,
+    incoterms: null,
+  } };
+}
+
 async function generateQuote(inquiryId) {
   const inq = (await query('SELECT * FROM inquiries WHERE id=$1', [inquiryId])).rows[0];
   if (!inq) return { error: 'inquiry not found' };
@@ -1048,19 +1228,7 @@ async function generateQuote(inquiryId) {
       identity_unresolved: true, prepared: false, sent: false };
   }
 
-  const qty = Number(inq.quantity_requested) || (pricing.min_quantity_g || 1000) / 1000;
-  const qtyKg = inq.quantity_unit === 'kg' ? qty : qty / 1000;
-  const grams = qtyKg * 1000;
-  // Quantity discount tiers.
-  let mult = 1, tier = 'small';
-  let needsApproval = false;
-  if (grams <= 10) { mult = 1.5; tier = 'sample'; }
-  else if (grams <= 100) { mult = 1.0; tier = 'small'; }
-  else if (grams < 1000) { mult = 0.9; tier = 'medium'; }
-  else { mult = 0.85; tier = 'bulk'; if (qtyKg > 10) needsApproval = true; }
-  const unitPrice = Math.round(Number(pricing.price_per_kg_usd) * mult);
-  const apiTotal = Math.round(unitPrice * qtyKg);
-  const total = apiTotal + DOC_FEE;
+  const { qtyKg, mult, tier, needsApproval, unitPrice, total } = quoteTerms(inq, pricing);
   const validUntil = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
 
   // The quote is a commercial record whose cas_number feeds the customer-visible document, so a
@@ -1138,7 +1306,7 @@ ${signatory}`;
     product_type: isResearch ? 'Research Chemical' : 'GMP API',
     quantity: qtyKg, quantity_unit: 'kg',
     unit_price: unitPrice, total, currency: 'USD',
-    payment_terms: '50% advance, 50% before shipment',
+    payment_terms: QUOTE_PAYMENT_TERMS,
     lead_time_days: pricing.lead_time_days ?? null,
     valid_until: validUntil, quote_ref: ref,
     incoterms: null,
@@ -2022,7 +2190,7 @@ async function getPipeline() {
 }
 
 module.exports = {
-  receiveInquiry, sendFirstResponse, processInboundReply, generateQuote, escalateToHuman,
+  receiveInquiry, recordInquiry, followUpInquiry, EXTERNAL_REF_DDL, externalRefConflicts, sendFirstResponse, processInboundReply, generateQuote, escalateToHuman,
   handleFollowUp, runInquiryAgent, seedMoleculePricing, findPricing, classifyBuyer,
   pollSalesEmailbox, findStock, findDemand, handleAcceptance, markPaymentReceived, getPipeline,
   markShipped, markDelivered, recordBalancePayment,
@@ -2036,4 +2204,5 @@ module.exports = {
   // releaseQuote and sendApprovedBuyerEmail are the only functions here that can reach a buyer.
   sendAndLog, buildBuyerEmail, sendApprovedBuyerEmail, releaseQuote, prepareReviewedReply,
   recordDeliveredBuyerEmail, buyerEmailContext, accountableSignatory,
+  quoteTerms, currentQuoteCommercial, cardPaymentLinksEnabled,
 };
