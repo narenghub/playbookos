@@ -117,6 +117,10 @@ let server = null;
   await IDENTITY.migrateWorkerIdentity(query);
   await LEASES.migrateWorkerTasks(query);
   await AUDIT.migrateWorkerAudit(query);
+  // Persistent agent memory. Without this table the result route's memory write throws and is
+  // swallowed by design, so section 2a would assert nothing — the check would pass while the link
+  // it covers did not exist.
+  await require('../src/lib/office/memory').migrateMemory(query);
   autonomy.resetForTests && autonomy.resetForTests();
 
   const beforeSockets = listeningSockets();
@@ -192,6 +196,363 @@ let server = null;
   if (runRow.state === 'SUCCEEDED' && runRow.trigger === 'worker' && runRow.trigger_detail === W.workerId) {
     ok('the agent_run is SUCCEEDED and attributed to this exact worker identity');
   } else bad('the run is not attributed correctly', JSON.stringify(runRow));
+
+  // ── 2a. OBJECTIVE-SCOPED WORK, AND THE OUTCOME THAT IS REMEMBERED ───────
+  //
+  // Owner decision 2026-12-16: every business task an AI employee executes belongs to an authorized
+  // company AND objective. That rule is what makes the outcome rememberable — office/context.js
+  // reads a company FROM THE RUN, agent_runs welds (objective_id, company_id) to objectives
+  // MATCH FULL, and MATCH FULL rejects any mixed-NULL state, so a run carries both or neither.
+  //
+  // Section 2's echo carries NEITHER, which is why this needs its own fixtures rather than
+  // asserting against t1: a company-less task writes no memory by design, and an assertion placed
+  // on it would report the link broken when it is working.
+  head('2a. objective-scoped execution reaches persistent memory');
+
+  const MEMCO = 'co-runtime-memory';
+  const MEMOBJ = 'obj-runtime-memory';
+  const OTHERCO = 'co-runtime-other';
+  const OTHEROBJ = 'obj-runtime-other';
+  const mkObjective = async (co, obj, slug) => {
+    await query(
+      `INSERT INTO companies (id, slug, display_name, status)
+       VALUES ($1, $2, $3, 'active') ON CONFLICT (id) DO NOTHING`, [co, slug, slug]);
+    await query(
+      `INSERT INTO objectives (id, company_id, objective, priority, autonomy_tier,
+                               approval_policy, status, created_by)
+       VALUES ($1, $2, 'Runtime memory fixture', 'P1', 'bounded', 'all_consequential', 'active',
+               'runtime-check') ON CONFLICT (id) DO NOTHING`, [obj, co]);
+  };
+  await mkObjective(MEMCO, MEMOBJ, 'runtime-memory');
+  await mkObjective(OTHERCO, OTHEROBJ, 'runtime-other');
+
+  // REFUSAL 1 — a company without an objective. The owner's rule, refused by name so the caller is
+  // told which rule it broke rather than receiving a two-column constraint violation.
+  const noObj = await LEASES.enqueueTask(
+    { taskType: 'synthetic.echo', payload: {}, intentKey: 'rt-noobj', companyId: MEMCO }, deps);
+  if (noObj.ok === false && noObj.code === 'no_objective') {
+    ok('a company-scoped task with no objective is refused (no_objective)');
+  } else bad('a company without an objective was accepted', JSON.stringify(noObj));
+
+  // REFUSAL 2 — cross-objective isolation. Another company's objective may not be borrowed, and
+  // this is refused BEFORE the composite FK would catch it, so the message names the boundary.
+  const crossObj = await LEASES.enqueueTask(
+    { taskType: 'synthetic.echo', payload: {}, intentKey: 'rt-crossobj',
+      companyId: MEMCO, objectiveId: OTHEROBJ }, deps);
+  // The refusal now comes from fk_worker_tasks_objective_company rather than from a pre-read: the
+  // scope-discipline rule forbids the worker layer reading `objectives`, and the composite FK already
+  // enforces both halves. Mapped to one named code because "does not exist" and "belongs to someone
+  // else" are the same answer to the caller and are not distinguishable without a kernel read.
+  if (crossObj.ok === false && crossObj.code === 'objective_not_authorized') {
+    ok('one company cannot borrow another company\'s objective (objective_not_authorized)');
+  } else bad('a cross-company objective was accepted', JSON.stringify(crossObj));
+
+  // REFUSAL 3 — an objective that does not exist at all.
+  const ghostObj = await LEASES.enqueueTask(
+    { taskType: 'synthetic.echo', payload: {}, intentKey: 'rt-ghostobj',
+      companyId: MEMCO, objectiveId: 'obj-does-not-exist' }, deps);
+  if (ghostObj.ok === false && ghostObj.code === 'objective_not_authorized') {
+    ok('an objective that does not exist is refused (objective_not_authorized)');
+  } else bad('an unknown objective was accepted', JSON.stringify(ghostObj));
+
+  // THE AUTHORIZED TASK
+  const tOk = await LEASES.enqueueTask(
+    { taskType: 'synthetic.echo', payload: { hello: 'memory' }, intentKey: 'rt-echo-mem',
+      companyId: MEMCO, objectiveId: MEMOBJ }, deps);
+  if (tOk.ok) ok(`an authorized company+objective task was enqueued (${tOk.taskId})`);
+  else bad('the authorized task was refused', JSON.stringify(tOk));
+
+  const rMem = await mkClient().runOnce();
+  if (rMem.did === 'reported' && rMem.status === 'SUCCEEDED') ok('and the worker executed and reported it');
+  else bad('the authorized task did not execute', JSON.stringify(rMem));
+
+  // The run carries BOTH identities — which is what the MATCH FULL weld requires and what makes the
+  // company readable from the run rather than suppliable by a caller.
+  const memRun = await one(
+    `SELECT company_id, objective_id FROM agent_runs WHERE run_id = $1`, [rMem.runId]);
+  if (memRun && memRun.company_id === MEMCO && memRun.objective_id === MEMOBJ) {
+    ok('the execution run carries the verified company AND objective identity');
+  } else bad('the run does not carry both identities', JSON.stringify(memRun));
+
+  const mem = await one(
+    `SELECT id, kind, subject, body, author, company_id FROM agent_memory
+      WHERE company_id = $1 ORDER BY created_at DESC LIMIT 1`, [MEMCO]);
+  if (mem && mem.kind === 'outcome') ok(`the outcome was remembered as kind=outcome (${mem.id})`);
+  else bad('no outcome memory was written for the executed task', JSON.stringify(mem));
+
+  if (mem && mem.author === `agent:worker:${W.workerId}`) {
+    ok('and it is attributed to the worker that executed it, not to whoever assigned the task');
+  } else bad('the memory is not attributed to the executing worker', JSON.stringify(mem && mem.author));
+
+  if (mem && mem.subject === 'synthetic.echo') {
+    ok('and its subject is the task type, so a later task can recall it by what was done');
+  } else bad('the memory does not name the kind of work', JSON.stringify(mem && mem.subject));
+
+  // REQUIREMENT 7 — a diagnostic task writes NO company-scoped memory. Section 2's echo carried
+  // neither identity; this is the control that the route is not simply writing a memory for
+  // everything, which would mean memories escaping their isolation boundary.
+  const unscoped = await one(`SELECT COUNT(*)::int AS n FROM agent_memory WHERE company_id IS NULL`);
+  const otherCo = await one(
+    `SELECT COUNT(*)::int AS n FROM agent_memory WHERE company_id = $1`, [OTHERCO]);
+  if (Number(unscoped.n) === 0 && Number(otherCo.n) === 0) {
+    ok('a diagnostic task wrote no memory, and no memory reached the other company');
+  } else bad(`memory escaped its boundary (null-company ${unscoped.n}, other-company ${otherCo.n})`);
+
+  // REQUIREMENT 6 — a SUBSEQUENT authorized task retrieves it, through the module's own accessor and
+  // a context resolved from a run, not by knowing the table.
+  const tNext = await LEASES.enqueueTask(
+    { taskType: 'synthetic.echo', payload: { hello: 'again' }, intentKey: 'rt-echo-mem-2',
+      companyId: MEMCO, objectiveId: MEMOBJ }, deps);
+  const rNext = await mkClient().runOnce();
+  if (tNext.ok && rNext.did === 'reported') ok('a subsequent authorized task executed under the same objective');
+  else bad('the subsequent task did not execute', JSON.stringify({ tNext, rNext }));
+
+  const MEMORY = require('../src/lib/office/memory');
+  const CONTEXT = require('../src/lib/office/context');
+  let recalled = null;
+  try {
+    const ctx2 = await CONTEXT.resolveCompanyContext({ runId: rNext.runId }, { query });
+    recalled = await MEMORY.recall(ctx2, { query: 'executed', kind: 'outcome', limit: 10 }, { query });
+  } catch (e) { recalled = { error: e.message }; }
+  const rows = Array.isArray(recalled) ? recalled : (recalled && recalled.rows) || [];
+  // The accessor returns camelCase (companyId), not the column name. Asserting company_id here
+  // reported 'could not recall' while the rows were right there in the failure payload.
+  if (rows.length >= 1 && rows.some((r) => r.companyId === MEMCO)) {
+    ok(`and it recalls the earlier outcome through the memory accessor (${rows.length} row(s))`);
+  } else bad('a subsequent task could not recall the outcome', JSON.stringify(recalled).slice(0, 220));
+
+  // REQUIREMENT 8 — duplicate outcome handling. The same run reported TWICE must not become two
+  // memories of one event. Signed and sent exactly as a worker would, because the guard being
+  // tested lives in the route and not in submitResult.
+  const beforeDup = await one(
+    `SELECT COUNT(*)::int AS n FROM agent_memory WHERE company_id = $1`, [MEMCO]);
+  const dupBody = { runId: rNext.runId, status: 'SUCCEEDED', output: { echoed: 'again' } };
+  const dupRaw = JSON.stringify(dupBody);
+  const dupReq = { workerId: W.workerId, method: 'POST', path: '/api/worker/result',
+    timestamp: String(Date.now()), // 16 bytes: auth.js requires exactly 32 lowercase hex characters, and 12 bytes gave 24 —
+    // caught by the non-vacuity control below rather than by the unchanged count above.
+    nonce: require('crypto').randomBytes(16).toString('hex'),
+    body: dupRaw };
+  const dupHeaders = require('../src/lib/worker/auth').signRequest(W.secret, dupReq);
+  const dupRes = await fetch(`${baseUrl}/api/worker/result`,
+    { method: 'POST', headers: { ...dupHeaders, 'content-type': 'application/json' }, body: dupRaw });
+  const dupJson = await dupRes.json().catch(() => null);
+  const afterDup = await one(
+    `SELECT COUNT(*)::int AS n FROM agent_memory WHERE company_id = $1`, [MEMCO]);
+  if (Number(afterDup.n) === Number(beforeDup.n)) {
+    ok(`a duplicate report writes no second memory (${afterDup.n} before and after, `
+      + `response ${dupRes.status} ${JSON.stringify(dupJson).slice(0, 120)})`);
+  } else bad(`re-reporting one run produced another memory (${beforeDup.n} -> ${afterDup.n})`,
+    JSON.stringify(dupJson).slice(0, 200));
+  // NON-VACUITY: an unchanged count proves nothing if the request never authenticated. A duplicate
+  // report must be ACCEPTED and recognised as a duplicate, not rejected at the door.
+  if (dupRes.status === 200 && dupJson && dupJson.duplicate === true) {
+    ok('and the duplicate was accepted and recognised as one, so the count above is not vacuous');
+  } else bad(`the duplicate report did not reach the duplicate guard (HTTP ${dupRes.status})`,
+    JSON.stringify(dupJson).slice(0, 200));
+
+  // ── 2b. A LOST MEMORY WRITE IS OBSERVABLE AND RECOVERABLE ───────────────
+  //
+  // The result route writes memory OUTSIDE the transaction and NON-FATALLY, on purpose: the result
+  // is already committed, and a memory write that could roll it back would trade a durable outcome
+  // for a note about it. The owner asked the right question about that trade — is a failed write
+  // silently lost?
+  //
+  // It is not, and this is the proof rather than the claim. Every input is retained independently:
+  // agent_runs holds the company and objective, worker_tasks the task type, worker_results the
+  // status. remember() stamps source_run_id, so the gap is EXACTLY detectable — not inferred from a
+  // log line — and recovery re-derives the row through the same accessor.
+  //
+  // The console.error in the route remains the immediate signal. What is asserted here is that the
+  // signal is not the only trace.
+  head('2b. a lost memory write is detectable and repairable, not silently lost');
+
+  const gapSql = `
+    SELECT r.run_id, r.company_id, r.objective_id, t.task_type
+      FROM agent_runs r
+      JOIN worker_tasks t ON t.intent_key = r.intent_key
+     WHERE r.trigger = 'worker' AND r.state = 'SUCCEEDED'
+       AND r.company_id IS NOT NULL AND r.objective_id IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM agent_memory m
+                        WHERE m.source_run_id = r.run_id::text AND m.superseded_at IS NULL)`;
+  // ::text because agent_memory.source_run_id is TEXT and agent_runs.run_id is UUID. Postgres
+  // refuses the comparison outright rather than coercing, which is how this was found.
+
+  const cleanGaps = await query(gapSql);
+  if (cleanGaps.rows.length === 0) {
+    ok('with every outcome remembered, the reconciliation query reports no gap');
+  } else bad(`${cleanGaps.rows.length} executed run(s) already have no memory`,
+    JSON.stringify(cleanGaps.rows[0]));
+
+  // MUTATION CONTROL — remove one memory and prove the query SEES it. Without this the clean result
+  // above is indistinguishable from a query that can never find anything.
+  const victim = await one(
+    `SELECT id, source_run_id FROM agent_memory
+      WHERE company_id = $1 AND source_run_id IS NOT NULL ORDER BY created_at DESC LIMIT 1`, [MEMCO]);
+  if (!victim) {
+    bad('no memory row carries a source run, so the reconciliation query cannot key on anything');
+  } else {
+    await query(`DELETE FROM agent_memory WHERE id = $1`, [victim.id]);
+    const withGap = await query(gapSql);
+    const found = withGap.rows.find((r) => r.run_id === victim.source_run_id);
+    if (found) {
+      ok(`a deleted memory is DETECTED as a gap against its run (${found.run_id.slice(0, 8)}…)`);
+    } else bad('the reconciliation query did not see the missing memory',
+      JSON.stringify(withGap.rows).slice(0, 200));
+
+    // RECOVERY — re-derived from the retained facts, through the same accessor and a context
+    // resolved from the run. Nothing is reconstructed by hand and no new write path exists.
+    let repaired = null;
+    try {
+      const rctx = await CONTEXT.resolveCompanyContext({ runId: victim.source_run_id }, { query });
+      repaired = await MEMORY.remember(rctx, {
+        kind: 'outcome',
+        subject: found ? found.task_type : 'worker task',
+        body: `Recovered: a worker executed ${found ? found.task_type : 'a task'} and reported `
+          + 'SUCCEEDED; the original memory write did not land.',
+        author: `agent:worker:${W.workerId}`,
+        confidence: 'stated',
+      }, { query });
+    } catch (e) { repaired = { error: e.message }; }
+
+    if (repaired && repaired.id) ok(`and it is repairable from the retained facts (${repaired.id})`);
+    else bad('the memory could not be re-derived', JSON.stringify(repaired).slice(0, 200));
+
+    const afterRepair = await query(gapSql);
+    if (!afterRepair.rows.some((r) => r.run_id === victim.source_run_id)) {
+      ok('and the gap closes once it is repaired, so the query is the whole loop');
+    } else bad('the gap persisted after repair');
+
+    // IDEMPOTENT RECOVERY. uq on (source_run_id, subject) for live rows means a repair run twice
+    // cannot double-count an outcome — which is what makes an unattended sweep safe to write later.
+    let second = null;
+    try {
+      const rctx2 = await CONTEXT.resolveCompanyContext({ runId: victim.source_run_id }, { query });
+      second = await MEMORY.remember(rctx2, {
+        kind: 'outcome',
+        subject: found ? found.task_type : 'worker task',
+        body: 'Recovered again — this must not become a second memory of one outcome.',
+        author: `agent:worker:${W.workerId}`,
+        confidence: 'stated',
+      }, { query });
+    } catch (e) { second = { refused: e.message }; }
+    const liveForRun = await one(
+      `SELECT COUNT(*)::int AS n FROM agent_memory
+        WHERE source_run_id = $1 AND superseded_at IS NULL`, [victim.source_run_id]);
+    if (Number(liveForRun.n) === 1) {
+      ok(`repeating the repair leaves exactly one live memory for that run `
+        + `(${second && second.refused ? 'refused' : 'deduplicated'})`);
+    } else bad(`repeating the repair produced ${liveForRun.n} live memories for one run`,
+      JSON.stringify(second).slice(0, 200));
+  }
+
+  // ── 2c. THE LOOP RUNS ITSELF ────────────────────────────────────────────
+  //
+  // Owner directive 2026-12-16: the agent scheduler initiates, the worker executes, the office
+  // remembers, and the next task follows — without founder intervention. Sections 2a and 2b proved
+  // the middle of that chain with tasks this check enqueued by hand. This proves the START is a
+  // schedule and not a person.
+  //
+  // THE OBJECTIVE NEEDS A TIER AND A BUDGET. initiator.AUTHORIZED_TIER is 'supervised', not
+  // 'bounded', and an objective with no finite budget is SKIPPED rather than funded (B2.5a). The
+  // 2a fixture is 'bounded' with no budget, so it is deliberately NOT eligible — which is why this
+  // section makes its own, and why that is worth knowing before expecting a live objective to be
+  // picked up.
+  head('2c. a schedule starts the work, and the queue governs what it may start');
+
+  const CYCLE = require('../src/lib/office/worker-cycle');
+  const CYCCO = 'co-runtime-cycle';
+  const CYCOBJ = 'obj-runtime-cycle';
+  await query(
+    `INSERT INTO companies (id, slug, display_name, status)
+     VALUES ($1,'runtime-cycle','Runtime Cycle','active') ON CONFLICT (id) DO NOTHING`, [CYCCO]);
+  await query(
+    `INSERT INTO objectives (id, company_id, objective, priority, autonomy_tier, approval_policy,
+                             status, budget_usd, created_by)
+     VALUES ($1,$2,'Runtime cycle fixture','P1','supervised','all_consequential','active',25.00,
+             'runtime-check') ON CONFLICT (id) DO NOTHING`, [CYCOBJ, CYCCO]);
+
+  const cyc1 = await CYCLE.runWorkerCycle({ companyId: CYCCO }, { query });
+  if (cyc1.ok && cyc1.queued.length === 1 && cyc1.queued[0].objectiveId === CYCOBJ) {
+    ok(`the schedule initiated the objective and queued its task (${cyc1.queued[0].taskId})`);
+  } else bad('the cycle did not queue work for an eligible objective', JSON.stringify(cyc1).slice(0, 300));
+
+  // The queued task carries BOTH identities, so its outcome will be rememberable — the whole point
+  // of routing initiation through the governed queue rather than straight at the worker.
+  if (cyc1.queued.length === 1) {
+    const qt = await one(
+      `SELECT company_id, objective_id, task_type, workflow FROM worker_tasks WHERE id = $1`,
+      [cyc1.queued[0].taskId]);
+    if (qt && qt.company_id === CYCCO && qt.objective_id === CYCOBJ
+        && qt.task_type === CYCLE.CYCLE_TASK_TYPE) {
+      ok(`and it is company- and objective-scoped, of the least consequential type (${qt.task_type})`);
+    } else bad('the queued task is not properly scoped', JSON.stringify(qt));
+  }
+
+  // DUPLICATE PREVENTION IS STRUCTURAL. A second firing on the same business day must decline, and
+  // it must decline because the DATABASE declined it — uq_worker_tasks_intent over a derived
+  // business-day intent key — not because this module remembered to look.
+  const cyc2 = await CYCLE.runWorkerCycle({ companyId: CYCCO }, { query });
+  const declinedOrIdle = cyc2.ok
+    && cyc2.queued.length === 0
+    && (cyc2.declined.length === 1 || cyc2.duplicateRuns >= 1);
+  if (declinedOrIdle) {
+    ok(`a second firing the same business day queues nothing `
+      + `(declined=${cyc2.declined.length} duplicateRuns=${cyc2.duplicateRuns})`);
+  } else bad('a second firing queued a second task for one objective',
+    JSON.stringify(cyc2).slice(0, 300));
+
+  // THE KILL SWITCH STOPS THE LOOP AT ITS SOURCE. Not only at claim — a halt must also stop work
+  // being queued, or the halt merely defers it to the moment the halt lifts.
+  await query(
+    `INSERT INTO autonomy_stops (scope_type, scope_key, reason, set_by)
+     VALUES ('capability','worker.execute','runtime check: the loop must refuse','runtime-check')
+     ON CONFLICT (scope_type, scope_key) DO UPDATE SET reason = EXCLUDED.reason`);
+  if (autonomy.resetForTests) autonomy.resetForTests();
+  const cycStopped = await CYCLE.runWorkerCycle({ companyId: CYCCO }, { query });
+  if (!cycStopped.ok && cycStopped.code === 'worker_execution_stopped') {
+    ok(`a STOP on capability:worker.execute refuses the cycle at its source (${cycStopped.stoppedBy})`);
+  } else bad('the cycle ran while worker execution was stopped', JSON.stringify(cycStopped).slice(0, 220));
+  await query(`DELETE FROM autonomy_stops WHERE scope_type='capability' AND scope_key='worker.execute'`);
+  if (autonomy.resetForTests) autonomy.resetForTests();
+
+  // AUTOMATIC RECONCILIATION, through the scheduled function rather than by hand. 2b proved the
+  // query and the repair; this proves the thing the cron actually calls does both.
+  const victim2 = await one(
+    `SELECT id, source_run_id FROM agent_memory
+      WHERE company_id = $1 AND source_run_id IS NOT NULL ORDER BY created_at DESC LIMIT 1`, [MEMCO]);
+  if (victim2) {
+    await query(`DELETE FROM agent_memory WHERE id = $1`, [victim2.id]);
+    const rec = await CYCLE.reconcileMemory({}, { query });
+    const closed = await one(
+      `SELECT COUNT(*)::int AS n FROM agent_memory
+        WHERE source_run_id = $1 AND superseded_at IS NULL`, [victim2.source_run_id]);
+    if (rec.ok && rec.repaired >= 1 && Number(closed.n) === 1) {
+      ok(`scheduled reconciliation found ${rec.found} gap(s) and repaired ${rec.repaired}`);
+    } else bad('scheduled reconciliation did not repair the gap',
+      JSON.stringify({ rec, live: closed.n }).slice(0, 240));
+
+    // Running it twice must not double-count: the unique index refuses, which is what makes an
+    // unattended sweep safe rather than merely convenient.
+    const rec2 = await CYCLE.reconcileMemory({}, { query });
+    const still = await one(
+      `SELECT COUNT(*)::int AS n FROM agent_memory
+        WHERE source_run_id = $1 AND superseded_at IS NULL`, [victim2.source_run_id]);
+    if (rec2.ok && Number(still.n) === 1) {
+      ok('and running it again leaves exactly one live memory for that run');
+    } else bad(`a second reconciliation produced ${still.n} live memories`, JSON.stringify(rec2).slice(0, 200));
+  } else bad('no memory with a source run to reconcile');
+
+  // CLEAN UP WHAT THIS SECTION QUEUED, BY ID. Section 4 claims from the queue generically, so a
+  // task left sitting here is one it will claim instead of its own fixture — which is exactly what
+  // happened the first time this section ran. Delete only the ids recorded above.
+  const cycleTaskIds = cyc1.queued.map((q) => q.taskId);
+  for (const tid of cycleTaskIds) await query(`DELETE FROM worker_tasks WHERE id = $1`, [tid]);
+  const leftOver = await one(
+    `SELECT COUNT(*)::int AS n FROM worker_tasks WHERE id = ANY($1)`, [cycleTaskIds]);
+  if (Number(leftOver.n) === 0) {
+    ok(`and the ${cycleTaskIds.length} task(s) it queued are removed, so later sections claim their own`);
+  } else bad(`${leftOver.n} cycle task(s) survived cleanup`);
 
   // ── 3. NO INBOUND SOCKET ────────────────────────────────────────────────
   head('3. the worker opens no listening socket');

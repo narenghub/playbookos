@@ -209,15 +209,29 @@ watchdog.unref?.();
     await q(`INSERT INTO companies (id, slug, display_name, status) VALUES ($1,$1,$1,'active')`, [CO]);
     ids.companies.push(CO);
 
+    // An OBJECTIVE, because 2026-12-16 a company-scoped task belongs to one: enqueueTask refuses a
+    // company without an objective and agent_runs welds (objective_id, company_id) to objectives
+    // MATCH FULL. Without this the two tasks below were refused, nothing was claimable, and this
+    // section reported that a capability-less worker "claimed restricted work" — a false alarm whose
+    // real cause was an un-enqueued fixture. Recorded because the failure named the wrong thing.
+    const OBJ = uid('obj');
+    await q(
+      `INSERT INTO objectives (id, company_id, objective, priority, autonomy_tier, approval_policy,
+                               status, created_by)
+       VALUES ($1,$2,'capability authority fixture','P2','bounded','all_consequential','active',
+               'check-worker-capability-authority')`, [OBJ, CO]);
+
     const guiTask = await LEASES.enqueueTask({
       taskType: 'desktop.capture_once', payload: {}, intentKey: uid('gui'),
-      companyId: CO, workflow: 'wcap',
+      companyId: CO, objectiveId: OBJ, workflow: 'wcap',
     }, deps);
+    if (!guiTask.ok) bad('the GUI fixture was not enqueued', JSON.stringify(guiTask));
     ids.tasks.push(guiTask.taskId);
     const hwTask = await LEASES.enqueueTask({
       taskType: 'synthetic.crash_test', payload: {}, intentKey: uid('hw'),
-      companyId: CO, workflow: 'wcap',
+      companyId: CO, objectiveId: OBJ, workflow: 'wcap',
     }, deps);
+    if (!hwTask.ok) bad('the hardware fixture was not enqueued', JSON.stringify(hwTask));
     ids.tasks.push(hwTask.taskId);
 
     // The capability-less worker: may claim neither.

@@ -732,6 +732,23 @@ const SCHEMA_STEPS = [
     required: true,
     run: (q) => require('./m76/schema').migrate({ query: q }),
   },
+  {
+    // ── PERSISTENT AGENT MEMORY ───────────────────────────────────────────
+    //
+    // `agent_memory`. The module was ported with the worker surface and authorized for reuse on
+    // 2026-12-09, and until this step it was DORMANT: nothing created its table, so nothing could
+    // write or read it. The office schema has no memory of its own, so "persistent memory" did not
+    // exist on this branch in any form.
+    //
+    // It is part of the acceptance chain — execution, outcome, persistent memory, next task — so a
+    // worker that reports an outcome nothing remembers breaks the chain one link before the end.
+    //
+    // AFTER the office kernel, because its DDL references `companies` and treats 42P01 as fatal
+    // rather than ignorable: a missing dependency here is a real failure, not an idempotent re-run.
+    name: 'persistent agent memory',
+    required: true,
+    run: (q) => require('./office/memory').migrateMemory(q),
+  },
 
   {
     // LAST on purpose, and it stays last through every merge. This creates the table boot reads to

@@ -584,6 +584,63 @@ if (!COMMERCIAL_DISCOVERY_ACTIVATED) {
   }));
 }
 
+// ── THE AUTONOMOUS WORKER CYCLE ─────────────────────────────────────────────
+//
+// Owner directive 2026-12-16: connect the agent scheduler to the governed worker queue so agents
+// initiate, execute, remember and continue their work without founder intervention.
+//
+// Gated OFF by default, for the same reason as the harvest and the discovery pass above: server.js
+// runs in BOTH environments, so an ungated cron.schedule would begin queueing executable work in
+// production the moment it deployed. The flag is how an environment acquires the loop deliberately
+// rather than by deployment.
+//
+// What the flag does NOT do is make the loop safe — that is worker-cycle.js's job. It refuses while
+// `capability:worker.execute` is stopped, refuses when that stop cannot be READ, queues at most one
+// task per objective per business day (arbitrated by uq_worker_tasks_intent, not by a check), and
+// caps how many objectives one firing may queue for.
+const WORKER_CYCLE_ACTIVATED = process.env.WORKER_CYCLE_ACTIVATED === '1';
+if (!WORKER_CYCLE_ACTIVATED) {
+  console.log('[CRON] autonomous worker cycle NOT SCHEDULED — set WORKER_CYCLE_ACTIVATED=1 to '
+    + 'authorize it. It also needs at least one ACTIVE objective at the SUPERVISED autonomy '
+    + 'tier (initiator.AUTHORIZED_TIER — a bounded-tier objective is skipped as '
+    + 'autonomy_tier_not_supervised) with a finite budget_usd, or an active budget exception. '
+    + 'The initiator skips anything else rather than funding it, and says which reason.');
+} else {
+  console.log('[CRON] autonomous worker cycle ACTIVE — hourly at :20, reconciliation at :50.');
+  // HOURLY, not daily, and that is safe because the intent key is a BUSINESS DAY slot: the first
+  // firing of a day queues, and the rest decline as duplicates and say so. Hourly means an objective
+  // activated at midday is picked up the same afternoon instead of the following morning.
+  cron.schedule('20 * * * *', withAlerts('office-worker-cycle', async () => {
+    const { runWorkerCycle } = require('./src/lib/office/worker-cycle');
+    const r = await runWorkerCycle({}, { query });
+    if (!r.ok) {
+      // A STOP is a correct outcome, not an alert. Raising here would page the owner about the kill
+      // switch doing exactly what he set it to do.
+      console.log(`[CRON] worker cycle did not run — ${r.code}${r.stoppedBy ? ` (${r.stoppedBy})` : ''}`);
+      return;
+    }
+    console.log(`[CRON] worker cycle — considered=${r.considered} initiated=${r.initiated} `
+      + `queued=${r.queued.length} declined=${r.declined.length} refused=${r.refused.length} `
+      + `skipped=${r.skipped.length}`);
+    // Refusals are printed individually: a governance refusal that only appears as a count is a
+    // refusal nobody reads.
+    for (const f of r.refused) console.log(`[CRON]   refused ${f.objectiveId}: ${f.reason}`);
+  }));
+
+  // Thirty minutes after the cycle, so a memory the route failed to write is repaired before the
+  // next firing rather than a day later. Idempotent by the unique index on (source_run_id, subject),
+  // which is what makes an unattended sweep safe rather than merely convenient.
+  cron.schedule('50 * * * *', withAlerts('office-memory-reconcile', async () => {
+    const { reconcileMemory } = require('./src/lib/office/worker-cycle');
+    const r = await reconcileMemory({}, { query });
+    if (!r.ok) throw new Error(`${r.code}: ${r.detail}`);
+    if (r.found === 0) return;          // the ordinary case; silence is correct
+    console.log(`[CRON] memory reconciliation — gaps=${r.found} repaired=${r.repaired} `
+      + `failed=${r.failed.length}`);
+    for (const f of r.failed) console.log(`[CRON]   not repaired ${f.runId}: ${f.reason}`);
+  }));
+}
+
 // Weekdays 7:00 AM CST: Command Center briefing to admin.
 cron.schedule('0 7 * * 1-5', withAlerts('daily-7cst-command-center-briefing', async () => {
   console.log('[CRON] Daily briefing starting...');

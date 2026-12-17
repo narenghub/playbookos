@@ -76,6 +76,9 @@ async function migrateWorkerTasks(query) {
   // `companies`, which this migrator may not have seen yet, and `synthetic_only` is on
   // `worker_identities`, which migrateOffice may not have seen. Whichever runs last completes it.
   await require('./synthetic-isolation').installSyntheticIsolation(query);
+  // Objective identity, and the composite weld to objectives(id, company_id). Same both-ends
+  // pattern: it installs the column always and the constraint only where `objectives` exists.
+  await SCHEMA.installObjectiveIdentity(query);
   return { ok: true, statements: SCHEMA.DDL.length };
 }
 
@@ -90,7 +93,8 @@ async function migrateWorkerTasks(query) {
  * a row could be inserted by something that bypassed this function.
  */
 async function enqueueTask({
-  taskType, payload = {}, intentKey, companyId = null, workflow = null, createdBy = null,
+  taskType, payload = {}, intentKey, companyId = null, objectiveId = null, workflow = null,
+  createdBy = null,
 } = {}, deps = {}) {
   if (!TYPES.isKnown(taskType)) {
     return refuse('unknown_task_type',
@@ -143,13 +147,59 @@ async function enqueueTask({
     }
   }
 
+  // ── A COMPANY'S WORK BELONGS TO AN OBJECTIVE ────────────────────────────
+  //
+  // Owner decision 2026-12-16: every business task an AI employee executes must belong to an
+  // authorized company AND objective. Refused by name here as well as by the composite FK, because
+  // the constraint reports two columns and a reader needs to be told which rule they broke.
+  //
+  // This is also what makes the outcome rememberable. office/context.js reads a company FROM THE RUN
+  // and takes no company parameter, and agent_runs welds (objective_id, company_id) to objectives
+  // MATCH FULL — so a run may carry a company only if it also carries an objective. A task with a
+  // company and no objective produced a run with neither, and an outcome nothing could remember.
+  //
+  // Placed OUTSIDE the company-validation block above, deliberately: the first version of this sat
+  // after a `return` inside the not-active branch, where it was dead code, and the task reached the
+  // INSERT and died on the foreign key instead of being refused by name. node --check cannot see
+  // that; running it could.
+  if (companyId && !objectiveId) {
+    return refuse('no_objective',
+      `company ${companyId} was named without an objective. A task that touches a company's data is `
+      + 'that company\'s business and belongs to one of its objectives; a diagnostic task that '
+      + 'concerns nobody\'s data names neither.');
+  }
+
+  // ── WHY THE OBJECTIVE IS NOT VERIFIED BY A QUERY HERE ───────────────────
+  //
+  // The first version read `objectives` to check the objective exists and belongs to this company,
+  // so the refusal could be named. check-office-scope-discipline.js refused that, correctly: kernel
+  // tables are reached only through src/lib/office/scope.js, because "a predicate written at the
+  // call site is a predicate somebody can forget." Routing the worker layer into the office accessor
+  // to ask one question would have been the other way to satisfy it, and a worse one — it puts a
+  // kernel dependency inside the worker module for a check the DATABASE already performs.
+  //
+  // fk_worker_tasks_objective_company enforces both halves: MATCH FULL rejects a company without an
+  // objective, and the composite target means the objective must belong to THAT company. So the
+  // constraint is the check, and the catch below turns its violation into a named refusal rather
+  // than an exception — which is what the query was really for.
   const id = newTaskId();
   try {
     await q(deps)(
-      `INSERT INTO ${SCHEMA.TABLES.tasks} (id, task_type, payload, intent_key, company_id, workflow, created_by)
-       VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7)`,
-      [id, taskType, JSON.stringify(payload), String(intentKey), companyId, workflow, createdBy]);
+      `INSERT INTO ${SCHEMA.TABLES.tasks}
+         (id, task_type, payload, intent_key, company_id, objective_id, workflow, created_by)
+       VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7, $8)`,
+      [id, taskType, JSON.stringify(payload), String(intentKey), companyId, objectiveId,
+        workflow, createdBy]);
   } catch (e) {
+    if (/fk_worker_tasks_objective_company/.test(e.message)) {
+      // The database refused the pairing. Named here so the caller is told which rule it broke
+      // instead of receiving a constraint string: either the objective does not exist, or it
+      // belongs to another company. Both are the same answer to the caller — this task is not
+      // authorized for that objective — and neither is distinguishable without a kernel read.
+      return refuse('objective_not_authorized',
+        `objective ${objectiveId} is not an objective of company ${companyId}. A task may not name `
+        + 'an objective that does not exist, nor borrow another company\'s.');
+    }
     if (/uq_worker_tasks_intent/.test(e.message)) {
       return refuse('duplicate_intent',
         'a task already exists for that intent key; two tasks sharing one would be serialised '
@@ -255,7 +305,7 @@ async function claimTask({ workerId, taskId = null, overrideReason = null } = {}
   // one must be seen and named, not quietly skipped, because it is a defect in the queue and not a
   // routing decision. Hence: claimable types, OR anything the registry does not know.
   const pick = await query(
-    `SELECT id, task_type, payload, intent_key, company_id, workflow
+    `SELECT id, task_type, payload, intent_key, company_id, objective_id, workflow
        FROM ${SCHEMA.TABLES.tasks}
       WHERE state = 'PENDING' AND cancel_requested_at IS NULL
         AND (task_type = ANY($2) OR NOT (task_type = ANY($3)))
@@ -370,16 +420,44 @@ async function claimTask({ workerId, taskId = null, overrideReason = null } = {}
   const predecessor = last ? last.run_id : null;
   const runId = crypto.randomUUID();
   const ceiling = TYPES.ceilingFor(task.task_type);
+  // BOTH identities, or neither — the MATCH FULL rule below. enqueueTask already refuses a company
+  // without an objective, so this also covers rows written before that rule existed: a legacy task
+  // with a company and no objective still claims and executes, it simply carries no office identity
+  // on its run and therefore writes no memory. Refusing to execute it would break work that was
+  // legitimate when it was created.
+  const officeScoped = Boolean(task.company_id && task.objective_id);
   try {
     await query(
+      // ── THE RUN CARRIES BOTH IDENTITIES, OR NEITHER ──────────────────────
+      //
+      // agent_runs is welded by fk_agent_runs_objective_company:
+      //   FOREIGN KEY (objective_id, company_id) REFERENCES objectives (id, company_id) MATCH FULL
+      // MATCH FULL rejects any mixed-NULL state in BOTH directions, so these two are named together
+      // or not at all. Naming company_id alone fails that constraint — measured, not assumed: it is
+      // what the first version of this change did, and the claim died on exactly that FK.
+      //
+      // Named CONDITIONALLY for the same reason src/lib/run-ledger.js names company_id
+      // conditionally: agent_runs.company_id is created by src/lib/office/schema.js, and several
+      // checks apply this migration without the office one. For a diagnostic task — neither column
+      // set — the statement is byte-identical to before this change.
+      //
+      // This is what makes the outcome rememberable. office/context.js::resolveCompanyContext reads
+      // the company FROM THE RUN and takes no company parameter, so a memory's scope cannot be
+      // supplied by its writer. A run carrying neither identity yields no context, which is why a
+      // diagnostic task writes no company-scoped memory — requirement 7, as a property of the data.
       `INSERT INTO agent_runs
          (run_id, root_run_id, trigger, trigger_detail, workflow, agent, product,
           tenant_id, state, intent_key, attempt, predecessor_run_id, retry_override_reason,
-          started_at, heartbeat_at, max_runtime_minutes)
-       VALUES ($1, $1, $2, $3, $4, $5, 'playbookos', $6, 'RUNNING', $7, $8, $9, $10, NOW(), NOW(), $11)`,
-      [runId, SCHEMA.LEASE_TRIGGER, workerId, task.workflow, `worker:${workerId}`,
-        task.company_id, task.intent_key, attempt, predecessor,
-        predecessor ? (overrideReason || null) : null, ceiling]);
+          started_at, heartbeat_at, max_runtime_minutes${officeScoped ? ', company_id, objective_id' : ''})
+       VALUES ($1, $1, $2, $3, $4, $5, 'playbookos', $6, 'RUNNING', $7, $8, $9, $10, NOW(), NOW(), $11${officeScoped ? ', $12, $13' : ''})`,
+      officeScoped
+        ? [runId, SCHEMA.LEASE_TRIGGER, workerId, task.workflow, `worker:${workerId}`,
+          task.company_id, task.intent_key, attempt, predecessor,
+          predecessor ? (overrideReason || null) : null, ceiling,
+          task.company_id, task.objective_id]
+        : [runId, SCHEMA.LEASE_TRIGGER, workerId, task.workflow, `worker:${workerId}`,
+          task.company_id, task.intent_key, attempt, predecessor,
+          predecessor ? (overrideReason || null) : null, ceiling]);
   } catch (e) {
     // EITHER unique index rejecting a concurrent claim means the same thing to the caller: lost
     // the race. The first version of this caught only uq_agent_runs_one_active by name and rethrew
@@ -594,7 +672,10 @@ async function submitResult({
   if (!lease.rows.length) return refuse('not_your_lease', 'no such lease for this worker');
 
   const t = await query(
-    `SELECT id, state, cancel_requested_at, company_id, workflow
+    // task_type and objective_id are selected for the RESULT's caller, not for anything decided
+    // here: the outcome is remembered under the KIND of work that produced it, and a memory whose
+    // subject is a task id tells a later reader nothing it can act on.
+    `SELECT id, state, cancel_requested_at, company_id, objective_id, workflow, task_type
        FROM ${SCHEMA.TABLES.tasks} WHERE intent_key = $1`,
     [lease.rows[0].intent_key]);
   const task = t.rows[0] || null;
@@ -685,7 +766,12 @@ async function submitResult({
       WHERE id = $1 AND state = 'LEASED'`,
     [task.id, status === 'SUCCEEDED' ? 'COMPLETED' : 'FAILED']);
 
-  return { ok: true, duplicate: false, taskId: task.id, status };
+  // companyId, objectiveId and taskType are REPORTED so the caller can record the outcome in agent
+  // memory. They are never acted on here: this function's job ends when the result is recorded, and
+  // writing memory inside its transaction would let a memory failure roll back a result that had
+  // already been accepted.
+  return { ok: true, duplicate: false, taskId: task.id, status,
+    companyId: task.company_id, objectiveId: task.objective_id, taskType: task.task_type };
 }
 
 // ── CANCEL ──────────────────────────────────────────────────────────────────

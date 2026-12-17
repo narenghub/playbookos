@@ -127,7 +127,64 @@ const ROLLBACK = [
 /** The trigger value that marks an agent_runs row as a worker lease. */
 const LEASE_TRIGGER = 'worker';
 
+// ── OBJECTIVE IDENTITY ON A TASK ─────────────────────────────────────────────
+//
+// Owner decision 2026-12-16: "Every business task executed by an AI employee must belong to an
+// authorized company and objective."
+//
+// Additive, and in an INSTALLER rather than in DDL above, for the same both-ends reason as the
+// active-company guard: the composite FK's target is `objectives`, which src/lib/office/schema.js
+// creates, and several checks apply this migration without the office one. A database holding only
+// one half gets the column and no constraint, rather than an error.
+//
+// ── WHY THE CONSTRAINT IS THE WHOLE POINT, AND NOT JUST A COLUMN ────────────
+//
+// `(objective_id, company_id) REFERENCES objectives (id, company_id) MATCH FULL` is the SAME weld
+// office/schema.js puts on agent_runs, and it does two things at once:
+//
+//   · MATCH FULL rejects any mixed-NULL state in BOTH directions, so a task may not name a company
+//     without an objective, nor an objective without a company. That is the owner's rule expressed
+//     as a constraint instead of as a convention.
+//   · The composite target means the objective must belong to THAT company. A task cannot borrow
+//     another company's objective, which is the cross-objective isolation the agent_runs weld
+//     already gives office runs.
+//
+// NOT VALID, deliberately and exactly as agent_runs does it: enforced on every new write, history
+// never re-examined. Tasks created before this step carry a company and no objective, and
+// retroactively rejecting them would fail the migration on data that was legitimate when written.
+//
+// A DIAGNOSTIC TASK IS UNAFFECTED. synthetic.echo and its siblings carry neither a company nor an
+// objective, so both columns stay NULL, MATCH FULL is satisfied by the all-NULL case, and such a
+// task can never reach company-scoped memory — which is requirement 7, obtained from the shape of
+// the constraint rather than from a check somewhere that remembers to apply it.
+const OBJECTIVE_FK = 'fk_worker_tasks_objective_company';
+
+async function installObjectiveIdentity(query) {
+  await query('ALTER TABLE worker_tasks ADD COLUMN IF NOT EXISTS objective_id TEXT');
+  await query(`CREATE INDEX IF NOT EXISTS idx_worker_tasks_objective
+                 ON worker_tasks (objective_id) WHERE objective_id IS NOT NULL`);
+
+  const objectives = await query("SELECT to_regclass('objectives') AS t");
+  if (!objectives.rows[0].t) {
+    return { ok: true, column: true, constraint: false, reason: 'objectives does not exist' };
+  }
+
+  // ADD CONSTRAINT is not idempotent and this migration re-runs on every deploy, so the name is
+  // asked for rather than the error swallowed: a blanket catch here would also hide a genuine
+  // failure to weld the two tables together, which is the one thing this function exists to do.
+  const already = await query(
+    'SELECT 1 FROM pg_constraint WHERE conname = $1', [OBJECTIVE_FK]);
+  if (already.rows.length) return { ok: true, column: true, constraint: 'already' };
+
+  await query(
+    `ALTER TABLE worker_tasks
+       ADD CONSTRAINT ${OBJECTIVE_FK}
+       FOREIGN KEY (objective_id, company_id) REFERENCES objectives (id, company_id)
+       MATCH FULL NOT VALID`);
+  return { ok: true, column: true, constraint: 'created' };
+}
+
 module.exports = {
-  DDL, ROLLBACK, TASK_STATES, LEASE_TRIGGER,
+  DDL, ROLLBACK, TASK_STATES, LEASE_TRIGGER, OBJECTIVE_FK, installObjectiveIdentity,
   TABLES: { tasks: 'worker_tasks', results: 'worker_results', leases: 'agent_runs' },
 };

@@ -490,6 +490,17 @@ const CRON_SCOPES = {
   // and only a global or workflow stop halts it. Registered here so scopesForCron() returns real
   // scopes AND so K8 accepts `workflow=quarter-hourly-office-recovery` as a stoppable target.
   'quarter-hourly-office-recovery':          { company: null,      agent: null },
+  // The autonomous worker cycle and its memory reconciliation (2026-12-16). company is null and the
+  // agent is 'office-initiator' for the reason the initiator itself gives: it checks each company's
+  // stop before opening a run, so a stop on Abiozen halts Abiozen's initiations and leaves the
+  // others running, while one agent stop reaches the whole sweep at once.
+  'office-worker-cycle':                     { company: null,      agent: 'office-initiator' },
+  // Reconciliation is a SEPARATE agent on purpose, not tidiness. It repairs the record of work that
+  // has already finished, so halting new initiation must not also halt the thing that keeps the
+  // ledger honest — and the reverse. It is also deliberately NOT gated on capability:worker.execute
+  // for the same reason: after a halt is exactly when you want the outcome record correct, and a
+  // stop that froze repair would leave a known-wrong ledger with no way to fix it.
+  'office-memory-reconcile':                 { company: null,      agent: 'office-reconciler' },
   // R1 reconciliation. Platform-level like the reaper: reporting unresolved external attempts
   // belongs to no one business, and an operator halting Abiozen should not blind the channel that
   // says which supplier correspondence is in an unknown state.

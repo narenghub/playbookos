@@ -130,11 +130,27 @@ const NOT_REQUIRED_TABLES = Object.freeze([
   // verified check that the table is present on both databases, not an assumption made inside a
   // release candidate. That check is a release-coordinator decision, and this comment is the
   // record that it is outstanding.
+  // office_budget_exceptions (B2.5a) sits with them, and its absence fails in the SAFE direction:
+  // activeBudgetException throws rather than returning null, and the initiator treats an unreadable
+  // exception as NOT an exception — so an objective with no finite budget is SKIPPED rather than
+  // funded. A database without the table starts, serves, and initiates less work, which is the
+  // direction a missing authorization record should err in.
+  'office_budget_exceptions',
   'office_cost_ledger', 'office_approvals', 'office_exceptions', 'office_outcomes',
   'office_assignments', 'office_appointments', 'office_workforce', 'research_prospects',
   // Agent coordination. A missing claim table stops work being claimed; it does not stop the
   // server answering, and the shell does not read it on page load.
   'office_agent_sessions', 'office_work_claims', 'office_work_events',
+  // Persistent agent memory (src/lib/office/memory.js), registered in the chain 2026-12-16. NOT
+  // required to serve: nothing on the serving path reads it, and the one writer — the worker result
+  // route — is deliberately non-fatal, so a database without it answers every request and records
+  // every result. What is lost is the office's recollection of what was done, which is a degraded
+  // capability rather than a dead server.
+  //
+  // Classified here rather than in REQUIRED_TABLES because the test is "can the application serve
+  // without it", not "do we want it". Promoting it would make boot refuse on a database where the
+  // memory step has not yet run, which is exactly the sequence a first deploy goes through.
+  'agent_memory',
   // Autonomy policy. The stop controls read these, and their absence is reported by the advisory
   // rows rather than by refusing to boot — deliberately: a server that will not start cannot be
   // told to stop, so the kill switch must not depend on its own table being present.
