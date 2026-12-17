@@ -41,6 +41,10 @@
  * @property {boolean} reexecutable   is running it twice harmless?
  * @property {boolean} readOnly       does it write anything at all?
  * @property {number}  ceilingMinutes lease ceiling; the reaper abandons a lease past it
+ * @property {number}  maxQueueAgeMinutes how long a PENDING task of this type stays valid. Past it
+ *                     the task is STALE and is not offered to a worker. This is not the lease
+ *                     ceiling: that bounds how long execution may take, this bounds how long the
+ *                     instruction remains the right thing to do.
  */
 // ── B4.1: WHERE MAY THIS CAPABILITY EXECUTE? ────────────────────────────────
 //
@@ -84,6 +88,7 @@ const TASK_TYPES = Object.freeze({
     reexecutable: true,
     readOnly: true,
     ceilingMinutes: 5,
+    maxQueueAgeMinutes: 60,
     execution: EXECUTION.CLOUD_ELIGIBLE,
   },
   'synthetic.sleep': {
@@ -91,6 +96,7 @@ const TASK_TYPES = Object.freeze({
     reexecutable: true,
     readOnly: true,
     ceilingMinutes: 10,
+    maxQueueAgeMinutes: 60,
     execution: EXECUTION.CLOUD_ELIGIBLE,
   },
   // ── The acceptance handshake that replaces a manually timed `kill -9` ──
@@ -114,6 +120,7 @@ const TASK_TYPES = Object.freeze({
     reexecutable: false,
     readOnly: true,
     ceilingMinutes: 5,
+    maxQueueAgeMinutes: 60,
     // HARDWARE_REQUIRED, and it is the clearest case in the registry: the point of this type is
     // that the MACHINE dies and recovers. Executed in cloud it would prove something about a
     // container nobody is asking about. A cloud worker claiming it would make the M7.6 crash
@@ -125,6 +132,7 @@ const TASK_TYPES = Object.freeze({
     reexecutable: true,
     readOnly: true,
     ceilingMinutes: 15,
+    maxQueueAgeMinutes: 1440,
     execution: EXECUTION.CLOUD_ELIGIBLE,
   },
 
@@ -152,6 +160,7 @@ const TASK_TYPES = Object.freeze({
     reexecutable: true,
     readOnly: true,
     ceilingMinutes: 10,
+    maxQueueAgeMinutes: 1440,
     execution: EXECUTION.CLOUD_ELIGIBLE,
   },
   'report.employee_task_status': {
@@ -160,6 +169,7 @@ const TASK_TYPES = Object.freeze({
     reexecutable: true,
     readOnly: true,
     ceilingMinutes: 10,
+    maxQueueAgeMinutes: 1440,
     execution: EXECUTION.CLOUD_ELIGIBLE,
   },
   'analysis.procurement': {
@@ -168,6 +178,7 @@ const TASK_TYPES = Object.freeze({
     reexecutable: true,
     readOnly: true,
     ceilingMinutes: 10,
+    maxQueueAgeMinutes: 1440,
     execution: EXECUTION.CLOUD_ELIGIBLE,
   },
   'retrieve.business_data': {
@@ -176,6 +187,7 @@ const TASK_TYPES = Object.freeze({
     reexecutable: true,
     readOnly: true,
     ceilingMinutes: 10,
+    maxQueueAgeMinutes: 1440,
     execution: EXECUTION.CLOUD_ELIGIBLE,
   },
 
@@ -189,6 +201,7 @@ const TASK_TYPES = Object.freeze({
     reexecutable: false,
     readOnly: false,
     ceilingMinutes: 20,
+    maxQueueAgeMinutes: 720,
     execution: EXECUTION.CLOUD_ELIGIBLE,
   },
 
@@ -208,6 +221,7 @@ const TASK_TYPES = Object.freeze({
     reexecutable: true,
     readOnly: true,
     ceilingMinutes: 5,
+    maxQueueAgeMinutes: 120,
     execution: EXECUTION.GUI_SESSION_REQUIRED,
   },
 });
@@ -238,6 +252,35 @@ function isReexecutable(type) {
 function ceilingFor(type) {
   const d = definitionOf(type);
   return (d && Number.isFinite(d.ceilingMinutes)) ? d.ceilingMinutes : DEFAULT_CEILING_MINUTES;
+}
+
+// ── HOW LONG A QUEUED INSTRUCTION STAYS THE RIGHT THING TO DO ────────────────
+//
+// Owner directive 2026-12-17: *"Do not allow stale, cancelled or unauthorized tasks to execute
+// automatically upon iMac enrollment."* Cancelled and unauthorized were already refused at claim —
+// `cancel_requested_at IS NULL`, the kill switch, the capability filter, synthetic isolation and
+// the active-company re-check. STALE was refused by nothing: the pick had no age bound and no
+// reference to the state of the run that created the task.
+//
+// It could not have one. The worker-cycle's task intent key and the initiator's RUN intent key are
+// different strings, and `reflectAbandonedLeases` joins only LEASE runs, which exist from the claim
+// onward. A never-claimed task therefore has no link to the run that produced it, so "is the
+// originating run still alive?" is not a question the queue can answer. The age of the instruction
+// is, and it is the honest measure anyway: what makes a day-old status report wrong is that it
+// answers the wrong day, not that a run somewhere was reaped.
+//
+// FAIL CLOSED MEANS SHORTER HERE, which is the opposite direction to `ceilingFor`. An undeclared
+// ceiling that is too long leaves a dead worker holding a lease; an undeclared staleness window
+// that is too long lets an old instruction execute. So an unknown type gets the shortest window
+// rather than the longest, and `registryProblems` refuses the omission outright.
+const FAIL_CLOSED_MAX_QUEUE_AGE_MINUTES = 60;
+
+/** How long a PENDING task of this type stays valid. Fails closed SHORT for anything undeclared. */
+function maxQueueAgeFor(type) {
+  const d = definitionOf(type);
+  return (d && Number.isFinite(d.maxQueueAgeMinutes) && d.maxQueueAgeMinutes > 0)
+    ? d.maxQueueAgeMinutes
+    : FAIL_CLOSED_MAX_QUEUE_AGE_MINUTES;
 }
 
 /**
@@ -290,7 +333,8 @@ function registryProblems(types = TASK_TYPES) {
     if (!/^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$/.test(name)) {
       problems.push(`${name}: a type name must be lowercase namespace.action`);
     }
-    for (const field of ['summary', 'reexecutable', 'readOnly', 'ceilingMinutes', 'execution']) {
+    for (const field of ['summary', 'reexecutable', 'readOnly', 'ceilingMinutes',
+      'maxQueueAgeMinutes', 'execution']) {
       if (!Object.prototype.hasOwnProperty.call(d, field)) {
         problems.push(`${name}: does not declare ${field}`);
       }
@@ -299,6 +343,14 @@ function registryProblems(types = TASK_TYPES) {
     if (typeof d.readOnly !== 'boolean') problems.push(`${name}: readOnly must be a boolean`);
     if (!Number.isFinite(d.ceilingMinutes) || d.ceilingMinutes <= 0) {
       problems.push(`${name}: ceilingMinutes must be a positive number`);
+    }
+    // Required rather than defaulted, for the reason `execution` is: the right staleness window is
+    // a judgement about what the output is ABOUT. A report for a named day goes stale in a day; a
+    // screenshot of a live desktop goes stale in minutes. Guessing one is how an old instruction
+    // executes against a world that has moved.
+    if (!Number.isFinite(d.maxQueueAgeMinutes) || d.maxQueueAgeMinutes <= 0) {
+      problems.push(`${name}: maxQueueAgeMinutes must be a positive number — how long a queued `
+        + 'task of this type is still the right thing to do');
     }
     // B4.1. A type with no execution class would be claimable by anything, which is the state the
     // whole classification exists to end. Enforced here rather than defaulted, because a default
@@ -324,4 +376,5 @@ module.exports = {
   EXECUTION, EXECUTION_CAPABILITY,
   executionClassOf, requiredCapabilityOf, workerMayExecute, claimableTypesFor,
   isKnown, definitionOf, isReexecutable, ceilingFor, registryProblems,
+  maxQueueAgeFor, FAIL_CLOSED_MAX_QUEUE_AGE_MINUTES,
 };

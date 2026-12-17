@@ -304,17 +304,34 @@ async function claimTask({ workerId, taskId = null, overrideReason = null } = {}
   // work belonging to another worker and the WRONG answer for a row nobody should ever run — that
   // one must be seen and named, not quietly skipped, because it is a defect in the queue and not a
   // routing decision. Hence: claimable types, OR anything the registry does not know.
+  // ── 3b. THE STALENESS BOUND, IN THE PICK FOR THE SAME REASON THE OTHERS ARE ──
+  //
+  // One window per KNOWN type, passed as parallel arrays and matched by `unnest`, because the
+  // window is a property of the task type rather than of the queue. A CASE expression over ten
+  // literals would have to be edited every time a type is registered, and the one that gets
+  // forgotten silently reverts to "never stale".
+  //
+  // An UNKNOWN type is deliberately exempt from the bound. The pick admits unknown types so the
+  // allowlist refusal below can name them, and filtering one out on age would turn a row that must
+  // be SEEN into a row that is quietly skipped — the exact substitution of non-selection for
+  // refusal that the comment above this query warns about.
+  const ageTypes = TYPES.KNOWN;
+  const ageWindows = ageTypes.map((t) => TYPES.maxQueueAgeFor(t));
   const pick = await query(
     `SELECT id, task_type, payload, intent_key, company_id, objective_id, workflow
-       FROM ${SCHEMA.TABLES.tasks}
-      WHERE state = 'PENDING' AND cancel_requested_at IS NULL
-        AND (task_type = ANY($2) OR NOT (task_type = ANY($3)))
-        AND ($1::text IS NULL OR id = $1)
+       FROM ${SCHEMA.TABLES.tasks} t
+      WHERE t.state = 'PENDING' AND t.cancel_requested_at IS NULL
+        AND (t.task_type = ANY($2) OR NOT (t.task_type = ANY($3)))
+        AND ($1::text IS NULL OR t.id = $1)
         AND ($4::boolean IS NOT TRUE
-             OR company_id IN (SELECT id FROM companies WHERE is_synthetic))
-      ORDER BY created_at
+             OR t.company_id IN (SELECT id FROM companies WHERE is_synthetic))
+        AND (NOT (t.task_type = ANY($3))
+             OR EXISTS (SELECT 1 FROM unnest($5::text[], $6::int[]) AS w(wtype, wmins)
+                         WHERE w.wtype = t.task_type
+                           AND t.created_at > NOW() - (w.wmins * INTERVAL '1 minute')))
+      ORDER BY t.created_at
       LIMIT 1`,
-    [taskId, claimable, TYPES.KNOWN, syntheticOnly]);
+    [taskId, claimable, TYPES.KNOWN, syntheticOnly, ageTypes, ageWindows]);
   if (!pick.rows.length) {
     // Distinguish "nothing to do" from "there is work, but not for this worker". The second is a
     // normal, expected state for a cloud worker while hardware-only work waits, and reporting it
@@ -362,6 +379,29 @@ async function claimTask({ workerId, taskId = null, overrideReason = null } = {}
         `${n} task(s) are waiting that this worker is not capable of executing — they remain `
         + 'PENDING with their attempts unconsumed, for a worker that declares the capability',
         { waitingForOtherWorkers: n, workerCapabilities: workerCaps });
+    }
+    // ── A STALE BACKLOG IS REPORTED, NOT SWALLOWED ───────────────────────────
+    //
+    // Counted only once every other explanation is exhausted, so the common answers keep their
+    // precedence. It is counted at all because non-selection and nothing-to-do are different
+    // facts: a queue holding only expired instructions is NOT an idle office, and drawing it as
+    // one is how an operator concludes the loop is healthy while nothing can ever run. The same
+    // reasoning as the synthetic-isolation count above, which exists for exactly this reason.
+    const stale = await query(
+      `SELECT COUNT(*)::int n FROM ${SCHEMA.TABLES.tasks} t
+        WHERE t.state = 'PENDING' AND t.cancel_requested_at IS NULL
+          AND t.task_type = ANY($1)
+          AND NOT EXISTS (SELECT 1 FROM unnest($2::text[], $3::int[]) AS w(wtype, wmins)
+                           WHERE w.wtype = t.task_type
+                             AND t.created_at > NOW() - (w.wmins * INTERVAL '1 minute'))`,
+      [claimable, ageTypes, ageWindows]);
+    const expired = stale.rows[0].n;
+    if (expired > 0) {
+      return refuse('nothing_claimable_stale',
+        `${expired} task(s) this worker could execute are past their type's maxQueueAgeMinutes, so `
+        + 'they are no longer the right thing to do and are not offered. They stay PENDING with '
+        + 'their attempts unconsumed until a sweep resolves them or an operator re-queues the work',
+        { staleBlocked: expired });
     }
     return refuse('nothing_to_do', 'no claimable task');
   }
@@ -829,6 +869,43 @@ async function reflectAbandonedLeases({ limit = 200 } = {}, deps = {}) {
 }
 
 /**
+ * Moves PENDING tasks past their type's staleness window to NEEDS_RESOLUTION.
+ *
+ * The claim path already refuses to OFFER them, so this changes nothing about what executes. What
+ * it changes is whether anybody can see them: a task that is permanently unselectable and still
+ * reads PENDING is a lie about the queue, and the operator surfaces count PENDING. NEEDS_RESOLUTION
+ * is the state this system already uses for "something is here and a human has to decide", which
+ * is exactly true of an expired instruction.
+ *
+ * NEEDS_RESOLUTION rather than CANCELLED, deliberately. Cancelling asserts the work should not
+ * happen; expiry only establishes that this QUEUED COPY is too old to run unreviewed. Re-queueing
+ * it may well be right, and that is a decision, not a sweep's to make.
+ *
+ * Read-only with respect to agent_runs, like `reflectAbandonedLeases`.
+ */
+async function reflectStaleTasks({ limit = 200 } = {}, deps = {}) {
+  const query = q(deps);
+  const ageTypes = TYPES.KNOWN;
+  const ageWindows = ageTypes.map((t) => TYPES.maxQueueAgeFor(t));
+  const r = await query(
+    `UPDATE ${SCHEMA.TABLES.tasks} t
+        SET state = 'NEEDS_RESOLUTION',
+            resolution_note = 'queued past its type''s maxQueueAgeMinutes; the instruction expired '
+              || 'before any worker claimed it. Not cancelled — re-queue it if the work is still wanted'
+      WHERE t.state = 'PENDING'
+        AND t.cancel_requested_at IS NULL
+        AND t.task_type = ANY($1)
+        AND NOT EXISTS (SELECT 1 FROM unnest($1::text[], $2::int[]) AS w(wtype, wmins)
+                         WHERE w.wtype = t.task_type
+                           AND t.created_at > NOW() - (w.wmins * INTERVAL '1 minute'))
+        AND t.id IN (SELECT id FROM ${SCHEMA.TABLES.tasks}
+                      WHERE state = 'PENDING' ORDER BY created_at LIMIT $3)
+      RETURNING t.id, t.task_type`,
+    [ageTypes, ageWindows, limit]);
+  return { moved: r.rows.map((x) => ({ taskId: x.id, taskType: x.task_type })) };
+}
+
+/**
  * Closes every live lease held by a worker. Called when an identity is REVOKED.
  *
  * Owner refinement 2 of 2026-11-14: *"Revoking an identity while it holds a valid lease must
@@ -937,6 +1014,7 @@ module.exports = {
   migrateWorkerTasks,
   taskStateCounts, pendingTaskTypes,
   enqueueTask, claimTask, heartbeat, submitResult, cancelTask,
-  reflectAbandonedLeases, reattemptEligibility, releaseLeasesOfWorker, MAX_RESULT_BYTES,
+  reflectAbandonedLeases, reflectStaleTasks,
+  reattemptEligibility, releaseLeasesOfWorker, MAX_RESULT_BYTES,
   newTaskId,
 };
