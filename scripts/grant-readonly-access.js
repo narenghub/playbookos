@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── CREATE A READ-ONLY DATABASE ROLE, ONCE ───────────────────────────────────
 //
-//   railway ssh 'node scripts/grant-readonly-access.js'
+//   railway ssh --service playbookos 'node /app/scripts/grant-readonly-access.js'
 //
 // Prints a connection string. Safe to re-run: it rotates the password rather than failing.
 //
@@ -27,7 +27,7 @@
 // the grant, and this repo spent P0.1 getting plaintext credentials out of a handoff document.
 // When the identity work is finished, revoke it:
 //
-//   railway ssh 'node scripts/grant-readonly-access.js --revoke'
+//   railway ssh --service playbookos 'node /app/scripts/grant-readonly-access.js --revoke'
 'use strict';
 
 const crypto = require('crypto');

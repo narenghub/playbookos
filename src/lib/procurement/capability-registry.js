@@ -103,7 +103,7 @@ function daysUntilExpiry(row, asOf) {
  * @param {Array}  rows        verified_capabilities rows, each optionally with `scope: [{scope_kind, scope_value}]`
  * @param {string} asOf        YYYY-MM-DD
  */
-function effectiveAsOf(rows, asOf) {
+function effectiveAsOf(rows, asOf, { biddingEntity = null } = {}) {
   const day = isoDay(asOf);
   if (!day) throw new Error('effectiveAsOf: asOf (YYYY-MM-DD) is required');
 
@@ -138,7 +138,11 @@ function effectiveAsOf(rows, asOf) {
     else capabilities.push(entry);
   }
 
-  return { capabilities, accreditations, excluded, asOf: day };
+  // THE ENTITY THAT WOULD BE BIDDING. Carried on the effective view rather than passed separately,
+  // because every resolution needs it and a parameter that callers may omit is a parameter callers
+  // will omit. Null means "nobody said", which resolveRequirement treats as unverifiable rather
+  // than as permission — see the note there.
+  return { capabilities, accreditations, excluded, asOf: day, biddingEntity };
 }
 
 /**
@@ -186,16 +190,53 @@ function resolveRequirement(requirement, effective) {
     .filter((e) => (req.code ? String(e.code).toLowerCase() === String(req.code).toLowerCase() : true))
     .filter((e) => (req.kind ? e.kind === req.kind : true));
 
-  if (req.entity) {
+  // ── WHOSE ACCREDITATION IS THIS? ────────────────────────────────────────
+  //
+  // This used to filter by entity ONLY when the requirement named one — `if (req.entity)`. A
+  // solicitation does not name one. It says "the offeror shall hold ISO/IEC 17025", naming the
+  // standard, and the offeror is implied. So in practice the filter almost never ran.
+  //
+  // What that cost, measured against Abiozen's real position: the partner manufacturer holds
+  // ISO 17025 and GLP/GCP; Abiozen holds ISO 9001 and ISO/IEC 27001 and does NOT hold 17025.
+  // Recording the partner's accreditation is CORRECT and the schema has a column for exactly that
+  // (`responsible_entity`). But with no entity on the requirement:
+  //
+  //   resolveRequirement({ code: 'ISO17025' }) → satisfied: true
+  //     "ISO17025 (Partner Manufacturer Ltd) — no scope was asked for"
+  //
+  // A truthful row, a correct schema, and a qualification saying Abiozen meets an accreditation it
+  // does not hold. No fabricated data anywhere — the fabrication is the inference. And it would
+  // have surfaced as a false certification in a federal proposal, which is a False Claims Act
+  // exposure rather than a data-quality defect. It is latent today only because the registry holds
+  // one row; it arms itself the moment somebody records the partner's accreditation, which the
+  // certification record says they would be right to do.
+  //
+  // So the requirement's entity now DEFAULTS to the bidding entity, and an unstated bidding entity
+  // fails closed. "Nobody told us who is bidding" is not a reason to accept anybody's certificate.
+  const wantEntity = req.entity || effective.biddingEntity || null;
+
+  if (wantEntity) {
     const before = candidates.length;
-    candidates = candidates.filter((e) => String(e.responsibleEntity).toLowerCase() === String(req.entity).toLowerCase());
+    candidates = candidates.filter((e) => String(e.responsibleEntity).toLowerCase() === String(wantEntity).toLowerCase());
     if (before && !candidates.length) {
       return {
         satisfied: false,
-        reason: `held, but by another entity — the requirement names "${req.entity}". A bid by one `
-          + 'entity cannot rest on another entity\'s accreditation.',
+        heldByAnotherEntity: true,
+        reason: `held, but by another entity — ${req.entity ? 'the requirement names' : 'the bid would be made by'}`
+          + ` "${wantEntity}". A bid by one entity cannot rest on another entity's accreditation.`,
       };
     }
+  } else if (candidates.some((e) => e.responsibleEntity)) {
+    // Fail closed. Returning satisfied here is the defect above; returning "no row" would be a lie
+    // in the other direction, because there IS a row. The honest answer is that we cannot tell
+    // whether its holder is the offeror.
+    return {
+      satisfied: false,
+      entityUnverified: true,
+      reason: `${candidates[0].code} is on file, held by "${candidates[0].responsibleEntity}", but no `
+        + 'bidding entity was supplied, so it cannot be established that the holder is the offeror. '
+        + 'Supply biddingEntity — an accreditation held by a partner does not accredit us.',
+    };
   }
 
   if (!candidates.length) {

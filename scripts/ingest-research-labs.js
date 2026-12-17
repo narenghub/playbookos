@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 // ── FUNDED, ACTIVE, REACHABLE ────────────────────────────────────────────────
 //
-//   railway ssh 'node scripts/ingest-research-labs.js'                       # DRY RUN
-//   railway ssh 'node scripts/ingest-research-labs.js --execute'
-//   railway ssh 'node scripts/ingest-research-labs.js --topic="C-H activation" --execute'
-//   railway ssh 'node scripts/ingest-research-labs.js --dept=CHEMISTRY --min-award=250000'
+//   railway ssh --service playbookos 'node /app/scripts/ingest-research-labs.js'                       # DRY RUN
+//   railway ssh --service playbookos 'node /app/scripts/ingest-research-labs.js --execute'
+//   railway ssh --service playbookos 'node /app/scripts/ingest-research-labs.js --topic="C-H activation" --execute'
+//   railway ssh --service playbookos 'node /app/scripts/ingest-research-labs.js --dept=CHEMISTRY --min-award=250000'
 //
 // Writes nothing without --execute. Sends no email, ever: this fills the table that outreach later
 // reads, and those are deliberately separate steps.

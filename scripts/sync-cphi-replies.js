@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ── FIND OUT WHO HAS REPLIED, NOW RATHER THAN IN FOUR DAYS ────────────────────
 //
-//   railway ssh 'node scripts/sync-cphi-replies.js'            → who has replied, no writes
-//   railway ssh 'node scripts/sync-cphi-replies.js --execute'   → marks them replied
+//   railway ssh --service playbookos 'node /app/scripts/sync-cphi-replies.js'            → who has replied, no writes
+//   railway ssh --service playbookos 'node /app/scripts/sync-cphi-replies.js --execute'   → marks them replied
 //
 // Also runs hourly from server.js, which is the point: on 13 Oct the delivery audit found eight
 // replies and the reply queue found none, because reply state was only ever written at the moment

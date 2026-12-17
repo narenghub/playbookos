@@ -17,7 +17,29 @@ require('dotenv').config();
 // proves by booting this check as exactly such a role.
 const { query } = require('./src/lib/db');
 const schemaReady = require('./src/lib/schema-ready');
-schemaReady.assertReadyOrExit(query).catch((e) => {
+// ── THE GATE IS AWAITED BEFORE THE PORT IS BOUND, AND THAT IS A FIX ─────────
+//
+// This used to be a bare fire-and-forget call. Everything below it — a thousand lines of requires,
+// the express app, and app.listen(PORT) at the foot of the file — ran while the ledger query was
+// still in flight, so whether the process ever accepted a connection was decided by a race between
+// a database round-trip and the synchronous remainder of module loading.
+//
+// MEASURED, not suspected: scripts/check-release-boot-gate-db.js booted this file against a
+// database whose release_migrations held no row for the commit, and /health answered 200 at 681ms
+// while the gate killed the process at 723ms. A 42ms window in which an application whose
+// migration never ran serves traffic — over a unix socket. On Railway the ledger query crosses a
+// network, so the window is wider there, and restartPolicyType ON_FAILURE reopens it on every
+// restart, giving the platform healthcheck repeated chances to land inside it and mark a doomed
+// deployment healthy.
+//
+// A server answering /health with 200 while requests fail is the 2026-09-30 outage's exact shape —
+// the one schema-ready.js's own closing message names. The gate existed to prevent it and, bound
+// this way, did not.
+//
+// So the promise is kept and app.listen waits on it. Nothing else changes: the requires below still
+// run concurrently with the check, which is what keeps boot fast. Only the binding waits, which
+// turns the gate from a delayed shutdown into a refusal to start.
+const bootGate = schemaReady.assertReadyOrExit(query).catch((e) => {
   console.error('[boot] schema check could not run:', e.message);
   process.exit(1);
 });
@@ -142,14 +164,64 @@ function serveShell(res) {
 // exact answer: `scripts/wait-for-deploy.sh`.
 const COMMIT = process.env.RAILWAY_GIT_COMMIT_SHA || null;
 
+// Set by /health below, not at boot: boot already refuses to start without the schema, so this is
+// for the case boot cannot see — a table dropped, or a trigger detached, while the process runs.
+let healthSchemaCache = null;
+
+// A HEALTHCHECK THAT ANSWERS FOR THE APPLICATION, NOT JUST THE SERVER.
+//
+// This endpoint used to report {status:"ok", db:"connected"} whenever SELECT 1 succeeded. On
+// 2026-12-02 it did exactly that for hours while opportunity_assignments did not exist, so a
+// deploy that could not work was reported operational — the same shape as the 2026-09-30 outage in
+// CLAUDE.md, where /health stayed green over a blank SPA.
+//
+// So it now also asserts that THIS BUILD's tables are present, and returns 503 when they are not.
+// Railway gates a deploy on this path, so a build whose migration has not run does not go live and
+// the previous deploy keeps serving: no half-working deployment, and no outage.
 app.get('/health', async (req, res) => {
   const base = { uptime: process.uptime(), timestamp: new Date().toISOString(), commit: COMMIT };
   try {
     await query('SELECT 1');
-    res.json({ status: 'ok', ...base, db: 'connected' });
   } catch (e) {
-    res.status(503).json({ status: 'error', ...base, db: 'error', error: e.message });
+    return res.status(503).json({ status: 'error', ...base, db: 'error', error: e.message });
   }
+  // Cached once ready, re-probed while not. Caching only the SUCCESS is the whole policy: a ready
+  // schema cannot become unready without a deliberate rollback, so caching that is free, whereas
+  // caching a FAILURE would keep reporting a fault that a migration had already fixed — which is
+  // how a safety check becomes an obstacle and then gets switched off.
+  let schema = healthSchemaCache;
+  if (!schema || !schema.ready) {
+    try {
+      schema = await schemaReady.check(query);
+      healthSchemaCache = schema;
+    } catch (e) {
+      // The probe FAILING is not the same as a table being absent, and must not be reported as
+      // "ready" or as a specific missing table. It is an unknown, and an unknown schema is not one
+      // a deploy can be called operational on.
+      return res.status(503).json({
+        status: 'error', ...base, db: 'connected', schema: 'unknown', error: e.message,
+      });
+    }
+  }
+  if (!schema.ready) {
+    // Both facts, together. "db connected" on its own is what made the 2026-09-30 outage and the
+    // v6 gap look healthy; stating it beside the schema verdict is the correction. `status` stays
+    // "error" rather than a new word so a monitor that alerts on status!=="ok" keeps working.
+    return res.status(503).json({
+      status: 'error', ...base, db: 'connected', schema: 'incomplete',
+      missing_tables: schema.missingTables, missing_columns: schema.missingColumns,
+      stale_constraints: schema.staleConstraints, unguarded: schema.unguarded,
+      error: 'The server is running and the database is reachable, but this build is missing '
+        + 'schema it cannot work without. The deploy is NOT operational.',
+      remedy: 'node scripts/migrate.js  (and scripts/migrate-opportunities.js --apply for v6)',
+    });
+  }
+  // Advisories ride along on a 200. They name controls that are inert — not reasons the server
+  // cannot serve — and a condition that only appears on a failing health check is a condition
+  // nobody sees on the day it starts mattering.
+  const body = { status: 'ok', ...base, db: 'connected', schema: 'ready' };
+  if (schema.advisories && schema.advisories.length) body.advisories = schema.advisories;
+  return res.json(body);
 });
 
 // Public sitemap for Google — lists the generated catalog landing-page URLs on
@@ -231,6 +303,11 @@ app.use('/api', require('./src/api/sitenex-phase3.routes'));
 // first mount wins and the second silently becomes dead code.
 app.use('/api', require('./src/api/labconnect.routes'));
 
+// EstateNex — the real estate investment operating system (internal only). Its own router, after both
+// gates, for the same reasons as the two above. Everything it mounts is under /api/estatenex, which
+// route-map.js classifies as the 'estatenex' product.
+app.use('/api', require('./src/api/estatenex.routes'));
+
 // PRPA — the federal contract tracker: manual intake, the review queue, deadline confirmation,
 // duplicate resolution, audit history and the Excel export. Its own router for the same reason as
 // the two above, and mounted after them so the ordering constraint is the same: no path may be
@@ -255,6 +332,25 @@ app.use('/api', require('./src/api/spend.routes'));
 // The one door a human decides through (CEO decision 2026-11-11, priority 2). It approves and
 // rejects; it cannot send. A released approval must still pass every STOP at the transport.
 app.use('/api', require('./src/api/approvals.routes'));
+// The founder's policy surface (Phase B §2): review, enact, pause, resume, revoke, and halt every
+// policy decision. It APPROVES NOTHING — a policy becomes enactable only once an
+// `autonomy.policy.enact` approval has been approved through the route above, and that approval's
+// frozen payload must carry the policy's id and the sha256 of its exact terms. So this spends the
+// one approval authority rather than adding a second, and `halt` writes the existing kill switch.
+app.use('/api', require('./src/api/autonomy-policies.routes'));
+// Operating the office from the application: trigger a shift, and read what the office actually
+// did. Both adminOnly. The trigger calls the SAME runShift the cron calls, so it adds no authority
+// — the employee's module graph still reaches no transport and no model client.
+app.use('/api', require('./src/api/office-operations.routes'));
+app.use('/api', require('./src/api/office-mandate.routes'));
+// The workflow half of the federal surface: capability registration, assignments and their
+// acknowledgment/completion/escalation, verification-task settlement, proposal assembly, owner
+// approval, and submission/outcome RECORDING. Mounted after prpa.routes so a collision would be
+// caught by check-prpa-route-collisions.js rather than silently shadowing a working path; it takes
+// the /federal/* prefix precisely so there is nothing to collide with.
+//
+// NOTHING IN IT TRANSMITS A BID. See the header of that file.
+app.use('/api', require('./src/api/federal-workflow.routes'));
 
 // SPA fallback ('/' now routes here too, since express.static has index:false)
 app.get('*', (req, res) => {
@@ -279,6 +375,22 @@ cron.schedule('11,26,41,56 * * * *', withAlerts('heartbeat-watchdog', async () =
   console.log(`[CRON] heartbeat watchdog — checked=${r.checked} missed=${r.missed.length} `
     + `alert_failures_24h=${r.channel.failures24h} recipient=${r.channel.recipient}`);
 }));
+
+// Daily 06:30 Chicago: the EstateNex morning briefing (Founder Directives 006 §12, 007 §10). It runs every day
+// so the watchdog sees it, but does NOTHING unless ESTATENEX_DAILY_CYCLE_ENABLED=1 (founder approval after
+// production validation). It first COLLECTS from every source that has an authorised access review and
+// collection enabled (collect.js; founder standing authorization 8 Dec 2026), then records the briefing.
+// The whole cycle holds one transaction-scoped advisory lock for the day: a second replica fails to take
+// it and does nothing, so nothing is collected twice; runDailyCycle's own guard still stands behind it.
+cron.schedule('30 6 * * *', withAlerts('estatenex-daily-briefing', async () => {
+  const readiness = require('./src/lib/estatenex/readiness');
+  if (!readiness.cycleEnabled()) { console.log('[CRON] EstateNex daily briefing — not activated (ESTATENEX_DAILY_CYCLE_ENABLED)'); return; }
+  const db = require('./src/lib/db');
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+  const r = await require('./src/lib/estatenex/collect').runScheduledCycle({ query: db.query, withTransaction: db.withTransaction, today });
+  if (r.skipped) { console.log(`[CRON] EstateNex daily briefing — ${today}: ${r.skipped}${r.id ? ` (run ${r.id})` : ''}; this replica recorded nothing`); return; }
+  console.log(`[CRON] EstateNex daily briefing — run ${r.id} ${r.status}: ${r.summary.new_records} new records, ${r.summary.capital_compatible.length} capital-compatible, ${r.summary.founder_decisions.length} decisions`);
+}), { timezone: 'America/Chicago' });
 
 // Daily: retention sweep for the encrypted Gmail draft archive (owner-approved clean-up, 5 Dec 2026).
 // Decrypts a sample to prove the key still opens the archive, and reports rows past the 90-day
@@ -329,16 +441,81 @@ cron.schedule('3,18,33,48 * * * *', withAlerts('inquiry-triage-15m', async () =>
 // line between the previous stray comment opener and this one — which silently hid the intake
 // mount from intake-mount.test.js and made three unrelated assertions fail. Listing the hours is
 // the same schedule and carries no such character.
-cron.schedule('20 0,3,6,9,12,15,18,21 * * *', withAlerts('sam-gov-harvest-3h', async () => {
-  const { runHarvestAndImport } = require('./src/lib/connectors/sam-sgs-job');
-  console.log('[CRON] SAM.gov harvest starting...');
-  const r = await runHarvestAndImport(query, { log: (s) => console.log(`[CRON]${s}`) });
-  if (!r.ok) throw new Error(r.error);
-  const o = r.outcome;
-  console.log(`[CRON] SAM.gov harvest done — seen=${r.stats.recordsSeen} open=${r.stats.biddable} `
-    + `closed_skipped=${r.stats.closedSkipped} inserted=${o.inserted.length} `
-    + `amended=${o.amended.length} unchanged=${o.unchanged.length} batch=${r.batchId}`);
-}));
+// ── THE PAUSE ────────────────────────────────────────────────────────────────
+//
+// Before this guard there was NO way to stop this harvest. The registration below was
+// unconditional; the job has no gate; sam-sgs.js reads process.env zero times and sends no API
+// key at all — so removing SAM_API_KEY, the move anyone reaches for first, changes nothing,
+// because that key belongs to the documented api.sam.gov and this path does not use it. The only
+// controls were a code change or stopping the whole service, and stopping the service also stops
+// Grants.gov and every other cron in this file.
+//
+// IT GATES THE REGISTRATION, NOT THE JOB. A guard inside runHarvestAndImport would still have
+// fetched before returning, and the fetching is the thing being paused. Nothing is scheduled.
+//
+// IT GATES EXACTLY ONE CRON. Grants.gov, twenty lines below, is deliberately untouched: the
+// point is that metered federal discovery keeps running while the unmetered path stops.
+//
+// DEFAULT IS RUN, AND STRICT EQUALITY TO '1'. A missing or misspelled variable leaves the harvest
+// running, which is today's behaviour; it does not silently stop federal discovery. The opposite
+// default would make a lost variable look exactly like a quiet market — the 2026-09-30 failure
+// shape this file keeps warning about.
+//
+// THE LOG LINE IS THE EVIDENCE, NOT THE VARIABLE. Both branches announce themselves at boot, so
+// "is the harvest paused right now?" is answered by what this process did, not by what someone
+// remembers setting. Verify a pause by the ABSENCE of '[CRON] SAM.gov harvest starting...' at the
+// next scheduled slot and by no new import batch — never by the presence of the variable.
+//
+// WHAT IT CANNOT DO: protect against its own absence. Deploying a commit that predates this guard
+// removes the pause with it and the harvest resumes unmetered, with nothing in the log to say so.
+// A rollback past this commit is a decision about harvesting, not only about code.
+// ── THE PAUSE IS NOW THE DEFAULT. ACTIVATION IS EXPLICIT. ───────────────────
+//
+// Owner directive 2026-12-05 item 7: "preserve the harvest pause until activation is authorized."
+//
+// That sentence could not be satisfied by this code as written. The pause was OPT-IN: the harvest
+// scheduled itself unless somebody had set SAM_HARVEST_PAUSED=1, so "paused" was a property of a
+// variable being present rather than of a decision having been taken. Every way of losing that
+// variable — a new environment created from a template, a rollback past the guard, a variable
+// tidied up, a fresh service — resumed harvesting silently. The absence of a pause is not an
+// authorization.
+//
+// So the question asked at boot is reversed. SAM_HARVEST_ACTIVATED=1 is an authorization and has
+// to be typed on purpose; SAM_HARVEST_PAUSED=1 still overrides it, so an operator can stop the
+// harvest without having to find and unset the other variable under pressure.
+//
+// ⚠️ THIS IS NOT ME DISABLING A SCHEDULED OPERATION. The directive states the harvest should be
+// paused right now and that its activation is pending authorization. If the production variable is
+// set, this changes nothing operationally. If it is NOT set — which I cannot read from here — then
+// the harvest has been running against the owner's stated intent, and this is the line that would
+// have said so at boot.
+//
+// THE LOG LINE IS THE EVIDENCE, NOT THE VARIABLE. All three branches announce themselves at boot,
+// so "is the harvest paused right now?" is answered by what this process did, not by what someone
+// remembers setting.
+const SAM_HARVEST_PAUSED = process.env.SAM_HARVEST_PAUSED === '1';
+const SAM_HARVEST_ACTIVATED = process.env.SAM_HARVEST_ACTIVATED === '1';
+if (SAM_HARVEST_PAUSED) {
+  console.log('[CRON] SAM.gov harvest PAUSED by SAM_HARVEST_PAUSED=1 — not scheduled. '
+    + 'Grants.gov is unaffected.');
+} else if (!SAM_HARVEST_ACTIVATED) {
+  console.log('[CRON] SAM.gov harvest NOT SCHEDULED — discovery is not activated. '
+    + 'Set SAM_HARVEST_ACTIVATED=1 to authorize it, and set '
+    + 'source_connectors.daily_call_ceiling to a finite number first: the harvest itself now '
+    + 'refuses to run without one. Grants.gov is unaffected.');
+} else {
+  console.log('[CRON] SAM.gov harvest ACTIVE — scheduled every 3h at :20.');
+  cron.schedule('20 0,3,6,9,12,15,18,21 * * *', withAlerts('sam-gov-harvest-3h', async () => {
+    const { runHarvestAndImport } = require('./src/lib/connectors/sam-sgs-job');
+    console.log('[CRON] SAM.gov harvest starting...');
+    const r = await runHarvestAndImport(query, { log: (s) => console.log(`[CRON]${s}`) });
+    if (!r.ok) throw new Error(r.error);
+    const o = r.outcome;
+    console.log(`[CRON] SAM.gov harvest done — seen=${r.stats.recordsSeen} open=${r.stats.biddable} `
+      + `closed_skipped=${r.stats.closedSkipped} inserted=${o.inserted.length} `
+      + `amended=${o.amended.length} unchanged=${o.unchanged.length} batch=${r.batchId}`);
+  }));
+}
 
 // Every six hours at :40 — grants.gov funding (NIH, NIA, NSF and the rest).
 //
@@ -363,6 +540,124 @@ cron.schedule('40 1,7,13,19 * * *', withAlerts('grants-gov-harvest-6h', async (f
     + `new=${r.stats.inserted} updated=${r.stats.updated} skipped=${r.stats.skipped} `
     + `forecasts_excluded=${r.stats.forecastsExcluded} errors=${r.stats.errors.length}`);
 }));
+
+// ── THE PERSISTENT COMMERCIAL WORKER ────────────────────────────────────────
+//
+// Owner directive 2026-12-13: "Activate the persistent commercial worker independently of Claude
+// Code sessions."
+//
+// Gated OFF by default, like the SAM.gov harvest above and for a sharper reason: server.js runs in
+// BOTH environments, so an ungated cron.schedule here would start reading pages in production the
+// moment it deployed. The owner's standing partition keeps production configuration out of routine
+// work, so the flag is how staging gets a worker without production acquiring one by deployment.
+//
+// What the flag does NOT do is make the pass safe — that is discovery-run.js's job, and it refuses
+// without an active objective, without an activated connector, and without a finite ceiling.
+const COMMERCIAL_DISCOVERY_ACTIVATED = process.env.COMMERCIAL_DISCOVERY_ACTIVATED === '1';
+if (!COMMERCIAL_DISCOVERY_ACTIVATED) {
+  console.log('[CRON] commercial discovery NOT SCHEDULED — set COMMERCIAL_DISCOVERY_ACTIVATED=1 to '
+    + 'authorize it. It also needs obj-abiozen-commercial-pipeline active '
+    + '(node scripts/seed-commercial-objective.js --apply then --activate); the worker refuses to '
+    + 'read anything without a run to read inside.');
+} else {
+  console.log('[CRON] commercial discovery ACTIVE — once daily at 05:10 UTC.');
+  // ONCE a day, and the frequency is forced rather than chosen. beginObjectiveRun's derived intent
+  // key is a UTC DAY slot, so a second firing on the same day DECLINES as a duplicate — this was
+  // first written as '10 5,17 * * *' and the 17:10 firing would have declined every day while
+  // logging a line that reads like a normal outcome. A schedule that silently does nothing half
+  // the time is worse than an honest one.
+  //
+  // Once a day is also sufficient: replenishment is only needed when the undrafted count falls
+  // below the threshold, and most firings will correctly read nothing and say so.
+  cron.schedule('10 5 * * *', withAlerts('commercial-discovery-daily', async () => {
+    const { runDiscovery } = require('./src/lib/research/discovery-run');
+    console.log('[CRON] commercial discovery starting...');
+    const r = await runDiscovery(query, { log: (s) => console.log(`[CRON]${s}`) });
+    // A refusal is reported, not thrown: "the pipeline is deep enough" and "today's budget is
+    // spent" are correct outcomes, and raising them would alert the owner about the worker working.
+    if (!r.ok) throw new Error(r.error || r.because);
+    if (!r.ran) { console.log(`[CRON] commercial discovery did not run — ${r.because}`); return; }
+    const s = r.stats;
+    console.log(`[CRON] commercial discovery done — pages=${s.pagesRead} calls=${s.callsCharged} `
+      + `requirement=${s.requirementFound} use=${s.useFound} new=${s.candidatesNew} `
+      + `updated=${s.candidatesUpdated} fetch_failures=${s.fetchFailures} sent=${r.sent}`);
+  }));
+}
+
+// ── THE AUTONOMOUS WORKER CYCLE ─────────────────────────────────────────────
+//
+// Owner directive 2026-12-16: connect the agent scheduler to the governed worker queue so agents
+// initiate, execute, remember and continue their work without founder intervention.
+//
+// Gated OFF by default, for the same reason as the harvest and the discovery pass above: server.js
+// runs in BOTH environments, so an ungated cron.schedule would begin queueing executable work in
+// production the moment it deployed. The flag is how an environment acquires the loop deliberately
+// rather than by deployment.
+//
+// What the flag does NOT do is make the loop safe — that is worker-cycle.js's job. It refuses while
+// `capability:worker.execute` is stopped, refuses when that stop cannot be READ, queues at most one
+// task per objective per business day (arbitrated by uq_worker_tasks_intent, not by a check), and
+// caps how many objectives one firing may queue for.
+const WORKER_CYCLE_ACTIVATED = process.env.WORKER_CYCLE_ACTIVATED === '1';
+if (!WORKER_CYCLE_ACTIVATED) {
+  console.log('[CRON] autonomous worker cycle NOT SCHEDULED — set WORKER_CYCLE_ACTIVATED=1 to '
+    + 'authorize it. It also needs at least one ACTIVE objective at the SUPERVISED autonomy '
+    + 'tier (initiator.AUTHORIZED_TIER — a bounded-tier objective is skipped as '
+    + 'autonomy_tier_not_supervised) with a finite budget_usd, or an active budget exception. '
+    + 'The initiator skips anything else rather than funding it, and says which reason.');
+} else {
+  console.log('[CRON] autonomous worker cycle ACTIVE — hourly at :20, reconciliation at :40.');
+  // HOURLY, not daily, and that is safe because the intent key is a BUSINESS DAY slot: the first
+  // firing of a day queues, and the rest decline as duplicates and say so. Hourly means an objective
+  // activated at midday is picked up the same afternoon instead of the following morning.
+  cron.schedule('20 * * * *', withAlerts('office-worker-cycle', async () => {
+    const { runWorkerCycle } = require('./src/lib/office/worker-cycle');
+    const r = await runWorkerCycle({}, { query });
+    if (!r.ok) {
+      // A STOP is a correct outcome, not an alert. Raising here would page the owner about the kill
+      // switch doing exactly what he set it to do.
+      console.log(`[CRON] worker cycle did not run — ${r.code}${r.stoppedBy ? ` (${r.stoppedBy})` : ''}`);
+      return;
+    }
+    console.log(`[CRON] worker cycle — considered=${r.considered} initiated=${r.initiated} `
+      + `queued=${r.queued.length} declined=${r.declined.length} refused=${r.refused.length} `
+      + `skipped=${r.skipped.length}`);
+    // Refusals are printed individually: a governance refusal that only appears as a count is a
+    // refusal nobody reads.
+    for (const f of r.refused) console.log(`[CRON]   refused ${f.objectiveId}: ${f.reason}`);
+  }));
+
+  // Twenty minutes after the cycle, so a memory the route failed to write is repaired before the
+  // next firing rather than a day later. Idempotent by the unique index on (source_run_id, subject),
+  // which is what makes an unattended sweep safe rather than merely convenient.
+  //
+  // ── WHY :40 AND NOT :50 ─────────────────────────────────────────────────
+  //
+  // This was written as '50 * * * *' — thirty minutes after the cycle, which reads as the obvious
+  // choice and was wrong, because `hourly-50-workflow-watchdog` ALSO fires at :50 and its job is to
+  // report on this one. Both fired in the same minute, so the watchdog read this workflow's health
+  // row while this job was still inside it.
+  //
+  // Observed in production on 2026-12-17, the first hour the cycle was activated: at 16:50 the
+  // watchdog moved this workflow from "has no execution record at all" to "has never succeeded —
+  // 0 consecutive failure(s), last error: (none recorded)" — a health row that exists and records
+  // neither outcome, which is exactly what reading a row mid-write looks like. It would then have
+  // reported a successful hourly sweep as unhealthy every hour, against a 60-minute expectation it
+  // meets by exactly zero margin.
+  //
+  // A monitor that cannot see the thing it monitors is worse than no monitor, because it trains the
+  // reader to discount the channel that carries the real failure. Ten minutes of separation is
+  // enough: the sweep is a bounded query over a capped number of runs, not a network job.
+  cron.schedule('40 * * * *', withAlerts('office-memory-reconcile', async () => {
+    const { reconcileMemory } = require('./src/lib/office/worker-cycle');
+    const r = await reconcileMemory({}, { query });
+    if (!r.ok) throw new Error(`${r.code}: ${r.detail}`);
+    if (r.found === 0) return;          // the ordinary case; silence is correct
+    console.log(`[CRON] memory reconciliation — gaps=${r.found} repaired=${r.repaired} `
+      + `failed=${r.failed.length}`);
+    for (const f of r.failed) console.log(`[CRON]   not repaired ${f.runId}: ${f.reason}`);
+  }));
+}
 
 // Weekdays 7:00 AM CST: Command Center briefing to admin.
 cron.schedule('0 7 * * 1-5', withAlerts('daily-7cst-command-center-briefing', async () => {
@@ -695,6 +990,113 @@ cron.schedule('0 2 * * *', withAlerts('daily-2cst-research-intel', async () => {
   const r = await runResearchIntelIngest({ maxStudies: 50, dryRun: false });
   console.log(`[CRON] Clinical Demand Intelligence done — ${r.studies_new} new studies, ${r.molecules_persisted} molecules, ${r.sourcing_opportunities} opps, $${r.cost_usd}, watermark=${r.watermark_after}, ${r.errors.length} errors`);
   if (r.errors.length) console.warn('[CRON] RI errors:', r.errors.slice(0, 5));
+}), CST);
+
+// ── THE WORKFORCE CHAIN, ON A SCHEDULE ──────────────────────────────────────
+//
+// 3:37, 9:37, 15:37 and 21:37 CST — the demand pipeline works the studies Clinical
+// Demand Intelligence discovered at 2am into the commercial chain: sponsor name →
+// Apollo organization → enriched procurement/R&D contacts → a drafted, HELD email.
+//
+// EVERY STEP IS AN EXISTING FUNCTION. resolve.js and outreach.js already did exactly
+// this behind POST /research-intelligence/studies/:id/resolve-org — one study, one
+// human click. This schedule is the missing part, not the capability: without it the
+// discovered opportunities sit on the dashboard and nobody works them.
+//
+// Minute 37 so it lands on neither the hour nor minute 13 (the Commercial Manager's
+// shift), and an hour and a half after discovery so it finds what discovery brought in.
+// Four times a day rather than once because a single pass works at most five studies
+// and the backlog would never clear.
+//
+// Gated on RESEARCH_INTEL_ENABLED — the same switch as discovery and the same switch
+// the /research-intelligence routes check. One flag for the whole area, so turning the
+// area off does not leave half of it running.
+//
+// THIS JOB SPENDS, in two currencies. Its whitelist entry in src/lib/cron-alerts.js
+// says so in terms and names the three bounds (the shared dollar pool, its own
+// per-run dollar fuse, its own Apollo credit fuse). The orchestrator never throws, so
+// withAlerts pages a human only for a genuine fault.
+cron.schedule('37 3,9,15,21 * * *', withAlerts('abiozen-demand-pipeline', async (firedAt) => {
+  if (String(process.env.RESEARCH_INTEL_ENABLED).toLowerCase() !== 'true') {
+    console.log('[CRON] demand pipeline skipped (RESEARCH_INTEL_ENABLED != true)');
+    return;
+  }
+  const { instrumentedRun } = require('./src/lib/run-ledger');
+  const DP = require('./src/lib/agents/demand-pipeline');
+  const CM = require('./src/lib/office/commercial-manager');
+  const { query } = require('./src/lib/db');
+
+  return instrumentedRun(
+    { workflow: DP.WORKFLOW, product: 'internal', trigger: 'cron',
+      triggerDetail: '37 3,9,15,21 * * * (CST)', firedAt },
+    async () => {
+      // Same company resolution the Commercial Manager uses, and the same refusal
+      // semantics: no active company is a configuration gap, two is genuinely
+      // ambiguous, and neither is this agent malfunctioning.
+      const co = await CM.resolveSoleCompanyForAgent({ query });
+      if (co.refusal) {
+        console.log(`[CRON] demand pipeline — no run: ${co.refusal} — ${co.detail || ''}`);
+        return { worked: false, refusal: co.refusal };
+      }
+
+      const r = await DP.runDemandPipeline({ companyId: co.companyId, deps: { query } });
+      if (r.worked === false) {
+        console.log(`[CRON] demand pipeline — no run: ${r.refusal}`
+          + (r.scope ? ` (${r.scope})` : '') + (r.stop_unknown ? ' [kill state unreadable]' : ''));
+        return r;
+      }
+
+      // `candidates` is printed as its STATE when the table could not be read. A bare
+      // 0 there would read as "there is nothing to work" when the truth is "I could
+      // not look" — the Number(null) collapse this codebase has been bitten by twice.
+      const candidates = r.candidates_state === 'counted' ? r.candidates : r.candidates_state;
+      console.log(`[CRON] demand pipeline ${r.session_id}: `
+        + `candidates=${candidates} considered=${r.considered} `
+        + `orgs_resolved=${r.organizations_resolved} contacts=${r.contacts_found} `
+        + `drafts_held=${r.drafts_prepared} queued_for_pick=${r.queued.length} `
+        + `skipped=${r.skipped.length} failed=${r.failed.length} `
+        + `credits=${r.credits_used} est=$${r.est_cost_usd} outbound=${r.outbound_actions}`);
+
+      if (r.fuse) {
+        console.log(`[CRON] demand pipeline: stopped early on the ${r.fuse} fuse — `
+          + `${r.credits_used}/${r.max_credits} credits, $${r.est_cost_usd}/$${r.max_usd}. `
+          + 'Remaining studies are untouched and will be worked on the next run.');
+      }
+      if (r.stopped_midrun) {
+        console.log('[CRON] demand pipeline: STOPPED MID-RUN by a kill switch — the remaining '
+          + 'studies were refused, not worked and found empty');
+      }
+      // The queue is the founder's one-click work, so it is named rather than counted.
+      // A number alone would not say which sponsors need a human eye or why.
+      for (const qd of r.queued.slice(0, 10)) {
+        console.log(`[CRON] demand pipeline: NEEDS A PICK — ${qd.nct_id} "${qd.sponsor}" `
+          + `(${qd.reason}, ${qd.candidates} candidate(s))`);
+      }
+      for (const f of r.failed.slice(0, 5)) {
+        console.log(`[CRON] demand pipeline: ${f.stage} failed${f.nct_id ? ' on ' + f.nct_id : ''} — ${f.error}`);
+      }
+
+      // Expenditure reconciliation, every run, against the ledger meteredCall writes.
+      // The estimate above prices at standard rates on purpose so the fuse trips
+      // early, so estimate ≥ ledger is the healthy direction. The reverse — the ledger
+      // ABOVE the estimate — means tokens were spent this run did not attribute to
+      // itself, and that is the finding worth waking up to.
+      const rec = await DP.reconcile({ queryFn: query });
+      if (rec.state !== 'counted') {
+        console.log(`[CRON] demand pipeline: ledger NOT RECONCILED (${rec.state}) — ${rec.error || ''}`);
+      } else {
+        const total = rec.rows.reduce((a, x) => a + Number(x.ledger_usd || 0), 0);
+        const unknown = rec.rows.reduce((a, x) => a + Number(x.unknown_cost || 0), 0);
+        console.log(`[CRON] demand pipeline: ledger today $${total.toFixed(4)} across `
+          + `${rec.rows.map((x) => `${x.workflow}=${x.calls}`).join(' ')}`
+          // An unknown-cost call writes a NULL that SUM() skips, so the total
+          // UNDERSTATES real spend whenever this is above zero. Saying so beats a
+          // reader treating the total as complete.
+          + (unknown ? ` | ${unknown} call(s) with no provider usage — the total is a FLOOR` : ''));
+      }
+      return r;
+    }
+  );
 }), CST);
 
 // Monday 11am CST — Meet Agent: process weekend/Monday-morning standup recordings.
@@ -1230,6 +1632,34 @@ cron.schedule('7,22,37,52 * * * *', withAlerts('quarter-hourly-office-recovery',
 // exception id derives from the claim id, so an hourly scan leaves ONE open incident per unresolved
 // attempt rather than a fresh critical alert every hour.
 //
+// ── THE WORKFLOW WATCHDOG ────────────────────────────────────────────────────
+//
+// Reads workflow_health, raises a notification for anything stale, failing or never-run, and clears
+// the ones that recovered. It sends no email: a capability:email.send STOP is in force and operator
+// alerts are deliberately NOT exempt from it (mailer.js downgrades email.alert to email.send before
+// the gate), so these alerts land in the in-app feed instead of looking for an exemption.
+//
+// A WATCHDOG ON THE SCHEDULER IT WATCHES IS A KNOWN WEAKNESS, not an oversight. If node-cron itself
+// wedges then this wedges with it, and its silence reads as health — the exact inference this whole
+// area exists to stop trusting. It is here because it costs almost nothing and catches the common
+// case: one workflow dying while the rest keep running. The case it CANNOT catch is the scheduler
+// dying whole, and that needs a pull from outside this process —
+// scripts/workflow-health-report.js, which exits non-zero when anything is unhealthy.
+//
+// Minute 50: after the :41 reconciliation, and not :00 where every other scheduler fires.
+cron.schedule('50 * * * *', withAlerts('hourly-50-workflow-watchdog', async () => {
+  const { runWatchdog } = require('./src/lib/workflow-health-watchdog');
+  const r = await runWatchdog(query);
+  if (r.healthy) {
+    console.log('[CRON] workflow watchdog: every workflow within its cadence'
+      + `${r.recovered.length ? ` · ${r.recovered.length} recovered` : ''}`);
+  } else {
+    console.log(`[CRON] workflow watchdog: ${r.problemCount} unhealthy — ${r.raised.length} raised, `
+      + `${r.suppressed.length} in cooldown, ${r.recovered.length} recovered`);
+    for (const x of r.raised) console.log(`[CRON]   RAISED ${x.workflow}: ${x.reason}`);
+  }
+}));
+
 // Minute 41 deliberately: not :00, where every other scheduler in the world also fires.
 cron.schedule('41 * * * *', withAlerts('hourly-send-reconciliation', async (firedAt) => {
   const { instrumentedRun } = require('./src/lib/run-ledger');
@@ -1267,8 +1697,180 @@ cron.schedule('41 * * * *', withAlerts('hourly-send-reconciliation', async (fire
   }
 }));
 
-app.listen(PORT, () => {
-  console.log(`
+// ── THE ABIOZEN AI COMMERCIAL MANAGER WORKS A SHIFT ─────────────────────────
+//
+// Owner directive §5: real execution that survives a worker restart and does not depend on an open
+// Claude Code session. This is that line satisfied — the employee runs here, in the server process,
+// on a schedule, whether or not anybody is connected to anything.
+//
+// RESTART SURVIVAL IS NOT THE CRON. A schedule only means it fires again. What makes a restart safe
+// is that the employee's identity is DERIVED (cm-<company>-<day>), so the process coming back up
+// re-registers the same session rather than appearing as a second worker competing for the same
+// claims — and that claims left held by the killed process become `unknown`, which only a named
+// human can resolve, rather than quietly reverting to available. src/lib/office/commercial-manager.js
+// carries both and the tests for both.
+//
+// THE HOURS ARE LISTED, NOT WRITTEN AS A STEP. The step form of an every-third-hour schedule
+// contains the two characters that CLOSE a block comment, and several source-reading tests in this
+// repository strip comments with a regex before scanning. One of those in a cron string blanks
+// every line between the previous stray comment opener and this one, which silently hid the intake
+// mount from intake-mount.test.js and failed three unrelated assertions.
+//
+// I then reintroduced that exact defect in the first version of THIS comment, by quoting the step
+// form in order to warn about it: five tests went red, including the three intake-mount assertions
+// the original note names. The characters cannot appear here at all — not in a schedule, and not in
+// prose describing one. The listed hours are the same schedule and carry none of them.
+//
+// Minute 13 so it does not land on the hour with every other scheduler, and an hour after each
+// SAM harvest (minute 20 of every third hour) so it finds what the harvest just brought in.
+cron.schedule('13 1,4,7,10,13,16,19,22 * * *', withAlerts('abiozen-commercial-manager-shift', async (firedAt) => {
+  const { instrumentedRun } = require('./src/lib/run-ledger');
+  const CM = require('./src/lib/office/commercial-manager');
+  const { query } = require('./src/lib/db');
+
+  const out = await instrumentedRun(
+    {
+      workflow: CM.WORKFLOW,
+      product: 'internal',
+      trigger: 'cron',
+      triggerDetail: '13 1,4,7,10,13,16,19,22 * * * (UTC)',
+      firedAt,
+    },
+    async () => {
+      const co = await CM.resolveSoleCompanyForAgent({ query });
+      if (co.refusal) {
+        // A refusal, not a throw: no active company is a configuration gap and two is genuinely
+        // ambiguous, and neither is the employee malfunctioning. withAlerts would page somebody for
+        // a condition nobody can fix at 04:13.
+        console.log(`[CRON] commercial manager — no shift: ${co.refusal} — ${co.detail || ''}`);
+        return { worked: false, refusal: co.refusal };
+      }
+
+      const r = await CM.runShift({
+        companyId: co.companyId,
+        // The employee is the author of its own assessments. Attributing them to the founder would
+        // put his name on work he did not do, and an audit reading "assessed by naren@" for 400
+        // rows at 04:13 would be reading a fabrication.
+        assessedBy: CM.AGENT,
+        deps: { query },
+      });
+
+      if (r.worked === false) {
+        console.log(`[CRON] commercial manager — no shift: ${r.refusal}`
+          + (r.scope ? ` (${r.scope})` : '') + (r.stop_unknown ? ' [kill state unreadable]' : ''));
+        return r;
+      }
+
+      const q = r.qualify || {};
+      const d = r.deadlines || {};
+
+      // A unit that could not read its store reports its STATE, never a zero. `x.count || 0` would
+      // print "0" for an absent table, which reads as "nothing to do" when the truth is "I could
+      // not look" — the same Number(null) collapse this codebase has now been bitten by twice.
+      const num = (unit, field) => {
+        if (!unit) return 'no_unit';
+        if (unit.state && unit.state !== 'counted') return unit.state;
+        const v = unit[field];
+        return (v === null || v === undefined) ? 'unreadable' : v;
+      };
+
+      // ── A REFUSED CLAIM IS NOT AN EMPTY RESULT ────
+      //
+      // The deadline report is claimed once per DAY. The second shift of the same day is REFUSED,
+      // and that refusal is the duplicate-work guard doing its job. But `(d.urgent||[]).length`
+      // renders it as 0, which reads as "no deadline is inside the window" — the opposite
+      // conclusion from the same characters. The two must not look alike in a log a founder reads.
+      const deadlines = d.claimed === false
+        ? `already_filed_today${d.reason ? `(${d.reason})` : ''}`
+        : (d.urgent || []).length;
+
+      // Same distinction for the board read: if listOpportunities itself failed, `considered` is 0
+      // for want of a list, not because the board is clear.
+      const listFailed = (q.failed || []).some((f) => f.stage === 'list');
+      const unassessed = listFailed ? 'unreadable' : (q.considered || 0);
+
+      console.log(`[CRON] commercial manager ${r.session_id}: `
+        + `unassessed=${unassessed} claimed=${q.claimed || 0} assessed=${q.assessed || 0} `
+        + `skipped=${(q.skipped || []).length} failed=${(q.failed || []).length} `
+        + `deadlines_inside_${CM.DEADLINE_WINDOW_DAYS}d=${deadlines} `
+        + `inq_waiting=${num(r.inquiries, 'waiting')} inq_triaged=${num(r.inquiries, 'triaged')} `
+        // `prospects_new` is how many status='new' rows exist, NOT how many need work.
+        // `already_worked` is how many of those the claim ledger refused as done. The pair read
+        // together is unambiguous; the single old `unworked` field was not — it reported the same
+        // four qualified prospects as untouched on every shift for 38 hours.
+        + `prospects_new=${num(r.prospects, 'considered')} `
+        + `prospects_already_worked=${num(r.prospects, 'already_worked')} `
+        + `prospects_qualified=${num(r.prospects, 'qualified')} `
+        + `followups_due=${num(r.follow_ups, 'due')} followups_recorded=${num(r.follow_ups, 'recorded')} `
+        + `ai_invocations=${r.ai_invocations} outbound=${r.outbound_actions}`);
+      // ── THE SHIFT ASKS; IT DOES NOT PAY ────
+      //
+      // replenishPipeline records a governed request when the commercial queue is thin. This
+      // wrapper deliberately does NOT run discovery in response, even though it could: the
+      // CRON_MODE whitelist entry for this job is justified by
+      // scripts/check-commercial-manager-isolation.js and says in terms that the job "sends
+      // nothing, pays nothing and calls no model". Spending here would make that justification
+      // false while leaving it on the page, which is the failure mode this codebase keeps paying
+      // for. Discovery runs under 'daily-2cst-research-intel', which carries its own justification
+      // naming the expenditure bound.
+      // ── THE CHAIN'S LAST LINK, SAID OUT LOUD ────
+      //
+      // A held draft nobody is told about is a row, not prepared work. This line is
+      // how the pipeline's output reaches a person without anyone opening a study
+      // page. `num()` prints the STATE for a unit that could not read its store, so
+      // an absent research-intelligence schema does not render as "0 drafts".
+      if (r.demand_pipeline) {
+        const dp = r.demand_pipeline;
+        console.log('[CRON] commercial manager: demand pipeline — '
+          + `drafts_held=${num(dp, 'drafts_held')} awaiting_pick=${num(dp, 'awaiting_pick')} `
+          + `orgs=${num(dp, 'organizations')} filed=${dp.claimed ? 'yes' : 'no'}`
+          + (dp.reason ? ` (${dp.reason})` : ''));
+      }
+      if (r.replenish) {
+        const rp = r.replenish;
+        console.log(`[CRON] commercial manager: queue depth ${rp.state === 'counted' ? rp.actionable : rp.state}`
+          + ` (floor ${rp.floor}) — discovery ${rp.requested ? 'REQUESTED' : 'not requested'}: ${rp.reason}`);
+      }
+      if (r.stopped_midshift) {
+        // A halt that arrived after the shift began. Without this line the only trace is several
+        // units reporting `skipped_stopped`, which is easy to read as a fault.
+        console.log(`[CRON] commercial manager: STOPPED MID-SHIFT by ${r.stopped_midshift} — `
+          + 'the remaining units were refused, not run and found empty');
+      }
+      for (const u of (r.unit_faults || [])) {
+        console.log(`[CRON] commercial manager: unit ${u.unit} FAULTED — ${u.error} `
+          + '(other units still filed; anything it held is now unknown)');
+      }
+      for (const [name, unit] of [['inquiries', r.inquiries], ['prospects', r.prospects],
+        ['follow_ups', r.follow_ups]]) {
+        if (unit && unit.state && unit.state !== 'counted') {
+          console.log(`[CRON] commercial manager: ${name} NOT MEASURED (${unit.state}) — ${unit.detail || ''}`);
+        }
+      }
+      for (const f of (q.failed || [])) {
+        // A failed item left its claim HELD, so endSession marked it unknown and a human must
+        // resolve it. That is worth a line each rather than a count.
+        console.log(`[CRON] commercial manager: opportunity ${f.id} FAILED — ${f.error} `
+          + '(claim left unknown; needs a named resolution)');
+      }
+      if (r.fault) throw new Error(`shift faulted: ${r.fault}`);
+      return r;
+    },
+  );
+
+  if (out.ran === false && out.reason !== 'duplicate_intent' && out.reason !== 'stopped_by_policy') {
+    const { sendCronAlert } = require('./src/lib/cron-alerts');
+    await sendCronAlert('abiozen-commercial-manager-shift (did not run)',
+      new Error(`the employee did not execute: ${out.reason}${out.error ? ` — ${out.error}` : ''}`));
+  }
+}));
+
+// The port is bound only after the boot gate has resolved. assertReadyOrExit calls process.exit(1)
+// on a schema or release failure, so on that path this callback never runs and nothing ever listens
+// — which is the whole difference between refusing to start and exiting shortly after starting.
+bootGate.then(() => {
+  app.listen(PORT, () => {
+    console.log(`
 ╔══════════════════════════════════════════════════╗
 ║         ABIOZEN PLAYBOOKOS — RUNNING             ║
 ╠══════════════════════════════════════════════════╣
@@ -1277,5 +1879,6 @@ app.listen(PORT, () => {
 ║                                                  ║
 ║  First time? Run: node scripts/setup-db.js       ║
 ╚══════════════════════════════════════════════════╝
-  `);
+    `);
+  });
 });

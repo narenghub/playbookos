@@ -35,7 +35,25 @@ const { assertContext } = require('./context');
  *
  * Returns { approvalId, status: 'pending' }.
  */
-async function prepare(ctx, { id, actionKind, actionPayload, reason, ownerUserId = null }, deps = {}) {
+// ── THE AGENT IS NOT A PARAMETER HERE, DELIBERATELY ─────────────────────────
+//
+// This function briefly accepted `agent` and passed it to `scope.requestApproval`, because a policy
+// that names agents is refused by `withinBounds` when none is supplied:
+//
+//     if (!agent) return { within: false, reason: 'agent_not_supplied_so_restriction_unprovable' };
+//
+// That refusal is correct, and without an agent a narrow, well-governed policy would be permanently
+// inert — fail-closed and useless are not the same thing. But a caller-supplied agent is the
+// caller's assertion about itself: anything able to prepare an approval could name whichever agent
+// a policy trusts, and the restriction would authorize the thing it exists to restrict.
+//
+// So the parameter was REMOVED rather than kept, and `requestApproval` reads the agent from the run
+// row instead (context.agentForRun). It is removed rather than shadowed because a parameter that is
+// silently ignored is worse than no parameter: the next caller to pass one would believe it took
+// effect. If you are here because you wanted to name the agent, the answer is that the run already
+// does.
+async function prepare(ctx, { id, actionKind, actionPayload, reason, ownerUserId = null },
+  deps = {}) {
   assertContext(ctx);
   if (!ctx.runId) throw new Error('prepare requires a context carrying a runId: an approval must attach to the run that will act');
   if (!actionKind) throw new Error('prepare requires an actionKind');
@@ -53,7 +71,10 @@ async function prepare(ctx, { id, actionKind, actionPayload, reason, ownerUserId
     reason,
     ownerUserId,
   }, deps);
-  return { approvalId: row.id, status: row.status, created_at: row.created_at };
+  return { approvalId: row.id, status: row.status, created_at: row.created_at,
+    // The policy decision, when one was taken. `status` above is already the post-decision status,
+    // so a caller that only reads `status` is not misled — this says WHY it reads 'approved'.
+    policy: row.policy || null };
 }
 
 /**
@@ -193,6 +214,58 @@ async function release(ctx, { approvalId, releasedBy, consequential = true,
         }, deps);
       } catch (_) { exceptionId = null; }
       return { released: false, reason: gate.reason, detail: gate.detail, exception_id: exceptionId, gate };
+    }
+  }
+
+  // ── §2: THE AUTHORIZING POLICY MUST STILL BE VALID, RECHECKED HERE ───────
+  //
+  // A human decision does not go stale. A POLICY decision does: between authorization and release
+  // the policy can be revoked, paused, expired, have its terms altered, or its enacting human can
+  // lose authority — and a stop can be raised over all of it. Without this, an action authorized
+  // under a policy that no longer exists would still execute on the strength of a row that says
+  // `approved`.
+  //
+  // WHY HERE AND NOT AT THE FIVE CALL SITES. `release()` is this module's documented single route
+  // to execution, and there are already five independent callers (execute.js, outreach-release.js,
+  // supplier-email-approval.js, buyer-email-approval.js, campaign-bridge.js). A recheck copied into
+  // each is five guards that drift, and the sixth caller simply would not have it. One guard at the
+  // chokepoint cannot be forgotten.
+  //
+  // HUMAN-APPROVED ACTIONS ARE UNAFFECTED. `revalidateForRelease` reads the authorization
+  // provenance from office_autonomy_policy_events and returns `valid: true, not_policy_authorized`
+  // when no policy authorized this approval — which is every existing caller today. It fails closed
+  // only when the provenance itself is unreadable, because "we cannot tell whether a policy
+  // authorized this" must not resolve to "assume a human did".
+  //
+  // ORDERED LAST, DELIBERATELY. §2 asks for the recheck "immediately before consequential
+  // execution", and the claim below is the point of no return. Placing it after the signatory and
+  // budget gates also means their more specific reasons win when they would refuse too — the same
+  // most-useful-reason-first ordering those two gates establish between themselves.
+  {
+    const POLICY = require('./autonomy-policy');
+    let chk;
+    try {
+      chk = await POLICY.revalidateForRelease(ctx, { approvalId }, deps);
+    } catch (e) {
+      // An unreadable recheck is not permission to act.
+      return { released: false, reason: 'policy_revalidation_unavailable', detail: e.message };
+    }
+    if (!chk || !chk.valid) {
+      let exceptionId = null;
+      try {
+        exceptionId = `ex-release-policy-${approvalId}`;
+        await scope.openException(ctx, {
+          id: exceptionId, runId: ctx.runId, source: 'office/approval',
+          reason: `release of ${approvalId} blocked: it was authorized by standing policy `
+            + `${(chk && chk.policyId) || 'unknown'}, and that authorization is no longer valid `
+            + `(${(chk && chk.reason) || 'no_result'}). The payload is NOT rewritten — this action `
+            + 'requires a human decision or a currently valid policy.',
+          severity: 'critical', slaHours: 4,
+        }, deps);
+      } catch (_) { exceptionId = null; }
+      return { released: false, reason: `policy_invalid_at_release:${(chk && chk.reason) || 'no_result'}`,
+        detail: (chk && chk.detail) || null, policyId: (chk && chk.policyId) || null,
+        needs_human_decision: true, exception_id: exceptionId };
     }
   }
 

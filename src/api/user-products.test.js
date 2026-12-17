@@ -32,9 +32,17 @@ function reset() {
 reset();
 
 const db = require('../lib/db');
+const { answerAuthSql } = require('../lib/auth-test-helpers');
 db.query = async (sql, params = []) => {
   const s = sql.replace(/\s+/g, ' ').trim();
-  if (/UPDATE users SET last_login/i.test(s)) return { rows: [] };
+  // authMiddleware's own statements, answered FIRST and from the SAME `USERS` fixture the routes
+  // read — so a test that deactivates or deletes a user sees that in authorization too, which is
+  // how the real database behaves. Until the fail-open was closed this fake threw on the role
+  // lookup and the middleware fell back to the token's claim, so these gate assertions were
+  // testing the token. The resolver is a CLOSURE rather than a map because `reset()` REASSIGNS
+  // `USERS`; a map captured once here would go stale after the first test.
+  const auth = answerAuthSql(s, params, (id) => USERS.find(u => u.id === id) || null);
+  if (auth) return auth;
   if (/^SELECT id, name, email, role, is_active FROM users WHERE id=/i.test(s)) {
     return { rows: USERS.filter(u => u.id === params[0]) };
   }
@@ -140,14 +148,37 @@ test('but a super admin CAN widen themselves — that is not an escalation', asy
   assert.deepEqual((await r.json()).added, ['sitenex']);
 });
 
-test('the LAST active super admin cannot be narrowed, even by another account', async () => {
-  USERS.find(u => u.id === 'u-super2').is_active = 0;          // now u-super is the only one
+// ── THIS TEST USED TO ACT AS AN ACCOUNT IT HAD JUST DEACTIVATED ──────────────────
+//
+// It read "the LAST active super admin cannot be narrowed, even by another account", and it
+// deactivated `u-super2` and then sent the request AS `u-super2`. That only worked because
+// authMiddleware FAILED OPEN: the fake threw on the role lookup, the middleware fell back to the
+// token's claim, and the token said `super_admin` with no `is_active` in it at all. So a
+// deactivated account sailed through `superAdminOnly` and reached the business rule.
+//
+// With the fail-open closed it is a 401 — correctly, and that is asserted below. The actor-
+// independence the old test was reaching for is now covered where it belongs: directly against
+// the pure rule, which had NO unit test at all. The only coverage the
+// last-active-super-admin protection had was this one HTTP test, and it reached the rule only
+// because authorization had already failed.
+test('a DEACTIVATED super admin cannot act at all — the request never reaches the rule', async () => {
+  USERS.find(u => u.id === 'u-super2').is_active = 0;
   const r = await req('PUT', '/api/users/u-super/products', { as: 'u-super2', body: { products: ['abiozen'] } });
+  assert.equal(r.status, 401, 'refused by authMiddleware, before superAdminOnly and before the rule');
+  assert.equal(heldBy('u-super').length, 7, 'and nothing was narrowed');
+});
+
+test('the LAST active super admin rule still fires over HTTP, with a VALID actor', async () => {
+  // u-super2 deactivated leaves u-super the only ACTIVE super admin, so u-super is the only actor
+  // that can legitimately make this call. Target u-super2 is still role `super_admin`, which is
+  // what the rule keys on — so the branch is reachable without pretending a deactivated account
+  // can send requests.
+  USERS.find(u => u.id === 'u-super2').is_active = 0;
+  const r = await req('PUT', '/api/users/u-super2/products', { as: 'u-super', body: { products: ['abiozen'] } });
   assert.equal(r.status, 403);
   const j = await r.json();
   assert.equal(j.code, 'last_super_admin');
-  assert.match(j.error, /only active super admin/);
-  assert.equal(heldBy('u-super').length, 7);
+  assert.equal(heldBy('u-super2').length, 7, 'nothing was removed');
 });
 
 test('with TWO super admins, one can narrow the other — they can rescue each other', async () => {

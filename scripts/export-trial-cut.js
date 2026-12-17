@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // ── THE DELIVERABLE: ONE SLICE OF THE FEED, AS A SPREADSHEET ─────────────────
 //
-//   railway ssh 'node scripts/export-trial-cut.js --area=Oncology --region=EU --days=90'
-//   railway ssh 'node scripts/export-trial-cut.js --area=Oncology --days=90 --out=/tmp/cut.csv'
-//   railway ssh 'node scripts/export-trial-cut.js --list-regions'
+//   railway ssh --service playbookos 'node /app/scripts/export-trial-cut.js --area=Oncology --region=EU --days=90'
+//   railway ssh --service playbookos 'node /app/scripts/export-trial-cut.js --area=Oncology --days=90 --out=/tmp/cut.csv'
+//   railway ssh --service playbookos 'node /app/scripts/export-trial-cut.js --list-regions'
 //
 // Read-only. Prints the CSV to stdout unless --out is given, so it can be piped or copied.
 //

@@ -22,7 +22,7 @@
 //
 // Usage:
 //   DATABASE_URL=<disposable or production, read-only> node scripts/cas-conflict-triage.js
-//   railway ssh 'node scripts/cas-conflict-triage.js'        # against production
+//   railway ssh --service playbookos 'node /app/scripts/cas-conflict-triage.js'        # against production
 //
 // Exit: 0 report produced. 1 could not produce it (no table, bad connection, invariant broken).
 

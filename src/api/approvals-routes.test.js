@@ -91,6 +91,31 @@ test('a payload with no digest or no signatory is flagged before a human grants 
     .some((r) => r.code === 'no_signatory'));
 });
 
+// ── THE GUARD COVERS EVERY EXTERNALLY-TRANSMITTING KIND, NOT ONE OF THEM ────
+//
+// These two checks were keyed on the buyer kind with `===`. That was correct while buyer email was
+// the only externally-transmitting approval, and it silently stopped applying the moment a second
+// one existed — so a supplier approval would have been shown as reviewable while the two warnings
+// that protect the approver had quietly switched off.
+//
+// This is the regression test for that. It fails if anyone narrows the guard back to one kind.
+
+test('a supplier email with no digest is flagged exactly as a buyer email is', () => {
+  const SUPPLIER_KIND = require('../lib/agents/supplier-email-approval').ACTION_KIND;
+  const noDigest = { ...PAYLOAD }; delete noDigest.transport_digest;
+  assert.ok(ROUTES.validity(row({ action_kind: SUPPLIER_KIND, action_payload: noDigest })).reasons
+    .some((r) => r.code === 'no_digest'),
+  'the supplier kind must inherit the no_digest warning; an equality check would skip it');
+});
+
+test('a supplier email with no signatory is flagged exactly as a buyer email is', () => {
+  const SUPPLIER_KIND = require('../lib/agents/supplier-email-approval').ACTION_KIND;
+  const noSig = { ...PAYLOAD }; delete noSig.signed_by_email; delete noSig.signed_by_user_id;
+  assert.ok(ROUTES.validity(row({ action_kind: SUPPLIER_KIND, action_payload: noSig })).reasons
+    .some((r) => r.code === 'no_signatory'),
+  'the supplier kind must inherit the no_signatory warning');
+});
+
 // ── SELF-APPROVAL: DETECTED ALWAYS, BLOCKED ONLY BY POLICY ───────────────────
 
 test('self-approval is detected by user id, email, or the frozen signatory', () => {
@@ -199,9 +224,26 @@ test('every onclick handler on this page is reachable from the global scope', ()
 });
 
 test('the page is admin-only in the nav, beside decisions and spend', () => {
-  assert.match(HTML, /\['decisions', 'spend', 'approvals'\]\.indexOf\(pageId\)/,
+  // ── ASSERTED AS MEMBERSHIP, NOT AS AN EXACT LITERAL ───────────────────────
+  //
+  // This matched the whole array text — `['decisions', 'spend', 'approvals']` — so adding a FOURTH
+  // admin-only page broke it while the property it exists to protect still held perfectly. A test
+  // that fails when a sibling page is correctly gated beside it is measuring the spelling of a
+  // line rather than the fact it asserts, and the next person's instinct on seeing it is to widen
+  // or delete the gate.
+  //
+  // The list is extracted the way src/lib/nav-product-coverage.test.js already extracts it — from
+  // the gate itself, so removing the gate removes the evidence in the same stroke — and membership
+  // is what gets asserted. This is strictly stronger: it still fails if `approvals` leaves the
+  // gate, and it survives any future page joining it.
+  const gateFn = HTML.slice(HTML.indexOf('function passesPageReads(pageId, role, tiers) {'));
+  const gateBody = gateFn.slice(0, gateFn.indexOf('\n}\n'));
+  const m = gateBody.match(/if \(\[([^\]]*)\]\.indexOf\(pageId\) !== -1\) return role === 'admin'/);
+  assert.ok(m, 'the admin-only gate inside passesPageReads was not found at all');
+  const adminOnly = [...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]);
+  assert.ok(adminOnly.includes('approvals'),
     'approvals is not in the admin-only gate inside passesPageReads, so it would fall through to '
-    + 'the tier rules and fail open to anyone holding the section');
+    + `the tier rules and fail open to anyone holding the section (gate names: ${adminOnly.join(', ')})`);
 });
 
 // Comments are stripped before asserting on markup. My first version of the sandbox test failed

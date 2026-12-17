@@ -36,16 +36,35 @@ const DOCS = [
   'docs/tickets/ENG-003-non-superuser-application-role.md',
   'docs/tickets/ENG-004-stale-schema-assertions-and-chain-exclusions.md',
   'docs/security/release-blockers.json',
+  // Added 2026-12-05: both are release PROCEDURES the owner follows at the keyboard - the exact
+  // population this test was written for - and both quoted a stale 59 while the enforced set was
+  // being corrected to 60. Being outside this list is how they stayed wrong.
+  'docs/production-release-sequence.md',
+  'docs/staging-commissioning-sequence.md',
 ];
 
 // "53 steps", "all 53 steps", "53 migration steps". A number paired with the word `step` is a claim
 // about the chain's length. A number followed by "schema steps declared" is the same claim.
-const CLAIM = /\b(\d{2})\s+(?:migration\s+)?step(?:s)?\b/gi;
+//
+// THE HYPHEN, ADDED 2026-12-05, AND WHY IT MATTERS. This required `\s+`, so the attributive spelling
+// — "the 54-step migration" — was never a claim as far as this test was concerned. `RELEASE.md:266`
+// had said **54** since the chain was 54 and was six behind by the time anyone looked, in the one
+// document the CEO follows at the keyboard. Ten space-form counts in this same release were caught
+// and corrected automatically while that line sat green beside them.
+//
+// That is this project's recurring defect in miniature: a guard whose GREEN meant "no claim in the
+// spelling I happen to match", read as "no stale claim". The fix is one character class.
+const CLAIM = /\b(\d{2})[\s-]+(?:migration\s+)?step(?:s)?\b/gi;
 
 // Numbers that are a HISTORY of the count rather than a claim about it. "47 → 53 steps" records the
 // change; "was 49" describes the past. Those are allowed, and are matched as a pair so a bare stale
 // number cannot hide behind the exemption.
-const HISTORICAL = /(?:\d{2}\s*(?:→|->|to)\s*\*{0,2}\d{2}|\bwas\s+\d{2}\b|\bfrom\s+\d{2}\b)/g;
+//
+// `executed 47-step code` / `ran 47-step` joined this list with the hyphen above, and is the same
+// kind of statement: `go-no-go.md:77` records that on 2026-11-06 three runs executed 47-step code —
+// true then, true now, and not a claim about today's chain. The past-tense verb is what makes it a
+// record, so the exemption requires one rather than exempting the hyphen generally.
+const HISTORICAL = /(?:\d{2}\s*(?:→|->|to)\s*\*{0,2}\d{2}|\bwas\s+\d{2}\b|\bfrom\s+\d{2}\b|\b(?:executed|ran)\s+\d{2}-step\b)/g;
 
 // NOT a claim about the migration chain, and the first version of this test called one of them a
 // defect: `release-gate-summary.md` records that on 2026-11-03 "31 of 44 steps reported ok having

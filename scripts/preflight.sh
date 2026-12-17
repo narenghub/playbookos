@@ -231,6 +231,70 @@ pf_step "the pre-release report can go red and writes nothing" node scripts/chec
 # harness asserts what must remain impossible, including claimed → superseded, which is the one
 # ordering that must never happen.
 pf_step "supersession is one transition and no wider" node scripts/check-office-supersede-db.js
+# ── THE CLOUD OFFICE EMPLOYEE ───────────────────────────────────────────────
+#
+# These four were written with the Commercial Manager and then left OUT of this file, which made
+# commercial-manager.js's own header untrue: it says "check-commercial-manager-isolation.js fails
+# the build if one appears", and a check nothing invokes fails nothing. They ran only when someone
+# remembered to run them by hand — the same shape as the `spa-check.js | tail -1` outage, where the
+# checker that would have caught it already existed.
+#
+# The isolation one is the load-bearing claim of the whole design: the employee's require graph
+# contains no transport, no model client and no fetch wrapper, so its consequential work CANNOT
+# terminate anywhere but a held approval. That is a property of the graph, and this walks it.
+pf_step "the Commercial Manager can reach no transport and no model client" node scripts/check-commercial-manager-isolation.js
+# Every enforcement call states its cap, and the aggregate clamp cannot be defaulted away. Written
+# because `aggregateCeilingUsd(null)` returned 0 — Number(null) is 0 — so a null cap read as "spend
+# nothing" while looking like a ceiling.
+pf_step "every AI spend path asks for the aggregate ceiling" node scripts/check-budget-ceiling-wiring.js
+# And that the aggregate is an AGGREGATE. capFor resolves a cap PER AGENT and "*" is a per-agent
+# DEFAULT, so '{"*": 20}' gives eleven agents twenty dollars each while reading exactly like the
+# founder's figure — the misreport the directive forbids. Eleven agents are raced against one pool
+# on a real server, because two stubbed callers do not contend for a row lock and a stub test would
+# pass whether the SQL arbitrates or not. The decisive assertion is the PAIR: the same eleven
+# against a large pool must all be granted, or the small-pool result proves nothing.
+pf_step "the \$20 is one allowance, not twenty dollars each" node scripts/check-llm-aggregate-budget-db.js
+# ── AND THE ONE GUARD THAT WAS NEVER WIRED IN ───────────────────────────────
+#
+# This check exists for directive 2026-12-09 §2 — "recheck policy validity and applicable limits
+# immediately before consequential execution" — and its own header makes the argument: "a function
+# that exists and is not called satisfies nothing." It was itself never called. It passes, and has
+# negative controls of its own (a COMMENTED-OUT recheck does not satisfy the pairing; naming the
+# authorization without calling it is not a caller), so there was no reason for it to sit outside
+# the gate other than nobody adding the line.
+#
+# NOT added alongside it: check-skipped-inline-constraints.js. That one is informational without
+# `--against <db-url>` and its real use is scripts/verify-prod-dump.sh against a production dump;
+# the meta-check that its sweep can go red IS already here. Its absence is deliberate, not a gap.
+pf_step "policy authorization travels with its pre-release recheck" node scripts/check-autonomy-policy-pairing.js
+# The eleven Cloud Office tables, applied against a POPULATED database, with every pre-existing
+# table's shape and row count compared before and after, then applied a second time for idempotency.
+# "Additive" is otherwise a claim about a migration nobody ran against data.
+pf_step "the Cloud Office migration is additive and idempotent" node scripts/check-cloud-office-migration-db.js
+# The employee's three commercial reads, run against real Postgres with the column types db.js
+# actually declares. The units classify 42703 as "absent", so a MISSPELLED COLUMN would not crash a
+# shift — it would report `inq_waiting=absent` and the briefing would read as a schema problem
+# rather than a typo. Here Postgres is made to emit 42703 and 42P01 for real.
+pf_step "the commercial units' SQL runs on real Postgres" node scripts/check-commercial-units-sql.js
+pf_step "the demand pipeline's SQL runs on real Postgres" node scripts/check-demand-pipeline-sql.js
+# The founder's worklist reads six stores and reports a STATE per category, which is right for a
+# database problem and exactly wrong for a typo: a mistyped column returns 42703, the category
+# reads `absent`, and the worklist says "quotations: unreadable" indefinitely while the table sits
+# there healthy. Three such mistakes went in at once (total_usd for total_price_usd, an updated_at
+# that does not exist, `payment_confirmed IS NOT TRUE` against an INTEGER), plus a timestamp
+# normalisation that made every age null so nothing could ever be flagged late, plus a reuse call
+# made with the wrong signature. All five ran green in unit tests and failed here.
+pf_step "the worklist's SQL runs on real Postgres" node scripts/check-worklist-sql.js
+pf_step "research prospect ownership isolates, preserves and rolls back" \
+  node scripts/check-research-ownership-db.js
+# The aggregate expenditure pool, raced. src/lib/llm-budget.test.js has always held the right
+# test — "20 concurrent reservations against a $1 cap never exceed it" — gated on
+# TRIAGE_TEST_DATABASE_URL, which nothing sets, so it SKIPPED on every run. Run for the first time
+# on 2026-12-12 it failed: 112 of 300 reservations deadlocked. The cap itself never broke, so this
+# was an availability defect in a safety control, but a skipped test is indistinguishable from a
+# passing one and that is why the gate could not see it. This step can.
+pf_step "the aggregate expenditure pool holds under concurrency" \
+  node scripts/check-budget-pool-concurrency.js
 # The LEGACY weekly RFQ cron — the one that sends real supplier email with no approval boundary.
 # It resolved its sender with `... AND is_active=1` and a hardcoded fallback to a named human, so
 # DEACTIVATING a departed director SELECTED him. The mailer is a spy here, so "never called" is
@@ -607,6 +671,25 @@ pf_step "a failing verifier exits non-zero, and a skip still exits 3" node scrip
 # quietly wired into startup. Each is re-asserted against the code as it stands, every run.
 pf_step "the SSRF guard refuses metadata, private ranges and redirects into them" node scripts/check-url-guard.js
 pf_step "the opportunity tracker cannot hand Excel a formula or invent a value" node scripts/check-opportunity-tracker.js
+# ── THE WHOLE PIPELINE, END TO END, AGAINST THE LIVE INDEX ───────────────────
+#
+# Discovery -> relevance -> eligibility -> attachments -> requirements -> matching -> deadline
+# evidence -> bid decision, run against real SAM.gov notices and real attachments. It exits
+# non-zero when a stage breaks its own invariants, so it is a check and not a thing somebody
+# remembers to look at.
+#
+# It runs --offline here. The live path reaches an undocumented route and a preflight that fails
+# because somebody else's service is down is a preflight people learn to ignore; the live run is
+# `node scripts/federal-pipeline-demo.js`, deliberately a separate decision.
+pf_step "the federal pipeline reaches a reasoned verdict and cannot open the human gate" node scripts/federal-pipeline-demo.js --offline
+# Production runs opportunity-schema v4 and this release is v5. Every other schema harness applies
+# the DDL to an EMPTY database — the one state production will never be in — so none of them
+# exercised the upgrade. Skips with exit 0 where no Postgres is configured, and SAYS it skipped.
+pf_step "the schema upgrade over a populated previous version is additive and reversible" node scripts/check-opportunity-schema-upgrade.js
+# v6: who owns a bid task and by when, and the rule that missing evidence must stay missing. Starts
+# its own disposable cluster, so unlike the step above it cannot silently skip: it exits with the
+# not-executed code rather than 0 when no server binaries are found.
+pf_step "assignments and verification tasks hold in Postgres, every guard load-bearing" node scripts/check-opportunity-assignments-db.js
 # The date bug has shipped four times (qualification engine, deadline check, gap report, CSV export)
 # and was found a fifth time in contract-render.js, writing "Sat Nov 21" into a contract's payment
 # schedule. Fixing instances one at a time is what produced the fifth, so it is swept every run.
@@ -623,8 +706,23 @@ pf_step "no route path is declared in two routers" node scripts/check-prpa-route
 # 43 migrate-*.js scripts were only ever run by hand, so a fresh database was missing 57 tables and
 # the app 500'd on its own page load. The migrator must create everything any of them creates.
 pf_step "the migrator creates every table a migration script creates" node scripts/check-migration-coverage.js
+# A daily ceiling enforced by SUMming rows cannot be enforced at all: two harvests read the same
+# total, both find room, both proceed. Only real Postgres shows the row lock arbitrating — a stub
+# test of the same function passes against the broken version, so this has to be a cluster check.
+pf_step "the daily call ceiling holds across concurrent harvests" node scripts/check-call-budget-concurrency.js
+# A run that fetched 191 notices reported records_seen=0 for as long as this path has existed, and
+# the figure was confidently wrong rather than absent. Closing an abandoned run is easy; doing it
+# without discarding calls_made, the row, or the watermark rule is the part worth a check.
+pf_step "a run records what it saw, and an abandoned run closes without losing accounting" node scripts/check-stale-sync-recovery-db.js
+# Every other federal check proves the engine REFUSES. A constraint written a shade too wide
+# refuses the legitimate case just as firmly, and a suite made only of refusal tests passes while
+# the product cannot do its job. This is the only one that proves it ever says yes.
+pf_step "the engine APPROVES a real package and still refuses a fixture one" node scripts/check-approval-positive-path-db.js
 # ENG-003: boot no longer applies DDL, so the app must start and work as a restricted role.
 pf_step "the app starts and works with no superuser and no DDL (ENG-003)" node scripts/check-startup-without-ddl.js
+# The boot readiness list is only ever as good as its enumeration — twice now a migrated table was
+# missing from it and /health called that database ready. A new office table must now be a decision.
+pf_step "boot readiness names every office table it was given, or says why not" node scripts/check-schema-ready-enumeration.js
 # The product, end to end over HTTP: import, documents, feasibility, deadline, decision, export.
 pf_step "PRPA runs end to end over HTTP on real SAM.gov records" node scripts/prpa-e2e-demo.js
 # A page that throws on load still photographs; this asserts what rendered.
@@ -713,12 +811,482 @@ pf_step "CPHI reconciliation is auditable, repeatable and recoverable" node scri
 # `git status` was run for an unrelated reason. .gitignore stops only the `git add -A` accident; this
 # is the half that holds against `git add -f` and cannot be forgotten.
 pf_step "no database dump is sitting in the working tree" node scripts/check-no-database-dumps.js
-pf_step "the migration is a pre-deploy step, not part of starting the server" node scripts/check-deploy-ordering.js
+
+# ── A COMMAND THAT LANDS IN THE WRONG CONTAINER ─────────────────────────────
+#
+# `--service` is not optional: the CLI's linked service here is POSTGRES, so a bare `railway ssh`
+# opens a shell in the DATABASE container, where there is no `node` and no `/app`. The error reads
+# as a broken deploy and is nothing of the kind; it cost a round of debugging on 2026-11-10.
+#
+# That trap was written down in EIGHT documents as prose, and was still present in 254
+# copy-pasteable commands across 152 files on 2026-12-14 — including RELEASE.md's own migration
+# step and three commands in the credential-rotation procedure. A warning next to a wrong command
+# loses to the command, because the command is what gets pasted. So it is a check now.
+#
+# It flags STEPS, not sentences: the two places that record the 2026-11-06 incident in prose stay
+# unflagged, because a checker that trades an incident record for a green tick is worse than none.
+pf_step "every railway-ssh command names its service and uses an absolute path" \
+  node scripts/check-railway-ssh-commands.js
+
+# ── THE MOST DANGEROUS CODE IN THE REPO, IN ITS OWN WORDS ───────────────────
+#
+# CLAUDE.md calls the cleanup in the live verification scripts "the most dangerous code in the repo,
+# because it is the part nobody reads." They run against PRODUCTION.
+#
+# On 2026-09-30 verify-outreach-ui-live.js cleaned up with
+# `DELETE FROM sitenex_deals WHERE created_at > NOW() - INTERVAL '10 minutes'` — which deletes a deal
+# somebody just closed. Nothing was lost only because no real deals existed yet, and it silently
+# swept a leak in a sibling script, so one bug hid the other.
+#
+# Every script currently OBEYS the rule that came out of that. This makes obedience checkable rather
+# than habitual: a DELETE must be scoped by an explicit identifier, and a time window or pattern may
+# narrow it but never select on its own. It deliberately does not claim the id was one the script
+# created — that is not decidable from the text, and claiming it would be a guard that reads as
+# protection and delivers nothing.
+pf_step "no production-reaching verification can delete a row it did not name" \
+  node scripts/check-verification-cleanup-safety.js
+pf_step "the migration runs in the release path, not on deploy and not at startup" node scripts/check-deploy-ordering.js
 pf_step "the production reconciliation gate cannot be talked past" node scripts/check-cphi-production-path.js
 pf_step "database TLS verification refuses the wrong certificate" node scripts/check-db-tls-verification.js
 pf_step "the migration connects as the migrator, not as DATABASE_URL" node scripts/check-migrate-connection-ordering.js
 
+# ── THE RELEASE CONTROLS, NOW MANDATORY RATHER THAN OPTIONAL ──────────────────
+#
+# Owner directive 2026-12-04 item 2: *"Authorize integration of the ledger gate suite, independent
+# clearance verification and migration delta checks into the mandatory release workflow and
+# appropriate CI checks. Execution time is not a reason to leave critical security and release
+# controls optional."*
+#
+# These three were written and run by hand, which is the same as not having them: a control that is
+# only exercised when somebody remembers it is a control whose absence nothing reports. They belong
+# here specifically because scripts/release.sh step 1 runs this script and refuses on any exit
+# other than 0 — so preflight is the single place that makes them mandatory for a release without
+# adding a second gate that could drift from this one.
+#
+# Exit status is preserved by pf_step, which captures $? directly from the command with no pipe
+# between them, and by the three-verdict aggregator in scripts/lib/verdict.sh: exit 3 is INCOMPLETE,
+# not a pass. scripts/preflight-verdict.test.js drives that aggregator with synthetic codes.
+#
+# The clearance verification (scripts/check-release-cleared.js) is deliberately NOT here: it asks a
+# live database whether a specific commit was cleared, so it belongs where the commit and the
+# database exist — release.sh step 3, which already runs it as its own command.
+
+# The whole release sequence, driven against a fake `railway` on PATH that records its arguments, in
+# a throwaway git repository. 19 cases, each asserting a REFUSAL: a bad sha, a wrong HEAD, a dirty
+# tree, preflight exiting 1 and exiting 3, a failed migration, an uncleared ledger, an UNREADABLE
+# ledger, and the two steps after the deploy refusing rather than printing RELEASED. The positive
+# control runs FIRST, because a suite where every case expects a refusal passes completely if the
+# script is simply broken. It also asserts the deploy's ARGUMENTS, which is how the missing
+# `--commit` was found: `railway redeploy` without it redeploys the LATEST image, so every gate
+# could pass for the commit the operator verified and a different artifact could ship.
+pf_step "the release sequence refuses at every gate, and deploys the exact commit" node scripts/check-release-sequence-gating.js
+
+# The application must not be able to reach the migrator's credential. Scans src/ and server.js
+# with comments stripped, asserts src/lib/db.js builds its pool from DATABASE_URL, asserts
+# the Railway configuration (.railway/railway.ts, or a railway.json if one returns) declares no
+# privileged pre-deploy, and PLANTS a violation in a copy of the tree —
+# because a clean sweep and a broken sweep look identical from the outside. It states in its own
+# output the half it cannot prove: whether the variable is PRESENT in the application service's
+# environment is a Railway placement fact, not a repository fact, and remains an owner action.
+pf_step "the application cannot reach the migrator credential from code" node scripts/check-migration-credential-isolation.js
+
+# Item 1's premise, measured rather than read. Builds a database holding production's NARROW
+# constraint with representative rows, runs the chain, and checks the widening — with the negative
+# control that makes the result mean something, since an INSERT succeeding afterwards is equally
+# true of a CHECK that was dropped rather than widened. Also: data preserved, idempotent on a third
+# run, invalid values still rejected. Exits 3 without a Postgres rather than passing quietly.
+pf_step "the migration chain widens the inquiry constraint, and did not drop it" node scripts/check-inquiry-constraint-in-chain.js
+
+# Owner directive 2026-12-04 item 4: "Demonstrate the exact failed-startup scenario introduced by
+# the protected ledger and confirm the existing compatible application remains operational."
+#
+# Boots the REAL server.js seven times against a disposable cluster, once per ledger state, and
+# watches two things at once: whether the process exited, and whether /health was ever answered.
+# The second is why this is not a unit test — src/lib/schema-ready.test.js already proves the
+# predicate decides correctly, which is a different claim from "the process does not serve".
+#
+# It found a real defect on its first honest run. The gate was installed as a fire-and-forget call,
+# so app.listen() ran while the ledger query was still in flight: /health answered 200 at 681ms and
+# the gate killed the process at 723ms — a 42ms window in which a build whose migration never ran
+# served traffic, over a unix socket, wider on Railway where the query crosses a network, and
+# reopened by every ON_FAILURE restart. server.js now awaits the gate before binding, and CASE B
+# asserts /health is never answered.
+pf_step "an uncleared release never serves, and a cleared one stays up" node scripts/check-release-boot-gate-db.js
+
 pf_step "the release posture is still inert where it must be" node scripts/check-release-safety-posture.js
+# Founder Directive 001 §2. Drives the real server against a migrated database in shadow AND enforce mode
+# with fixture accounts: nobody reaches a product they do not hold, EstateNex is closed to everyone not
+# granted it in BOTH modes, and enforce only ever refuses callers who lack the product. Exits 3 without
+# a Postgres server rather than passing quietly.
+pf_step "products stay isolated in shadow and enforce mode" node scripts/check-product-isolation-db.js
+# Founder Directive 001 §6. Attacks every rule the EstateNex schema claims to enforce, on a real migrated
+# server, each in its own savepoint with its SQLSTATE checked; then idempotency, seed preservation and an
+# acknowledged rollback that must leave every non-EstateNex table untouched.
+pf_step "the EstateNex schema enforces what it claims" node scripts/check-estatenex-schema-db.js
+# Founder Directive 002 §11. The real import and connector code on a migrated database, synthetic data and
+# fake HTTP only: no duplicate properties on repeated ingestion, history when an auction moves, is cancelled
+# or disappears, connectors refused until authorised, the four parcel-match outcomes, AI claims never
+# becoming properties.
+pf_step "EstateNex ingestion is idempotent and keeps history" node scripts/check-estatenex-ingest-db.js
+# Founder Directive 004. Contacts need provenance, a verified owner needs a deed, outbound contact is refused
+# unless the deal is at Outreach Approved or later with every gate open, opt-outs suppress permanently,
+# Outreach Approved needs a passing compliance review (with counsel's reference on any foreclosure signal),
+# and Illinois lease-back / repurchase structures are refused.
+pf_step "EstateNex early acquisition rules hold in the database" node scripts/check-estatenex-acquisition-db.js
+# Founder Directive 005 §8. Contact access is a named, scoped, compliance-approved, expiring grant that can only
+# be revoked (never widened, extended or deleted), and every contact access is logged append-only.
+pf_step "EstateNex delegated contact access is scoped, approved, revocable and logged" node scripts/check-estatenex-pilot-db.js
+pf_step "EstateNex ownership is verified only from reviewed documents; reviews and weights hold" node scripts/check-estatenex-readiness-db.js
+pf_step "EstateNex associate: six scoped writes, no admin, no other company, revocable, audited" node scripts/check-estatenex-associate-db.js
+pf_step "EstateNex search: price, beds, baths and home type filters return exactly what they should" node scripts/check-estatenex-search-db.js
+# Product Completion Directive (14 Dec 2026): the acquisition lifecycle end to end through the API — underwriting,
+# deal stages, founder approvals, evidence-backed milestones, closing and the holding — and every refusal on the way.
+pf_step "EstateNex acquisition lifecycle: discovery to closing, with every refusal" node scripts/check-estatenex-lifecycle-db.js
+# Parsing is not rendering: every EstateNex screen in a real browser, as administrator, associate and founder.
+pf_step "EstateNex screens render and their controls work, by role" node scripts/check-estatenex-pages-render-db.js
+# Final End-to-End Development Authorization (14 Dec 2026): acquisition → renovation → resale → actual profit, the judicial-sale
+# route, research review, partners, the ledger and every refusal on the way.
+pf_step "EstateNex operations: renovation, ledger, resale, judicial sale and profit reconciliation" node scripts/check-estatenex-operations-db.js
+
+# ── FOUR GATES THAT PASSED BY HAND AND RAN IN NOTHING ────────────────────────
+#
+# Owner directive 2026-12-05 item 2. Each of the four below was written, tested, and left wired into
+# no automation: they passed whenever somebody remembered to type them, which is not a gate. Found
+# while VERIFYING the claim "three gates run in no CI" rather than repeating it — there were four,
+# and the fourth is the one carrying the lifecycle's own acceptance floor. A checker nothing runs is
+# the same defect as a checker that cannot fail: a correct signal with no consumer.
+#
+# They go LAST, after the suite and every DB check, because three of them boot a server or apply a
+# migration chain and are the slowest things here. A failure in any one still fails the whole gate.
+
+pf_step "the release clearance gate cannot be talked past" \
+  node scripts/with-app-server.js --db-only node scripts/check-release-gate.js
+
+# verify-release-delta-on-restore.js is deliberately NOT here, and I had it wrong.
+#
+# I listed it as a gate that "ran in nothing" and wired it in. It then exited 3 — NOT EXECUTED —
+# because it needs a dump of the database being released TO, and there is none on a build machine.
+# release.sh:144 already says why, in writing: "The delta rehearsal cannot live there: it needs a
+# dump of the database being released to, and preflight has to pass on a laptop with no production
+# data on it. So it lives here, and for PRODUCTION it is required rather than suggested."
+#
+# It was never unwired. It runs in the RELEASE path, where a dump exists and where release.sh dies
+# if it exits non-zero. Leaving it in preflight would make the gate permanently unable to reach
+# exit 0 — a check that can never pass is worse than one nothing runs, because it trains people to
+# ignore the verdict.
+
+# ⚠️ This step's assertion was INVERTED on 2026-12-05, not removed. It read "the SAM pause removes
+# exactly one schedule", which encoded an OPT-IN pause as the desired property — and owner directive
+# item 7 requires the opposite: "preserve the harvest pause until activation is authorized". It now
+# boots three times (nothing set / activated / activated+paused) and keeps the thing it was always
+# for: a change to one schedule moves EXACTLY one schedule. It caught my own server.js change on the
+# first gate run after that change, which is the guard working.
+pf_step "the SAM harvest schedules only on explicit activation, and moves exactly one cron" \
+  node scripts/with-app-server.js --db-only node scripts/check-sam-pause-guard.js
+
+# An approval is bound to the commercial terms it approved, and that is enforced by two CHECK
+# constraints — so this runs them against a REAL Postgres. The first version of one of them read
+# correctly and was wrong: `NULL = 'aaa'` evaluates to NULL, a CHECK only fails on FALSE, so a
+# proposal could be approved with commercial terms and no binding recorded. Nothing short of
+# running it said so.
+#
+# It also proves the migration survives a PRE-EXISTING APPROVED ROW — the shape of every proposal
+# approved before 2026-12-05, and the way this change could have passed on an empty database and
+# broken production on contact.
+pf_step "an approval is bound to the commercial terms it approved, at the database" \
+  node scripts/with-app-server.js --db-only node scripts/check-commercial-terms-binding-db.js
+
+# A DEMO'S NUMBERS MUST NOT REACH A SUPPLIER.
+#
+# `federal-lifecycle-demo.js` used "4 x 265mL / 2 x 50mL" as a synthetic fixture. The real
+# solicitation schedule says 32 Each and 250 Each. The demo's figures were copied into a letter
+# addressed to a manufacturer, carried forward into a second package, and survived TWO reviews —
+# because a number in a sentence looks the same whatever its provenance. The owner caught them.
+#
+# So this compares the blockquoted LETTER BODIES against the captured solicitation text, and reports
+# a failure to verify rather than a pass when there is no captured text to compare against.
+#
+# ⚠️ Its first version had a FALSE NEGATIVE that its own negative control caught: an exemption for
+# documents explaining the error also exempted the corrected letter's live quantities, so restoring
+# "4" left the check green. The exemption is gone; only letter bodies are read.
+pf_step "no demo figure or unverified quantity appears in a supplier letter" \
+  node scripts/check-no-demo-figures.js
+
+# The authorized signatory is company-scoped, and every refusal the policy names is EXERCISED.
+# Owner policy 2026-12-05 (Option B): governed RFQs resolve the explicitly authorized company
+# principal, never a procurement employee and never a generic super_admin.
+#
+# Against a real Postgres because three of the properties are DATABASE properties a fake `query`
+# cannot express: one active authorization per company (a partial unique index), a signature address
+# outside the declared domain (a CHECK), and a revocation that keeps its history (a CHECK on the
+# pair). And because a CHECK whose predicate evaluates to NULL passes — the defect that got through
+# on the commercial-terms binding, which only running it exposed.
+pf_step "the authorized signatory is company-scoped and every refusal is exercised" \
+  node scripts/with-app-server.js --db-only node scripts/check-signatory-isolation-db.js
+
+# EVERY `users` COLUMN THE API SELECTS MUST EXIST ON THE TABLE THE CHAIN BUILDS.
+#
+# Found by capturing operational evidence, not by a test: GET /api/users returned
+#   500 {"error":"column u.invited_products does not exist"}
+# against a database built from empty. The column is read at routes.js:401 and written by the
+# invite path, and no DDL anywhere in src/lib/ created it — production had it because somebody
+# added it by hand, and this repo has no numbered migration scheme to notice.
+#
+# So production worked and every NEW environment was broken, which makes it a blocker for staging
+# commissioning specifically: staging is the one place a database gets built from empty.
+#
+# This asserts the whole set rather than the one column that happened to 500, because a column the
+# application reads and the schema never creates is a class, not an incident. It reads the built
+# schema from information_schema — a parse of the DDL would agree with the DDL by construction.
+pf_step "every users column the API selects is created by the migration chain" \
+  node scripts/with-app-server.js --db-only node scripts/check-users-column-drift-db.js
+
+# IS EACH CAPABILITY WIRED, OR DOES IT MERELY EXIST?
+#
+# Twice in two days a module was found that was correct, tested, and called by nothing in the
+# product: `office/requirement-extraction.js`, whose only non-test caller was a demo script while
+# the board reported "no quantities stated in the notice" with the quantities on screen above it;
+# and `connectors/source-state.js`, written and honestly labelled unwired.
+#
+# A prose audit finds those by accident. This finds them on purpose, and keeps finding them — a
+# capability that becomes orphaned again fails the build rather than waiting to be noticed in a
+# screenshot.
+pf_step "every essential capability has a real application caller, not a demo one" \
+  node scripts/check-integration-inventory.js
+
+# ── THE CONNECTED CHAIN, THROUGH THE REAL APPLICATION ────────────────────────
+#
+# The inventory above proves each capability HAS A CALLER. That is not the same claim as "stage N's
+# output reaches stage N+1", and the difference is the defect class this project keeps finding — a
+# measurement standing in for the property. acceptance-e2e.js covers discovery through the
+# dashboard and then kills the server; everything from supplier quotation onward had never run
+# over HTTP at all.
+#
+# This drives all fifteen stages against a real server on a real database with two REAL sam.gov
+# solicitations, and asserts the handoff at each boundary. It also carries a genuine 8(a)
+# sole-source notice that must be refused, so the chain is proven to stop as well as to run.
+pf_step "the federal chain connects end to end through the real application" \
+  node scripts/acceptance-federal-chain.js
+
+# ── CLOUD OFFICE OPERATIONAL ACCEPTANCE ──────────────────────────────────────
+#
+# Founder directive 2026-12-12 §6: "Do not report written acceptance tests as executed acceptance
+# tests." Registering it here is what keeps it EXECUTED rather than merely present — and on its
+# first run it found a defect nothing else could: the mandate route sent a NUMBER as an objective
+# priority while the column accepts 'P0'-'P3', so creating an objective through the application was
+# impossible. Every unit test passed, because scope.createObjective is stubbed in them.
+#
+# The provider is scripts/lib/capture-transport.js, preloaded with -r into the spawned server, and
+# every prohibited step is paired with a reading of that capture log: the count must be unchanged
+# across the refusal. A route returning 409 proves the route refused; the log is what proves
+# nothing was sent.
+pf_step "the Cloud Office refuses every prohibited send at the real boundary" \
+  node scripts/acceptance-cloud-office.js
+
+# Making research_outreach.study_id nullable silently destroys the deduplication it appears to
+# preserve: Postgres treats NULLs as DISTINCT in a unique index, so UNIQUE (study_id, contact_id)
+# constrains nothing once study_id may be NULL. Source review cannot see that — the constraint is
+# still listed and still checked. Only an insert proves it, so this runs the real migration on a
+# real cluster, tries the duplicate, and inverts the assertion with the index dropped.
+pf_step "non-study drafts persist, deduplicate, and the clinical-study path is untouched" \
+  node scripts/check-non-study-outreach-db.js
+
+# Idempotency cannot be asserted from source. An upsert LOOKS idempotent; whether it is depends on
+# whether a unique constraint actually covers the rows written — and for the drafts that is a
+# PARTIAL index, because the table's own UNIQUE (study_id, contact_id) stops constraining anything
+# once study_id may be NULL. So the real import runs twice on a real database and the row counts are
+# compared. It also proves the import refuses a hand-built company context BEFORE writing anything:
+# the first version wrote one organisation and one contact before the kernel's own guard fired.
+pf_step "the first-20 import persists, is idempotent, invents no study and sends nothing" \
+  node scripts/check-first20-import-db.js
+
+# ── THE WHOLE LIFECYCLE, ONE THREAD, REAL POSTGRES ──────────────────────────
+#
+# The founder's master directive says: "Do not declare the end-to-end system complete while any
+# required stage remains disconnected." commercial-lifecycle.js declared twelve stages and four of
+# them unbacked IN ITS OWN WORDS, so the claim was checkable and it failed. Three records were built
+# and the fourth turned out to exist already.
+#
+# This runs the stages that used to be refused against a real database: an invoice whose total must
+# reconcile, a payment that must carry an amount and a method, an invoice that becomes paid ONLY
+# when its payments reach the total because the status is DERIVED, a shipment that cannot be marked
+# shipped without a date, collections that reads arrears, revenue that counts money COLLECTED rather
+# than orders entered, and one thread followed order -> invoice -> payment -> fulfillment ->
+# retention.
+#
+# The most valuable assertions in it are the refusals. `orders.payment_confirmed` is a boolean
+# somebody writes; a paid flag with no money behind it is the exact defect this work removes, so
+# every constraint that stops one is asserted rather than assumed.
+pf_step "every lifecycle stage has a record, money is cents, and paid is derived from payments" \
+  node scripts/check-commercial-lifecycle-e2e-db.js
+
+# ── A REDELIVERED PAYMENT WEBHOOK MUST NOT DOUBLE A RECEIVABLE ──────────────
+#
+# markPaymentReceived is documented as "safe to call more than once (Stripe may deliver a webhook
+# multiple times)". Before commercial-chain.js it recorded a customer's payment as a BOOLEAN plus
+# the sentence "advance $12,500 paid" in a notes column, and told the buyer a balance was due that
+# nothing in the system knew existed.
+#
+# Now it raises an invoice and records a payment — so the redelivery property is load-bearing. A
+# second invoice doubles the receivable; a second payment over-settles it, over-reports revenue and
+# chases a customer for money they already paid. The guard is a partial unique index, because a
+# check-before-insert is a prediction.
+pf_step "a confirmed order raises one invoice and one payment however often the webhook arrives" \
+  node scripts/check-commercial-chain-db.js
+pf_step "a storefront enquiry arrives exactly once" node scripts/check-inquiry-external-ref-db.js
+pf_step "a quotation is released only if its live terms still match what was approved" node scripts/check-quote-release-recheck-db.js
+
+# ── THE COMMERCIAL DISCOVERY WORKER ─────────────────────────────────────────
+#
+# Every claim worth making about this worker is a claim about what it does NOT do, and this
+# repository has already shipped one harvest whose refusal read correctly in source and was caught
+# and ignored at runtime — five unattended SAM.gov runs, zero accounting rows, one log line per run
+# saying "sync record: NOT OPENED". So the checker's fetcher is instrumented, and every refusal is
+# asserted together with a page counter that must still be zero: "it refused" and "it refused and
+# then read the internet anyway" are otherwise indistinguishable.
+#
+# It also pins the honesty boundary — a regex match on a public page must not become an
+# organisation, a contact or an owned prospect — and the accounting the federal failure lacked.
+pf_step "discovery is metered, bounded to one hop, files for review only, and reads nothing when it cannot be recorded" \
+  node scripts/check-discovery-run-db.js
+
+# ── THE DISCOVERY WORKER REACHES PAGES, NEVER PEOPLE ────────────────────────
+#
+# cron-alerts.js DISCOVERY_JOBS lists the jobs that claim they cannot reach anyone, and its own rule
+# is that adding a name there "is a claim that the job cannot reach anyone, and is reviewable as
+# one". This makes the claim CHECKABLE for the discovery worker across its transitive require graph,
+# the standard check-commercial-manager-isolation.js already set.
+#
+# Its forbidden list is that one MINUS the HTTP rules, and the difference is the point: this worker
+# is an HTTP client by design, so borrowing the stricter checker would have meant either a false pass
+# or deleting the fetch rule for everybody. The claim it proves is narrower and true — no mailer, no
+# SES, no Resend, no Twilio, no WhatsApp, no email gate, no model client.
+pf_step "the discovery worker cannot reach a person — no transport, no model client, 11 files walked" \
+  node scripts/check-discovery-isolation.js
+
+# One approved signature across the renderer, the authorization row and the one-pager. The
+# one-pager's title was changed to "Director" on 12 Oct 2026 and the renderer went on signing
+# "Chief Executive Officer" for nearly two months — two independently typed strings in one email,
+# with nothing comparing them. This compares the DATABASE ROW the renderer reads against the
+# one-pager, so a check that passes means the artifacts actually agree.
+pf_step "one approved signature across the renderer, the authorization row and the one-pager" \
+  node scripts/with-app-server.js --db-only node scripts/check-signature-consistency.js
+
+# The seed is what the owner runs against PRODUCTION to authorize the principal, and two of its
+# promises are owner instructions rather than conveniences: it never creates or activates a user to
+# make itself succeed ("do not modify any live employee records"), and it detects a case-variant
+# duplicate of the principal and refuses rather than authorizing the row nobody is watching.
+# Superseding deactivates with a revocation record; nothing is deleted.
+pf_step "the authorization seed refuses rather than creating an employee record, and keeps history" \
+  node scripts/with-app-server.js --db-only node scripts/check-signatory-seed-db.js
+
+# The duplicate-employee inventory REPORTS and WRITES NOTHING. Owner directive 2026-12-05 item 4
+# asks for a read-only inventory of two records so the surviving identity can be chosen, and this
+# is the script that will be run against the production database by hand.
+#
+# Running it found two defects that reading it could not. It queried `users.last_login_at`, a column
+# that does not exist (db.js adds `last_login`), so the first row threw. And the fixture could not
+# even be built: `users_email_key` is a CASE-SENSITIVE unique index, so two rows can never share a
+# byte-identical address — a duplicate is necessarily a case or whitespace variant, which is why the
+# detector groups by `lower(email)` and why a `WHERE email = '…'` lookup would miss it.
+#
+# "Read-only" is MEASURED here, not inferred from the absence of --apply: both rows are snapshotted
+# before and after and compared.
+pf_step "the duplicate-employee inventory reports roles, activity and assignments, and writes nothing" \
+  node scripts/with-app-server.js --db-only node scripts/check-duplicate-inventory-db.js
+
+pf_step "the federal lifecycle reaches approval readiness and stops, with every named control exercised" \
+  node scripts/with-app-server.js node scripts/federal-lifecycle-demo.js
+
+# Owner directive 2026-12-05 item 6: "Do not treat a temporary write-role user as proof of tenant
+# isolation." Creating one restricted user and watching a page render proves that ONE identity can
+# read ONE thing; it says nothing about whether a DIFFERENT identity is refused, which is the
+# property. So every assertion in here is a refusal or a transition, made with a real token against
+# a listening server.
+#
+# Cross-company refusal is NOT re-proved there — check-office-isolation-db.js already does it
+# properly, by removing each mechanism, showing the leak, and restoring it by content hash. This
+# covers what nothing covered: revocation biting per request, the role being read from the database
+# rather than the JWT (asserted in BOTH directions, because a route that refuses everyone looks
+# identical to one that enforces roles), and session expiry.
+pf_step "revocation bites per request, and permissions come from the database not the token" \
+  node scripts/with-app-server.js node scripts/check-auth-boundary-db.js
+
+# The repository-artifact check. On 2026-12-05 a node_modules SYMLINK pointing at a build-host path
+# was committed to a release candidate and ALL 121 checks passed over it — on the machine that built
+# it, the target resolved. Every other gate here asks whether the CODE is correct; none asked what
+# the repository CONTAINS. It reads the git INDEX, not the working tree, because the original defect
+# survived its own fix in exactly that gap: the symlink was replaced on disk while the index held it.
+pf_step "the tracked tree holds nothing vendored, machine-specific or credential-shaped" node scripts/check-repo-artifacts.js
+
+# …and the checker is itself checked. A validator nobody has watched fail is an assumption.
+pf_step "the artifact checker refuses every violation it claims to" node scripts/check-repo-artifacts.js --self-test
+
+# ── THE iMac EXECUTION NODE (M7, ported onto this release 2026-12-16) ───────
+#
+# Each of these brings its OWN disposable Postgres cluster — none reads DATABASE_URL, and none
+# touches staging or production. They exit 3 (NOT EXECUTED) where no Postgres binary is available,
+# so the aggregator reports INCOMPLETE rather than a pass on a machine that proved nothing.
+#
+# macOS is SYNTAX-VERIFIED ONLY here. This container is Linux: launchctl, security and the Keychain
+# do not exist, and keychain.js refuses off-darwin rather than offering a file fallback — precisely
+# so these checks cannot pass through a code path that then exists on the iMac.
+
+# M7.1. The unit tests drive a fake database, which is right for the ORDER of the checks and wrong
+# for everything Postgres arbitrates: the nonce's uniqueness and the enrollment token's single use.
+# Both are proven three ways — sequentially, concurrently, and by CONTROL, where the constraint is
+# DROPPED and the test re-run, so a guarantee that survives the removal of its own mechanism is
+# reported as a FAILURE rather than a pass.
+pf_step "a worker identity cannot be replayed, reused or revived" node scripts/check-worker-identity-db.js
+
+# M7.2. A lease is an agent_runs row, so its arbiter is a partial unique index rather than code.
+# Twelve concurrent claims produce one winner; a result is counted once; revoking a worker closes
+# the lease it HOLDS; and an expired lease leaves the task NEEDS_RESOLUTION, never PENDING — expiry
+# means the outcome is UNKNOWN, not that the work did not happen. The expiry case runs the REAL
+# reaper from office/recovery.js rather than setting ABANDONED by hand.
+pf_step "one worker lease per task, and an expired lease is not a reset" node scripts/check-worker-leasing-db.js
+
+# M7.3. The API over a real socket: that the signature the worker computes is the one the server
+# checks (express reports the path as originalUrl, and a mismatch fails every request as
+# bad_signature); that a nonce COMMITS even when the operation it authenticated rolls back, which is
+# the whole argument for authenticating outside the transaction; and that every refusal leaves an
+# audit row — an audit sink that can only record successes is silent about every attack. It also
+# asserts the API CANNOT be mounted by accident: the module exports a factory rather than a router,
+# the factory refuses unless WORKER_API_ENABLED is exactly 'true', and server.js does not mention
+# the file. THAT LAST ASSERTION IS LOAD-BEARING FOR THIS RELEASE: mounting the worker API inside
+# server.js fails this step by design. The worker API belongs to its own service.
+pf_step "the worker API refuses, cancels, audits, and cannot be mounted by accident" node scripts/check-worker-api-db.js
+
+# The worker RUNS: a real WorkerClient over a real socket against the real API. It enrols, executes
+# synthetic.echo, is cancelled mid-execution, STOPped mid-execution, revoked mid-execution, and in
+# every one of those reports NOTHING rather than guessing an outcome. Two sections carry controls,
+# because "aborted and reported nothing" and "found nothing to do" are both satisfied by a worker
+# that does nothing at all.
+pf_step "a real worker executes, is cancellable mid-flight, and never re-executes" node scripts/check-worker-runtime-db.js
+
+# Decision 4 (2026-11-25). A worker's execution capabilities are SERVER-AUTHORIZED: they travel on
+# an operator-issued enrollment token, the enrollment path has no parameter a worker could use to
+# declare its own, and no module updates the column afterwards — with a planted-write control so
+# that last verdict is not vacuous.
+pf_step "a worker cannot declare its own capabilities" node scripts/check-worker-capability-authority-db.js
+
+# The worker PROCESS, started as a container starts it, with its credential from the environment.
+# The runtime check above injects the secret into the client library and never runs run.js, which is
+# where the Linux blocker lived unseen. Its §6 is also the only step that exercises a
+# `capability:worker.execute` STOP end to end — it failed on this branch until that capability was
+# registered in the kill switch's vocabulary, which is exactly the failure it exists to catch.
+pf_step "the worker process runs in a container and is governed there" node scripts/check-cloud-worker-process-db.js
+
+# Found on the FIRST run of `workerctl doctor` on real hardware: with no plist present, PlistBuddy
+# writes "File Doesn't Exist, Will Create: …" to STDOUT and exits 0, and that sentence was captured
+# as both the API base URL and the worker id. Nothing crashed; the diagnostic reported
+# baseUrlConfigured: true for a URL that was an error message. This drives plist_value directly with
+# a stubbed PlistBuddy, so it verifies the shell logic rather than inspecting it.
+pf_step "workerctl doctor cannot report a tool's chatter as a configured value" node scripts/check-workerctl-doctor.js
+
+# NOT HERE, DELIBERATELY: scripts/check-worker-availability.js. It reads DATABASE_URL and refuses
+# (exit 2) without one — it is an operational liveness probe against a real environment, not a gate
+# on the code, and wiring it here would make the gate depend on a worker being switched on.
 
 pf_verdict
 exit $?

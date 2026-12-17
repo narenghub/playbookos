@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // ── READ THE LEDGER AS EVIDENCE ──────────────────────────────────────────────
 //
-//   railway ssh 'node scripts/show-run.js --canary'            today's github-sync canary
-//   railway ssh 'node scripts/show-run.js --intent=<key>'      every attempt at one intent
-//   railway ssh 'node scripts/show-run.js --run=<uuid>'        one run and its timeline
-//   railway ssh 'node scripts/show-run.js --unresolved'        actions with unknown outcomes
-//   railway ssh 'node scripts/show-run.js --stale'             runs that stopped reporting
+//   railway ssh --service playbookos 'node /app/scripts/show-run.js --canary'            today's github-sync canary
+//   railway ssh --service playbookos 'node /app/scripts/show-run.js --intent=<key>'      every attempt at one intent
+//   railway ssh --service playbookos 'node /app/scripts/show-run.js --run=<uuid>'        one run and its timeline
+//   railway ssh --service playbookos 'node /app/scripts/show-run.js --unresolved'        actions with unknown outcomes
+//   railway ssh --service playbookos 'node /app/scripts/show-run.js --stale'             runs that stopped reporting
 //
 // The database is the evidence, not the application log. --canary exits non-zero if the expected
 // occurrence is missing or looks wrong, so it can be read as a verdict rather than a report.

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ── IS THE TRIAL FEED GOOD ENOUGH TO SELL? ───────────────────────────────────
 //
-//   railway ssh 'node scripts/audit-trial-feed.js'
-//   railway ssh 'node scripts/audit-trial-feed.js --area=Oncology --sample=40'
+//   railway ssh --service playbookos 'node /app/scripts/audit-trial-feed.js'
+//   railway ssh --service playbookos 'node /app/scripts/audit-trial-feed.js --area=Oncology --sample=40'
 //
 // Read-only. Changes nothing, sends nothing.
 //

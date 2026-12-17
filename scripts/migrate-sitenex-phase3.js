@@ -38,7 +38,7 @@
 //   DROP SEQUENCE IF EXISTS sitenex_contract_no_seq;
 //   ALTER TABLE sitenex_deals DROP COLUMN IF EXISTS company_name, DROP COLUMN IF EXISTS contact_name, ...
 //
-// Run:  railway ssh 'node scripts/migrate-sitenex-phase3.js'
+// Run:  railway ssh --service playbookos 'node /app/scripts/migrate-sitenex-phase3.js'
 
 const { query } = require('../src/lib/db');
 

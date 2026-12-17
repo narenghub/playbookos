@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── THE BUYING UNIT IS A LAB, NOT AN INSTITUTION ──────────────────────────────
 //
-//   railway ssh 'node scripts/migrate-research-labs.js'
+//   railway ssh --service playbookos 'node /app/scripts/migrate-research-labs.js'
 //
 // Safe to re-run. Creates nothing that already exists; writes no contacts.
 //

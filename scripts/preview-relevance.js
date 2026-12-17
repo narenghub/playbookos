@@ -6,7 +6,7 @@
  *   node scripts/preview-relevance.js --verdict RELEVANT --limit 30
  *
  * READ ONLY. It issues one SELECT and writes nothing, anywhere. It is meant to be run against
- * production — railway ssh 'node scripts/preview-relevance.js' — so that a change to the scoring
+ * production — railway ssh --service playbookos 'node /app/scripts/preview-relevance.js' — so that a change to the scoring
  * can be judged against the real board before it is wired into anything.
  *
  * Exit status: 0 when a report was produced, 1 when the board could not be read. A zero exit says

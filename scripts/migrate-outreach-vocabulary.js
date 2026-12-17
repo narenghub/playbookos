@@ -11,7 +11,7 @@
 // in_conversation. If any row still carries it, this migration ABORTS and asks, because a guess that looks
 // like data is worse than a migration that stops.
 //
-// Run:  railway ssh 'node scripts/migrate-outreach-vocabulary.js'
+// Run:  railway ssh --service playbookos 'node /app/scripts/migrate-outreach-vocabulary.js'
 
 const { query } = require('../src/lib/db');
 const { STATUS_DEFS, CHANNELS, LEGACY_STATUS_MAP, DEFAULT_STATUS } = require('../src/lib/outreach/registry');

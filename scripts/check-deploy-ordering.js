@@ -99,32 +99,101 @@ const bad = (m, d) => { fail += 1; console.log(`  FAIL  ${m}${d ? `\n          $
 
 console.log(`\n${'─'.repeat(78)}\nDEPLOY ORDERING — migration before the container serves\n${'─'.repeat(78)}`);
 
-const cfgPath = path.join(ROOT, 'railway.json');
-if (!fs.existsSync(cfgPath)) {
-  bad('railway.json is missing',
-    'without it the deploy has no declared pre-deploy step and a merge to main starts the new '
-    + 'release with no migration ahead of it');
+// The deploy configuration lives in .railway/railway.ts since 2026-12-09 (railway.json before that,
+// and still read if it returns). scripts/lib/railway-config.js reads either into one shape.
+const { readRailwayConfig } = require('./lib/railway-config');
+const rc = readRailwayConfig(ROOT);
+for (const e of rc.errors) bad(e);
+for (const u of rc.unparsed) {
+  bad(`the Railway configuration has a field this check cannot read: ${u}`,
+    'write it as a string literal so the release checks can verify it, rather than letting it pass unseen');
+}
+if (!rc.files.length) {
+  bad('no Railway deploy configuration (.railway/railway.ts or railway.json)',
+    'without it the deploy has no declared health check or start command for these assertions to verify');
 } else {
-  let cfg = null;
-  try { cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')); } catch (e) {
-    bad('railway.json is not valid JSON', e.message);
-  }
+  const cfg = { deploy: { preDeployCommand: rc.preDeploy.length ? rc.preDeploy.map((x) => x.cmd) : null,
+    healthcheckPath: rc.healthcheckPath, startCommand: rc.startCommand } };
 
   if (cfg) {
     const deploy = cfg.deploy || {};
     const pre = deploy.preDeployCommand;
 
-    // Railway's reference gives this as an array of strings.
-    if (!Array.isArray(pre) || !pre.length) {
-      bad('deploy.preDeployCommand is absent or not a non-empty array',
-        'Railway\'s config reference gives this field as an array of strings, e.g. ["node scripts/migrate.js"]');
-    } else if (!preRunsAMigration(pre)) {
-      bad(`deploy.preDeployCommand does not run a migration entry point (${JSON.stringify(pre)})`,
-        'it must name a scripts/migrate*.js file');
-    } else if (preMigrationFaults(pre).length) {
-      for (const f of preMigrationFaults(pre)) bad(f.what, f.why);
+    // ── THE ASSERTION INVERTED ON 2026-12-04, AND THE REASON IS WORTH KEEPING ──
+    //
+    // This block used to REQUIRE a preDeployCommand naming a migration entry point. Owner
+    // directive 2026-12-04 item 1 approved option B: *"move the inquiry constraint into the
+    // migration chain, remove the privileged application pre-deploy command, and remove
+    // MIGRATION_DATABASE_URL from the normal application environment."*
+    //
+    // Three measurements supported that, and all three are re-runnable rather than recorded here
+    // as prose:
+    //
+    //   1. THERE WAS NOTHING TO MOVE. The widening was already in the chain —
+    //      src/lib/db.js:1021-1023, inside migrateSchemas(), SCHEMA_STEPS[2], required: true.
+    //      scripts/check-inquiry-constraint-in-chain.js takes a database holding production's
+    //      NARROW constraint with real rows, runs the chain, and measures the widening — with the
+    //      negative control that makes it mean anything, since "the insert succeeded afterwards"
+    //      is equally true of a CHECK that was dropped rather than widened.
+    //   2. BOOT ALREADY REFUSES WITHOUT IT. src/lib/schema-ready.js REQUIRED_CHECK_VALUES holds
+    //      ['inquiry_messages', 'inquiry_messages_direction_check', 'outbound_pending'], so the
+    //      race this file was written about now ends in a refusal to start rather than in a
+    //      half-migrated database serving traffic.
+    //   3. IT WOULD BREAK EVERY DEPLOY UNDER ENG-003. The restricted application role will not own
+    //      inquiry_messages, so the pre-deploy would correctly refuse — "ALTER TABLE requires
+    //      ownership" — and a failing preDeployCommand blocks the deploy. The privileged
+    //      pre-deploy is not merely redundant; it is incompatible with the role separation it
+    //      would have to run under, which is the whole point of ENG-003.
+    //
+    // So a pre-deploy is no longer required. DDL in one is now a FINDING: it would run on the
+    // application service, with the application's variables, on every deploy — including the ones
+    // that are not releases, such as the env-var redeploy during a credential rotation.
+    //
+    // A read-only pre-deploy is still allowed. The test is what the command DOES, not whether the
+    // field is present, because forbidding the field outright would be another proxy standing in
+    // for a property — which is the mistake the note above this one already records once.
+    if (pre == null) {
+      ok('deploy.preDeployCommand is absent — migrations run in the release path, not on deploy');
     } else {
-      ok(`deploy.preDeployCommand runs a bounded migration: ${JSON.stringify(pre)}`);
+      const cmds = Array.isArray(pre) ? pre : [String(pre)];
+      const ddl = cmds.filter((c) => MIGRATION_ENTRY.test(String(c))
+        || /--apply|ALTER\s+TABLE|CREATE\s+TABLE|DROP\s+CONSTRAINT/i.test(String(c)));
+      if (ddl.length) {
+        bad(`deploy.preDeployCommand applies schema changes on the application service: ${JSON.stringify(ddl)}`,
+          'Migrations belong in the release path — scripts/release.sh step 2 runs '
+          + 'scripts/release-migrate.js under MIGRATION_DATABASE_URL, once, as a separate decision. '
+          + 'A pre-deploy runs on EVERY deploy under the application\'s own credential, which under '
+          + 'ENG-003 does not own the tables and will refuse — blocking the deploy.');
+      } else {
+        ok(`deploy.preDeployCommand applies no schema changes: ${JSON.stringify(cmds)}`);
+      }
+    }
+
+    // ── AND THE PROPERTY THAT REPLACED IT ─────────────────────────────────────
+    //
+    // Removing the pre-deploy only improves anything if SOMETHING still applies migrations ahead
+    // of the new container, under the migrator credential. That is now the release path, so this
+    // asserts it exists rather than assuming the release script still does what it did. Without
+    // this, the inversion above would turn a check for "the ordering is declared" into a check
+    // for "nothing declares the ordering".
+    const relPath = path.join(ROOT, 'scripts', 'release.sh');
+    if (!fs.existsSync(relPath)) {
+      bad('scripts/release.sh is missing',
+        'nothing applies migrations ahead of the container now that the pre-deploy is gone');
+    } else {
+      const rel = fs.readFileSync(relPath, 'utf8');
+      /release-migrate\.js/.test(rel)
+        ? ok('scripts/release.sh runs release-migrate.js before the deploy step')
+        : bad('scripts/release.sh does not run release-migrate.js',
+          'the migration has no remaining entry point in the release sequence');
+      // Deploy AFTER migrate, in that order in the file. A release that deployed first would be
+      // the race this whole file exists to prevent, moved rather than removed.
+      const iMig = rel.indexOf('release-migrate.js');
+      const iDep = rel.indexOf('railway redeploy');
+      (iMig >= 0 && iDep >= 0 && iMig < iDep)
+        ? ok('the migration step precedes the deploy step in scripts/release.sh')
+        : bad('scripts/release.sh does not migrate before it deploys',
+          `migrate at ${iMig}, deploy at ${iDep} — the new container would serve an unmigrated schema`);
     }
 
     // The healthcheck is what makes a started-but-broken container visible. /health returns the
@@ -165,10 +234,46 @@ if (!fs.existsSync(migratePath)) {
   else bad('scripts/migrate.js does not mention MIGRATION_DATABASE_URL', 'the migration would run as whatever the application runs as');
 }
 
+// ── AND THE APPLICATION RUNTIME MUST NOT READ IT ────────────────────────────
+//
+// Owner directive 2026-12-05 item 6: *"Verify that the migration credential is not retained in the
+// application runtime."*
+//
+// Two halves, and only one of them is code. THIS is the code half: the serving path must not read
+// the migration credential, so that even when the variable is present in the environment the
+// application cannot pick it up and quietly run with maintenance rights. That is true today — and
+// it is asserted here so it STAYS true, because "nothing reads it" is a fact about today whereas
+// this is a property.
+//
+// The other half is CONFIGURATION — whether the variable is SET on the application service — and no
+// code in this repository can establish it. The 12-03 record says production holds
+// MIGRATION_DATABASE_URL as a literal, IDENTICAL to DATABASE_URL, which makes the separation
+// nominal. That is an owner verification, recorded in docs/abiozen-database-dependency-inventory.md,
+// and it is deliberately NOT what this assertion claims.
+const RUNTIME_ENTRY_POINTS = ['server.js', path.join('src', 'lib', 'db.js'), path.join('src', 'lib', 'core.js')];
+for (const rel of RUNTIME_ENTRY_POINTS) {
+  const p = path.join(ROOT, rel);
+  if (!fs.existsSync(p)) { bad(`${rel} does not exist`, 'the runtime entry points have moved'); continue; }
+  // Comments stripped first. The property is about CODE, and a file that EXPLAINS why it does not
+  // read the credential must not fail for having explained it — the same correction made in
+  // src/lib/auth-role-freshness.test.js, where counting a pattern in raw source text stopped
+  // agreeing with the property the moment the fix was documented.
+  const code = fs.readFileSync(p, 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/^\s*\/\/.*$/gm, '');
+  if (/MIGRATION_DATABASE_URL/.test(code)) {
+    bad(`${rel} reads MIGRATION_DATABASE_URL`,
+      'the serving path must never pick up the maintenance credential — it would hold DDL rights on '
+      + 'every request, which is exactly the separation ENG-003 exists to create');
+  } else {
+    ok(`${rel} does not read MIGRATION_DATABASE_URL — the serving path cannot run as the migrator`);
+  }
+}
+
 console.log(`\n${'─'.repeat(78)}`);
 if (fail) {
   console.log(`FAIL  ${fail} finding(s). The deploy ordering is not declared. Do not push.\n`);
   process.exit(1);
 }
-console.log('PASS  the migration is a pre-deploy step, runs with its own credentials, and is not\n'
-  + '      chained into the start command.\n');
+console.log('PASS  the migration runs in the release path under its own credentials, ahead of the\n'
+  + '      deploy step, and is in neither the start command nor a privileged pre-deploy.\n');

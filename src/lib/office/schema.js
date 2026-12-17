@@ -194,6 +194,45 @@ const DDL = [
   // Every one of these is welded to its run by (run_id, company_id) MATCH FULL, so a row cannot
   // be filed against another company's execution.
   // ---------------------------------------------------------------------------------------
+  // Owner instruction: "A missing budget must refuse autonomous execution unless a separately
+  // authorized, named, time-bounded and audited exception exists."
+  //
+  // Every word of that is a column. `granted_by` and `reason` make it named and accountable;
+  // `effective_to` is NOT NULL so it cannot be open-ended — an exception that never expires is a
+  // policy change wearing an exception's clothes; `revoked_at`/`revoked_by` let it be withdrawn
+  // before expiry; and the partial unique index allows exactly one ACTIVE exception per objective
+  // while keeping every expired and revoked row, so the history of who permitted unmetered
+  // execution and why survives.
+  //
+  // The composite foreign key is the same device agent_memory uses: the exception must point at an
+  // objective OF THE SAME COMPANY, enforced by the database rather than by the accessor, so an
+  // exception granted for one company's objective can never authorize another's.
+  `CREATE TABLE IF NOT EXISTS office_budget_exceptions (
+     id              TEXT PRIMARY KEY,
+     company_id      TEXT NOT NULL REFERENCES companies(id) ON DELETE RESTRICT,
+     objective_id    TEXT NOT NULL,
+     granted_by      TEXT NOT NULL,
+     reason          TEXT NOT NULL,
+     effective_from  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     effective_to    TIMESTAMPTZ NOT NULL,
+     revoked_at      TIMESTAMPTZ,
+     revoked_by      TEXT,
+     revoked_reason  TEXT,
+     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     CONSTRAINT office_budget_exceptions_window CHECK (effective_to > effective_from),
+     CONSTRAINT office_budget_exceptions_revocation_recorded CHECK (
+       (revoked_at IS NULL AND revoked_by IS NULL)
+       OR (revoked_at IS NOT NULL AND revoked_by IS NOT NULL)
+     ),
+     CONSTRAINT office_budget_exceptions_reason_not_blank CHECK (length(btrim(reason)) > 0),
+     CONSTRAINT office_budget_exceptions_same_company
+       FOREIGN KEY (objective_id, company_id) REFERENCES objectives (id, company_id)
+       ON DELETE RESTRICT
+   )`,
+
+  `CREATE UNIQUE INDEX IF NOT EXISTS office_budget_exceptions_one_active
+     ON office_budget_exceptions (objective_id) WHERE revoked_at IS NULL`,
+
   `CREATE TABLE IF NOT EXISTS office_cost_ledger (
      id           BIGSERIAL PRIMARY KEY,
      company_id   TEXT NOT NULL REFERENCES companies(id),
@@ -386,6 +425,221 @@ const DDL = [
        FOREIGN KEY (run_id, company_id) REFERENCES agent_runs (run_id, company_id) MATCH FULL
    )`,
   `CREATE INDEX IF NOT EXISTS idx_office_outcomes_company_at ON office_outcomes (company_id, at DESC)`,
+
+  // ── WHO OWNS A PIECE OF COMMERCIAL WORK ──────────────────────────────────
+  //
+  // The worklist could name a customer and the next action, and every row read "unassigned",
+  // because nothing recorded ownership. A worklist nobody owns is a list, not a workflow.
+  //
+  // It is keyed on the worklist item's own id (`lead-L1`, `prospect-rc-2`, `quote-Q7`) rather than
+  // on a foreign key per source table. Those rows live in six different stores — two of them with
+  // no company column at all — so six nullable FKs would be six chances to assign a row to the
+  // wrong tenant. The item key is what a person actually points at, and the company column is what
+  // scopes it.
+  //
+  // RELEASE IS SOFT. An assignment that ends keeps its row with `released_at` set, because who used
+  // to own a piece of work is part of how it went. The partial unique index below is what makes
+  // that safe: at most one LIVE owner per item per company, with history underneath it.
+  `CREATE TABLE IF NOT EXISTS office_assignments (
+     id            TEXT PRIMARY KEY,
+     company_id    TEXT NOT NULL REFERENCES companies(id),
+     item_key      TEXT NOT NULL,
+     category      TEXT NOT NULL,
+     owner_user_id TEXT NOT NULL,
+     assigned_by   TEXT NOT NULL,
+     assigned_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     due_at        TIMESTAMPTZ,
+     released_at   TIMESTAMPTZ,
+     released_by   TEXT,
+     note          TEXT,
+     CONSTRAINT office_assignments_category_check CHECK (category IN
+       ('qualified_lead','customer_response','appointment','quotation',
+        'order_attention','commercial_exception','overdue_follow_up'))
+   )`,
+  // One live owner per item. Partial, so released history does not collide with a reassignment —
+  // a plain unique index would make it impossible to ever assign the same item twice.
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_office_assignments_live
+     ON office_assignments (company_id, item_key) WHERE released_at IS NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_office_assignments_owner
+     ON office_assignments (company_id, owner_user_id, released_at)`,
+  // ── ACKNOWLEDGEMENT AND COMPLETION ───────────────────────────────────────
+  //
+  // Three states a person actually moves through, kept as three timestamps rather than one status
+  // column: assigned (the row exists), acknowledged (they have seen it), completed (they have done
+  // it). A status enum would have to be kept in step with the timestamps anyway, and the timestamps
+  // are what a performance reading and an overdue reading both need.
+  //
+  // ACKNOWLEDGEMENT IS NOT COMPLETION AND THE DISTINCTION IS THE POINT. "Nobody has looked at this"
+  // and "somebody is working on it" are different problems: the first is an escalation, the second
+  // is just work in progress. Collapsing them would make a silent queue look busy.
+  //
+  // Additive and nullable throughout, so the rollback is dropping five columns and every existing
+  // assignment reads as un-acknowledged rather than as anything invented.
+  `ALTER TABLE office_assignments ADD COLUMN IF NOT EXISTS acknowledged_at TIMESTAMPTZ`,
+  `ALTER TABLE office_assignments ADD COLUMN IF NOT EXISTS acknowledged_by TEXT`,
+  `ALTER TABLE office_assignments ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ`,
+  `ALTER TABLE office_assignments ADD COLUMN IF NOT EXISTS completed_by TEXT`,
+  `ALTER TABLE office_assignments ADD COLUMN IF NOT EXISTS completion_note TEXT`,
+  // ── PROGRESS, WHICH IS NEITHER OF THE OTHER TWO ──────────────────────────
+  //
+  // Acknowledged says "I have seen this" and completed says "I have done it". Between them sits
+  // the state an employee is actually in for most of the life of a commercial item: working on it,
+  // with something worth telling the person who assigned it. Without a place to put that, a
+  // half-finished piece of work is indistinguishable from an untouched one for as long as it takes,
+  // and the only way to report anything is to complete it — which is how a queue starts lying.
+  //
+  // One note, overwritten, not an append-only log: the question this answers is "where is this
+  // now", and a log would answer "what has happened to this", which the three timestamps plus the
+  // run ledger already do. Additive and nullable, so the rollback is dropping three columns.
+  `ALTER TABLE office_assignments ADD COLUMN IF NOT EXISTS progress_note TEXT`,
+  `ALTER TABLE office_assignments ADD COLUMN IF NOT EXISTS progress_at TIMESTAMPTZ`,
+  `ALTER TABLE office_assignments ADD COLUMN IF NOT EXISTS progress_by TEXT`,
+  // The two reads this exists for: an employee's own live list, and what is overdue.
+  `CREATE INDEX IF NOT EXISTS idx_office_assignments_live_owner
+     ON office_assignments (company_id, owner_user_id, completed_at, due_at)`,
+
+  // ── CUSTOMER APPOINTMENTS ────────────────────────────────────────────────
+  //
+  // The worklist listed this category and reported `unavailable`, because no appointments table
+  // existed anywhere in the codebase and inventing one inside a read would have been worse than
+  // saying so. This is that store.
+  //
+  // `scheduled_at` is TIMESTAMPTZ and NOT NULL: an appointment with no time is not an appointment,
+  // and a timestamp without a zone is how a meeting ends up an hour out for whoever reads it.
+  `CREATE TABLE IF NOT EXISTS office_appointments (
+     id               TEXT PRIMARY KEY,
+     company_id       TEXT NOT NULL REFERENCES companies(id),
+     subject          TEXT NOT NULL,
+     scheduled_at     TIMESTAMPTZ NOT NULL,
+     duration_minutes INTEGER,
+     customer_name    TEXT,
+     customer_company TEXT,
+     customer_email   TEXT,
+     location         TEXT,
+     owner_user_id    TEXT,
+     related_item_key TEXT,
+     status           TEXT NOT NULL DEFAULT 'proposed',
+     outcome          TEXT,
+     notes            TEXT,
+     created_by       TEXT NOT NULL,
+     created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     CONSTRAINT office_appointments_status_check CHECK (status IN
+       ('proposed','confirmed','held','cancelled','no_show'))
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_office_appointments_company_when
+     ON office_appointments (company_id, scheduled_at)`,
+
+  // ── RESEARCH PROSPECT OWNERSHIP ──────────────────────────────────────────
+  //
+  // THE SPLIT, AND WHY IT IS WHERE IT IS.
+  //
+  // `clinical_studies` is keyed `nct_id UNIQUE` — public ClinicalTrials.gov registry data.
+  // `research_organizations` is keyed `apollo_org_id UNIQUE` — Apollo firmographics about a real
+  // company. Neither is anybody's commercial secret, and both stay GLOBAL: duplicating Pfizer's
+  // founding year per tenant buys nothing.
+  //
+  // `research_contacts` is also `apollo_contact_id UNIQUE`, and that key is load-bearing rather
+  // than incidental: enrichment is hard-capped at 4 Apollo credits per Find-Contacts click
+  // (resolve.js, locked Decision B). Putting company_id on the contact row would force the key to
+  // become composite, so the same purchasing manager is re-enriched once per company — paid spend
+  // duplicated to store a fact we already hold, against a standing instruction not to increase
+  // authorized expenditure. So the DIRECTORY stays global and the RELATIONSHIP is owned.
+  //
+  // That relationship is this table. It is what says "this company is working this person", which
+  // is the thing a company-scoped read has to filter on. A contact with NO row here is owned by
+  // nobody and is therefore invisible to every company — quarantine by construction, with no
+  // status column to get out of step with reality and no second table to hold it.
+  //
+  // `ownership_basis` is NOT NULL and CHECKed because ownership established by elimination during a
+  // backfill must stay distinguishable from ownership established by a discovery run, for ever.
+  // `backfill_sole_company` is the weakest basis and says so on every row that carries it.
+  `CREATE TABLE IF NOT EXISTS research_prospects (
+     id               TEXT PRIMARY KEY,
+     company_id       TEXT NOT NULL REFERENCES companies(id),
+     contact_id       TEXT NOT NULL,
+     organization_id  TEXT NOT NULL,
+     study_id         TEXT,
+     ownership_basis  TEXT NOT NULL,
+     established_by   TEXT NOT NULL,
+     created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     released_at      TIMESTAMPTZ,
+     released_by      TEXT,
+     note             TEXT,
+     CONSTRAINT research_prospects_basis_check CHECK (ownership_basis IN
+       ('discovery_run','founder_assigned','backfill_sole_company'))
+   )`,
+  // One live owner per contact per company. Partial on released_at for the same reason as
+  // office_assignments: a plain unique index would make releasing and re-acquiring a prospect
+  // impossible, and the history of who worked a contact before is part of how it went.
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_research_prospects_live
+     ON research_prospects (company_id, contact_id) WHERE released_at IS NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_research_prospects_company
+     ON research_prospects (company_id, released_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_research_prospects_contact
+     ON research_prospects (contact_id)`,
+
+  // ── THE WORKFORCE DIRECTORY ──────────────────────────────────────────────
+  //
+  // WHAT ALREADY EXISTED, AND WHAT DID NOT. `users` (src/lib/db.js) holds id, email, name, role and
+  // is_active — and nothing else. There is no employee table, no membership table and no skills
+  // record anywhere in this repository; that was checked rather than assumed. So this is the
+  // directory, and it REFERENCES users rather than duplicating a person: a human being is one row
+  // in `users`, and this says what they do for one company.
+  //
+  // IT IS EMPTY UNTIL A PERSON PUTS SOMEBODY IN IT, AND THAT IS THE POINT. The instruction was not
+  // to invent employee identities or availability. A member with no eligible categories is eligible
+  // for nothing, a member with no working hours is treated as unknown rather than as always
+  // available, and an empty directory means automatic assignment assigns nothing and raises an
+  // exception — which is the honest behaviour for "we do not know who should do this".
+  //
+  // Workload is NOT a column. It is counted from live office_assignments, because a stored counter
+  // and the assignments it describes drift the first time anything writes one without the other.
+  `CREATE TABLE IF NOT EXISTS office_workforce (
+     id                  TEXT PRIMARY KEY,
+     company_id          TEXT NOT NULL REFERENCES companies(id),
+     user_id             TEXT NOT NULL,
+     display_name        TEXT,
+     responsibilities    TEXT,
+     eligible_categories TEXT,
+     timezone            TEXT,
+     work_days           TEXT,
+     work_start_hour     INTEGER,
+     work_end_hour       INTEGER,
+     max_open_items      INTEGER,
+     unavailable_until   TIMESTAMPTZ,
+     unavailable_reason  TEXT,
+     active              BOOLEAN NOT NULL DEFAULT TRUE,
+     added_by            TEXT NOT NULL,
+     added_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     updated_by          TEXT,
+     updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     CONSTRAINT office_workforce_hours_check CHECK (
+       (work_start_hour IS NULL AND work_end_hour IS NULL)
+       OR (work_start_hour BETWEEN 0 AND 23 AND work_end_hour BETWEEN 1 AND 24
+           AND work_end_hour > work_start_hour)),
+     CONSTRAINT office_workforce_cap_check CHECK (max_open_items IS NULL OR max_open_items > 0)
+   )`,
+  // One directory entry per person per company. Not partial: a person's membership is edited, not
+  // re-created, and `active` is what retires them — so unlike an assignment there is no history of
+  // repeated acquisition to preserve.
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_office_workforce_member
+     ON office_workforce (company_id, user_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_office_workforce_company
+     ON office_workforce (company_id, active)`,
+
+  //
+  // ⚠️ research_outreach.company_id IS NOT ADDED HERE, AND THE REASON IS MIGRATION ORDER.
+  //
+  // src/lib/migrate-all.js runs this schema (step "office schema") BEFORE "research intelligence
+  // phase 3", which is what CREATEs research_outreach. An `ALTER TABLE research_outreach` in this
+  // array therefore raises 42P01 on a fresh database — and 42P01 is deliberately NOT in IGNORABLE,
+  // because an office migration that swallows "table does not exist" hides every real missing
+  // dependency it has. It would also break the ~20 validator scripts that call migrateOffice
+  // standalone against a cluster with no research tables at all.
+  //
+  // So that column lives in db.js beside the table it extends, in the step that owns it. This
+  // table has no such problem: it only needs `companies`, which is created above.
 ];
 
 // Statements that are idempotent only by swallowing "already exists" — ALTER TABLE ADD CONSTRAINT
@@ -416,6 +670,31 @@ const KERNEL_TABLES = Object.freeze([
   'office_approvals',
   'office_exceptions',
   'office_outcomes',
+  // Both carry company_id and are read by the worklist, so their predicates belong in scope.js
+  // like every other kernel table. Listing them here is what brings them under
+  // check-office-scope-discipline.js automatically, rather than relying on someone remembering.
+  'office_assignments',
+  'office_appointments',
+  // research_prospects IS the ownership record for discovered commercial relationships, so the
+  // predicate that decides which company may see a prospect belongs in scope.js under the same
+  // rule as every other company-scoped table.
+  //
+  // ⚠️ research_outreach IS DELIBERATELY NOT LISTED, and the omission is a limit rather than an
+  // oversight. It now carries company_id, so by the rule above it ought to be here — but its DDL
+  // lives in src/lib/db.js (migrateResearchIntelligencePhase3), and db.js is product code, which
+  // this check never exempts. Listing it would fail the check on the schema file itself, and the
+  // only honest fixes are to move that DDL into this file or to exempt db.js. Exempting product
+  // code is exactly what the check's own exemption rule forbids.
+  //
+  // What holds in the meantime: every company-scoped READ of a company's drafts goes through
+  // scope.js because the join to research_prospects does, and that IS scanner-enforced. What does
+  // not hold: a raw `SELECT ... FROM research_outreach` elsewhere in product code is not caught.
+  // Closing it means moving the research-intel Phase 3 DDL out of db.js into this file, which is
+  // a migration-ownership change and not part of this one.
+  'research_prospects',
+  // The workforce directory decides WHO may be given a company's customer, so the predicate that
+  // scopes a member to a tenant belongs in scope.js with the rest.
+  'office_workforce',
 ]);
 
 module.exports = { migrateOffice, KERNEL_TABLES, DDL };

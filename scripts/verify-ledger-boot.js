@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── WHAT BOOT ACTUALLY CREATED, READ FROM THE DATABASE ───────────────────────
 //
-//   railway ssh 'node scripts/verify-ledger-boot.js'
+//   railway ssh --service playbookos 'node /app/scripts/verify-ledger-boot.js'
 //
 // Exit 0 = every invariant boot was supposed to install is present and enforcing.
 // Exit 1 = something is missing. Exit 2 = supplier RFQ uniqueness is blocked by existing data.

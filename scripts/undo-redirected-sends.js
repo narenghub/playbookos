@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ── UNDO A TEST SEND THAT RECORDED ITSELF AGAINST A REAL CONTACT ──────────────
 //
-//   railway ssh 'node scripts/undo-redirected-sends.js'            → dry run
-//   railway ssh 'node scripts/undo-redirected-sends.js --execute'  → removes them
+//   railway ssh --service playbookos 'node /app/scripts/undo-redirected-sends.js'            → dry run
+//   railway ssh --service playbookos 'node /app/scripts/undo-redirected-sends.js --execute'  → removes them
 //
 // ── WHY THIS EXISTS ──────────────────────────────────────────────────────────
 //

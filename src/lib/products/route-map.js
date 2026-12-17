@@ -20,7 +20,7 @@
 //                     is the point — a tier mistake must not be sufficient to become an exposure.
 //                     Deliberately NOT called 'platform': that is already a nav product key, and
 //                     conflating a nav grouping with a security class is how this gets confusing.
-//   '<product>'       abiozen | golfnex | favly | linkabl | aros | sitenex. The caller must hold
+//   '<product>'       abiozen | golfnex | favly | linkabl | aros | sitenex | estatenex. The caller must hold
 //                     that product in user_products.
 //   'param:product'   the product is in the request — query `?product=`, or `body.product`. The
 //                     resolver reads it and checks THAT product. A request naming no product
@@ -187,8 +187,82 @@ const INTERNAL = [
   // single product to classify it under, and the detail route serves THE RENDERED MESSAGE, which
   // is the most disclosing payload in this platform. Already adminOnly and company-scoped; this
   // is the product gate, and the point of having both is that they fail independently.
-  'GET /api/decisions', 'GET /api/spend',
+  // GET /api/worklist is 'internal' for exactly the reason /api/decisions is, and more plainly: it
+  // aggregates named customers, their email addresses, enquiry values, quotation totals and order
+  // amounts across every commercial store the office reads. It crosses products by construction,
+  // and it is the single most disclosing READ surface on the platform — a product holder seeing it
+  // would be reading another product's customer list. Already adminOnly and company-scoped; this
+  // is the product gate, and the two fail independently by design.
+  // The two worklist WRITES are internal for the same reason the view is: assigning a customer
+  // to a colleague, and recording a meeting with one, are acts on another product's book of
+  // business as much as reading it. Already adminOnly and company-scoped; this is the product
+  // gate, and the two fail independently.
+  'GET /api/decisions', 'GET /api/worklist', 'POST /api/worklist/assign',
+  'POST /api/worklist/appointments',
+  // The workforce directory — internal: it records which of our own people may be given a
+  // company's commercial work, and is never reachable by a customer.
+  'GET /api/workforce', 'POST /api/workforce', 'GET /api/workforce/report',
+  // The assignment lifecycle. Internal: our own staff ticking our own work.
+  'POST /api/worklist/acknowledge', 'POST /api/worklist/complete',
+  // The employee surface (§2). Internal for the same reason as the rest of the lifecycle: these
+  // are our own people reading and progressing work we gave them. Internal does NOT mean
+  // unguarded — each one is narrowed to the caller's own assignments at the database, and the
+  // product gate and the authorization gate fail independently.
+  'GET /api/my-worklist', 'POST /api/worklist/progress',
+  'GET /api/my-appointments', 'POST /api/my-appointments',
+  'GET /api/spend',
   'GET /api/approvals', 'GET /api/approvals/:id', 'POST /api/approvals/:id/decide',
+  // Release belongs here and not to a product for the same reason as the approval it performs: the
+  // held action may be a federal RFQ letter, a supplier inquiry or a commercial quotation, and the
+  // executor loads whichever it is from the frozen payload. It is also the single most
+  // consequential route on the platform — it is the one that can put something in front of a real
+  // supplier — so filing it under one product would narrow who is understood to be answerable for it.
+  'POST /api/approvals/:id/release',
+  // Operating the office. 'internal' for the same reason as the approval surface: the employee
+  // works whatever is on the board — federal opportunities today, private-sector prospects next —
+  // so filing its trigger under one product would narrow who is understood to be answerable. The
+  // briefing aggregates the whole company's commercial position and belongs to no single product
+  // by construction.
+  'POST /api/office/commercial-manager/run', 'GET /api/office/briefing',
+  // The founder's operating mandate: objectives, campaign policies, communication identities,
+  // volume and duration. Internal — it authorizes the workforce, it is not a product surface.
+  'POST /api/office/mandate/objectives', 'POST /api/office/mandate/objectives/:id/activate',
+  // The status change belongs with them: pausing an objective is a founder control over the
+  // workforce, not a product feature. It was added because nothing exposed any CEO status except
+  // 'active', so autonomous work could be started through the application and not stopped.
+  'POST /api/office/mandate/objectives/:id/status',
+  // Decision A — grants or revokes unattended policy-authorized release on one objective.
+  'POST /api/office/mandate/objectives/:id/release-mode',
+  // Read-only evidence behind the founder's activation decision: recipients, their source URLs,
+  // the approved content and what stays held. Writes nothing.
+  'GET /api/office/commercial/first20-preview',
+  // The execution node. 'internal' and not a product: enrolling a machine and assigning it work is
+  // founder authority over the workforce, and a partner account holding any product tier must not
+  // reach it. The task surface itself is company-scoped — enqueueTask validates the company and
+  // refuses an inactive one — but that is isolation WITHIN the boundary, not the boundary.
+  'GET /api/office/worker/status',
+  'POST /api/office/worker/enrollment-token',
+  'POST /api/office/worker/tasks',
+  'POST /api/office/commercial/import-first20',
+  'POST /api/office/commercial/attest-first20',
+  'POST /api/office/commercial/discovery/run',
+  'GET /api/office/commercial/discovery/candidates',
+  'GET /api/office/commercial/finance',
+  'GET /api/office/commercial/commissioning',
+  'POST /api/office/mandate/campaigns', 'POST /api/office/mandate/campaigns/:id/activate',
+  'POST /api/office/mandate/campaigns/:id/prepare-outreach',
+  'POST /api/office/mandate/supplier-letters',
+  'GET /api/office/mandate',
+  // The operating-policy surface is 'internal' for exactly the reasons above, and one more. An
+  // autonomy policy authorizes a CLASS of action across every product — a supplier RFQ, a buyer
+  // quotation — so like office_approvals there is no single product to file it under. And the halt
+  // routes write the platform kill switch, which is not any tenant's to hold. Already adminOnly
+  // and company-scoped; this is the independent product gate, and the point of having both is
+  // that they fail separately.
+  'GET /api/autonomy/policies', 'GET /api/autonomy/policies/:id',
+  'POST /api/autonomy/policies/:id/enact', 'POST /api/autonomy/policies/:id/pause',
+  'POST /api/autonomy/policies/:id/resume', 'POST /api/autonomy/policies/:id/revoke',
+  'POST /api/autonomy/halt', 'POST /api/autonomy/release-halt',
   // agent plumbing and integrations
   'GET /api/agent/activity', 'GET /api/agent/approvals', 'PUT /api/agent/approvals/:id',
   'GET /api/agent/dependencies', 'GET /api/agent/mission-control', 'GET /api/agent/overview',
@@ -206,6 +280,9 @@ const INTERNAL = [
 const ABIOZEN = [
   // revenue, orders, catalogue, company metrics
   'GET /api/orders', 'POST /api/orders', 'POST /api/orders/webhook',
+  // Inbound courier events — shipment, transit and delivery — recorded through the existing
+  // transitions. Same product as orders, because that is what they move.
+  'POST /api/courier/event',
   'GET /api/skus', 'POST /api/skus', 'GET /api/skus/export', 'POST /api/skus/bulk-upload',
   'GET /api/dashboard/summary', 'GET /api/dashboard/export',
   'GET /api/metrics/today', 'GET /api/metrics/history', 'GET /api/revenue/intelligence',
@@ -284,9 +361,76 @@ const PRPA = [
   'GET /api/prpa/tracker/duplicates',
   'POST /api/prpa/tracker/duplicates/:id/resolve',
   'POST /api/prpa/tracker/assess',
+  // Reads SAM.gov and writes only our own federal tables — the same work the three-hourly cron
+  // does, triggered by a person looking at the board.
+  'POST /api/prpa/tracker/refresh',
   'GET /api/prpa/tracker/export.csv',
   'GET /api/prpa/tracker/audit',
   'GET /api/prpa/tracker/capabilities',
+
+  // ── the federal WORKFLOW surface (src/api/federal-workflow.routes.js) ──────
+  //
+  // Abiozen, for the same reason as everything above it, and for one more that is the owner's
+  // standing instruction: federal contracting is held exclusively under ABIOZEN LLC. A route here
+  // classified as anything else would be a route through which another product could reach the
+  // federal pipeline.
+  //
+  // Listed concretely. A 'POST /api/federal/*' wildcard would have covered all of these in one
+  // line — and would have absorbed, unreviewed, the next /api/federal route somebody adds,
+  // including one that submits something.
+  'GET /api/federal/capabilities',
+  'POST /api/federal/capabilities',
+  'POST /api/federal/capabilities/:id/activate',
+  'GET /api/federal/assignments',
+  'POST /api/federal/assignments',
+  'POST /api/federal/assignments/:id/acknowledge',
+  'POST /api/federal/assignments/:id/resolve',
+  'POST /api/federal/assignments/:id/escalate',
+  'GET /api/federal/verification-tasks',
+  'POST /api/federal/verification-tasks/:id/settle',
+  'GET /api/federal/opportunities/:id/pipeline',
+  // A recorded no-bid with its evidence (owner directive 2026-12-12 item 5). Same product as the
+  // rest of the federal lifecycle; writes only opportunity_bid_reviews and contacts no one.
+  'POST /api/federal/opportunities/:id/no-bid',
+  'POST /api/federal/opportunities/:id/proposals',
+  'POST /api/federal/proposals/:id/ready',
+  'POST /api/federal/proposals/:id/approve',
+  // The commercial evidence an approval binds to: bid price, landed-cost components, and WHICH
+  // supplier quotation they came from. Same product as the rest of the proposal lifecycle — it
+  // writes only to opportunity_proposals, makes no outbound call, and contacts no supplier.
+  'POST /api/federal/proposals/:id/commercial-terms',
+  // Stage 8 of the workflow: the supplier quotation the commercial terms above now have to
+  // RESOLVE against rather than merely name. Same product as the rest of the proposal lifecycle.
+  // These write only to federal_supplier_quotations, make no outbound call, and contact no
+  // supplier — recording what a supplier quoted is not asking them for a quote.
+  'POST /api/federal/opportunities/:id/quotations',
+  'GET /api/federal/opportunities/:id/quotations',
+  'POST /api/federal/quotations/:id/verify',
+  // Persistent federal RFQ letters (owner directive 2026-12-06, 15:59, items 1 and 2). Same
+  // product as the rest of the federal lifecycle. NONE of these sends anything: that file has no
+  // outbound HTTP client, no SES call and no queue a scheduler drains. `record-sent` writes down
+  // that a HUMAN sent a letter, and the database refuses the row unless the Director's approval
+  // and a verified recipient are both already on it.
+  'GET /api/federal/rfq-letters',
+  'GET /api/federal/rfq-letters/:id',
+  'POST /api/federal/opportunities/:id/rfq-letters',
+  'POST /api/federal/rfq-letters/:id/revise',
+  'POST /api/federal/rfq-letters/:id/submit',
+  'POST /api/federal/rfq-letters/:id/approve',
+  'POST /api/federal/rfq-letters/:id/reject',
+  'POST /api/federal/rfq-letters/:id/verify-contact',
+  'POST /api/federal/rfq-letters/:id/record-sent',
+  'POST /api/federal/rfq-letters/:id/record-response',
+  'POST /api/federal/proposals/:id/close',
+  // RECORDS that a person submitted a bid. It does not submit one, and there is no outbound HTTP
+  // client in that file at all.
+  'POST /api/federal/opportunities/:id/submissions',
+  'POST /api/federal/submissions/:id/outcome',
+  'GET /api/federal/pipeline',
+  // Presolicitations and sources-sought notices: the stage BEFORE a bid, kept deliberately apart
+  // from the biddable board. Read-only, and it cannot return a biddable notice — the query filters
+  // on is_biddable, which the database computes rather than the query asserting.
+  'GET /api/federal/watch-list',
 ];
 
 const GOLFNEX = [
@@ -298,6 +442,14 @@ const SITENEX = [
   // The SiteNex screens. Wildcarded deliberately: everything under /api/sitenex is SiteNex by
   // construction, and a new route there needs no map edit to be correctly classified.
   'GET /api/sitenex/*', 'POST /api/sitenex/*', 'PUT /api/sitenex/*', 'DELETE /api/sitenex/*',
+];
+
+// ESTATENEX — the real estate investment operating system (internal use only; never sold as SaaS).
+// Wildcarded for the same reason as SiteNex: everything under /api/estatenex is EstateNex by
+// construction, and the router mounts nothing outside that prefix. A caller must hold 'estatenex' in
+// user_products AND pass requireTier('estatenex'): two gates that fail independently.
+const ESTATENEX = [
+  'GET /api/estatenex/*', 'POST /api/estatenex/*', 'PUT /api/estatenex/*', 'DELETE /api/estatenex/*',
 ];
 
 // ── the product is in the request ─────────────────────────────────────────────
@@ -334,6 +486,7 @@ for (const r of PRPA) ROUTE_PRODUCT[r] = 'abiozen';
 for (const r of GOLFNEX) ROUTE_PRODUCT[r] = 'golfnex';
 for (const r of AROS) ROUTE_PRODUCT[r] = 'aros';
 for (const r of SITENEX) ROUTE_PRODUCT[r] = 'sitenex';
+for (const r of ESTATENEX) ROUTE_PRODUCT[r] = 'estatenex';
 for (const r of PARAM_PRODUCT) ROUTE_PRODUCT[r] = 'param:product';
 for (const [r, v] of Object.entries(ROW_PRODUCT)) ROUTE_PRODUCT[r] = v;
 // Running an agent by key: the agent decides the product.
@@ -355,7 +508,7 @@ const AGENT_PRODUCT = {
   'inquiry-agent':       'abiozen',
 };
 
-const PRODUCTS = ['abiozen', 'golfnex', 'favly', 'linkabl', 'aros', 'sitenex'];
+const PRODUCTS = ['abiozen', 'golfnex', 'favly', 'linkabl', 'aros', 'sitenex', 'estatenex'];
 // 'internal' is a pseudo-product: it lives in user_products alongside the real ones, so the
 // backfill and any future grant/revoke work identically for it.
 const PSEUDO_PRODUCTS = ['internal'];

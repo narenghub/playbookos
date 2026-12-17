@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ── SET A USER'S PASSWORD, WHEN NOBODY CAN LOG IN TO DO IT PROPERLY ───────────
 //
-//   railway ssh 'ADMIN_RESET_EMAIL=naren@abiozen.com ADMIN_RESET_PASSWORD='"'"'...'"'"' node scripts/reset-admin-password.js'
-//   railway ssh '... node scripts/reset-admin-password.js --execute'
+//   railway ssh --service playbookos 'ADMIN_RESET_EMAIL=naren@abiozen.com ADMIN_RESET_PASSWORD='"'"'...'"'"' node /app/scripts/reset-admin-password.js'
+//   railway ssh --service playbookos '... node /app/scripts/reset-admin-password.js --execute'
 //
 // ── WHY THIS EXISTS ─────────────────────────────────────────────────────────
 //

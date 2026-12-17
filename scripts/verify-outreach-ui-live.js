@@ -7,7 +7,7 @@
 //
 // Also covers the silence with an empty table (every list silent) and the status bar's implicit 'new'.
 //
-// Run:  railway ssh 'node scripts/verify-outreach-ui-live.js'
+// Run:  railway ssh --service playbookos 'node /app/scripts/verify-outreach-ui-live.js'
 
 const jwt=require('jsonwebtoken');
 const {query}=require('../src/lib/db');

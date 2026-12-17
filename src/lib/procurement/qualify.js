@@ -218,7 +218,18 @@ function registryGate(key, required, effective, { noneRequiredReason, failPrefix
     // A requirement that is ON FILE but not yet usable is a data/process gap, not a disqualifying
     // fact — the certification may be days from issue. That is UNKNOWN (go look), where genuinely
     // not holding it is FAIL.
-    const result = recorded.length === unmet.length ? 'unknown' : 'fail';
+    // ── "WHOSE IS IT?" IS A QUESTION, NOT A DISQUALIFICATION ────────────────
+    //
+    // `entityUnverified` means a row is on file but nobody said which entity would be bidding, so it
+    // cannot be established that the holder is the offeror. That is the same category as "on file
+    // but pending": go and find out. It must NOT read as FAIL, which would disqualify us from work
+    // we may well be accredited for, on the strength of a missing input rather than a missing
+    // certificate.
+    //
+    // `heldByAnotherEntity` is the opposite and stays a FAIL: we know whose it is, and it is not
+    // ours. A determinate fact, not a gap.
+    const askable = unmet.filter((x) => x.out.recordedButUnusable || x.out.entityUnverified);
+    const result = askable.length === unmet.length ? 'unknown' : 'fail';
     return finding(key, result, reason, {
       text: `${effective.capabilities.length + effective.accreditations.length} usable row(s); `
         + `${effective.excluded.length} on file but unusable`,
@@ -272,7 +283,16 @@ function assess(input = {}, deps = {}) {
   // Resolved once, as of the assessment date, so both gates see the same usable set and the same
   // exclusions. Computing it per gate would let the two disagree about an expiry that falls on the
   // boundary.
-  const effective = Array.isArray(input.registry) ? effectiveAsOf(input.registry, asOf) : null;
+  // WHOSE accreditations may satisfy a requirement. A solicitation names the standard, not the
+  // company, so without this a partner's certificate satisfies a requirement on the offeror — see
+  // the note in capability-registry.resolveRequirement. It falls back to the SAM registration's
+  // legal name, which is the entity that would actually sign the offer.
+  const biddingEntity = input.biddingEntity
+    || (input.registration && (input.registration.legalName || input.registration.legal_name))
+    || null;
+  const effective = Array.isArray(input.registry)
+    ? effectiveAsOf(input.registry, asOf, { biddingEntity })
+    : null;
 
   const findings = [
     assessRecordKind(record, { biddability: biddabilityFn }),

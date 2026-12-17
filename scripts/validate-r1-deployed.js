@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── §19: R1 PRODUCTION VALIDATION, BEFORE ANY SEND ──────────────────────────
 //
-//   railway ssh 'node scripts/validate-r1-deployed.js'
+//   railway ssh --service playbookos 'node /app/scripts/validate-r1-deployed.js'
 //
 // READ-ONLY. No INSERT, UPDATE or DELETE. NO TEST SEND — "do not send merely to validate R1
 // deployment."

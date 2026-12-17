@@ -9,7 +9,7 @@
 // ready, e.g.:
 //   node scripts/migrate-content-queue.js
 // or in the Railway container (no psql):
-//   railway ssh 'node scripts/migrate-content-queue.js'
+//   railway ssh --service playbookos 'node /app/scripts/migrate-content-queue.js'
 //
 // Manual rollback:
 //   DROP TABLE IF EXISTS content_queue;

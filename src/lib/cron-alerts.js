@@ -1,5 +1,150 @@
 const { sendOperatorAlert } = require('./mailer');
 
+// ── WHICH SCHEDULED JOBS MAY RUN IN THIS ENVIRONMENT ────────────────────────
+//
+// Owner directive 2026-12-02 item 8: "Environment-specific scheduler controls that permit
+// authorized federal discovery while preventing external communications, financial transactions
+// and unauthorized model spending."
+//
+// WHY HERE. server.js calls cron.schedule() 43 times with no environment check anywhere near it, so
+// a container that is merely ONLINE has every job armed. Wrapping 43 call sites is 43 chances to
+// miss one. withAlerts is the single wrapper every one of them already passes through, and it is
+// already handed the job's NAME, so the decision is made once, by name, here.
+//
+// WHY OPT-OUT, AND WHY THAT IS NOT LAZINESS. CRON_MODE unset means 'all', so production — where it
+// is unset — behaves byte-for-byte as it did before this existed. A gate written the other way
+// round, enabled only where a variable says so, silently disables production's entire scheduler the
+// first time somebody forgets to set it. That failure is worse than the problem it solves, and
+// invisible: a cron that never fires produces no error.
+//
+// A GLOBAL STOP IS NOT A SUBSTITUTE, and this exists partly because I used one as a substitute. On
+// 2026-12-02 I set a global autonomy stop to contain staging. withAlerts treats every cron as
+// consequential and a global stop matches every scope, so it halted READ-ONLY SAM.gov discovery
+// along with everything else, and the board sat on a single harvest while I reported containment.
+// The kill switch answers "may autonomy ACT"; it has no way to say "read, but reach no one". That
+// distinction is a property of the environment, so it belongs in an environment control.
+const CRON_MODES = Object.freeze(['all', 'discovery_only', 'off']);
+
+// Jobs that READ a public source and write only our own tables. Listed by what they DO — no
+// outbound message, no payment, no model call — not by whether halting them is inconvenient.
+// Adding a name here is a claim that the job cannot reach anyone, and is reviewable as one.
+const DISCOVERY_JOBS = Object.freeze([
+  'sam-gov-harvest-3h',
+  'grants-gov-harvest-6h',
+  // The ABIOZEN AI Commercial Manager's shift. It reads the opportunity board, assesses what nobody
+  // has assessed through the existing tracker, and writes office_work_claims and office_work_events
+  // — our own tables. It sends nothing, pays nothing and calls no model.
+  //
+  // THE CLAIM ABOVE IS ENFORCED, NOT ASSERTED, WHICH IS WHY IT BELONGS HERE. The two names above it
+  // are reviewed by reading them. This one is checked by
+  // scripts/check-commercial-manager-isolation.js, which walks the TRANSITIVE require graph of
+  // src/lib/office/commercial-manager.js — 15 files — and fails the build if a transport, a model
+  // client or an HTTP client becomes reachable from any of them. Planting the mailer, the Anthropic
+  // SDK two hops away, and a bare global fetch each fail it. So "cannot reach anyone" is a property
+  // a commit cannot quietly remove.
+  //
+  // Added because staging runs CRON_MODE=discovery_only, and without this line the shift was
+  // SKIPPED_BY_ENVIRONMENT — the employee would never have run there, and a scheduled job that
+  // never fires produces no error, which is the failure this file's own header warns about.
+  'abiozen-commercial-manager-shift',
+  // ── THE ONE JOB HERE THAT IS AN HTTP CLIENT ON PURPOSE ──────────────────
+  //
+  // Commercial prospect discovery: reads public institutional core-facility pages and files
+  // candidates into discovery_candidates for human review. It sends nothing, pays nothing and
+  // calls no model.
+  //
+  // BUT ITS CLAIM IS NARROWER THAN THE ENTRY ABOVE, AND THE DIFFERENCE MATTERS. The Commercial
+  // Manager's checker fails a bare `fetch(` outright; this job WOULD fail that rule, because
+  // fetching public pages is the entire job. Listing it silently beside a "cannot reach anyone"
+  // claim it does not meet is how a whitelist stops meaning what it says.
+  //
+  // So it has its own checker — scripts/check-discovery-isolation.js — walking the same transitive
+  // require graph with the same forbidden vocabulary MINUS the HTTP rules: no mailer, no SES, no
+  // Resend, no Twilio, no WhatsApp, no email gate, no model client, no LLM budget. 11 files, and
+  // planting a mailer two hops away fails it. The accurate claim is: it reaches PAGES, never PEOPLE.
+  //
+  // Added because staging runs CRON_MODE=discovery_only. Without this line the worker would have
+  // been SKIPPED_BY_ENVIRONMENT there — activated, scheduled, and never once firing, which produces
+  // no error and is exactly the failure this file's header warns about.
+  'commercial-discovery-daily',
+  // ── THE ONE JOB HERE THAT SPENDS MONEY ──────────────────────────────────
+  //
+  // Clinical Demand Intelligence: reads ClinicalTrials.gov (public, free) and classifies studies
+  // into sponsor companies, research institutions, inferred molecules and catalog matches. It is
+  // genuinely discovery — it reads a public registry and writes our own tables, and it sends
+  // nothing to anyone.
+  //
+  // BUT UNLIKE THE THREE ABOVE, IT CALLS A MODEL AND THEREFORE COSTS MONEY. The entry above says
+  // of the Commercial Manager "it sends nothing, pays nothing and calls no model". That is NOT
+  // true of this one, and pretending otherwise by listing it silently alongside the others is how
+  // a whitelist stops meaning what it says.
+  //
+  // It is listed because expenditure is now bounded BEFORE it can run, by two independent limits:
+  //
+  //   • the aggregate pool in src/lib/llm-budget.js — one shared row per day that every agent
+  //     reserves against atomically, so the whole office cannot exceed the founder's figure no
+  //     matter how many agents run (LLM_AGGREGATE_DAILY_CAP_USD, staging partition $2)
+  //   • the orchestrator's own per-run cost fuse (RESEARCH_INTEL_DAILY_USD_CAP, default $2.00),
+  //     which stops mid-run before the next study would cross it
+  //
+  // and because LLM_BUDGET_ON_ERROR=refuse makes an unreachable budget ledger REFUSE the call
+  // rather than proceed unmetered. Remove any of those three and this line should come out with
+  // them: the justification for it is the bound, not the job's name.
+  'daily-2cst-research-intel',
+  // ── THE SECOND JOB HERE THAT SPENDS MONEY, AND IT SPENDS TWO CURRENCIES ──
+  //
+  // The demand pipeline walks the studies the job above discovered and works them into the
+  // commercial chain: sponsor name → Apollo organization → enriched procurement/R&D contacts →
+  // a drafted, HELD outreach email. It composes the existing resolve.js and outreach.js
+  // functions that already ran behind /research-intelligence/studies/:id/resolve-org — one
+  // study per human click. This schedule is the part that was missing, not the capability.
+  //
+  // It is listed here because it is discovery in the sense this mode means — it reads a public
+  // registry's output plus a data vendor and writes our own tables, and it SENDS NOTHING. That
+  // last point is structural rather than promised: no module in its graph holds a transport,
+  // and no sender reads research_outreach, which is a manual-copy surface by design.
+  //
+  // AND IT IS BOUNDED BEFORE IT CAN RUN, by three independent limits, because Apollo credits
+  // are a separate currency the dollar pool knows nothing about:
+  //
+  //   • the aggregate pool in src/lib/llm-budget.js — the shared daily row every agent reserves
+  //     against atomically (staging partition $2), proven by
+  //     scripts/check-llm-aggregate-budget-db.js
+  //   • its own per-run model-cost fuse, checked BEFORE each study (DEMAND_PIPELINE_MAX_USD)
+  //   • its own Apollo credit fuse (DEMAND_PIPELINE_MAX_CREDITS)
+  //
+  // with LLM_BUDGET_ON_ERROR=refuse making an unreachable ledger refuse rather than proceed
+  // unmetered, and the kill switch consulted as CONSEQUENTIAL between every study so a founder
+  // halt stops the next spend rather than being noticed after it.
+  //
+  // The fuses are not assertions: scripts/check-demand-pipeline-sql.js runs its SQL against the
+  // real DDL, and the mutation set behind src/lib/agents/demand-pipeline/index.test.js kills an
+  // off-by-one on either fuse. Remove those bounds and this line comes out with them.
+  'abiozen-demand-pipeline',
+]);
+
+function cronMode(env = process.env) {
+  const raw = String(env.CRON_MODE || 'all').toLowerCase().trim();
+  // An unrecognised value falls back to the PERMISSIVE default rather than halting everything: a
+  // typo in a variable must not be able to stop production's scheduler. Reported loudly instead.
+  if (!CRON_MODES.includes(raw)) {
+    console.warn(`[CRON_MODE] "${raw}" is not one of ${CRON_MODES.join(', ')} — running ALL jobs. `
+      + 'Fix the variable; a typo must not be able to halt a scheduler silently.');
+    return 'all';
+  }
+  return raw;
+}
+
+// null when the job may run; a reason string when it may not.
+function schedulerBlock(name, env = process.env) {
+  const mode = cronMode(env);
+  if (mode === 'all') return null;
+  if (mode === 'off') return 'CRON_MODE=off — no scheduled job runs in this environment';
+  if (DISCOVERY_JOBS.includes(name)) return null;
+  return 'CRON_MODE=discovery_only — this environment runs read-only discovery only '
+    + `(${DISCOVERY_JOBS.join(', ')})`;
+}
+
 // Wraps a cron callback so thrown exceptions trigger an alert email
 // to ALERT_EMAIL (fallback ADMIN_EMAIL) and never bubble. Phase 1 only
 // catches throws — soft errors logged via try/catch inside the body
@@ -34,6 +179,23 @@ function withAlerts(name, fn, deps = {}) {
     // STOPPED_BY_POLICY is its own outcome. It must never read as SUCCESS, and it must never read
     // as a generic failure either — a stop is a decision, and an operator scanning logs after
     // pulling the switch needs to see it took effect rather than guess from an absence.
+    // ── THE ENVIRONMENT GATE, BEFORE THE KILL SWITCH ────────────────────────
+    //
+    // First because it is the cheapest and the most certain: it reads one variable, touches no
+    // database, and cannot fail closed on an outage. A job refused here never reaches the stop
+    // check, which is right — "this environment does not run that job" is settled without asking
+    // whether autonomy is permitted.
+    //
+    // Deliberately NOT an alert. An operator who set CRON_MODE does not need an email every time
+    // it takes effect, and the refusal is recorded in health below exactly like a policy stop, so
+    // a halted job can never read as a successful one.
+    const envBlock = schedulerBlock(name);
+    if (envBlock) {
+      console.warn(`[SKIPPED_BY_ENVIRONMENT] ${name}: ${envBlock}`);
+      await noteHealth(deps, 'recordStopped', name, envBlock);
+      return;
+    }
+
     try {
       // Only the DB-touching half is injectable. scopesForCron is a pure lookup over a static map,
       // so taking it from a stub would mean a test could accidentally blank the cron's scopes and
@@ -45,6 +207,11 @@ function withAlerts(name, fn, deps = {}) {
         console.warn(`[STOPPED_BY_POLICY] ${name}: ${blocked.scope_type}`
           + `${blocked.scope_key ? `:${blocked.scope_key}` : ''} — ${blocked.reason}`);
         recordRefusal({ stop: blocked, what: `cron:${name}` });
+        // A STOP is its own outcome, neither success nor failure. Recorded as a failure it would
+        // raise alarms about a decision somebody made deliberately; recorded as a success it would
+        // let a halted platform read as a running one.
+        await noteHealth(deps, 'recordStopped', name,
+          `${blocked.scope_type}${blocked.scope_key ? `:${blocked.scope_key}` : ''} — ${blocked.reason}`);
         // A DELIBERATE stop is silent by design: the operator pulled the switch and does not need
         // 37 emails telling them so. An UNKNOWN kill-state is the opposite — nobody asked for it,
         // it halts every scheduled job, and without this it would be visible only in Railway logs.
@@ -71,10 +238,29 @@ function withAlerts(name, fn, deps = {}) {
       return { stopped_by_policy: true, scope: 'global', reason: `kill-switch check failed: ${e.message}` };
     }
 
+    // ── RECORD THAT THE WORK HAPPENED, AT THE POINT ALL 42 CRONS PASS ──────
+    //
+    // `/health` says the server is up. Nothing said whether any workflow ran, which is why an
+    // argument that every cron had been dead for three weeks could not be checked against the
+    // platform itself. Recorded here for the same reason the kill switch lives here: a workflow
+    // cannot be scheduled without passing through this wrapper, so it cannot escape being observed.
+    //
+    // TELEMETRY NEVER FAILS THE WORK. A health write that throws must not turn a successful harvest
+    // into a failed one — but it is logged loudly, because a monitor that goes dark quietly is the
+    // thing being fixed, not a thing to reintroduce.
+    await noteHealth(deps, 'recordStart', name);
+
     try {
       await fn(...args);
+      // BOTH channels, and that is not redundancy. `workflow-health` is what the workflow watchdog
+      // reads; `heartbeats` (C13) is what the missed-run watchdog reads. Both sides of this merge
+      // replaced these same two lines, so keeping either alone would have silently blinded the
+      // other watchdog — and that failure shows up as an alert that never arrives, which is the one
+      // kind nobody notices. Both are best-effort; neither throws.
+      await noteHealth(deps, 'recordSuccess', name);
       await HB.beat(name, 'finish', true);
     } catch (e) {
+      await noteHealth(deps, 'recordFailure', name, e && e.message ? e.message : String(e));
       await HB.beat(name, 'finish', false);
       try {
         await sendCronAlert(name, e);
@@ -86,6 +272,23 @@ function withAlerts(name, fn, deps = {}) {
   };
   wrapped.cronName = name;           // read by heartbeats.monitoredCron to register the schedule
   return wrapped;
+}
+
+/**
+ * Write one workflow-health fact, and never let doing so break the cron.
+ *
+ * The swallow is deliberate and bounded: it catches only the recording, never the work. It logs
+ * rather than returning a value, because no caller has anything useful to do with "the telemetry
+ * write failed" beyond making it visible.
+ */
+async function noteHealth(deps, op, name, arg) {
+  try {
+    const H = deps.workflowHealth || require('./workflow-health');
+    const query = deps.query || require('./db').query;
+    await H[op](query, name, arg);
+  } catch (e) {
+    console.error(`[HEALTH FAIL] ${name}: ${op} did not record — ${e.message}`);
+  }
 }
 
 async function sendCronAlert(cronName, err) {
@@ -160,4 +363,9 @@ function escapeHtml(s) {
   }[c]));
 }
 
-module.exports = { withAlerts, sendCronAlert };
+module.exports = {
+  withAlerts, sendCronAlert,
+  // Exported for the tests and for scripts/audit-environment-isolation.js, which must be able to
+  // report what this environment's scheduler will actually run rather than infer it from source.
+  cronMode, schedulerBlock, CRON_MODES, DISCOVERY_JOBS,
+};

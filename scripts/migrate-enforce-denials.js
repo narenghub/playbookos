@@ -9,7 +9,7 @@
 // ready, e.g.:
 //   node scripts/migrate-enforce-denials.js
 // or in the Railway container (no psql):
-//   railway ssh 'node scripts/migrate-enforce-denials.js'
+//   railway ssh --service playbookos 'node /app/scripts/migrate-enforce-denials.js'
 //
 // Manual rollback:
 //   DROP TABLE IF EXISTS permission_enforce_denials;

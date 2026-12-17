@@ -8,7 +8,7 @@
 //
 // Every write is aimed at a disposable fixture, and the fixture is deleted afterwards.
 //
-// Run:  railway ssh 'node scripts/verify-stale-token-writes.js'
+// Run:  railway ssh --service playbookos 'node /app/scripts/verify-stale-token-writes.js'
 
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');

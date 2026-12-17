@@ -1,0 +1,41 @@
+{
+ "_provenance": {
+  "retrieved": "2026-12-04",
+  "source": "sam.gov SGS index + /opps/v3 resources, via src/lib/office/solicitation-documents-job.js",
+  "note": "Genuine federal solicitation text. The Microset excerpts are from the 57-page SF-1449 (2,008,875 bytes, 175,305 chars extracted); the INTEK record is the notice body verbatim."
+ },
+ "microset": {
+  "solicitation_number": "SPMYM227Q0262",
+  "notice_id": "c283fbb4f3e84e7cbd527a17f3b267de",
+  "title": "REPLICATION COMPOUND",
+  "response_deadline": "2026-12-07",
+  "naics": "325998",
+  "psc": "6850",
+  "set_aside": "SBA",
+  "item_schedule": "Section B - Supplies or Services & Prices or Costs\nAdditional Information/Notes\nItem\n\nSupplies/Service\n\nQuantity\n\nUnit\n\n32\n\nEach\n\n250\n\nEach\n\nREPLICATION COMPOUND\n101TH CARTRIDGE 101TH (265ML) BLACK\nHAZARDOUS MATERIAL AND MATERIAL SAFETY DATA\nSHEETS TO BE\nSUPPLIED BY THE CONTRACTOR TO THE GOVERNMENT AT\nNO ADDITIONAL\nCOST PER OSHA FORM 20\n0001\n\n**REQUEST 15 MONTHS MINIMUM SHELF LIFE REMAINING\nON PRODUCT AT TIME OF DELIVERY**\nSHELF-LIFE AND MARKING PER 4140.27 AND MIL-STD-129\nUrgent\nAir Shipment Authorized\nCognizance Symbol: 9B\nPart Reference Number: MSMC265101TH\nInternal Number: 6850HMCN05814\nPricing Arrangement: Firm Fixed Price\nREPLICATION COMPOUND\nCARTRIDGE 101TH (50ML)\nREQUEST GREY COMPOUND\nPART A SDS 499401\nPART B SDS 499404\n\n0002\n\nHAZARDOUS MATERIAL AND MATERIAL SAFETY DATA\nSHEETS TO BE\nSUPPLIED BY THE CONTRACTOR TO THE GOVERNMENT AT\nNO ADDITIONAL\nCOST PER OSHA FORM 20\n**REQUEST 15 MONTHS MINIMUM SHELF LIFE REMAINING\nON PRODUCT AT TIME OF DELIVERY**\nSHELF-LIFE AND MARKING PER 4140.27 AND MIL-STD-129\nUrgent",
+  "shelf_life_clause": "receipt by the requiring activity.\n_____ Must not expire prior to @@ .\n__X___ Must have a remaining shelf-life of 15 months after date of receipt at the receiving activity.\n(2) Items procured under the provisions of this clause deteriorate and require shelf-life controls. The following marking requirements are in addition\nto any other markings required in this contract/order.\n(3) Each item of material shall be marked or tagged with the following statement:\n\"Cure/Manufacture Date _____________________________\"\nVendor is to provide month/year (e.g., 11/99) or quarter/year (e.g., 4Q99). Any material not marked or tagged with this information will not be\naccepted.\n(4) Precautions and storage requirements concerning temperature, humidity, ozone, light, oils, solvents, corrosive gases or liquids shall also be\nidentified.\n\n\fSPMYM227Q0262\nPage 9 of 57\n\nSection E - Inspection and Acceptance\nFAR Clauses Incorporated by Reference\nNumber\n\nTitle",
+  "delivery_schedule": "UNITED STATES\nHAZ RECEIVING, BLDG 997N, HAZMAT PSNS C/580.3\nTelephone: 360-476-0000\n\n\fSPMYM227Q0262\nPage 11 of 57\n\nSection F - Deliveries or Performance\nOverall Contract Delivery Period\nFrom date of lead time event to delivery\n14 Work Days\nDate of Award Receipt\nContractor\nDestination\nLine Item\n\nDelivery Schedule",
+  "oem": {
+   "manufacturer": "Microset Products Ltd",
+   "part_numbers": [
+    "MSMC265101TH",
+    "MSMC50101THG"
+   ]
+  },
+  "aul_sds": [
+   "475776",
+   "499401",
+   "499404"
+  ]
+ },
+ "intek": {
+  "solicitation_number": "SPE4A627T226M",
+  "notice_id": "d6fc77e4bd144899b495613279b8ab89",
+  "title": "68--SCALE PREVENTION COMPO",
+  "response_deadline": "2026-12-11",
+  "naics": "325998",
+  "psc": "6810",
+  "set_aside": "SBA",
+  "description": "Proposed procurement for NSN 6850015748506 SCALE PREVENTION COMPO:\nLine 0001 Qty 427    UI BX  Deliver To: W1A8 DLA DIST SAN JOAQUIN By: 0334 DAYS ADO\nApproved sources are 1UHZ1 CHTC-CA-6; 1UHZ1 INTEK CHTC (CHEMICAL); 1WAH6 CHTC-CA-6.\nThe solicitation is an RFQ and will be available at the link provided in this notice.  Hard copies of this solicitation are not available. Specifications, plans, or drawings are not available.\nAll responsible sources may submit a quote which, if timely received, shall be considered.\nQuotes must be submitted electronically."
+ }
+}

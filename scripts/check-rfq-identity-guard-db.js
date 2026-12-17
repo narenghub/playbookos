@@ -140,6 +140,12 @@ const FIXTURE = `
   CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY, email TEXT, name TEXT, role TEXT, is_active INTEGER DEFAULT 1,
     whatsapp_number TEXT, created_at TEXT DEFAULT NOW(), excluded_from_scoring BOOLEAN DEFAULT FALSE);
+  -- Added 2026-12-05: the signatory is company-scoped (owner policy, Option B), so the resolver
+  -- needs a company and an authorization row or it refuses with config_unavailable and this whole
+  -- harness measures that refusal instead of the CAS guard it is about.
+  CREATE TABLE IF NOT EXISTS companies (
+    id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active', created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
   CREATE TABLE IF NOT EXISTS agent_activity_log (
     id TEXT PRIMARY KEY, agent_name TEXT, action_type TEXT, user_id TEXT, reasoning TEXT,
     source_kpi TEXT, confidence_score INTEGER, output_summary TEXT,
@@ -205,8 +211,30 @@ async function mkRfq(id, name, cas) {
   await query(
     `INSERT INTO suppliers (id,name,region,specialties,reliability_score,gmp_certified,contact_email)
      VALUES ('s1','Laurus Labs','india','["api"]',80,1,'business@lauruslabs.com')`);
+  // The departed Procurement Director, kept because several assertions below are about him NOT
+  // appearing. Under the 2026-12-05 policy a procurement role is no longer a signatory at all, so
+  // he could not sign even if active — but the fixture stays, because "the name does not appear"
+  // is still the property being measured.
   await query(
     `INSERT INTO users (id,email,name,role) VALUES ('u-p','palash@abiozen.com','Palash Das','procurement_director')`);
+
+  // The AUTHORIZED principal, so the identity guard is what refuses below rather than the
+  // signatory resolution. Company-scoped per owner policy 2026-12-05 (Option B).
+  for (const stmt of require('../src/lib/office/signatory-schema').DDL) await query(stmt);
+  await query(
+    `INSERT INTO companies (id, slug, display_name) VALUES ('co-guard','abiozen','Abiozen LLC')
+     ON CONFLICT (slug) DO NOTHING`);
+  await query(
+    `INSERT INTO users (id,email,name,role,is_active)
+     VALUES ('u-principal','principal@abiozen.com','A Principal','super_admin',1)
+     ON CONFLICT (id) DO NOTHING`);
+  await query(
+    `INSERT INTO company_signatories
+       (id, company_id, user_id, signature_name, signature_title, signature_email,
+        authorized_email_domain, authorized_by)
+     VALUES ('csig-guard','co-guard','u-principal','A Principal','Director',
+             'principal@abiozen.com','abiozen.com','identity-guard-check')
+     ON CONFLICT (id) DO NOTHING`);
 
   let agent = freshAgent();
 

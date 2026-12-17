@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── WHY A PARTNER WHO ACCEPTED STILL READS "INVITED" AND SEES NOTHING. ────────
 //
-//   railway ssh 'node scripts/diagnose-partner-accounts.js'
+//   railway ssh --service playbookos 'node /app/scripts/diagnose-partner-accounts.js'
 //
 // READ ONLY. No writes, no fixtures, nothing to clean up. It answers four questions that have to be
 // answered from the real rows before anything is changed, because each one points at a different

@@ -195,6 +195,7 @@ function runNavigate(pagesObj) {
   const sandbox = {
     pages: pagesObj,
     closeMobileSidebar() {},
+    syncProductForPage() {},            // product context (Directive 005 §2) — tested on its own below
     productNavEnabled: () => false,
     updateBreadcrumb() {},
     currentUser: { role: 'admin' },
@@ -267,4 +268,34 @@ test('every one of the four KNOWN-BROKEN nav ids now fails VISIBLY', () => {
     assert.match(content(), /This page did not load/, `${id} must fail visibly`);
     assert.ok(content().includes(id), `${id} must be named in its own card`);
   }
+});
+
+// Founder Directive 005 §2: an EstateNex page must not appear under Abiozen. The product context follows
+// the page — to a product that contains the page AND in which this role can see it; a shared page keeps
+// the current product; with product nav off nothing changes.
+test('the product context follows the page, only into a product this role can see', () => {
+  const vm = require('node:vm');
+  const from = SHELL.indexOf('function syncProductForPage(page) {');
+  const to = SHELL.indexOf('function navigate(page) {');
+  assert.ok(from !== -1 && to > from, 'syncProductForPage must sit before navigate');
+  const make = (active, visible = () => true, navOn = true) => {
+    const rebuilt = [];
+    const sb = {
+      window: { _activeProduct: active }, currentUser: { role: 'admin' },
+      productNavEnabled: () => navOn, roleTiersFor: () => ({}),
+      PRODUCTS: [{ key: 'abiozen', pages: ['revenue', 'shared'] }, { key: 'estatenex', pages: ['estatenex-find'] }, { key: 'golfnex', pages: ['shared'] }],
+      productVisiblePages: (p) => p.pages.filter((id) => visible(p.key, id)),
+      buildProductBar: () => rebuilt.push('bar'), buildAwsTopbar: () => rebuilt.push('top'), buildProductSidebar: () => rebuilt.push('side'),
+    };
+    vm.runInNewContext(SHELL.slice(from, to) + '\nglobalThis.__sync = syncProductForPage;', sb);
+    return { sync: sb.__sync, sb, rebuilt };
+  };
+  let t = make('abiozen'); t.sync('estatenex-find');
+  assert.equal(t.sb.window._activeProduct, 'estatenex'); assert.deepEqual(t.rebuilt, ['bar', 'top', 'side']);
+  t = make('abiozen'); t.sync('shared');
+  assert.equal(t.sb.window._activeProduct, 'abiozen', 'a shared page keeps the current product'); assert.deepEqual(t.rebuilt, []);
+  t = make('abiozen', (k) => k !== 'estatenex'); t.sync('estatenex-find');
+  assert.equal(t.sb.window._activeProduct, 'abiozen', 'never into a product the role cannot see');
+  t = make('abiozen', () => true, false); t.sync('estatenex-find');
+  assert.equal(t.sb.window._activeProduct, 'abiozen', 'no change with product nav off');
 });

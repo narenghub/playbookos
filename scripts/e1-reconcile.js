@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── THE AFTER PICTURE. DID E1 DO EXACTLY WHAT IT SAID IT WOULD? ──────────────
 //
-//   railway ssh 'node scripts/e1-reconcile.js'
+//   railway ssh --service playbookos 'node /app/scripts/e1-reconcile.js'
 //
 // Exit 0 = every proof holds. Exit 1 = at least one does not, and it says which.
 //

@@ -421,8 +421,15 @@ h('10. ELIGIBLE IS NOT FULFILLABLE (ruling 24 items 3, 4, 6)');
   }
 
   // All seven named checks exist, and UNKNOWN never reads as a pass.
-  const need = ['proprietary_oem', 'oem_authorization', 'supplier_availability',
-    'minimum_order_quantity', 'fulfilment_lead_time', 'required_certifications', 'estimated_gross_margin'];
+  // `oem_authorization` was ONE check and became TWO on 2026-12-04, under the owner's item 4:
+  // approved-source restriction is the GOVERNMENT restricting award to named CAGE codes;
+  // distributor authorization is the MANUFACTURER requiring evidence of authorised supply. The
+  // single check reported `ok — no manufacturer authorization is required by the notice` for
+  // SPE4A627T226M while early-signals, in the same directory, returned restricted:true with CAGE
+  // 1UHZ1 and 1WAH6. `response_window` was split out of fulfilment_lead_time at the same time.
+  const need = ['proprietary_oem', 'approved_source_restriction', 'distributor_authorization',
+    'supplier_availability', 'minimum_order_quantity', 'fulfilment_lead_time', 'response_window',
+    'required_certifications', 'estimated_gross_margin'];
   const got = Object.keys(F.assessFeasibility({ ...open, solicitation_number: 'Z', title: 'something' }, { today: T1 }).checks);
   const missing = need.filter((n) => !got.includes(n));
   if (!missing.length) ok(`all seven ruling-24 checks are present (${got.length})`);
@@ -435,13 +442,37 @@ h('10. ELIGIBLE IS NOT FULFILLABLE (ruling 24 items 3, 4, 6)');
   // Margin is never invented.
   {
     const r = F.assessFeasibility({ ...open, solicitation_number: 'M', title: 'research chemicals', estimated_value_usd: 500000 }, { today: T1 });
-    if (r.checks.estimated_gross_margin.status === 'unknown' && /no supplier quote/i.test(r.checks.estimated_gross_margin.detail)) {
-      ok('a contract value with no supplier quote → margin UNKNOWN, not a guess');
+    if (r.checks.estimated_gross_margin.status === 'unknown'
+        && r.checks.estimated_gross_margin.value === null) {
+      ok('a contract value with no supplier cost → margin UNKNOWN, not a guess');
     } else bad('margin was estimated without a cost', JSON.stringify(r.checks.estimated_gross_margin));
+
+    // ── A GOODS COST IS NOT A LANDED COST (owner item 7, 2026-12-04) ────────
+    //
+    // This case used to be the POSITIVE control: `{ cost: 70000 }` against a 100,000 value
+    // produced 30% and the suite called that correct. It is a goods cost — freight, duties and
+    // packaging are all absent — and every absent component makes the margin look bigger than it
+    // is. So a goods-only quote must now produce NO number, and the positive control below
+    // supplies a complete cost instead.
+    const rGoods = F.assessFeasibility({ ...open, solicitation_number: 'MG', title: 'research chemicals', estimated_value_usd: 100000 },
+      { today: T1, supplierQuotes: { MG: { cost: 70000 } } });
+    if (rGoods.checks.estimated_gross_margin.status === 'unknown'
+        && rGoods.checks.estimated_gross_margin.value === null) {
+      ok('a GOODS-only quote → margin UNKNOWN: freight, duties and packaging are unpriced');
+    } else bad('a goods-only cost produced a margin', JSON.stringify(rGoods.checks.estimated_gross_margin));
+
     const r2 = F.assessFeasibility({ ...open, solicitation_number: 'M2', title: 'research chemicals', estimated_value_usd: 100000 },
-      { today: T1, supplierQuotes: { M2: { cost: 70000 } } });
+      {
+        today: T1,
+        supplierQuotes: {
+          M2: {
+            unit_cost: 7000, quantity: 10, freight: 0, duties: 0, packaging: 0, other_direct: 0,
+            applicable_components: ['duties', 'packaging'],
+          },
+        },
+      });
     if (r2.checks.estimated_gross_margin.status === 'ok' && Math.abs(r2.checks.estimated_gross_margin.value - 0.3) < 1e-9) {
-      ok('with BOTH a value and a quote, margin is computed (30%) — the check is a gate, not a wall');
+      ok('with a value and a COMPLETE landed cost, margin is computed (30%) — a gate, not a wall');
     } else bad('margin was not computed when both sides existed', JSON.stringify(r2.checks.estimated_gross_margin));
   }
   // An empty certification registry cannot satisfy a stated certification requirement.

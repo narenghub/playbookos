@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ── CPHI CONTACTS → ONE CSV PER CAMPAIGN SEGMENT, FOR APOLLO IMPORT ───────────
 //
-//   railway ssh 'node scripts/export-cphi-contacts.js'            → counts and warnings, no files
-//   railway ssh 'node scripts/export-cphi-contacts.js --print'    → the CSVs to stdout, to copy out
+//   railway ssh --service playbookos 'node /app/scripts/export-cphi-contacts.js'            → counts and warnings, no files
+//   railway ssh --service playbookos 'node /app/scripts/export-cphi-contacts.js --print'    → the CSVs to stdout, to copy out
 //
 // The contacts are in PlaybookOS and the sequences are in Apollo, and nothing joins the two. This
 // is that join: it reads the cards collected on the floor, segments them the way the campaign is

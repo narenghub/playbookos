@@ -1,7 +1,7 @@
 // ── POPULATE THE LABCONNECT DIRECTORY FROM THE FDA REGISTER ───────────────────
 //
-//   railway ssh 'node scripts/seed-labs-from-fda.js'            # report only, writes nothing
-//   railway ssh 'node scripts/seed-labs-from-fda.js --write'    # insert/update labs
+//   railway ssh --service playbookos 'node /app/scripts/seed-labs-from-fda.js'            # report only, writes nothing
+//   railway ssh --service playbookos 'node /app/scripts/seed-labs-from-fda.js --write'    # insert/update labs
 //
 // DRY RUN BY DEFAULT. The first thing anybody wants from this script is the COUNT — how many QC
 // testing labs are already sitting in `fda_establishments` — and that question should not require

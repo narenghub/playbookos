@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ── THE LAST-DAY CARDS FROM CPHI MILAN ────────────────────────────────────────
 //
-//   railway ssh 'node scripts/seed-cphi-day3-contacts.js'            → dry run
-//   railway ssh 'node scripts/seed-cphi-day3-contacts.js --execute'  → writes
+//   railway ssh --service playbookos 'node /app/scripts/seed-cphi-day3-contacts.js'            → dry run
+//   railway ssh --service playbookos 'node /app/scripts/seed-cphi-day3-contacts.js --execute'  → writes
 //
 // Twenty cards photographed on 2026-10-12, transcribed field by field. Each one creates or finds
 // a match row carrying the ROLE — which is what decides the campaign — and a contact row under it.

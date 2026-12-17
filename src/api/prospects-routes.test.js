@@ -46,8 +46,13 @@ function applyFilters(sql, params) {
 }
 
 const db = require('../lib/db');
+const { answerAuthSql, roleFromIdSuffix } = require('../lib/auth-test-helpers');
 db.query = async (sql, params = []) => {
-  if (/UPDATE users SET last_login/i.test(sql)) return { rows: [] };   // authMiddleware fire-and-forget
+  // authMiddleware's own statements, FIRST. This fake used to throw on the role lookup, which the
+  // old fail-open swallowed — so the role gates below were asserting on the token's claim, not the
+  // database. See src/lib/auth-test-helpers.js. Ids here are `u-<role>`.
+  const auth = answerAuthSql(sql, params, roleFromIdSuffix);
+  if (auth) return auth;
   // product-wide summary (has FILTER aggregates) — check before the generic count/list branches
   if (/COUNT\(\*\) FILTER/i.test(sql)) {
     const rows = STORE.filter(r => r.product === params[0]);

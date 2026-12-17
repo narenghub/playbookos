@@ -35,9 +35,24 @@ function reset() {
 reset();
 
 const db = require('../lib/db');
+const { answerAuthSql, usersMap } = require('../lib/auth-test-helpers');
+
+// The two accounts this file sends requests from. An explicit map rather than `roleFromIdSuffix`,
+// because these ids are `u-super`/`u-admin` and the suffix of the first is `super`, which is not a
+// role this schema has — deriving it would hand authMiddleware a role no gate recognises and the
+// tests would fail for a reason that has nothing to do with what they assert.
+const ACTORS = usersMap({
+  'u-super': { role: 'super_admin', is_active: 1 },
+  'u-admin': { role: 'admin', is_active: 1 },
+});
+
 db.query = async (sql, params = []) => {
   const s = sql.replace(/\s+/g, ' ').trim();
-  if (/UPDATE users SET last_login/i.test(s)) return { rows: [] };
+  // authMiddleware's own statements, FIRST. Until the fail-open was closed this fake threw on the
+  // role lookup, the middleware fell back to the token's claim, and the gate assertions below were
+  // testing the TOKEN rather than the database role. See src/lib/auth-test-helpers.js.
+  const auth = answerAuthSql(s, params, ACTORS);
+  if (auth) return auth;
   if (/FROM user_products WHERE user_id/i.test(s)) {
     return { rows: GRANTS.filter(g => g.user_id === params[0]).map(g => ({ product: g.product })) };
   }

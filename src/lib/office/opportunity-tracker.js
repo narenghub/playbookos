@@ -182,14 +182,77 @@ async function confirmDeadline(q, { companyId, opportunityId, confirmedBy }) {
  * refusal from looking like a crash. The raw verdict is still returned as `computed_verdict` so a
  * demonstration can honestly say "this would have qualified, on fixture evidence".
  */
-async function assessAll(q, { companyId, assessedBy, capabilities, evidenceBasis, opts = {} }) {
+// NOTE THE SIGNATURE. This takes the options OBJECT and destructures inside, rather than
+// destructuring in the parameter list, and that is load-bearing rather than stylistic — see the
+// `filterSupplied` comment below. Parameter-list destructuring discards the one fact this function
+// needs: whether the caller WROTE the key.
+async function assessAll(q, args) {
+  const {
+    companyId, assessedBy, capabilities, evidenceBasis, opportunityIds, opts = {},
+  } = args || {};
   if (evidenceBasis !== 'real_registry' && evidenceBasis !== 'fixture') {
     throw new Error("assessAll needs evidenceBasis: 'real_registry' or 'fixture'. There is no "
       + 'default, because a default is what a demonstration script inherits by accident.');
   }
+  // ── OPTIONAL NARROWING, BECAUSE "ALL" MADE THE LIFECYCLE UNVERIFIABLE ──────
+  //
+  // Without `opportunityIds` this assesses — and WRITES an assessment row for — every current
+  // opportunity in the company. That is correct for the sweep it was built for, and it meant no
+  // verification could exercise this stage on a real board: a script may only write to rows it
+  // created, so the assessment never ran, and with no assessment the proposal route correctly
+  // refuses with NOT_ASSESSED. Everything after assessment became undemonstrable the moment the
+  // board held anything the verifier had not inserted itself — which is every real board.
+  //
+  // `opportunityIds` NARROWS ONLY: it is ANDed with the company's own current set, so it cannot
+  // widen scope or reach another tenant's row, and OMITTING THE KEY leaves the previous behaviour
+  // byte-for-byte unchanged — which is what POST /prpa/tracker/assess relies on.
+  //
+  // ── AN INVALID FILTER IS A REFUSAL, NOT A SWEEP ────────────────────────────
+  //
+  // The first version of this read `Array.isArray(ids) && ids.length > 0` and treated everything
+  // else as "no filter supplied". That inverts the caller's intent in the most expensive direction
+  // available: a caller that computed a filter and got nothing back would silently WRITE an
+  // assessment row against EVERY current opportunity in the company. assessAll is not a read — the
+  // loop below writes one row per opportunity — so a wrong sweep is not a wasted query, it is rows,
+  // under an `assessed_by` that did not ask for them.
+  //
+  // It is not hypothetical either. The only caller that passes this key derives its list from a
+  // board (scripts/federal-lifecycle-demo.js), so an empty list is reachable there by ordinary
+  // means: a board with nothing under test yields [], which used to mean "assess the company".
+  //
+  // So the contract is: key ABSENT -> the documented sweep. Key PRESENT -> it must be a non-empty
+  // array of non-empty strings, or this throws. `null` throws too; a caller that means "no filter"
+  // must say so by not passing the key, because the two intentions are not the same request and the
+  // difference between them is a company-wide write.
+  //
+  // ── AND `{ opportunityIds: undefined }` IS A SUPPLIED FILTER ───────────────
+  //
+  // The second version of this read `opportunityIds !== undefined`, which STILL could not tell
+  // `{}` from `{ opportunityIds: undefined }` — JavaScript gives both the same value. So a caller
+  // that computed a filter, got `undefined`, and passed it anyway was read as "no filter" and swept
+  // the company. That is the identical defect as the empty array, one layer deeper, and it is more
+  // reachable: `undefined` is what a missed `await`, a typo'd property, or an absent map entry
+  // produces, and none of those look like an error at the call site.
+  //
+  // `in` asks the only question that distinguishes the two intentions: DID THE CALLER WRITE THE KEY.
+  // An omitted key is a request for the documented sweep. A written key is a filter, and a filter
+  // that is not usable is a refusal — never a widening. Those two paths now diverge on a fact about
+  // the caller's code rather than on a value that two different intentions share.
+  const filterSupplied = !!args && Object.prototype.hasOwnProperty.call(args, 'opportunityIds');
+  if (filterSupplied && !(Array.isArray(opportunityIds)
+      && opportunityIds.length > 0
+      && opportunityIds.every((x) => typeof x === 'string' && x.length > 0))) {
+    throw new Error('assessAll: opportunityIds was supplied but is not a non-empty array of '
+      + `non-empty strings (got ${JSON.stringify(opportunityIds) ?? String(opportunityIds)}). `
+      + 'Refusing rather than falling back to a company-wide sweep, because this function WRITES an '
+      + 'assessment row per opportunity and a silent widening would assess the whole company. '
+      + 'Omit the key entirely if a sweep is what you want.');
+  }
   const opps = (await q(
-    `SELECT * FROM federal_opportunities WHERE company_id = $1 AND is_current ORDER BY response_deadline NULLS LAST`,
-    [companyId])).rows;
+    'SELECT * FROM federal_opportunities WHERE company_id = $1 AND is_current'
+    + (filterSupplied ? ' AND id = ANY($2)' : '')
+    + ' ORDER BY response_deadline NULLS LAST',
+    filterSupplied ? [companyId, opportunityIds] : [companyId])).rows;
   const results = [];
   for (const opp of opps) {
     const a = assess(opp, capabilities, opts);

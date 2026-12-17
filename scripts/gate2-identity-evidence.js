@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── THE EVIDENCE BEHIND ONE CONTESTED COMMERCIAL IDENTITY ────────────────────
 //
-//   railway ssh 'node scripts/gate2-identity-evidence.js tramadol'
+//   railway ssh --service playbookos 'node /app/scripts/gate2-identity-evidence.js tramadol'
 //
 // READS ONLY. No INSERT, no UPDATE, no DELETE, no DDL. Run it against production.
 //

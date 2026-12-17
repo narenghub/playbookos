@@ -40,7 +40,7 @@ const { checkGrantChange, routeCountsByProduct, describeChange } = require('../l
 const riResolve = require('../lib/agents/research-intelligence/resolve');
 const riOutreach = require('../lib/agents/research-intelligence/outreach');
 const { runReorderAgent, syncBuyersFromOrders, identifyReorderCandidates } = require('../lib/agents/reorder-agent');
-const { receiveInquiry, processInboundReply, generateQuote, escalateToHuman, runInquiryAgent, pollSalesEmailbox, handleAcceptance, markPaymentReceived, getPipeline, handleStripeEvent } = require('../lib/agents/inquiry-agent');
+const { recordInquiry, followUpInquiry, processInboundReply, generateQuote, escalateToHuman, runInquiryAgent, pollSalesEmailbox, handleAcceptance, markPaymentReceived, getPipeline, handleStripeEvent } = require('../lib/agents/inquiry-agent');
 const { getKPIHierarchy, getBottlenecks, getCrossTeamDependencies, calculateKPIScore } = require('../lib/kpi-engine');
 const { runMorningBriefing, runPerformanceCheck, runEscalationCheck } = require('../lib/agents/orchestrator');
 const { sendWhatsApp } = require('../lib/whatsapp');
@@ -412,7 +412,7 @@ router.get('/users', authMiddleware, async (req, res) => {
 // is not a product — it is the staff flag, and the form must not present it as one more checkbox in
 // the row.
 router.get('/products/grantable', authMiddleware, superAdminOnly, async (req, res) => {
-  const LABELS = { abiozen: 'Abiozen', golfnex: 'GolfNex', favly: 'Favly', linkabl: 'Linkabl', aros: 'AROS', sitenex: 'SiteNex' };
+  const LABELS = { abiozen: 'Abiozen', golfnex: 'GolfNex', favly: 'Favly', linkabl: 'Linkabl', aros: 'AROS', sitenex: 'SiteNex', estatenex: 'EstateNex' };
   res.json({
     products: PRODUCT_KEYS.map(key => ({ key, label: LABELS[key] || key })),
     internal: {
@@ -2185,6 +2185,10 @@ async function publishCampaignRow(c, userEmail) {
   ];
 
   const result = await publishSequenceToApollo(payload, apolloKey);
+  if (result.refused) {
+    // The sending gate said no. Nothing reached Apollo; there is no partial sequence to clean up.
+    return { ok: false, refused: true, error: `Publishing refused by the sending controls: ${result.detail}` };
+  }
   if (!result.ok) {
     // Record any partial sequence id so a retry doesn't create a duplicate.
     if (result.sequenceId) await query(`UPDATE email_campaigns SET apollo_sequence_id=$1 WHERE id=$2`, [result.sequenceId, c.id]);
@@ -2229,15 +2233,17 @@ router.put('/email-engine/campaigns/:id', authMiddleware, adminOnly, async (req,
       return res.json({ success: true, id: req.params.id, status: 'rejected', published: false });
     }
 
-    // Approved → mark approved, then immediately auto-publish to Apollo.
+    // Approved → mark approved. NOTHING IS PUBLISHED HERE.
+    //
+    // This used to auto-publish to Apollo in the same request, which made approving the COPY the
+    // same act as authorizing Apollo to email the segment — and that send reached Apollo without
+    // the sending hold or the external-recipient approval rule. Approval of content and
+    // authorization to transmit are separate decisions; publishing is POST /:id/publish, and every
+    // Apollo write now goes through email-gate first (email-engine.js:authorizeApolloSend).
     await query(`UPDATE email_campaigns SET status='approved', approved_at=NOW(), approved_by=$1 WHERE id=$2`, [req.user.email, req.params.id]);
-    const pub = await publishCampaignRow({ ...c, status: 'approved' }, req.user.email);
-    if (!pub.ok) {
-      // Approval stands; publish failed → status stays 'approved' so the UI can retry.
-      logAgentActivity({ agent_name: 'email-engine', action_type: 'email_campaign_review', reasoning: `${req.user.email} approved campaign ${req.params.id}; Apollo auto-publish failed: ${pub.error}`, output_summary: `campaign_id=${req.params.id} -> approved (publish failed)` }).catch(() => {});
-      return res.json({ success: true, id: req.params.id, status: 'approved', published: false, error: pub.error, apollo_sequence_id: pub.apollo_sequence_id || null, apollo_response: pub.apollo_response, hint: pub.hint, payload: pub.payload });
-    }
-    return res.json({ success: true, id: req.params.id, status: 'sent', published: true, apollo_sequence_id: pub.apollo_sequence_id, steps_created: pub.steps_created, contacts: pub.contacts });
+    logAgentActivity({ agent_name: 'email-engine', action_type: 'email_campaign_review', reasoning: `${req.user.email} approved campaign ${req.params.id} (content only; not published)`, output_summary: `campaign_id=${req.params.id} -> approved` }).catch(() => {});
+    return res.json({ success: true, id: req.params.id, status: 'approved', published: false,
+      note: 'Content approved. Publishing to Apollo is a separate step and requires sending authorization.' });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -2248,6 +2254,7 @@ router.post('/email-engine/campaigns/:id/publish', authMiddleware, adminOnly, as
     if (!c) return res.status(404).json({ error: 'Campaign not found' });
     if (c.status !== 'approved') return res.status(409).json({ error: `Campaign is '${c.status}' — approve it before publishing to Apollo` });
     const pub = await publishCampaignRow(c, req.user.email);
+    if (pub.refused) return res.status(403).json({ error: pub.error, code: 'send_not_authorized' });
     if (!pub.ok) {
       return res.status(502).json({ error: pub.error, apollo_response: pub.apollo_response, apollo_sequence_id: pub.apollo_sequence_id || null, steps_created: pub.steps_created || [], hint: pub.hint, payload: pub.payload });
     }
@@ -2284,7 +2291,13 @@ router.post('/inquiry/receive', async (req, res) => {
   if (!secret) return res.status(503).json({ error: 'PLAYBOOKOS_WEBHOOK_SECRET not configured' });
   if (!provided || provided !== secret) return res.status(401).json({ error: 'Invalid or missing X-PlaybookOS-Secret header' });
   const b = req.body || {};
-  if (!b.buyer_email || !b.molecule_name) return res.status(400).json({ error: 'buyer_email and molecule_name required' });
+  // A molecule OR a message (2026-12-16): storefront contact-form and CRO study requests name no
+  // molecule, and the agent already handles an enquiry that names none (the sales@ mailbox delivers
+  // them that way). An enquiry with neither carries nothing to qualify and is still refused.
+  const hasMessage = typeof b.message === 'string' && b.message.trim().length > 0;
+  if (!b.buyer_email || (!b.molecule_name && !hasMessage)) {
+    return res.status(400).json({ error: 'buyer_email and either molecule_name or message required' });
+  }
   // ── KILL SWITCH — found by the 27 Oct unauthenticated-endpoint sweep ───────
   //
   // This was not in the original P0.2 scope. It returns 202 and then runs receiveInquiry() in the
@@ -2301,21 +2314,124 @@ router.post('/inquiry/receive', async (req, res) => {
     { enquiry: b },
   );
   if (halt) return res.status(503).json(halt);
-  // Respond immediately, then create the inquiry + send the AI first-response in
-  // the background. receiveInquiry does a synchronous Claude call (~10s), so
-  // blocking on it would time out fast callers (e.g. the storefront forward).
-  res.status(202).json({ status: 'accepted' });
-  receiveInquiry({
+  // ── RECORD FIRST, THEN ACKNOWLEDGE (founder directive 2026-12-14 §2) ──────
+  //
+  // The row is written BEFORE the 202, so the acknowledgement means "recorded" — not "will try" —
+  // and a repeat delivery of the same external_ref can be answered as such. Recording is fast (no
+  // model call); the slow AI first response still runs after the response, as before.
+  //
+  //   first delivery            202 {status:'accepted',  inquiry_id}
+  //   same ref, same enquiry    202 {status:'duplicate', inquiry_id}   nothing else runs
+  //   same ref, other enquiry   409                                    nothing is recorded
+  //   could not record          500 -> the storefront outbox retries; the ref makes that safe
+  const externalRef = (b.external_ref == null || b.external_ref === '') ? null : String(b.external_ref);
+  const data = {
     molecule_name: b.molecule_name, cas_number: b.cas_number, buyer_name: b.buyer_name,
     buyer_email: b.buyer_email, buyer_company: b.buyer_company, country: b.country,
     quantity: b.quantity, quantity_unit: b.quantity_unit, intended_use: b.intended_use,
-    message: b.message, source: b.source || 'abiozen_form',
-  }).catch(e => console.error('[inquiry/receive] receiveInquiry failed:', e.message));
+    message: b.message, source: b.source || 'abiozen_form', external_ref: externalRef,
+  };
+  let rec;
+  try {
+    rec = await recordInquiry(data);
+  } catch (e) {
+    if (e && e.status === 400) return res.status(400).json({ error: e.message });
+    console.error('[inquiry/receive] recordInquiry failed:', e && e.message);
+    return res.status(500).json({ error: 'inquiry could not be recorded' });
+  }
+  if (rec.duplicate && rec.conflict.length) {
+    console.error(`[inquiry/receive] external_ref ${externalRef} reused for a different enquiry (${rec.conflict.join(', ')}); inquiry ${rec.id} kept, delivery refused`);
+    return res.status(409).json({ error: 'external_ref already recorded for a different enquiry',
+      inquiry_id: rec.id, fields: rec.conflict });
+  }
+  if (rec.duplicate) return res.status(202).json({ status: 'duplicate', inquiry_id: rec.id });
+  res.status(202).json({ status: 'accepted', inquiry_id: rec.id });
+  if (rec.spam) return;
+  followUpInquiry(rec.id, data, rec)
+    .catch(e => console.error('[inquiry/receive] follow-up failed:', e.message));
 });
 
 // Stripe webhook — verifies the signature against the RAW body (captured in
 // server.js via express.json's verify hook). No JWT; the Stripe signature is auth.
 // On a completed payment it confirms the order → production. Responds 200 fast.
+// ── COURIER EVENTS: SHIPMENT, TRANSIT, DELIVERY ─────────────────────────────
+//
+// Founder authorization 2026-12-14 item 4: "Complete the required shipment, tracking and delivery
+// event integrations using existing capabilities wherever available."
+//
+// USING EXISTING CAPABILITIES is the operative part. There is no FedEx or DHL API integration in
+// this platform and this does not add one — a carrier API needs its own credential, its own
+// expenditure line and its own authorization. What it adds is the INBOUND EVENT: a courier, a
+// warehouse operator or an agent reports that goods moved, and the platform records it through the
+// transitions that already exist and already refuse the wrong thing.
+//
+//   POST /api/courier/event      X-PlaybookOS-Secret
+//   { order_ref | inquiry_id, event: shipped | in_transit | delivered, carrier?, tracking_number? }
+//
+// Idempotent, because markShipped and markDelivered are: a courier that reports "delivered" three
+// times has delivered once. And it inherits the financial gate — a shipment event against an order
+// whose payment was never recorded is REFUSED, with the reason, because the goods leaving is the
+// irreversible half.
+router.post('/courier/event', async (req, res) => {
+  try {
+    const secret = process.env.PLAYBOOKOS_WEBHOOK_SECRET;
+    if (!secret) return res.status(503).json({ error: 'PLAYBOOKOS_WEBHOOK_SECRET not configured on server' });
+    const provided = String(req.headers['x-playbookos-secret'] || '');
+    // Constant-time, and length-checked first because timingSafeEqual throws on a length mismatch.
+    // The neighbouring /orders/webhook uses a plain !== ; this is the better of the two patterns
+    // already in this file.
+    let valid = provided.length === secret.length;
+    if (valid) {
+      try { valid = crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(secret)); }
+      catch (_) { valid = false; }
+    }
+    if (!valid) return res.status(401).json({ error: 'Invalid or missing X-PlaybookOS-Secret header' });
+
+    const { order_ref, inquiry_id, event, carrier, tracking_number, occurred_at } = req.body || {};
+    const EVENTS = ['shipped', 'in_transit', 'delivered'];
+    if (!EVENTS.includes(event)) {
+      return res.status(400).json({ error: `event must be one of ${EVENTS.join(', ')}` });
+    }
+    if (!order_ref && !inquiry_id) {
+      return res.status(400).json({ error: 'order_ref or inquiry_id is required' });
+    }
+
+    // The inquiry is resolved from either identifier. quote_ref is the customer-facing reference a
+    // courier would carry on the consignment.
+    const inq = inquiry_id
+      ? (await query('SELECT id, status FROM inquiries WHERE id = $1', [inquiry_id])).rows[0]
+      : (await query('SELECT id, status FROM inquiries WHERE quote_ref = $1 ORDER BY created_at DESC LIMIT 1',
+          [order_ref])).rows[0];
+    if (!inq) return res.status(404).json({ error: 'no inquiry matches that reference' });
+
+    const AG = require('../lib/agents/inquiry-agent');
+    let result;
+    if (event === 'shipped') {
+      result = await AG.markShipped(inq.id, { carrier: carrier || null,
+        trackingNumber: tracking_number || null, shippedAt: occurred_at || null });
+    } else if (event === 'delivered') {
+      result = await AG.markDelivered(inq.id, { deliveredAt: occurred_at || null });
+    } else {
+      // in_transit is an informational event: it moves nothing, because there is no status between
+      // shipped and delivered and inventing one would make the funnel count a state the business
+      // does not have. Recorded as activity so the tracking history is not lost.
+      result = { ok: true, recorded: 'in_transit', status: inq.status };
+    }
+
+    // A refusal is a 409, not a 500: the request was well-formed and the platform declined it on
+    // business grounds — most importantly when the financial gate blocks a shipment.
+    if (result && result.refused) {
+      return res.status(409).json({ ok: false, refused: result.refused, detail: result.detail,
+        blocked_by_finance: !!result.blocked_by_finance });
+    }
+    if (result && result.error) return res.status(400).json({ ok: false, error: result.error });
+    return res.json({ ok: true, inquiry_id: inq.id, event, ...result });
+  } catch (e) {
+    console.error('[courier] event failed:', e.message);
+    return res.status(500).json({ error: 'courier event could not be processed' });
+  }
+});
+
 router.post('/inquiry/stripe-webhook', async (req, res) => {
   const secret = process.env.STRIPE_WEBHOOK_SECRET;
   const sig = req.headers['stripe-signature'];
@@ -2417,6 +2533,23 @@ router.get('/inquiry/:id', authMiddleware, requireAnyTier('sales', 'revenue'), a
 });
 
 // Manually add a buyer's inbound reply → triggers the AI response.
+// A reply a person wrote, prepared for approval exactly as an agent reply is. PREPARES; NEVER SENDS.
+// 202 with `sent: false`, for the same reason the quote route below gives one.
+router.post('/inquiry/:id/prepare-reply', authMiddleware, requireAnyTier('sales', 'revenue'), async (req, res) => {
+  try {
+    const { prepareReviewedReply } = require('../lib/agents/inquiry-agent');
+    const r = await prepareReviewedReply(req.params.id, {
+      subject: req.body?.subject, body: req.body?.body,
+      preparedBy: (req.user && (req.user.email || req.user.id)) || null,
+    });
+    if (!r.ok) return res.status(r.status || 400).json({ error: r.error });
+    return res.status(202).json({
+      prepared: true, sent: false, approval_id: r.approvalId, already_pending: r.alreadyPending,
+      outcome: 'Prepared and waiting for a decision on the Approvals page. Nothing was sent.',
+    });
+  } catch (e) { return res.status(500).json({ error: e.message }); }
+});
+
 router.post('/inquiry/:id/reply', authMiddleware, requireAnyTier('sales', 'revenue'), async (req, res) => {
   try {
     if (!req.body?.email_text) return res.status(400).json({ error: 'email_text required' });
@@ -3345,21 +3478,85 @@ router.post('/apollo/find-buyers', authMiddleware, requireTier('sales'), async (
   } catch(e) { res.status(500).json({ error: e.message }); }
 });
 
+// ── THE LEGACY COMMERCIAL SENDER, CORRECTED ───────────────────────────
+//
+// Owner directive 2026-12-13 item 1: "Correct the template... Remove all unsupported
+// manufacturing, inventory, analytical capability and turnaround claims. Use the approved Abiozen
+// positioning and verified business postal address. Route Cloud Office commercial communications
+// through the existing governed communication controls, with a registered workflow scope enforced
+// at the actual transport boundary. Do not create another ungoverned sending path."
+//
+// WHAT THIS ROUTE WAS. A bulk sender over up to fifty contacts whose template asserted, in one
+// message: the molecule was AVAILABLE, a Certificate of Analysis from an ACCREDITED lab, GMP-GRADE
+// documentation, FAST US DELIVERY 7-14 DAYS, a price per kg, and a purity that DEFAULTED TO "99%+"
+// when the caller supplied none. Abiozen holds no ISO/IEC 17025 accreditation and no GMP
+// registration, and its analytical laboratory is in development — so four of those are claims the
+// capability registry cannot support, and the purity default fabricated a specification outright.
+// Its postal footer gave the Buffalo Grove laboratory, which reads as an operational facility.
+//
+// THREE THINGS WERE WRONG AND ONLY ONE WAS THE WORDING.
+//
+// 1. It declared NO capability, NO workflow and NO agent, so mailer.js defaulted it to
+//    `email.send` with a null workflow. The two Cloud Office workflow stops could never bind it:
+//    only a capability-wide or global stop could, and both of those also halt invitations,
+//    reminders and briefings. It sat outside the HOLD by construction.
+// 2. The workflow it needs did not exist in the registered vocabulary, so even once declared, a
+//    stop naming it would have been REFUSED at the point of writing — the same defect found in the
+//    prospect path, where autonomy.validate rejects a scope key matching nothing on the reasoning
+//    that a stop protecting nothing is worse than no stop at all.
+// 3. sendEmail(...) WAS NOT AWAITED. The preflight inside the mailer ran and its refusal was
+//    discarded: `sent` incremented for every contact whether or not anything was sent, and a
+//    stopped_by_policy outcome was invisible to the caller. Declaring a workflow while throwing
+//    the result away would be a guard that reads as protection and delivers none.
+//
+// So the correction is the wording AND the scope AND the await. Any one alone leaves it ungoverned.
+//
+// The discount, price and purity inputs are no longer rendered. Reinstating any of them is a
+// commercial decision needing evidence in the capability registry, not a template edit: a catalog
+// listing is explicitly indicative, and a supplier quotation satisfies neither a capability nor a
+// certification requirement (src/lib/office/capability-kinds.js).
+const LEGACY_OFFER_WORKFLOW = 'legacy-commercial-offer-email';
+const LEGACY_OFFER_AGENT = 'legacy-commercial-offer';
+require('../lib/autonomy').registerScopes({
+  workflows: [LEGACY_OFFER_WORKFLOW],
+  agents: [LEGACY_OFFER_AGENT],
+});
+
 router.post('/apollo/send-outreach', authMiddleware, requireTier('sales'), async (req, res) => {
   try {
-    const { contacts, molecule_name, discount_pct, price_per_kg, purity } = req.body;
-    const { sendEmail } = require('../lib/mailer');
+    const { contacts, molecule_name } = req.body;
+    // sendEmailDetailed, NOT sendEmail. sendEmail returns a BOOLEAN, so `result.ok !== true`
+    // against it is `undefined !== true` and refuses every message. The mailer's own comment
+    // records what ignoring that boolean cost once: 1,113 emails lost over eight weeks, with the
+    // post-mortem line "every layer did the right local thing and the aggregate was silence".
+    // The detailed form carries ok, error and phase, which is what the refusal list needs.
+    const { sendEmailDetailed } = require('../lib/mailer');
     const crypto = require('crypto');
     let sent = 0;
+    const refused = [];
     for (const contact of (contacts||[]).slice(0,50)) {
       if (!contact.email) continue;
-      sendEmail({ to: contact.email, subject: `${discount_pct}% off ${molecule_name} — Limited offer from Abiozen LLC`,
-        html: `<div style="font-family:Arial;max-width:600px"><div style="background:#1B3A6B;padding:20px;border-radius:8px 8px 0 0"><h2 style="color:#fff;margin:0">Abiozen LLC</h2><p style="color:#9FE1CB;margin:4px 0 0">Premium Pharmaceutical APIs & Research Molecules</p></div><div style="padding:24px;border:1px solid #e2e8f0;border-radius:0 0 8px 8px"><p>Dear ${contact.name||'Purchasing Manager'},</p><p>We have <strong>${molecule_name}</strong> available at <strong>${discount_pct}% below market rate</strong> for a limited time.</p><div style="background:#f0fdf4;border:1px solid #86efac;border-radius:8px;padding:16px;margin:16px 0"><div style="font-size:20px;font-weight:700;color:#166534">${discount_pct}% Discount — This Week Only</div><div style="color:#15803d;margin-top:4px">$${price_per_kg}/kg · ${purity||'99%+'} purity · COA & SDS available</div></div><ul><li>Certificate of Analysis from accredited lab</li><li>Safety Data Sheet included</li><li>GMP-grade documentation</li><li>Fast US delivery 7-14 days</li><li>Minimum order: 1kg</li></ul><a href="https://abiozen.com" style="background:#0D7377;color:#fff;padding:12px 24px;border-radius:6px;text-decoration:none;display:inline-block">Request Quote Now</a><p style="color:#666;font-size:11px;margin-top:16px">Abiozen LLC · 1333 Barclay Blvd Suite 1333, Buffalo Grove IL 60089 · To unsubscribe reply STOP</p></div></div>` });
+      const result = await sendEmailDetailed({
+        to: contact.email,
+        subject: `Sourcing enquiry regarding ${molecule_name} — Abiozen LLC`,
+        html: `<div style="font-family:Arial;max-width:600px"><div style="background:#1B3A6B;padding:20px;border-radius:8px 8px 0 0"><h2 style="color:#fff;margin:0">Abiozen LLC</h2><p style="color:#9FE1CB;margin:4px 0 0">US-based scientific sourcing, research chemicals and custom synthesis solutions</p></div><div style="padding:24px;border:1px solid #e2e8f0;border-radius:0 0 8px 8px"><p>Dear ${contact.name||'Purchasing Manager'},</p><p>Abiozen is a US-based scientific sourcing and custom synthesis solutions provider working across research chemicals, building blocks, intermediates and stable isotope-labelled compounds.</p><p>I am writing about <strong>${molecule_name}</strong>. Rather than send a specification you did not ask for, one question: is sourcing this a current requirement for your group, and if so in what quantity and grade?</p><p>If it is not, saying so is a useful answer and we will not write again.</p><a href="https://abiozen.com" style="background:#0D7377;color:#fff;padding:12px 24px;border-radius:6px;text-decoration:none;display:inline-block">abiozen.com</a><p style="color:#666;font-size:11px;margin-top:16px">Abiozen LLC · 155 N Michigan Ave, Suite 334, Chicago, IL 60601 · abiozen.com<br>Reply STOP and we will remove you; that suppression is permanent and applies to every future campaign.</p></div></div>`,
+        // DECLARED TO THE TRANSPORT, not merely to a preflight. This is what lets a
+        // workflow:legacy-commercial-offer-email stop hold this sender without touching
+        // invitations, reminders, briefings or any other caller sharing email.send.
+        capability: 'email.send',
+        workflow: LEGACY_OFFER_WORKFLOW,
+        agent: LEGACY_OFFER_AGENT,
+      });
+      // The result is READ. A refusal is reported, never counted as a send.
+      if (!result || result.ok !== true) {
+        refused.push({ to: contact.email, reason: (result && (result.error || result.phase)) || 'unknown' });
+        continue;
+      }
       await query(`INSERT INTO activity_logs (id,user_id,log_date,metric,value,notes,source) VALUES ($1,$2,$3,'emails_sent',1,$4,'apollo')`,
         [crypto.randomUUID(), req.user.id, new Date().toISOString().slice(0,10), `Apollo outreach: ${contact.email} — ${molecule_name}`]);
       sent++;
     }
-    res.json({ success: true, sent, molecule: molecule_name });
+    res.json({ success: true, sent, refused, molecule: molecule_name });
   } catch(e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -4777,6 +4974,88 @@ router.get('/research-intelligence/studies/:id/contacts', authMiddleware, requir
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// ── Demand pipeline — the workforce chain, on demand ─────────────────────────
+//
+// The pipeline runs on its own schedule (3:37/9:37/15:37/21:37 CST, see server.js).
+// These two routes exist so it can be VALIDATED and SUPERVISED without waiting for
+// 3:37am, and so the studies the auto-resolve rule declined to guess at are visible
+// as a worklist rather than only as lines in a cron log.
+//
+// It composes resolve.js and outreach.js — the same functions resolve-org above calls.
+// Nothing here can send: no module in its graph holds a transport, and no sender reads
+// research_outreach.
+
+// POST /research-intelligence/pipeline/run — work the next N discovered studies.
+// adminOnly, like the ingest route, because it spends Apollo credits and model tokens.
+router.post('/research-intelligence/pipeline/run', authMiddleware, adminOnly, async (req, res) => {
+  try {
+    if (!researchIntelEnabled()) return res.status(503).json({ api_version: RESEARCH_INTEL_API_VERSION, error: 'Clinical Demand Intelligence is not enabled (RESEARCH_INTEL_ENABLED)' });
+    const DP = require('../lib/agents/demand-pipeline');
+    const CM = require('../lib/office/commercial-manager');
+
+    // Number.isFinite so maxStudies=0 clamps to the floor of 1 rather than falling
+    // through `0 ||` to the default — the same falsy-value gotcha the ingest route
+    // above calls out by name.
+    const rawMax = parseInt(req.body?.maxStudies);
+    const maxStudies = Math.min(20, Math.max(1, Number.isFinite(rawMax) ? rawMax : DP.DEFAULT_MAX_STUDIES));
+
+    const co = await CM.resolveSoleCompanyForAgent({ query });
+    if (co.refusal) return res.status(409).json({ api_version: RESEARCH_INTEL_API_VERSION, error: co.refusal, detail: co.detail || null });
+
+    // The caller may tighten the fuses but not loosen them: a request asking for more
+    // than the module's own default would be an unbounded spend arriving over HTTP.
+    const maxCredits = Math.min(DP.DEFAULT_MAX_CREDITS, Math.max(1, parseInt(req.body?.maxCredits) || DP.DEFAULT_MAX_CREDITS));
+    const maxUsd = Math.min(DP.DEFAULT_MAX_USD, Math.max(0.01, Number(req.body?.maxUsd) || DP.DEFAULT_MAX_USD));
+
+    const summary = await DP.runDemandPipeline({ companyId: co.companyId, maxStudies, maxCredits, maxUsd, deps: { query } });
+    const ledger = await DP.reconcile({ queryFn: query });
+    res.json({ api_version: RESEARCH_INTEL_API_VERSION, ...summary, ledger });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// GET /research-intelligence/pipeline/queue — what the pipeline has and has not worked.
+// Read-only, no spend. The `needs_pick` rows are the founder's one-click work: a sponsor
+// whose name did not identify exactly one organization, so the rule declined to guess
+// and left it for a person. Resolve one through the existing
+// POST /studies/:id/resolve-org with the chosen org.
+router.get('/research-intelligence/pipeline/queue', authMiddleware, requireTier('intelligence'), async (req, res) => {
+  try {
+    if (!researchIntelEnabled()) return res.status(503).json({ api_version: RESEARCH_INTEL_API_VERSION, error: 'Clinical Demand Intelligence is not enabled (RESEARCH_INTEL_ENABLED)' });
+    const DP = require('../lib/agents/demand-pipeline');
+    const { rankStudies } = require('../lib/agents/demand-pipeline/select');
+
+    const loaded = await DP.loadCandidates({ limit: 200, queryFn: query });
+    // The state is reported rather than collapsed to an empty list: "nothing is
+    // waiting" and "the question could not be asked" are different answers and a
+    // worklist that shows zero for the second is worse than an error.
+    if (loaded.state !== 'counted') {
+      return res.json({ api_version: RESEARCH_INTEL_API_VERSION, state: loaded.state, error: loaded.error || null, needs_pick: [], held_drafts: null });
+    }
+    const ranked = rankStudies(loaded.studies).slice(0, 50).map((s) => ({
+      study_id: s.id, nct_id: s.nct_id, title: s.brief_title,
+      sponsor: s.lead_sponsor_name, phase: s.phase, therapeutic_area: s.therapeutic_area,
+      last_update: s.last_update_post_date,
+      molecules: (s.molecules || []).map((m) => ({ name: m.molecule_name, status: m.catalog_match_status })),
+    }));
+
+    const held = (await query(
+      `SELECT ro.id, ro.study_id, ro.subject, ro.generated_at, rc.full_name, rc.title, rc.email,
+              rc.role_category, cs.nct_id, cs.lead_sponsor_name
+         FROM research_outreach ro
+         JOIN research_contacts rc ON rc.id = ro.contact_id
+         JOIN clinical_studies cs ON cs.id = ro.study_id
+        ORDER BY ro.generated_at DESC LIMIT 100`
+    )).rows;
+
+    res.json({
+      api_version: RESEARCH_INTEL_API_VERSION, state: 'counted',
+      needs_pick: ranked, needs_pick_total: loaded.studies.length,
+      held_drafts: held, held_drafts_total: held.length,
+      note: 'Drafts are HELD. Releasing one is a human act — nothing here sends.',
+    });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 // ── Content Studio — multi-product content review (GolfNex first) ─────────────
 // Drafts generated by the content pipeline (src/lib/agents/content) land in content_queue.
 // A reviewer edits/approves/rejects and copies the text out MANUALLY — NO auto-publishing,
@@ -6116,6 +6395,10 @@ router.post('/events/cphi/contacts/:id/email', authMiddleware, adminOnly, async 
       from: process.env.RESEND_FROM || undefined,
       replyTo: req.user && req.user.email ? req.user.email : undefined,
       attachments,
+      // Declared to the transport so workflow:legacy-cphi-contact-email holds this sender alone,
+      // without capability:email.send silencing invitations and every other business.
+      capability: 'email.send',
+      workflow: 'legacy-cphi-contact-email',
     });
     if (!out.ok) return res.status(502).json({ error: out.error || 'send failed' });
 

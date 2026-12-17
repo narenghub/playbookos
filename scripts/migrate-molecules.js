@@ -2,7 +2,7 @@
 // ── E1: THE CANONICAL MOLECULE SPINE ─────────────────────────────────────────
 //
 //   node scripts/migrate-molecules.js            (local)
-//   railway ssh 'node scripts/migrate-molecules.js'   ← NOT YET. See the note at the bottom.
+//   railway ssh --service playbookos 'node /app/scripts/migrate-molecules.js'   ← NOT YET. See the note at the bottom.
 //
 // Safe to re-run: every statement is IF NOT EXISTS or an idempotent CREATE OR REPLACE. Creates no
 // molecule rows and writes no identity mappings — that is the backfill's job, and it is a separate

@@ -1,6 +1,6 @@
 // ── (6) TOKENISED CLIENT INTAKE — schema ───────────────────────────────────────
 //
-//   railway ssh 'node scripts/migrate-sitenex-intake-links.js'
+//   railway ssh --service playbookos 'node /app/scripts/migrate-sitenex-intake-links.js'
 //
 // Two tables and four columns. The client gets one link per deal, uses it across several sessions over
 // several weeks, and never gets an account.

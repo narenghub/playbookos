@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── HOW BIG IS A TERRITORY BEFORE YOU GRANT IT? ───────────────────────────────
 //
-//   railway ssh 'node scripts/territory-sizing.js'
+//   railway ssh --service playbookos 'node /app/scripts/territory-sizing.js'
 //
 // READ ONLY. Nothing is written.
 //

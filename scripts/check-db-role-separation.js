@@ -108,6 +108,12 @@ const refused = async (c, sql, params) => {
   try { await c.query(sql, params); return null; } catch (e) { return e.message; }
 };
 
+/** Does this table exist in the schema the migrator just applied? */
+const tableExists = async (q, name) => {
+  const r = await q("SELECT to_regclass('public.' || $1) IS NOT NULL AS present", [name]);
+  return Boolean(r.rows[0] && r.rows[0].present);
+};
+
 async function main() {
   h('ENG-003 — LEAST-PRIVILEGE DATABASE ROLES, EXECUTED NOT PROPOSED');
   const base = startCluster();
@@ -181,6 +187,53 @@ async function main() {
     for (const t of BUSINESS) {
       await q(`GRANT SELECT, INSERT, UPDATE ON ${t} TO playbookos_app`);
     }
+    // ── THE FEDERAL AUDIT TRAIL: APPEND-ONLY AT THE PRIVILEGE LEVEL TOO ──────
+    //
+    // opportunity_audit_events already has an append-only TRIGGER, and it holds — it is exercised
+    // on every lifecycle run. But a trigger is ONE mechanism, and this table is the record an audit
+    // reads. It was absent from this role model entirely, so the production grants said nothing
+    // about it at all.
+    //
+    // SELECT and INSERT, and deliberately NOT UPDATE and NOT DELETE. Two independent refusals then
+    // stand between an audit event and its alteration: the privilege does not exist, and the
+    // trigger would refuse even if it did.
+    // ── EVERY FEDERAL TABLE, GRANTED WHAT ITS ROUTES ACTUALLY USE ────────────
+    //
+    // Measured from the routes rather than guessed — the SQL verbs each table is actually subjected
+    // to in src/api/*.js and src/lib/office/*.js. The result worth noticing: NOT ONE federal table
+    // needs DELETE, which is the same conclusion the BUSINESS list above reached for the rest of
+    // the schema. So no DELETE is granted anywhere, and a runtime credential cannot remove a
+    // federal record at all.
+    //
+    // opportunity_audit_events is the one asymmetry: SELECT and INSERT only, never UPDATE. A
+    // trigger already refuses an alteration, but a trigger is ONE mechanism guarding the record an
+    // audit reads — and, critically, a row trigger does NOT fire on TRUNCATE. Only the absence of
+    // the privilege stops that. See the refusals below, which prove all four.
+    const FEDERAL_GRANTS = [
+      ['federal_opportunities', 'SELECT, INSERT, UPDATE'],
+      ['opportunity_assessments', 'SELECT, INSERT'],
+      ['opportunity_assignments', 'SELECT, INSERT, UPDATE'],
+      ['opportunity_proposals', 'SELECT, INSERT, UPDATE'],
+      ['opportunity_submissions', 'SELECT, INSERT, UPDATE'],
+      ['opportunity_verification_tasks', 'SELECT, INSERT, UPDATE'],
+      ['opportunity_import_batches', 'SELECT, INSERT, UPDATE'],
+      ['opportunity_documents', 'SELECT, INSERT, UPDATE'],
+      ['opportunity_bid_reviews', 'SELECT, INSERT'],
+      ['opportunity_duplicate_candidates', 'SELECT, INSERT, UPDATE'],
+      // APPEND ONLY. No UPDATE, no DELETE, no TRUNCATE.
+      ['opportunity_audit_events', 'SELECT, INSERT'],
+    ];
+    const auditTable = await tableExists(q, 'opportunity_audit_events');
+    let federalGranted = 0;
+    for (const [t, privs] of FEDERAL_GRANTS) {
+      if (!(await tableExists(q, t))) continue;
+      await q(`GRANT ${privs} ON ${t} TO playbookos_app`);
+      federalGranted += 1;
+    }
+    federalGranted === FEDERAL_GRANTS.length
+      ? ok(`all ${federalGranted} federal tables granted exactly what their routes use — no DELETE on any`)
+      : bad(`only ${federalGranted} of ${FEDERAL_GRANTS.length} federal tables were present to grant`,
+        'this check asserted nothing about the absent ones');
     // intake_documents: UPDATE on everything EXCEPT the verdict columns.
     await q(`GRANT SELECT, INSERT ON intake_documents TO playbookos_app`);
     await q(`GRANT UPDATE (${APP_COLUMNS.join(', ')}) ON intake_documents TO playbookos_app`);
@@ -199,6 +252,66 @@ async function main() {
       const r = await c.query(`SELECT current_user, usesuper FROM pg_user WHERE usename = current_user`);
       if (r.rows[0] && r.rows[0].usesuper === false) ok(`'${n}' connects as ${r.rows[0].current_user}, usesuper=false`);
       else bad(`'${n}' is a superuser`, JSON.stringify(r.rows[0] || null));
+    }
+
+    // ── THE FEDERAL AUDIT TRAIL CANNOT BE ALTERED BY THE APPLICATION ─────────
+    //
+    // Proven by attempting it, not asserted. An audit trail is only worth the refusals standing
+    // between it and a rewrite, and "it would be refused anyway" is a prediction, not a safeguard.
+    if (auditTable) {
+      const ins = await refused(app,
+        "INSERT INTO opportunity_audit_events (id, company_id, action) VALUES ('ae-rolecheck','co-x','probe')");
+      // An INSERT may legitimately fail on a NOT NULL or FK it does not satisfy; what must NOT
+      // appear is "permission denied", because the application has to be able to WRITE audit events.
+      if (ins && /permission denied/i.test(ins)) {
+        bad('app INSERT into opportunity_audit_events → PERMISSION DENIED',
+          'the application must be able to RECORD audit events; only altering them is forbidden');
+      } else ok('app may INSERT into opportunity_audit_events — recording is allowed');
+
+      // ── TRUNCATE AND DISABLE TRIGGER, WHICH THE TRIGGER CANNOT STOP ────────
+      //
+      // A row-level trigger does NOT fire on TRUNCATE. So the append-only trigger — the thing the
+      // audit trail's integrity has been resting on — is NO PROTECTION AT ALL against
+      // `TRUNCATE opportunity_audit_events`. Only the absence of the privilege is. And
+      // `ALTER TABLE … DISABLE TRIGGER` would remove the trigger's protection outright; it requires
+      // table OWNERSHIP, which the application role must therefore not have.
+      //
+      // Both asserted by attempting them, because this is exactly the case where "it would be
+      // refused anyway" is a prediction about a mechanism that provably does not apply.
+      const trunc = await refused(app, 'TRUNCATE opportunity_audit_events');
+      if (trunc && /permission denied|must be owner/i.test(trunc)) {
+        ok(`app TRUNCATE on opportunity_audit_events → REFUSED (${/must be owner/i.test(trunc) ? 'not the owner' : 'permission denied'})`);
+      } else if (trunc && /append-only/i.test(trunc)) {
+        bad('TRUNCATE was refused by the trigger', 'a row trigger does not fire on TRUNCATE — this '
+          + 'refusal cannot be coming from where it appears to; investigate before trusting it');
+      } else {
+        bad('app TRUNCATE on opportunity_audit_events was NOT refused', trunc || 'it succeeded — '
+          + 'the append-only trigger does not fire on TRUNCATE, so the audit trail was erasable');
+      }
+
+      const disable = await refused(app, 'ALTER TABLE opportunity_audit_events DISABLE TRIGGER ALL');
+      (disable && /permission denied|must be owner|owner of/i.test(disable))
+        ? ok('app ALTER TABLE … DISABLE TRIGGER → REFUSED — the app does not own the table')
+        : bad('the application could DISABLE the append-only trigger', disable || 'it succeeded');
+
+      for (const [label, sql] of [
+        ['UPDATE', "UPDATE opportunity_audit_events SET action = 'rewritten'"],
+        ['DELETE', 'DELETE FROM opportunity_audit_events'],
+      ]) {
+        const msg = await refused(app, sql);
+        if (msg && /permission denied/i.test(msg)) {
+          ok(`app ${label} on opportunity_audit_events → PERMISSION DENIED (privilege level)`);
+        } else if (msg && /append-only/i.test(msg)) {
+          // The trigger caught it first. Correct outcome, weaker mechanism — say which fired.
+          bad(`app ${label} on opportunity_audit_events was refused by the TRIGGER, not the grant`,
+            'the privilege should not exist in the first place; the trigger is the second line');
+        } else {
+          bad(`app ${label} on opportunity_audit_events was NOT refused`, msg || 'it succeeded');
+        }
+      }
+    } else {
+      bad('opportunity_audit_events is absent from the applied schema',
+        'this check asserted nothing about the federal audit trail');
     }
 
     // ── 3. THE POINT: the application cannot write a verdict ───────────────
@@ -331,8 +444,17 @@ async function main() {
     const tables = (await su.query(
       `SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename`)).rows
       .map((r) => r.tablename);
+    // ── ONE TABLE IS SUPPOSED TO BE UNWRITABLE ───────────────────────────────
+    //
+    // release_migrations records that a migration succeeded for an exact commit, and boot refuses
+    // to start a build that has no row. A runtime holding INSERT on it could write itself
+    // permission to run, which would make the gate decorative — so prod-roles.sql revokes write on
+    // it. This sweep must therefore not count it as a table the role "cannot fully use"; it is
+    // asserted separately below, in the direction that matters.
+    const WRITE_DENIED = new Set(['release_migrations']);
     const missing = [];
     for (const t of tables) {
+      if (WRITE_DENIED.has(t)) continue;
       const r = (await su.query(
         `SELECT has_table_privilege('playbookos_app_shipped', $1, 'SELECT') s,
                 has_table_privilege('playbookos_app_shipped', $1, 'INSERT') i,
@@ -341,10 +463,34 @@ async function main() {
       const lack = ['SELECT', 'INSERT', 'UPDATE', 'DELETE'].filter((p, n) => !r[['s', 'i', 'u', 'd'][n]]);
       if (lack.length) missing.push(`${t} (${lack.join(',')})`);
     }
-    if (!missing.length) ok(`the runtime role holds SELECT/INSERT/UPDATE/DELETE on all ${tables.length} table(s)`);
+    const swept = tables.length - [...WRITE_DENIED].filter((t) => tables.includes(t)).length;
+    if (!missing.length) ok(`the runtime role holds SELECT/INSERT/UPDATE/DELETE on all ${swept} writable table(s)`);
     else {
       bad(`${missing.length} table(s) the runtime role cannot fully use`,
         `${missing.slice(0, 6).join('; ')}${missing.length > 6 ? ` … and ${missing.length - 6} more` : ''}`);
+    }
+
+    // ── AND THE LEDGER, IN THE DIRECTION THAT MATTERS ────────────────────────
+    //
+    // Readable, so boot can check it. Not writable, by any of the four routes — asserted
+    // individually rather than as one aggregate, because "cannot write" passing while UPDATE was
+    // quietly still granted is exactly the kind of half-true a single assertion hides.
+    if (!tables.includes('release_migrations')) {
+      bad('release_migrations is absent', 'the gate this role model protects does not exist in this database');
+    } else {
+      const g = (await su.query(
+        `SELECT has_table_privilege('playbookos_app_shipped', 'public.release_migrations', 'SELECT')   s,
+                has_table_privilege('playbookos_app_shipped', 'public.release_migrations', 'INSERT')   i,
+                has_table_privilege('playbookos_app_shipped', 'public.release_migrations', 'UPDATE')   u,
+                has_table_privilege('playbookos_app_shipped', 'public.release_migrations', 'DELETE')   d,
+                has_table_privilege('playbookos_app_shipped', 'public.release_migrations', 'TRUNCATE') t`)).rows[0];
+      if (g.s) ok('the runtime role CAN read release_migrations — boot needs to');
+      else bad('the runtime role cannot read release_migrations', 'boot would refuse every deployment');
+      for (const [flag, name] of [[g.i, 'INSERT'], [g.u, 'UPDATE'], [g.d, 'DELETE'], [g.t, 'TRUNCATE']]) {
+        if (!flag) ok(`…and CANNOT ${name} it — the application cannot manufacture its own clearance`);
+        else bad(`the runtime role holds ${name} on release_migrations`,
+          'it could write itself permission to run, which makes the release gate decorative');
+      }
     }
 
     const seqs = (await su.query(

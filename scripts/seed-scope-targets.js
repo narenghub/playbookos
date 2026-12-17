@@ -4,7 +4,7 @@
 //   node scripts/seed-scope-targets.js            # dry run
 //   node scripts/seed-scope-targets.js --execute  # writes
 //
-// Must run INSIDE Railway: railway ssh 'node scripts/seed-scope-targets.js'
+// Must run INSIDE Railway: railway ssh --service playbookos 'node /app/scripts/seed-scope-targets.js'
 // The internal DATABASE_URL does not resolve from a laptop.
 //
 // ── WHAT CHANGED, AND WHY IT MATTERS MORE THAN THE CODE ────

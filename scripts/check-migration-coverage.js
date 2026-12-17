@@ -56,6 +56,19 @@ const NOT_PLAIN_CREATORS = new Map([
   ['migrate-cphi-roles.js', 'grants roles; belongs to access provisioning, not schema'],
   ['migrate-invite-products.js', 'back-fills product grants for existing accounts'],
   ['migrate-prospects-reachability.js', 'back-fills a computed column over existing rows'],
+  // READ, not taken on its summary line, per the rule stated below.
+  //
+  // WHAT IT EXECUTES: exactly src/lib/office/opportunity-schema.js's DDL array — the same statements
+  // the chain already runs as step 'PRPA opportunity schema (v4)' via applyVersioned. It declares no
+  // CREATE TABLE of its own; the only table the scanner sees is schema_migrations, which the chain
+  // also creates.
+  //
+  // WHY IT IS NOT A CHAIN STEP: it would be a duplicate of one. A fresh database gets every one of
+  // those tables from the existing step. This runner exists for an ALREADY-PROVISIONED database,
+  // where neither provision-if-empty (sentinel present, so it no-ops) nor the targeted constraint
+  // pre-deploy applies newly added DDL. Staging was provisioned before v6 and silently lacked
+  // opportunity_assignments and opportunity_verification_tasks until a query failed on them.
+  ['migrate-opportunities.js', 're-applies the opportunity schema DDL the chain already runs, for an environment provisioned before those statements existed; adds no step of its own'],
   // migrate-outreach-partner-scope.js WAS excluded here, as "back-fills partner scope over existing
   // rows". It is now step 'outreach partner scope' in the chain: the description was accurate about
   // what it also does and silent about the schema it changes — ADD COLUMN partner_id, DROP the
@@ -70,6 +83,12 @@ const NOT_PLAIN_CREATORS = new Map([
   // execution ledger', which is what a fresh database gets. This script is the operator's
   // standalone tool over that identical DDL — --status by default, --apply and --rollback explicit
   // — and it is excluded because the chain already covers the schema, not because there is none.
+  // Same arrangement as migrate-outbound-ledger.js below. migrate-estatenex.js runs --check (reads),
+  // --apply (the IDENTICAL versioned module the chain applies as 'EstateNex data foundation (v1)') and an
+  // acknowledged --rollback. It changes schema; it is excluded only because the chain already applies it.
+  ['migrate-estatenex.js',
+    "standalone operator tool over DDL that IS in the chain (step 'EstateNex data foundation (v1)', "
+    + 'src/lib/estatenex/schema.js); --check reads, --rollback drops estatenex_ tables only'],
   ['migrate-outbound-ledger.js',
     "standalone operator tool over DDL that IS in the chain (step 'outbound execution ledger'); "
     + 'it changes schema and is excluded only because the chain already applies it'],

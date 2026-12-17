@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── §13 + K9: APPROVAL AND PROVENANCE, VALIDATED AGAINST PRODUCTION ─────────
 //
-//   railway ssh 'node scripts/validate-k7-k9-deployed.js'
+//   railway ssh --service playbookos 'node /app/scripts/validate-k7-k9-deployed.js'
 //
 // READ-ONLY. No INSERT, UPDATE or DELETE. No AI call. No approval is created, decided or released.
 //

@@ -140,6 +140,22 @@ globalThis.fetch = async (u, opts) => {
     await q(`CREATE TABLE IF NOT EXISTS supplier_outreach_log (id TEXT PRIMARY KEY, rfq_id TEXT,
       supplier_id TEXT, email_sent_to TEXT, email_subject TEXT, email_body TEXT, sent_at TEXT,
       replied_at TEXT, reply_text TEXT, status TEXT DEFAULT 'sent')`);
+    // ── THE COMPANY AND THE AUTHORIZATION STORE ─────────────────────────────
+    //
+    // Added 2026-12-05 with the owner's Option B policy: the signatory is company-scoped, so this
+    // harness has to have a company and an authorization table or the resolver refuses with
+    // config_unavailable and every case below measures the same thing.
+    //
+    // ⚠️ Finding it this way is the point. The resolver's FIRST version threw `relation
+    // "company_signatories" does not exist` straight out of a scheduled job rather than refusing,
+    // and this check is what surfaced it. It now fails closed, and this fixture gives the happy
+    // path something real to resolve.
+    await q(`CREATE TABLE IF NOT EXISTS companies (id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE,
+             display_name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active',
+             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`);
+    for (const stmt of require('../src/lib/office/signatory-schema').DDL) await q(stmt);
+    await q(`INSERT INTO companies (id, slug, display_name) VALUES ('co-legacy','abiozen','Abiozen LLC')
+             ON CONFLICT (slug) DO NOTHING`);
     await require('../src/lib/idempotency/supplier-rfq').migrate(q);
     await require('../src/lib/procurement/rfq-identity-guard').migrate(query);
     await require('../src/lib/autonomy').migrateAutonomy(q);
@@ -211,8 +227,17 @@ globalThis.fetch = async (u, opts) => {
       } else bad('a deactivated director was used or something was sent', JSON.stringify(r).slice(0, 200));
     }
 
-    // ══ 3. AN ACTIVE SIGNATORY → THE LETTER IS FROM THAT PERSON ════════════
-    note('with a real active signatory the cron sends, and the identity is resolved live');
+    // ══ 3a. AN ACTIVE PROCUREMENT DIRECTOR IS NOT A SIGNATORY ══════════════
+    //
+    // ⚠️ THIS ASSERTION WAS INVERTED 2026-12-05, NOT ADDED. It used to seed exactly this user and
+    // require that the cron SEND — because the resolver's ladder put procurement_director first.
+    // Owner policy (Option B) reversed that: "Do not automatically select a procurement employee
+    // or generic super_admin as the official signatory."
+    //
+    // The old case is kept as this one rather than deleted, because the arrangement it described
+    // is the one that must now be refused, and a guard that merely stops testing something is not
+    // the same as a guard that tests the opposite.
+    note('an active procurement_director with no authorization must NOT become the sender');
     {
       await q(`INSERT INTO users (id,email,name,role,is_active)
                VALUES ('u-live','live@abiozen.invalid','A Live Director','procurement_director',1)
@@ -222,20 +247,53 @@ globalThis.fetch = async (u, opts) => {
       fresh();
       const agent = require('../src/lib/agents/procurement-agent');
       const r = await agent.sendRFQEmails(['rfq-leg']);
+      if (sent.length === 0) {
+        ok('it refuses — a procurement role is not an authorization to sign');
+      } else {
+        bad('a procurement employee signed a supplier letter with no authorization',
+          JSON.stringify(sent[0] && sent[0].from));
+      }
+      if (/REFUSED/.test(JSON.stringify(r.details || []))) {
+        ok('and it says so, rather than failing silently');
+      } else bad('the refusal was not reported', JSON.stringify(r.details || []).slice(0, 160));
+    }
+
+    // ══ 3b. THE AUTHORIZED PRINCIPAL → THE LETTER IS FROM THAT PERSON ══════
+    note('with an AUTHORIZED company principal the cron sends, and the identity is resolved live');
+    {
+      await q(`INSERT INTO users (id,email,name,role,is_active)
+               VALUES ('u-principal','principal@abiozen.invalid','A Principal','super_admin',1)
+               ON CONFLICT (id) DO UPDATE SET is_active=1`);
+      await q(`INSERT INTO company_signatories
+                 (id, company_id, user_id, signature_name, signature_title, signature_email,
+                  authorized_email_domain, authorized_by)
+               VALUES ('csig-legacy',
+                       (SELECT id FROM companies WHERE slug='abiozen'),
+                       'u-principal','A Principal','Director','principal@abiozen.invalid',
+                       'abiozen.invalid','legacy-sender-check')
+               ON CONFLICT (id) DO NOTHING`);
+      await q(`DELETE FROM supplier_outreach_log`);
+      sent.length = 0;
+      fresh();
+      const agent = require('../src/lib/agents/procurement-agent');
+      const r = await agent.sendRFQEmails(['rfq-leg']);
       if (sent.length >= 1) {
-        ok(`it sends with an active signatory (${sent.length} message(s))`);
+        ok(`it sends with an authorized principal (${sent.length} message(s))`);
         const m = sent[0];
-        if (/A Live Director <live@abiozen\.invalid>/.test(m.from || '')) {
-          ok('and the From is the RESOLVED person, not a constant');
-        } else bad('the From is not the resolved signatory', String(m.from));
-        if (m.reply_to === 'live@abiozen.invalid') ok('and the Reply-To reaches them');
-        else bad('the Reply-To is not the resolved signatory', String(m.reply_to));
+        if (/A Principal <principal@abiozen\.invalid>/.test(m.from || '')) {
+          ok('and the From is the AUTHORIZED signature, not a constant and not a role holder');
+        } else bad('the From is not the authorized signatory', String(m.from));
+        if (m.reply_to === 'principal@abiozen.invalid') ok('and the Reply-To reaches them');
+        else bad('the Reply-To is not the authorized signatory', String(m.reply_to));
         if (!/palash/i.test(JSON.stringify(m))) ok('and nothing in the message names the departed director');
         else bad('the departed director appears in the sent message');
+        if (!/A Live Director|live@abiozen\.invalid/.test(JSON.stringify(m))) {
+          ok('and the active procurement_director — still in `users` — appears nowhere in it');
+        } else bad('the procurement employee leaked into the letter', JSON.stringify(m).slice(0, 200));
       } else {
-        bad('nothing was sent with an active signatory, so the From/Reply-To assertions were never '
-          + 'measured — the fixture must reach the mailer for this case to mean anything',
-          JSON.stringify(r.details || []).slice(0, 160));
+        bad('nothing was sent with an authorized principal, so the From/Reply-To assertions were '
+          + 'never measured — the fixture must reach the mailer for this case to mean anything',
+          JSON.stringify(r.details || []).slice(0, 200));
       }
     }
 

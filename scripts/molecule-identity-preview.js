@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── E1 IDENTITY PREVIEW — READ-ONLY. DECIDES NOTHING, WRITES NOTHING. ────────
 //
-//   railway ssh 'node scripts/molecule-identity-preview.js'
+//   railway ssh --service playbookos 'node /app/scripts/molecule-identity-preview.js'
 //
 // Exit 0 = the preview ran. Exit 1 = it could not (and says why). A count is never a failure.
 //

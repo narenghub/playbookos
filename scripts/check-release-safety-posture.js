@@ -39,11 +39,56 @@ else {
   else bad(`sam_gov seed: daily_call_ceiling = ${sam.daily_call_ceiling}, expected null`);
 }
 
-// Exactly two connectors may be seeded active, and neither of them yields a biddable record.
+// ── WHICH CONNECTORS ARE ACTIVE, AND WHAT THAT NOW MEANS ───────────────────
+//
+// This check previously rested on a property that was true by accident: the two active connectors
+// could not produce a solicitation at all, so no amount of harvesting could reach a bid. On
+// 2026-12-01 the owner authorized sam_sgs — "I approve sam_sgs activation at the next authorized
+// deployment" — and that property is gone. A solicitation source is now active.
+//
+// So the check gets STRONGER rather than wider. The list is still asserted exactly, and the
+// protection that used to come from "this source cannot produce a solicitation" now has to come
+// from the thing that was always the real control: a harvested solicitation is not biddable until
+// a NAMED PERSON confirms its deadline. Both halves are asserted, because the list alone would
+// pass while the gate was removed, and the gate alone would pass while a fourth source switched
+// itself on.
 const active = CONNECTOR_SEED.filter((c) => c.activated === true).map((c) => c.source_key).sort();
-if (JSON.stringify(active) === JSON.stringify(['grants_gov', 'usaspending'])) {
-  ok(`exactly grants_gov and usaspending are seeded active — neither can produce a solicitation`);
-} else bad(`connectors seeded active: ${active.join(', ')}`, 'expected exactly grants_gov, usaspending');
+// institutional_cores joins the list on 2026-12-13 and does NOT weaken the reasoning above, which
+// is specifically about a source that can produce a SOLICITATION and therefore reach a bid. It is
+// kind='research': it reads public institutional pages and writes discovery_candidates, a review
+// queue. It cannot produce a solicitation, an opportunity or a biddable record of any kind, and the
+// is_biddable gate asserted below is untouched by it. The list is still asserted EXACTLY, because
+// that is what stops a fourth procurement source switching itself on behind this reasoning.
+if (JSON.stringify(active)
+    === JSON.stringify(['grants_gov', 'institutional_cores', 'sam_sgs', 'usaspending'])) {
+  ok('exactly the four authorized connectors are seeded active (sam_sgs 2026-12-01, '
+    + 'institutional_cores 2026-12-13, research-kind and solicitation-incapable)');
+} else {
+  bad(`connectors seeded active: ${active.join(', ')}`,
+    'expected exactly grants_gov, institutional_cores, sam_sgs, usaspending');
+}
+
+// The control that now carries the weight: is_biddable is a GENERATED column and one of its
+// conjuncts is a human confirmation. A harvest cannot produce a biddable record on its own, and
+// no code path can set this column at all.
+{
+  const oppSchema = read('src/lib/office/opportunity-schema.js');
+  const generated = /is_biddable\s+BOOLEAN GENERATED ALWAYS AS \(/.test(oppSchema);
+  const needsHuman = /deadline_confirmed_at IS NOT NULL/.test(oppSchema);
+  if (generated && needsHuman) {
+    ok('is_biddable is GENERATED and requires deadline_confirmed_at — an active solicitation '
+      + 'source still cannot produce a biddable record without a named person');
+  } else {
+    bad('the human deadline gate on is_biddable is not intact',
+      `generated=${generated} requires_confirmation=${needsHuman}`);
+  }
+  // And the confirmation must still demand a person, not just a timestamp.
+  if (/\(deadline_confirmed_by IS NULL\) = \(deadline_confirmed_at IS NULL\)/.test(oppSchema)) {
+    ok('a deadline confirmation cannot be a timestamp with nobody attached to it');
+  } else {
+    bad('deadline_confirmed_by is no longer welded to deadline_confirmed_at', 'half a confirmation would pass');
+  }
+}
 
 // ── 2. the connector adapter cannot fetch without an explicit authorization ─
 const samSrc = read('src/lib/connectors/sam-gov.js');
@@ -109,7 +154,11 @@ else bad(`${bidRoutes.length} bid/submission route(s) found`, bidRoutes.join(' |
 const { RECORD_KINDS } = require('../src/lib/procurement/record-kind');
 const biddable = Object.entries(RECORD_KINDS).filter(([, v]) => v.biddable).map(([k]) => k);
 if (JSON.stringify(biddable) === JSON.stringify(['solicitation'])) {
-  ok('exactly one record kind is biddable (solicitation), and its only source is inactive');
+  // The second half of this sentence used to read "and its only source is inactive". That stopped
+  // being true on 2026-12-01 when sam_sgs was authorized, and a PASSING check that prints a false
+  // statement is worse than a failing one — it is read, believed, and never questioned.
+  ok('exactly one record kind is biddable (solicitation); its source is now active, so the human '
+    + 'deadline gate above is what stands between a harvest and a bid');
 } else bad(`biddable kinds: ${biddable.join(', ')}`, 'expected exactly [solicitation]');
 
 // ── 5. the capability registry still refuses unevidenced claims ────────────
@@ -129,5 +178,7 @@ if (fail) {
   console.log(`FAIL  ${fail} safety-posture check(s) failed — something is live that should not be\n`);
   process.exit(1);
 }
-console.log('PASS  SAM.gov inert, no supplier communication, no bidding, migration not in startup\n');
+console.log('PASS  SAM.gov discovery authorized and bounded (no credential sent, nothing gated\n'
+  + '      fetched), no supplier communication, no bid route, no automatic submission,\n'
+  + '      the human deadline gate intact, and the migration not in startup\n');
 process.exit(0);

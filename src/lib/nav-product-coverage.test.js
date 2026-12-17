@@ -99,7 +99,7 @@ test('every nav item has a page function somewhere', () => {
   //   2. 'x': async function ...                 a key inside the const pages = { ... } literal
   //   3. async 'x'() { ... }                     ES6 shorthand method in that same literal
   //   4. in an external bundle                   public/sitenex-phase3.js, public/labconnect.js
-  const EXTERNAL = ['public/sitenex-phase3.js', 'public/labconnect.js']
+  const EXTERNAL = ['public/sitenex-phase3.js', 'public/labconnect.js', 'public/estatenex.js']
     .map((p) => path.join(__dirname, '../..', p))
     .filter((p) => fs.existsSync(p))
     .map((p) => fs.readFileSync(p, 'utf8'))
@@ -144,6 +144,11 @@ test('a gated nav item is gated in NAV_PAGE_REQS, not left to fail open', () => 
   //
   // The exemptions are the pages that are deliberately open to every signed-in user.
   const OPEN_BY_DESIGN = new Set([
+    // 'my-work' belongs with my-tasks: it is each person's own work, open to every signed-in
+    // INTERNAL role by design, and what it shows is scoped to the caller at the database rather
+    // than by a tier. It carries one exclusion — the external partner role — and that exclusion is
+    // asserted by its own test below, so listing it here cannot hide the exclusion disappearing.
+    'my-work',
     'my-tasks', 'my-kpis', 'my-activity', 'my-performance', 'playbook', 'milestones', 'outreach',
     'dashboard', 'apollo-outreach', 'ai-insights', 'team', 'settings', 'performance',
     'employee-activity', 'decision-engine', 'data-pipeline', 'execution-graph',
@@ -178,4 +183,24 @@ test('a gated nav item is gated in NAV_PAGE_REQS, not left to fail open', () => 
   assert.deepStrictEqual(ungated, [],
     'nav items with no tier requirement, so they fail OPEN to anyone holding the section: ' +
     ungated.join(', '));
+});
+
+test('my-work is closed to the external partner role, and the exclusion is a live gate', () => {
+  // 'my-work' is exempt from the tier requirement above because it is each person's own work. That
+  // exemption is only honest while the ONE role that can never hold a workforce row — partner, an
+  // external party — is actually excluded. The server refuses them regardless, so this is about
+  // not drawing a nav entry whose only possible outcome is a refusal.
+  //
+  // Read out of the gate rather than asserted as a fact, for the same reason the admin-only set is:
+  // a hand-written claim that something is gated elsewhere is exactly what stops being true.
+  const gateFn = HTML.slice(HTML.indexOf('function passesPageReads(pageId, role, tiers) {'));
+  const gateBody = gateFn.slice(0, gateFn.indexOf('\n}\n'));
+  const line = "if (pageId === 'my-work') return role !== 'partner';";
+  assert.ok(gateBody.includes(line),
+    'the my-work partner exclusion is gone, so the page would be drawn for an external partner '
+    + 'whose every click the server refuses');
+  // And it must run BEFORE the admin short-circuit, or it narrows nothing for the roles it names.
+  const sc = gateBody.indexOf("role === 'admin' || role === 'super_admin') return true");
+  assert.ok(gateBody.indexOf(line) < sc,
+    'the my-work exclusion runs after the admin short-circuit, so it is not a gate');
 });

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── K8 PRODUCTION VALIDATION (READ ONLY) ────────────────────────────────────
 //
-//   railway ssh 'node scripts/validate-k8-deployed.js'
+//   railway ssh --service playbookos 'node /app/scripts/validate-k8-deployed.js'
 //
 // "A STOP command that records a nonexistent target remains unacceptable false safety evidence."
 // K8 must be production validated before the first real office objective.

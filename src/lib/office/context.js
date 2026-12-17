@@ -154,12 +154,74 @@ async function resolveCompanyForReadSession({ userId }, deps = {}) {
   return Object.freeze({
     companyId: rows[0].id,
     objectiveId: null,
-    // Named so a reader of a log or a stack can tell this apart from a run-derived context. A
-    // read session must never be handed to a kernel WRITER; assertContext guards the write path
-    // and this object is deliberately not produced by resolveCompanyContext.
+    // Named so a reader of a log or a stack can tell this apart from a run-derived context.
+    //
+    // ── CORRECTION 2026-12-02: THE RULE STATED HERE WAS WRONG ─────────────
+    //
+    // This said "a read session must never be handed to a kernel WRITER; assertContext guards the
+    // write path". Neither half held. assertContext checks frozen + companyId, both of which this
+    // object has, so it does not distinguish a read session at all — and POST /api/approvals/:id/
+    // decide has been handing one to SCOPE.decideApproval in production, deliberately and
+    // correctly, because the owner deciding an approval at a keyboard has no run and needs none.
+    //
+    // The real rule is narrower and is about WHO, not about reads: a read session is the OWNER at
+    // a keyboard, which is the highest authority here, so it may drive an explicitly human kernel
+    // transition — deciding an approval, setting an objective's status. What it may NOT do is
+    // stand in for a run so that AGENT work can proceed without one, because the run is what
+    // carries the kill switch, the cost ledger and the audit trail.
+    //
+    // Left as a comment rather than enforced in assertContext: making it a control means marking
+    // every kernel writer human-permitted or not, which is a ruling on the context model and not
+    // a patch to make while finishing a dashboard. Recorded so the next reader is not misled by a
+    // guarantee that was never implemented.
     source: 'read_session',
     userId,
   });
+}
+
+// ── WHO IS ACTING, READ FROM THE RUN AND NOWHERE ELSE ───────────────────────
+//
+// Standing-policy authorization can be scoped to named agents, so "which agent is this?" became a
+// security question rather than a label. There were three places the answer could have come from,
+// and two of them are forgeable:
+//
+//   1. A CALLER-SUPPLIED PARAMETER. `approval.prepare({ agent })` — whatever the caller says it is.
+//   2. A FIELD ON THE CONTEXT. Tempting, because `resolveCompanyContext` already reads the run and
+//      could carry `agent` the way it carries `objectiveId`. But `assertContext` only requires a
+//      FROZEN object with a companyId, and src/api/*.routes.js legitimately hand-build contexts as
+//      `Object.freeze({ companyId })`. So `Object.freeze({ companyId, agent: 'trusted-agent' })`
+//      would also satisfy it, and the field would be an assertion by the caller wearing the costume
+//      of a resolved identity.
+//   3. THE RUN ROW. A worker writes `agent_runs.agent` when it opens its run. A caller cannot forge
+//      it without writing to that table, which is the thing being authenticated.
+//
+// So the agent is read from the run, every time it is needed, and neither a parameter nor a context
+// field is trusted. The same principle this file already states for the company and the objective:
+// identity is READ from the run, never supplied alongside it.
+//
+// SCOPED BY COMPANY AS WELL AS RUN. The run id alone would answer correctly for an honest caller,
+// but a forged context pairing one company's id with another company's run must not resolve to that
+// other company's agent. Both must agree or there is no agent.
+//
+// NO AGENT IS NOT AN ERROR. A human opening a dashboard has no run; a run created before this
+// column was populated has no agent. Both return null, and a null agent makes an agent-scoped
+// policy refuse as `agent_not_supplied_so_restriction_unprovable` — fail closed, which is the
+// correct answer to "we cannot establish who is acting".
+async function agentForRun({ runId, companyId }, deps = {}) {
+  if (!runId || !companyId) return null;
+  const query = deps.query || lazyQuery();
+  let res;
+  try {
+    res = await query(
+      `SELECT agent FROM agent_runs WHERE run_id = $1 AND company_id = $2`,
+      [runId, companyId]
+    );
+  } catch (_) {
+    // An unreadable run is an unestablished identity, not an unrestricted one.
+    return null;
+  }
+  const agent = res && res.rows && res.rows[0] ? res.rows[0].agent : null;
+  return agent || null;
 }
 
 module.exports = {
@@ -167,5 +229,6 @@ module.exports = {
   resolveObjectiveContext,
   resolveCompanyForReadSession,
   assertContext,
+  agentForRun,
   NoCompanyContext,
 };

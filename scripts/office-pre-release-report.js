@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── THE PRE-RELEASE REPORT. READS EVERY RELEASE PRECONDITION, RELEASES NOTHING ─
 //
-//   railway ssh 'node scripts/office-pre-release-report.js --approval=<id>'
+//   railway ssh --service playbookos 'node /app/scripts/office-pre-release-report.js --approval=<id>'
 //
 // STRICTLY READ-ONLY. It does not release, does not claim a supplier, does not write
 // ACTION_ATTEMPTED, does not call the mailer, and does not decide an approval. It issues no

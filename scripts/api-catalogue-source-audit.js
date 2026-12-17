@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ── WHAT WOULD ACTUALLY BE PUBLISHED, IF ~2,900 MOLECULES WERE LISTED ────────
 //
-//   railway ssh 'node scripts/api-catalogue-source-audit.js'
-//   railway ssh 'node scripts/api-catalogue-source-audit.js --report=json'
+//   railway ssh --service playbookos 'node /app/scripts/api-catalogue-source-audit.js'
+//   railway ssh --service playbookos 'node /app/scripts/api-catalogue-source-audit.js --report=json'
 //
 // READ-ONLY. No INSERT, UPDATE, DELETE, CREATE or ALTER. Nothing is imported, published or
 // altered; no provider is invoked and no email is sent.

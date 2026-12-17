@@ -38,22 +38,63 @@ echo "── smoke: ${WANT:0:12} at $BASE"
 # Deliberately advisory about its own limits: if git cannot answer — no repository, origin not
 # fetched, a detached build environment — this says nothing and proceeds. A guard that refuses when
 # it is merely uninformed is worse than no guard.
-if git rev-parse --git-dir >/dev/null 2>&1 && git rev-parse --verify --quiet origin/main >/dev/null; then
-  if git cat-file -e "${WANT}^{commit}" 2>/dev/null; then
-    if ! git merge-base --is-ancestor "$WANT" origin/main 2>/dev/null; then
-      echo "" >&2
-      echo "REFUSED  ${WANT:0:12} is not an ancestor of origin/main, so a push to main will never" >&2
-      echo "         deploy it. Waiting for it to go live would spin until the timeout." >&2
-      echo "" >&2
-      echo "         Currently on branch: $(git rev-parse --abbrev-ref HEAD)" >&2
-      echo "         origin/main is at  : $(git rev-parse --short origin/main)" >&2
-      echo "" >&2
-      echo "         To smoke-test what IS deployed, name it:" >&2
-      echo "           scripts/smoke-deployed.sh \$(git rev-parse --short origin/main)" >&2
-      echo "" >&2
-      echo "         This is not a statement about production — it is about the argument." >&2
-      exit 2
-    fi
+#
+# ── `main` IS NOT THE DEPLOY BRANCH, AND HARDCODING IT REFUSED A REAL RELEASE ─
+#
+# This block asserted "an ancestor of origin/main" as if that were the same question as "will be
+# deployed". It stopped being the same question when production moved to a release branch:
+# Railway's own Settings read `Branch connected to production: release/rc-2026-12-06-reconciled`,
+# with auto-deploy disabled. On 2026-12-08 that made this script REFUSE (exit 2) a commit which was
+# at that moment live and healthy in production — the guard was uninformed and refused anyway,
+# which is the case the comment above says is worse than no guard.
+#
+# The repository cannot know the deploy branch authoritatively; it is configured in Railway. So the
+# question is narrowed to the one git CAN answer, which is also the one the 2026-11-06 incident was
+# actually about: is this commit reachable from any remote branch at all? A typo'd sha and an
+# unpushed local commit are both reachable from none, and are still refused in milliseconds. A
+# commit on some other branch may well be the deployed one, so it proceeds and lets
+# wait-for-deploy.sh reach its own verdict against /health.
+#
+# DEPLOY_BRANCH names the branch when the caller knows it, restoring the precise check.
+DEPLOY_REF="origin/${DEPLOY_BRANCH:-main}"
+if git rev-parse --git-dir >/dev/null 2>&1; then
+  # A sha that is not a commit HERE is a typo or an unfetched ref. Both were previously waved
+  # through by `if git cat-file -e ...; then`, so the single most likely operator error — a
+  # mistyped argument — got the full twenty-minute spin this guard exists to prevent.
+  if ! git cat-file -e "${WANT}^{commit}" 2>/dev/null; then
+    echo "" >&2
+    echo "REFUSED  ${WANT:0:12} is not a commit in this repository." >&2
+    echo "         Either the argument is mistyped, or it has not been fetched (git fetch)." >&2
+    echo "" >&2
+    echo "         This is not a statement about production — it is about the argument." >&2
+    exit 2
+  fi
+
+  reachable=""
+  if git rev-parse --verify --quiet "$DEPLOY_REF" >/dev/null \
+     && git merge-base --is-ancestor "$WANT" "$DEPLOY_REF" 2>/dev/null; then
+    reachable="$DEPLOY_REF"
+  else
+    reachable=$(git branch -r --contains "$WANT" 2>/dev/null \
+                | sed 's/^[ *]*//' | grep -v 'origin/HEAD' | head -1)
+  fi
+
+  if [ -z "$reachable" ]; then
+    echo "" >&2
+    echo "REFUSED  ${WANT:0:12} is not reachable from ANY remote branch, so no deploy will ever" >&2
+    echo "         select it. Waiting for it to go live would spin until the timeout." >&2
+    echo "" >&2
+    echo "         Currently on branch: $(git rev-parse --abbrev-ref HEAD)" >&2
+    echo "         Likely an unpushed commit, or a typo in the argument." >&2
+    echo "" >&2
+    echo "         This is not a statement about production — it is about the argument." >&2
+    exit 2
+  fi
+
+  if [ "$reachable" != "$DEPLOY_REF" ]; then
+    echo "note: ${WANT:0:12} is not on $DEPLOY_REF; it is on ${reachable}." >&2
+    echo "      Proceeding — the deploy branch is Railway configuration, not something this" >&2
+    echo "      repository can read. Set DEPLOY_BRANCH to check a specific branch." >&2
   fi
 fi
 

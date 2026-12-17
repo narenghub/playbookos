@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── WHERE THE CPHI CAMPAIGN ACTUALLY IS ───────────────────────────────────────
 //
-//   railway ssh 'node scripts/cphi-followup-status.js'
+//   railway ssh --service playbookos 'node /app/scripts/cphi-followup-status.js'
 //
 // Read-only. Writes nothing, sends nothing.
 //

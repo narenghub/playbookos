@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── §14: ACTIVATE THE APPROVED OBJECTIVE ────────────────────────────────────
 //
-//   railway ssh 'node scripts/office-activate-objective.js'
+//   railway ssh --service playbookos 'node /app/scripts/office-activate-objective.js'
 //
 // This is the ONE write it makes: obj-abiozen-first-governed-rfq goes from `draft` to `active`.
 // It prepares no RFQ, contacts nobody, makes no AI call and creates no approval. §15 is a separate
@@ -179,7 +179,7 @@ const SRC = (...p) => fs.readFileSync(path.join(__dirname, '..', 'src', 'lib', .
       'PASS  the approved objective is ACTIVE. Nothing has executed against it.\n\n'
       + '  Next, and separately — prepare exactly one governed supplier RFQ, which STOPS before\n'
       + '  approval and before any send:\n\n'
-      + "    railway ssh 'node scripts/office-prepare-first-rfq.js --rfq=<id> --supplier=<id>'"));
+      + "    railway ssh --service playbookos 'node /app/scripts/office-prepare-first-rfq.js --rfq=<id> --supplier=<id>'"));
     process.exit(fail ? 1 : 0);
   } catch (e) {
     console.error('\nFAIL  activation error:', e.stack || e.message);

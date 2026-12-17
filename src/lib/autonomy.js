@@ -51,7 +51,23 @@ const SCOPE_TYPES = ['global', 'company', 'agent', 'workflow', 'capability'];
 // Stable capability identifiers, not implementation function names. Reserved but NOT implemented in
 // P0.2: deployment.execute, quote.send, payment.execute, external.post. The namespace is preserved
 // so adding one later is a row, not a migration.
-const CAPABILITIES = ['email.send', 'whatsapp.send', 'llm.call'];
+// `worker.execute` — the capability the macOS worker acts under (M7.1, ported 2026-12-16). It is
+// DELIBERATELY separate from the reserved `deployment.execute`: running a bounded worker task must
+// never implicitly grant permission to deploy software. The two are never aliased and never
+// collapsed for convenience; src/lib/worker/auth.js throws outright if asked to act under the
+// latter, rather than absorbing it as a routine denial.
+//
+// Adding the name HERE is what makes a stop on it expressible. src/lib/worker/auth.js, leases.js and
+// identity-schema.js all already pass 'worker.execute', and matchStop() matches a capability stop
+// against that string — so before this registration a `capability:worker.execute` stop could not be
+// created at all, and the kill switch for the execution node read as protection while halting
+// nothing. That is the same defect shape as a guard whose field never existed.
+//
+// It is NOT added to autonomy-policy's AUTHORIZABLE_CAPABILITIES, and that asymmetry is the point:
+// a STOP on worker execution should always be available, while a standing policy granting an agent
+// unattended worker execution is a materially larger authorization than one granting an email, and
+// belongs to a separate decision rather than arriving as a side effect of making the stop work.
+const CAPABILITIES = ['email.send', 'whatsapp.send', 'llm.call', 'worker.execute'];
 
 const TTL_CONSEQUENTIAL_MS = 1000;
 const TTL_READONLY_MS = 15000;
@@ -268,6 +284,11 @@ const OFFICE_SCOPES = Object.freeze({
     // governed architecture — not before.
     'legacy-inquiry-buyer-email',   // agents/inquiry-agent.js — autonomous AI email to BUYERS
     'legacy-supplier-rfq-email',    // agents/procurement-agent.js — weekly supplier RFQs
+    // Founder directive 2026-12-13 (Release Freeze) §2: two more commercial senders that reached
+    // a provider with no name an operator could stop, so only capability:email.send — which also
+    // silences invitations, reminders and every other business — could hold them.
+    'cphi-followup',                // campaigns/cphi-runner.js — hourly CPHI Gmail follow-ups
+    'legacy-cphi-contact-email',    // api/routes.js — admin "email this CPHI contact" route
   ]),
   agents: Object.freeze([
     'executive-agent',            // office/executive-agent.js
@@ -414,6 +435,30 @@ async function history({ limit = 50, deps = {} } = {}) {
 // Fire-and-forget: a refusal must never throw into the caller it is protecting. When the database is
 // the thing that is down, the console line is the last channel there is, and it is tagged so it can
 // be found.
+// ── A GOVERNED CHANGE THAT IS NOT A STOP ────────────────────────────────────
+//
+// autonomy_stops gets its audit from a TRIGGER, so even break-glass SQL is recorded. Decision A
+// changes objectives.release_mode instead, which that trigger cannot see — so an authorization to
+// release without a human would otherwise leave no trace of who granted it or what it was before.
+//
+// Awaited, unlike recordRefusal. A refusal has already happened and its audit is best-effort; this
+// records an authorization being GRANTED, and the caller needs to know whether the record landed
+// before reporting success.
+async function recordAutonomyDecision({
+  action, scopeType, scopeKey, reason, actor, detail = {}, deps = {},
+}) {
+  const query = deps.query || require('./db').query;
+  if (!actor) throw new Error('an autonomy decision needs an actor');
+  if (!reason || String(reason).trim().length < MIN_REASON) {
+    throw new Error(`an autonomy decision needs a reason of at least ${MIN_REASON} characters`);
+  }
+  await query(
+    `INSERT INTO autonomy_events (action, scope_type, scope_key, reason, actor, detail)
+     VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
+    [action, scopeType, scopeKey || '', reason, actor, JSON.stringify(detail)],
+  );
+}
+
 function recordRefusal({ stop: s, what, detail = {}, deps = {} }) {
   const query = deps.query || require('./db').query;
   try {
@@ -445,13 +490,44 @@ const CRON_SCOPES = {
   // and only a global or workflow stop halts it. Registered here so scopesForCron() returns real
   // scopes AND so K8 accepts `workflow=quarter-hourly-office-recovery` as a stoppable target.
   'quarter-hourly-office-recovery':          { company: null,      agent: null },
+  // The autonomous worker cycle and its memory reconciliation (2026-12-16). company is null and the
+  // agent is 'office-initiator' for the reason the initiator itself gives: it checks each company's
+  // stop before opening a run, so a stop on Abiozen halts Abiozen's initiations and leaves the
+  // others running, while one agent stop reaches the whole sweep at once.
+  'office-worker-cycle':                     { company: null,      agent: 'office-initiator' },
+  // Reconciliation is a SEPARATE agent on purpose, not tidiness. It repairs the record of work that
+  // has already finished, so halting new initiation must not also halt the thing that keeps the
+  // ledger honest — and the reverse. It is also deliberately NOT gated on capability:worker.execute
+  // for the same reason: after a halt is exactly when you want the outcome record correct, and a
+  // stop that froze repair would leave a known-wrong ledger with no way to fix it.
+  'office-memory-reconcile':                 { company: null,      agent: 'office-reconciler' },
   // R1 reconciliation. Platform-level like the reaper: reporting unresolved external attempts
   // belongs to no one business, and an operator halting Abiozen should not blind the channel that
   // says which supplier correspondence is in an unknown state.
   'hourly-send-reconciliation':              { company: null,      agent: null },
-  // C13: platform watchdog for missed runs and alert-channel health. Stoppable like every cron.
+  // The ABIOZEN AI Commercial Manager's shift. Scoped to the agent, not platform-level: halting the
+  // employee must not also halt the platform jobs, and halting the platform must still halt it —
+  // which is what an agent scope beneath the global one already gives. The module also declares
+  // this key through registerScopes at load, so the stop is nameable before the cron first fires;
+  // both are listed because an operator reaching for a halt should find it whether the process has
+  // loaded the module yet or not.
+  'abiozen-commercial-manager-shift':        { company: 'abiozen', agent: 'abiozen-commercial-manager' },
+  'abiozen-demand-pipeline':                 { company: 'abiozen', agent: 'abiozen-demand-pipeline' },
+  // TWO watchdogs, both registered. They read different channels — the first `workflow_health`, the
+  // second the C13 heartbeat ledger — so an unregistered one is not a tidier list, it is a cron the
+  // kill switch cannot name and scopesForCron() cannot scope.
+  //
+  // Platform-level for the same reason as the two above, plus one of their own: an operator stopping
+  // a single company must not blind the channel that reports whether the platform's own scheduled
+  // work is running at all. Stopping either deliberately is still possible — `workflow=<name>` —
+  // which is right, because choosing to stop being told is a decision, and it is recorded as
+  // `stopped` rather than passing for health.
+  'hourly-50-workflow-watchdog':             { company: null,      agent: null },
+  // C13: platform watchdog for missed runs and alert-channel health.
   'heartbeat-watchdog':                      { company: null,      agent: null },
   'daily-gmail-archive-retention':           { company: 'abiozen', agent: null },
+  // EstateNex morning briefing (Directive 007 §10). Not an Abiozen job; writes only its own run log.
+  'estatenex-daily-briefing':                { company: null,      agent: null },
   'daily-0utc-metrics-snapshot':             { company: null,      agent: null },
   // SAM.gov harvest. company-scoped: it writes federal_opportunities rows for ONE company, so
   // halting Abiozen must halt it. agent null — it reads a public index and files what it finds;
@@ -461,6 +537,16 @@ const CRON_SCOPES = {
   // funding_opportunities rows for ONE company, so halting Abiozen must halt it. agent null —
   // it reads a public API and files what it finds, decides nothing, and sends nothing.
   'grants-gov-harvest-6h':                   { company: 'abiozen', agent: null },
+  // Commercial prospect discovery. Company-scoped, so halting Abiozen halts it; and agent-scoped,
+  // UNLIKE the two harvests above, because this one acts for a named employee rather than filing
+  // public records — an operator stopping that employee must stop its discovery too, and the module
+  // declares the same agent key through registerScopes at load so the stop is nameable before the
+  // cron first fires.
+  //
+  // Registered here because an unregistered name is not a smaller stop, it is NO stop:
+  // validate()/K8 refuses a scope_key outside this vocabulary on the grounds that it "matches
+  // nothing, so this stop would protect nothing". The cron-alerts test is what caught the omission.
+  'commercial-discovery-daily':              { company: 'abiozen', agent: 'abiozen-commercial-discovery' },
   // Inquiry triage. company-scoped so halting Abiozen halts it; agent 'inquiry-agent' so the
   // existing per-agent stop reaches it too. It drafts and never sends, but a stop on the inquiry
   // agent should still silence everything that writes into that mailbox.
@@ -512,7 +598,7 @@ module.exports = {
   SCOPE_TYPES, CAPABILITIES, CRON_SCOPES,
   TTL_CONSEQUENTIAL_MS, TTL_READONLY_MS, QUERY_TIMEOUT_MS, MIN_REASON,
   migrateAutonomy, checkStopped, stop, resume, listStops, history,
-  recordRefusal, scopesForCron, validate, matchStop,
+  recordRefusal, recordAutonomyDecision, scopesForCron, validate, matchStop,
   registerScopes, knownScopeKeys,
   resetForTests,
 };

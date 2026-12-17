@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── WHERE DID THIS NUMBER ENTER THE WORKFLOW? ───────────────────────────────
 //
-//   railway ssh 'node scripts/gate2-approval-provenance.js a4e228e5-2194-416c-97f3-102da7e287bc'
+//   railway ssh --service playbookos 'node /app/scripts/gate2-approval-provenance.js a4e228e5-2194-416c-97f3-102da7e287bc'
 //
 // READS ONLY. No INSERT, no UPDATE, no DELETE, no DDL, no email.
 // EXIT 0 MEANS "I MEASURED", NOT "ALL CLEAR".

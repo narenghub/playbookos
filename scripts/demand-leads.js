@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 // ── THE PRODUCT, AS A QUERY: WHAT A LEAD ACTUALLY CONTAINS TODAY ──────────────
 //
-//   railway ssh 'node scripts/demand-leads.js'                      → what the data can support
-//   railway ssh 'node scripts/demand-leads.js --ta=Oncology --phase=2,3 --country=US --limit=10'
-//   railway ssh 'node scripts/demand-leads.js --with-contacts'       → only studies we can name somebody at
-//   railway ssh 'node scripts/demand-leads.js --csv'                 → the sample as CSV
+//   railway ssh --service playbookos 'node /app/scripts/demand-leads.js'                      → what the data can support
+//   railway ssh --service playbookos 'node /app/scripts/demand-leads.js --ta=Oncology --phase=2,3 --country=US --limit=10'
+//   railway ssh --service playbookos 'node /app/scripts/demand-leads.js --with-contacts'       → only studies we can name somebody at
+//   railway ssh --service playbookos 'node /app/scripts/demand-leads.js --csv'                 → the sample as CSV
 //
 // Read-only. Writes nothing.
 //

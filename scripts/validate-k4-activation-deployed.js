@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── K4 ACTIVATION PROOF (READ ONLY) ─────────────────────────────────────────
 //
-//   railway ssh 'node scripts/validate-k4-activation-deployed.js'
+//   railway ssh --service playbookos 'node /app/scripts/validate-k4-activation-deployed.js'
 //
 // The 12 activation items of the K4 ruling, against the deployed container. It modifies nothing:
 // the only reaper call it makes is a DRY one, and it asserts that dryness rather than assuming it.

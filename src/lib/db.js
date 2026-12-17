@@ -685,6 +685,27 @@ async function migrateSchemas() {
       -- email, and the escalation digest. Other emails (briefings) still send.
       -- Set via SQL only; no admin UI.
       ALTER TABLE users ADD COLUMN IF NOT EXISTS excluded_from_scoring BOOLEAN DEFAULT FALSE;
+      -- invited_products: the products CHOSEN for an invited account, held on the row until the
+      -- invite is accepted, at which point /auth/accept-invite grants them into user_products and
+      -- sets this back to NULL in the same transaction. Chosen is not granted, which is why this
+      -- is a separate column and not an early write to user_products.
+      --
+      -- THIS COLUMN WAS MISSING FROM THE CHAIN AND PRESENT ON PRODUCTION, so production worked and
+      -- every freshly provisioned database did not: GET /api/users selects it (routes.js:401) and
+      -- returned
+      --     500 {"error":"column u.invited_products does not exist"}
+      -- on a database built from empty. Found by capturing operational evidence against a
+      -- throwaway cluster, not by a test -- nothing asserted that the columns the API reads are
+      -- the columns the schema builds. scripts/check-users-column-drift-db.js now does, so the
+      -- next hand-applied column fails the gate instead of waiting to be discovered as a 500 in a
+      -- new environment.
+      --
+      -- NOTE FOR ANYONE EDITING THIS BLOCK: it is a JS template literal, so a backtick inside it
+      -- terminates the string. Writing this comment with Markdown backticks around the identifiers
+      -- broke db.js with "missing ) after argument list" on first load.
+      --
+      -- Additive and idempotent: a no-op on production, where the column already exists.
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS invited_products TEXT[];
       CREATE TABLE IF NOT EXISTS whatsapp_log (
         id TEXT PRIMARY KEY,
         user_id TEXT,
@@ -1219,6 +1240,11 @@ async function migrateResearchIntelligencePhase3() {
       CREATE INDEX IF NOT EXISTS idx_rc_org       ON research_contacts (organization_id);
       CREATE INDEX IF NOT EXISTS idx_rc_apollo_id ON research_contacts (apollo_contact_id);
       CREATE INDEX IF NOT EXISTS idx_rc_role      ON research_contacts (role_category);
+      -- Founder attestation that the institution published the address (email_status
+      -- 'institution_published'). Who, when, and the words attested — recorded on the row it governs.
+      ALTER TABLE research_contacts ADD COLUMN IF NOT EXISTS email_attested_by TEXT;
+      ALTER TABLE research_contacts ADD COLUMN IF NOT EXISTS email_attested_at TEXT;
+      ALTER TABLE research_contacts ADD COLUMN IF NOT EXISTS email_attestation TEXT;
 
       ALTER TABLE clinical_studies ADD COLUMN IF NOT EXISTS resolved_organization_id TEXT;  -- logical FK -> research_organizations.id
       CREATE INDEX IF NOT EXISTS idx_cs_resolved_org ON clinical_studies (resolved_organization_id);
@@ -1238,6 +1264,42 @@ async function migrateResearchIntelligencePhase3() {
       );
       CREATE INDEX IF NOT EXISTS idx_rout_study   ON research_outreach (study_id);
       CREATE INDEX IF NOT EXISTS idx_rout_contact ON research_outreach (contact_id);
+
+      -- ── OWNERSHIP OF A GENERATED PITCH ───────────────────────────────────
+      --
+      -- A generated pitch is a commercial ACT, so the company that authored it is recorded ON the
+      -- row rather than inferred through research_prospects. Inferring it would mean a draft's
+      -- author changes the day somebody releases the prospect, and a historical act whose owner
+      -- moves is not a record.
+      --
+      -- It lives here, not in src/lib/office/schema.js, because migrate-all.js runs the office
+      -- schema BEFORE this step: an ALTER on research_outreach over there raises 42P01 on a fresh
+      -- database and kills a required migration. The ownership table itself (research_prospects)
+      -- is over there, since it depends only on companies.
+      --
+      -- NULLable: rows that predate ownership keep NULL and are read as owned by nobody, never as
+      -- ours. Purely additive, so the rollback is dropping the column.
+      ALTER TABLE research_outreach ADD COLUMN IF NOT EXISTS company_id TEXT;
+      CREATE INDEX IF NOT EXISTS idx_rout_company ON research_outreach (company_id);
+
+      -- ⚠️ A KNOWN LIMIT, LEFT STANDING DELIBERATELY — AND WHAT HAS TO HAPPEN BEFORE IT BITES.
+      --
+      -- research_outreach still carries UNIQUE (study_id, contact_id). Once a SECOND company
+      -- drafts, that constraint makes the second company to pitch the same contact about the same
+      -- study lose its draft to the first company's row via ON CONFLICT DO UPDATE — one company
+      -- silently overwriting another's commercial content.
+      --
+      -- Not widened here, and the reason is the rollback rather than the effort: both live writers
+      -- (src/lib/agents/demand-pipeline/index.js and the research-intel route in src/api/routes.js)
+      -- say ON CONFLICT (study_id, contact_id), and an ON CONFLICT target must match an existing
+      -- unique index exactly. Dropping the constraint makes every draft insert fail 42P10 on any
+      -- container still running the previous deploy's code, so a migration that lands while the new
+      -- image fails to boot takes the draft step DOWN instead of degrading it.
+      --
+      -- Unreachable today: exactly one company generates drafts. BEFORE A SECOND ONE DOES, widen to
+      -- UNIQUE NULLS NOT DISTINCT (company_id, study_id, contact_id) — PG 18 supports it, and NULLS
+      -- NOT DISTINCT is required or the legacy NULL-company rows lose dedup entirely — and change
+      -- both ON CONFLICT targets in the same commit as the index.
     `);
     console.log('✅ Research-intelligence Phase 3 schema applied (research_organizations, research_contacts, research_outreach + clinical_studies.resolved_organization_id)');
   } catch (e) { console.error('Research-intel Phase 3 migration error:', e.message); }

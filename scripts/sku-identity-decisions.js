@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ── THE FIVE SKUs, AND EXACTLY WHICH FIELDS NOBODY HAS DECIDED ───────────────
 //
-//   railway ssh 'node scripts/sku-identity-decisions.js'
-//   railway ssh 'node scripts/sku-identity-decisions.js --report=json'
+//   railway ssh --service playbookos 'node /app/scripts/sku-identity-decisions.js'
+//   railway ssh --service playbookos 'node /app/scripts/sku-identity-decisions.js --report=json'
 //
 // READ-ONLY. No INSERT, UPDATE, DELETE, CREATE or ALTER. It decides nothing and proposes no
 // identity.

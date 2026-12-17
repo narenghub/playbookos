@@ -17,7 +17,7 @@
 //
 // Standalone on purpose: nothing imports it, so it does NOT run on boot. Run manually:
 //   node scripts/migrate-acbm.js
-//   railway ssh 'node scripts/migrate-acbm.js'
+//   railway ssh --service playbookos 'node /app/scripts/migrate-acbm.js'
 //
 // Re-runnable: CREATE TABLE IF NOT EXISTS / ADD COLUMN IF NOT EXISTS, and the package
 // seed is ON CONFLICT (code) DO NOTHING — a second run will NOT clobber prices or copy

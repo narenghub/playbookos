@@ -77,6 +77,11 @@ const EXEMPT_ROLES = {
   super_admin: 'gets the CEO briefing at 07:00 CST instead; sets the agenda rather than receiving one',
   admin: 'administrative rather than operational — no KPIs of their own to advance',
   partner: 'external. We do not set a partner\'s agenda; excludeExternalSql filters them anyway',
+  // TEMPORARY, and the reason is the point: every segment here generates ABIOZEN work (molecules,
+  // suppliers, buyers). Putting the real estate team in one would hand them pharma tasks. Their daily
+  // work comes from the EstateNex intelligence cycle (master plan §25), which is a later phase; when it
+  // lands, this entry is replaced by an 'estatenex' segment, not deleted silently.
+  estatenex_team: 'EstateNex staff — the Abiozen segments would assign unrelated pharma work; the EstateNex daily cycle (§25) will own their tasks',
 };
 
 // Run the morning briefing for one segment. Segments:

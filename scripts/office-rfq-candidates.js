@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── §15 PREPARATION: WHAT COULD BE THE FIRST GOVERNED RFQ ───────────────────
 //
-//   railway ssh 'node scripts/office-rfq-candidates.js'
+//   railway ssh --service playbookos 'node /app/scripts/office-rfq-candidates.js'
 //
 // READ-ONLY. It lists the RFQs and suppliers that the governed path WOULD accept, so the first
 // real governed supplier action is chosen by a human from real data rather than by whatever the
@@ -185,7 +185,7 @@ const pad = (s, n) => String(s === null || s === undefined ? '' : s).padEnd(n);
     console.log('  --    it ranks nothing and recommends nothing: the molecule and the supplier are a');
     console.log('  --    commercial and scientific decision, not the model\'s\n');
     console.log('  To prepare exactly one, once the objective is active:\n');
-    console.log("    railway ssh 'node scripts/office-prepare-first-rfq.js --rfq=<id> --supplier=<id>'\n");
+    console.log("    railway ssh --service playbookos 'node /app/scripts/office-prepare-first-rfq.js --rfq=<id> --supplier=<id>'\n");
     process.exit(0);
   } catch (e) {
     console.error('\nFAIL  listing error:', e.stack || e.message);

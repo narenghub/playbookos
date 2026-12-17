@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ── WHAT THE FIVE SKUs ACTUALLY SAY, AND WHERE THEY ARE PUBLISHED ────────────
 //
-//   railway ssh 'node scripts/sku-listing-audit.js'
-//   railway ssh 'node scripts/sku-listing-audit.js --report=json'
+//   railway ssh --service playbookos 'node /app/scripts/sku-listing-audit.js'
+//   railway ssh --service playbookos 'node /app/scripts/sku-listing-audit.js --report=json'
 //
 // READ-ONLY, and strictly so. No INSERT, UPDATE, DELETE, CREATE or ALTER against any database;
 // the Algolia call is a SEARCH, never an index write; nothing is published, unpublished or altered.

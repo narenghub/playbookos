@@ -12,7 +12,7 @@
 // empty. See CLAUDE.md: a verification that demands an empty table fails for ever once the product is
 // used, and the obvious fix is to widen the DELETE.
 //
-// Run:  railway ssh 'node scripts/verify-sitenex-phase3-live.js'
+// Run:  railway ssh --service playbookos 'node /app/scripts/verify-sitenex-phase3-live.js'
 
 const jwt = require('jsonwebtoken');
 const AdmZip = require('adm-zip');

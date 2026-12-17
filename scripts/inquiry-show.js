@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // ── THE FEW REAL ENQUIRIES, IN FULL ──────────────────────────────────────────
 //
-//   railway ssh 'node scripts/inquiry-show.js'
-//   railway ssh 'node scripts/inquiry-show.js --id=12'
-//   railway ssh 'node scripts/inquiry-show.js --all'          # include the spam
+//   railway ssh --service playbookos 'node /app/scripts/inquiry-show.js'
+//   railway ssh --service playbookos 'node /app/scripts/inquiry-show.js --id=12'
+//   railway ssh --service playbookos 'node /app/scripts/inquiry-show.js --all'          # include the spam
 //
 // Read-only.
 //

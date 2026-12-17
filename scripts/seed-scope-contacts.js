@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ── THE CARDS FROM THE SCOPE EUROPE FLOOR ─────────────────────────────────────
 //
-//   railway ssh 'node scripts/seed-scope-contacts.js'            → dry run
-//   railway ssh 'node scripts/seed-scope-contacts.js --execute'  → writes
+//   railway ssh --service playbookos 'node /app/scripts/seed-scope-contacts.js'            → dry run
+//   railway ssh --service playbookos 'node /app/scripts/seed-scope-contacts.js --execute'  → writes
 //
 // Eighteen cards photographed in Barcelona on 2026-10-14, plus two contacts exchanged over
 // LinkedIn the same morning, transcribed field by field.
@@ -241,7 +241,7 @@ async function main() {
       say(`   Live constraint: ${def.def}`);
       say('');
       say(`   Run this first, then this script again:`);
-      say(`      railway ssh 'node scripts/migrate-cphi-roles.js'`);
+      say(`      railway ssh --service playbookos 'node /app/scripts/migrate-cphi-roles.js'`);
       say('');
       process.exit(1);
     }

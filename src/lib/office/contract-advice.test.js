@@ -176,3 +176,157 @@ test('every verdict is one of the four, and every step has an owner', () => {
     }
   }
 });
+
+test('INELIGIBLE never becomes a bid, and names the licence instead', () => {
+  // The failure this prevents: by every measure the advice engine looks at — PSC family, NAICS,
+  // a named molecule, a firm deadline, a priced line — a VA radiopharmaceutical solicitation is
+  // an excellent opportunity. Before 2026-12-01 an INELIGIBLE row fell through every branch and
+  // came out the far end recommending a bid.
+  const r = A.adviseOnContract({
+    title: 'Minneapolis VAHCS FDG (Fluorodeoxyglucose F18) Solicitation',
+    status: 'open',
+    response_deadline: '2026-12-13T17:00:00Z',
+    relevance: {
+      verdict: 'INELIGIBLE',
+      score: 0,
+      lines: [],
+      reasons: ['INELIGIBLE: "PSC 6505" — Federal Supply Class 6505 is Drugs and Biologicals'],
+      vetoes: [],
+      missing_credentials: ['fda_establishment_registration', 'nrc_materials_licence'],
+      eligibility_barred: true,
+    },
+    pricing: { unit_price: 1200, quantity: 40 },
+  }, { now: new Date('2026-12-01T00:00:00Z') });
+
+  assert.strictEqual(r.verdict, 'INELIGIBLE', JSON.stringify(r));
+  assert.strictEqual(r.steps.length, 0, 'there is no bid step for work we may not perform');
+  assert.strictEqual(r.urgency, 'none', 'a deadline we cannot answer is not urgent');
+  assert.deepStrictEqual(r.blocked_by,
+    ['fda_establishment_registration', 'nrc_materials_licence']);
+  // And it is NOT flattened into SKIP: the licence is the actionable part.
+  assert.notStrictEqual(r.verdict, 'SKIP');
+  assert.ok(r.why.some((x) => /Would require/.test(x)), JSON.stringify(r.why));
+});
+
+test('PARTNER_REQUIRED is never one step from a bid', () => {
+  // What this function returned for NIEHS 75N98027Q00090 before 2026-12-01: PREPARE, "One thing
+  // stands between this and a bid", the one thing being a deadline confirmation. The contract
+  // needs Sanger and whole-plasmid sequencing at 2,000-3,000 samples a month on the contractor's
+  // own instruments, with courier pickup from Research Triangle Park.
+  const r = A.adviseOnContract({
+    title: 'DNA Sequencing Service',
+    status: 'open',
+    response_deadline: '2026-12-07T13:00:00Z',
+    relevance: {
+      verdict: 'PARTNER_REQUIRED',
+      score: 30,
+      lines: ['analytical_services'],
+      reasons: [
+        'PARTNER REQUIRED: "sequencing instrumentation" — the offeror must hold its own '
+        + 'instrumentation and laboratory capacity; sequencing laboratory is not recorded as held',
+        'NOT EXCLUDED. Two things decide whether a partner can fulfil it...',
+      ],
+      vetoes: [],
+      missing_credentials: [],
+      missing_capabilities: ['on_site_laboratory', 'sequencing_laboratory'],
+      eligibility_barred: false,
+      partner_required: true,
+    },
+    deadline_confirmed_at: null,
+  }, { now: new Date('2026-12-01T00:00:00Z') });
+
+  assert.strictEqual(r.verdict, 'PARTNER_REQUIRED', JSON.stringify(r));
+  assert.ok(!['BID', 'PREPARE'].includes(r.verdict));
+  // Exactly one step, and it is not a bid step. Writing a proposal before knowing whether the
+  // work can be subcontracted is how a federal proposal asserts something nobody verified.
+  assert.strictEqual(r.steps.length, 1);
+  assert.strictEqual(r.steps[0].kind, 'assess_partner_feasibility');
+  assert.deepStrictEqual(r.blocked_by, ['on_site_laboratory', 'sequencing_laboratory']);
+  // And not flattened into SKIP: the work IS Abiozen's line, and a partner route is real.
+  assert.notStrictEqual(r.verdict, 'SKIP');
+  assert.match(r.headline, /no record of operating/);
+});
+
+// ── A HARD BAR FOUND BY THE RANKER MUST REACH THE ADVICE ────────────────────
+//
+// Found on the live staging board 2026-12-02: seven of twenty-six shown opportunities carried
+// ranking tier BARRED and advice verdict PREPARE simultaneously, because nothing in
+// contract-advice.js read `ranking`. The board told procurement to start work on a notice another
+// layer of the same system had already judged unfulfillable.
+test('a cannot_be_fulfilled bar is never reported as PREPARE', () => {
+  const row = {
+    title: 'Microbiology Culture Media & Blood Reagents',
+    status: 'open',
+    response_deadline: '2026-12-20',
+    deadline_confirmed: false,
+    relevance: { verdict: 'RELEVANT', score: 70, reasons: [], vetoes: [], missing_credentials: [] },
+    ranking: {
+      score: 40,
+      tier: 'BARRED',
+      bars: [{
+        kind: 'cannot_be_fulfilled',
+        detail: 'required_certifications: the notice references cGMP and no verified certification '
+          + 'or accreditation is on record',
+      }],
+    },
+    missing_evidence: [],
+  };
+  const r = A.adviseOnContract(row, { now: new Date('2026-12-01T00:00:00Z') });
+
+  assert.strictEqual(r.verdict, 'CANNOT FULFIL', JSON.stringify(r));
+  assert.ok(!['BID NOW', 'PREPARE'].includes(r.verdict), 'a hard bar must not advise bid preparation');
+  assert.match(r.headline, /cannot be performed/);
+  assert.ok(r.blocked_by.some((b) => /cGMP/.test(b)), 'the bar must be carried in blocked_by');
+
+  // Exactly one step, and it is a capability DECISION rather than bid preparation. Confirming a
+  // deadline on a notice that cannot be fulfilled is work that cannot lead anywhere.
+  assert.strictEqual(r.steps.length, 1);
+  assert.strictEqual(r.steps[0].owner, 'Naresh');
+  assert.ok(!/deadline/i.test(r.steps[0].action), 'the step must not be a bid-preparation step');
+  assert.match(r.steps[0].detail, /reversible/,
+    'the bar must be stated as liftable by evidence, not as a permanent exclusion');
+});
+
+// SKIP means "not our line of work". These are reagents — squarely the line of work — so flattening
+// the two would lose the only part the owner can act on.
+test('CANNOT FULFIL is not flattened into SKIP, and the verdict is a declared one', () => {
+  const row = {
+    status: 'open',
+    response_deadline: '2026-12-20',
+    relevance: { verdict: 'RELEVANT', score: 70, reasons: [], vetoes: [], missing_credentials: [] },
+    ranking: { tier: 'BARRED', bars: [{ kind: 'cannot_be_fulfilled', detail: 'no verified certification is on record' }] },
+  };
+  const r = A.adviseOnContract(row, { now: new Date('2026-12-01T00:00:00Z') });
+  assert.notStrictEqual(r.verdict, 'SKIP');
+  assert.ok(A.VERDICTS.includes(r.verdict),
+    `${r.verdict} is returned but not declared in VERDICTS — an undeclared verdict makes a "valid verdict" assertion pass by never seeing it`);
+});
+
+// The negative control: without the bar, the same row advises PREPARE. Otherwise the branch above
+// could be swallowing every row and the assertions would still pass.
+test('without a hard bar the same row still advises PREPARE', () => {
+  const row = {
+    status: 'open',
+    response_deadline: '2026-12-20',
+    deadline_confirmed: false,
+    relevance: { verdict: 'RELEVANT', score: 70, reasons: [], vetoes: [], missing_credentials: [] },
+    ranking: { tier: 'REVIEW', bars: [] },
+    missing_evidence: [],
+  };
+  const r = A.adviseOnContract(row, { now: new Date('2026-12-01T00:00:00Z') });
+  assert.strictEqual(r.verdict, 'PREPARE', JSON.stringify(r));
+});
+
+// A bar of another kind must NOT trigger the branch — only cannot_be_fulfilled is a hard bar.
+test('a non-fulfilment bar does not suppress bid preparation', () => {
+  const row = {
+    status: 'open',
+    response_deadline: '2026-12-20',
+    deadline_confirmed: false,
+    relevance: { verdict: 'RELEVANT', score: 70, reasons: [], vetoes: [], missing_credentials: [] },
+    ranking: { tier: 'REVIEW', bars: [{ kind: 'some_other_concern', detail: 'worth a look' }] },
+    missing_evidence: [],
+  };
+  const r = A.adviseOnContract(row, { now: new Date('2026-12-01T00:00:00Z') });
+  assert.strictEqual(r.verdict, 'PREPARE', JSON.stringify(r));
+});

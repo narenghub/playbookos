@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── STRUCTURAL VALIDATION OF SUPERSESSION ON PRODUCTION. READ-ONLY. ─────────
 //
-//   railway ssh 'node scripts/validate-supersede-deployed.js --approval=<id>'
+//   railway ssh --service playbookos 'node /app/scripts/validate-supersede-deployed.js --approval=<id>'
 //
 // WRITES NOTHING — no INSERT, UPDATE or DELETE, and it supersedes nothing. It answers "is the
 // mechanism deployed and correct, and is this approval still in the state the supersession

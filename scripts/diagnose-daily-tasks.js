@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ── WHY NOBODY IS GETTING ASSIGNED TASKS ─────────────────────────────────────
 //
-//   railway ssh 'node scripts/diagnose-daily-tasks.js'
-//   railway ssh 'node scripts/diagnose-daily-tasks.js --days=14'
+//   railway ssh --service playbookos 'node /app/scripts/diagnose-daily-tasks.js'
+//   railway ssh --service playbookos 'node /app/scripts/diagnose-daily-tasks.js --days=14'
 //
 // Read-only. Writes nothing, creates no tasks, sends no email.
 //

@@ -1,6 +1,6 @@
 // ── LABCONNECT: WHAT IS ALREADY IN THE REGISTER ───────────────────────────────
 //
-//   railway ssh 'node scripts/lab-census.js'
+//   railway ssh --service playbookos 'node /app/scripts/lab-census.js'
 //
 // READ-ONLY. No INSERT, no UPDATE, no DELETE anywhere in this file. It answers one question —
 // how many establishments already in `fda_establishments` perform analytical testing, and where

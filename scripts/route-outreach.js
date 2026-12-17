@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // ── WHO GETS WHICH EMAIL, AND ON WHAT EVIDENCE ───────────────────────────────
 //
-//   railway ssh 'node scripts/route-outreach.js'
-//   railway ssh 'node scripts/route-outreach.js --show=3'
-//   railway ssh 'node scripts/route-outreach.js --need=discovery'
+//   railway ssh --service playbookos 'node /app/scripts/route-outreach.js'
+//   railway ssh --service playbookos 'node /app/scripts/route-outreach.js --show=3'
+//   railway ssh --service playbookos 'node /app/scripts/route-outreach.js --need=discovery'
 //
 // THIS SCRIPT NEVER SENDS. It has no mailer import and no --execute flag.
 //

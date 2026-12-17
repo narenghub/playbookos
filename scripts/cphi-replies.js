@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ── THE REPLY QUEUE: WHO ANSWERED AND WHAT THEY SENT ──────────────────────────
 //
-//   railway ssh 'node scripts/cphi-replies.js'              → the queue
-//   railway ssh 'node scripts/cphi-replies.js --full'        → whole message bodies
+//   railway ssh --service playbookos 'node /app/scripts/cphi-replies.js'              → the queue
+//   railway ssh --service playbookos 'node /app/scripts/cphi-replies.js --full'        → whole message bodies
 //
 // Read-only. Sends nothing, writes nothing, downloads nothing.
 //

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── DOES THE LEDGER PATH WORK IN PRODUCTION, BEFORE 3AM FINDS OUT? ───────────
 //
-//   railway ssh 'node scripts/probe-canary.js'
+//   railway ssh --service playbookos 'node /app/scripts/probe-canary.js'
 //
 // Exit 0 = the full instrumented path works against the production database.
 //

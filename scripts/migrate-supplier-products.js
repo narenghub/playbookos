@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── THE REVIEW TABLE BETWEEN A SUPPLIER PDF AND THE MARKETPLACE ──────────────
 //
-//   railway ssh 'node scripts/migrate-supplier-products.js'
+//   railway ssh --service playbookos 'node /app/scripts/migrate-supplier-products.js'
 //
 // Re-runnable throughout.
 //

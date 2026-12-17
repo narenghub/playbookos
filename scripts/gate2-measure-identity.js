@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── WHAT CANONICAL IDENTITY WOULD CHANGE, MEASURED BEFORE ANYTHING CHANGES ───
 //
-//   railway ssh 'node scripts/gate2-measure-identity.js'
+//   railway ssh --service playbookos 'node /app/scripts/gate2-measure-identity.js'
 //
 // READS ONLY. No INSERT, no UPDATE, no DELETE, no DDL, and no writer send path invoked.
 // Run it against production.

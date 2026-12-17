@@ -7,7 +7,7 @@
 // NOT run on server boot. Run it manually when ready, e.g.:
 //   node scripts/migrate-permissions.js
 // or in the Railway container:
-//   railway ssh 'node scripts/migrate-permissions.js'
+//   railway ssh --service playbookos 'node /app/scripts/migrate-permissions.js'
 //
 // Touches existing schema in exactly one additive way: adds users.permissions_version
 // (the cache-invalidation counter middleware bumps on any permission change).

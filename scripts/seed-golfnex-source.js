@@ -3,7 +3,7 @@
 // and prints the plaintext secret ONCE (out-of-band delivery to GolfNex). Run manually
 // AFTER scripts/migrate-events.js:
 //   node scripts/seed-golfnex-source.js
-//   railway ssh 'node scripts/seed-golfnex-source.js'
+//   railway ssh --service playbookos 'node /app/scripts/seed-golfnex-source.js'
 //
 // Refuses to overwrite an existing golfnex row (rotation is a separate, deliberate action).
 

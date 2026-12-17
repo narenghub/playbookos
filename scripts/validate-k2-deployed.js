@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── K2 PRODUCTION VALIDATION ─────────────────────────────────────────────────
 //
-//   railway ssh 'node scripts/validate-k2-deployed.js'  → exit 0 = the K2 chain holds on production
+//   railway ssh --service playbookos 'node /app/scripts/validate-k2-deployed.js'  → exit 0 = the K2 chain holds on production
 //
 // Proves the ruled K2 chain against the real production schema and constraints:
 //

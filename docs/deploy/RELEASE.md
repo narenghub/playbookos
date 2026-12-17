@@ -88,7 +88,7 @@ scripts/verify-prod-dump.sh ~/Downloads/<the-backup-file>
 echo $?
 ```
 
-It builds a disposable local database from your backup, runs all 59 migration steps against
+It builds a disposable local database from your backup, runs all 82 migration steps against
 **production's real schema**, and reports what changed. **It cannot reach production** — there is no
 connection string in it and it reads none from the environment.
 
@@ -263,9 +263,14 @@ echo $?
 #    cphi_reconcile_runs records target 'production' with the database identity hash — so a
 #    rehearsal and the real thing stay distinguishable afterwards.
 
-# ── CHECKPOINT 3 — the 54-step migration, as the migrator, app still serving the OLD release.
+# ── CHECKPOINT 3 — the 82-step migration, as the migrator, app still serving the OLD release.
 #    Safe in this order because the schema is additive: the old release runs against it unchanged.
-railway ssh 'node scripts/migrate.js'
+#    ⚠ --service IS NOT OPTIONAL, and the absolute path is not decoration. The CLI's linked
+#      service in this project is POSTGRES, so a bare `railway ssh` opens a shell in the DATABASE
+#      container — where there is no `node` and no `/app`. The error is `node: command not found`,
+#      which reads as a broken deploy and is nothing of the kind. It cost a round of debugging on
+#      2026-11-10 before the PATH (/usr/lib/postgresql/18/bin, no /app) gave it away.
+railway ssh --service playbookos 'node /app/scripts/migrate.js'
 echo $?                            # must be 0, or stop — do NOT merge on a failed migration
 #    ROLLBACK POINT: restore checkpoint 0's dump. Past here, rollback is redeploy-only.
 

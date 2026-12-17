@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ── WHO CAN ADMINISTER THIS SYSTEM ────────────────────────────────────────────
 //
-//   railway ssh 'node scripts/check-admins.js'          → every privileged account
-//   railway ssh 'node scripts/check-admins.js --all'     → every account
+//   railway ssh --service playbookos 'node /app/scripts/check-admins.js'          → every privileged account
+//   railway ssh --service playbookos 'node /app/scripts/check-admins.js --all'     → every account
 //
 // Read-only. Changes nothing.
 //

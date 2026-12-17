@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // ── WHAT IS ACTUALLY IN THESE THREADS ────────────────────────────────────────
 //
-//   railway ssh 'node scripts/cphi-evidence-probe.js'
-//   railway ssh 'node scripts/cphi-evidence-probe.js --supplier=Alivus'
-//   railway ssh 'node scripts/cphi-evidence-probe.js --report=json'
+//   railway ssh --service playbookos 'node /app/scripts/cphi-evidence-probe.js'
+//   railway ssh --service playbookos 'node /app/scripts/cphi-evidence-probe.js --supplier=Alivus'
+//   railway ssh --service playbookos 'node /app/scripts/cphi-evidence-probe.js --report=json'
 //
 // READ-ONLY. No INSERT, UPDATE, DELETE or CREATE. Nothing is sent, no Gmail draft is created, and
 // no file is written to disk — attachments are fetched into memory, identified, and discarded.

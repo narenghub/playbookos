@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ── DRAFT THE ANSWER TO EACH SUPPLIER WHO REPLIED ─────────────────────────────
 //
-//   railway ssh 'node scripts/draft-cphi-replies.js'            → shows what it would draft
-//   railway ssh 'node scripts/draft-cphi-replies.js --execute'   → creates Gmail drafts
+//   railway ssh --service playbookos 'node /app/scripts/draft-cphi-replies.js'            → shows what it would draft
+//   railway ssh --service playbookos 'node /app/scripts/draft-cphi-replies.js --execute'   → creates Gmail drafts
 //
 // ── IT DRAFTS. IT DOES NOT SEND. ─────────────────────────────────────────────
 //

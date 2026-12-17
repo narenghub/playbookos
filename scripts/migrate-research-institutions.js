@@ -23,7 +23,7 @@
 //
 // Run manually:
 //   node scripts/migrate-research-institutions.js
-//   railway ssh 'node scripts/migrate-research-institutions.js'
+//   railway ssh --service playbookos 'node /app/scripts/migrate-research-institutions.js'
 //
 // Manual rollback:
 //   DROP TABLE IF EXISTS research_institutions;

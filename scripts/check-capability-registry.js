@@ -66,7 +66,14 @@ async function main() {
   const q = (sql, p) => client.query(sql, p);
 
   try {
-    await q(`CREATE TABLE companies (id TEXT PRIMARY KEY, slug TEXT, name TEXT, status TEXT, UNIQUE (id, status))`);
+    // `display_name`, not `name`. THIS STUB HAD DRIFTED FROM PRODUCTION: the column was renamed and
+    // the stub kept the old spelling, so a query written against the real schema fails here with
+    // `column "display_name" does not exist` and reads as a defect in the code rather than in the
+    // fixture. The same rename already cost a wasted production run earlier in this work.
+    //
+    // A stub that disagrees with production is worse than no stub — it can pass over a real defect
+    // as readily as it can invent one.
+    await q(`CREATE TABLE companies (id TEXT PRIMARY KEY, slug TEXT, display_name TEXT, status TEXT, UNIQUE (id, status))`);
     await q(`CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT UNIQUE, name TEXT, role TEXT, is_active INT DEFAULT 1)`);
     await q(`CREATE TABLE verified_capabilities (
                id TEXT PRIMARY KEY, company_id TEXT NOT NULL REFERENCES companies(id),
@@ -185,6 +192,54 @@ async function main() {
     else ok(`cro_services reports ${cro.status} — areas are tracked separately from lines`);
     if (g2.filter((x) => x.status === 'NO EVIDENCE').length >= 2) ok('the other areas still report NO EVIDENCE');
     else bad('activating one area covered the others');
+
+    h('5b. A PARTNER\'S ACCREDITATION IS NOT OURS');
+    //
+    // Abiozen's real position: the partner manufacturer holds ISO 17025 and GLP/GCP; Abiozen holds
+    // ISO 9001 and ISO/IEC 27001 and does NOT hold 17025. Recording the partner's accreditation is
+    // CORRECT — responsible_entity exists for exactly that — so this row is truthful and fully
+    // verified. It must still not count as a capability of the bidding entity.
+    //
+    // Before this was fixed, activeCapabilities did not even SELECT responsible_entity, so the
+    // feasibility engine could not tell the two apart and every verified row counted as ours. The
+    // defect needed no false data: a truthful row, a correct schema, and a false conclusion that
+    // would have left as a certification in a federal proposal.
+    const partnerId = 'cap-partner-17025';
+    await q(
+      `INSERT INTO verified_capabilities
+         (id, company_id, kind, code, name, responsible_entity, verification_status,
+          evidence_class, evidence_source, verified_at, verified_by, approval_id,
+          valid_from, business_line)
+       VALUES ($1,$2,'accreditation','ISO17025','ISO/IEC 17025 (partner laboratory)',
+               'Partner Manufacturer Ltd','verified','certification',
+               'partner accreditation certificate on file', NOW(), $3, 'appr-partner-1',
+               '2026-01-01','analytical_services')`,
+      [partnerId, CO, 'naren@abiozen.com']);
+
+    const capsWithPartner = await R.activeCapabilities(q, CO, { today: '2026-11-06' });
+    if (!capsWithPartner.some((c) => c.id === partnerId)) {
+      ok('a verified PARTNER-held accreditation does not reach the qualification engine');
+    } else {
+      bad('a partner\'s accreditation counts as ours',
+        'this is how a truthful row becomes a false certification');
+    }
+
+    // It must not vanish either. The gap report is where a person looks to find out what exists, so
+    // a partner-held certificate has to be visible AND attributed — hidden from both surfaces, it
+    // would send somebody hunting for a certificate already on file.
+    const g2b = await R.gapReport(q, CO, { today: '2026-11-06' });
+    const partnerVisible = JSON.stringify(g2b).includes('Partner Manufacturer Ltd');
+    if (partnerVisible) ok('…but the gap report still shows it, attributed to the partner');
+    else bad('the partner accreditation is invisible in the gap report', 'hidden, not excluded');
+
+    // And asking for it deliberately returns it — the filter is a default, not a prohibition.
+    const asPartner = await R.activeCapabilities(q, CO,
+      { today: '2026-11-06', biddingEntity: 'Partner Manufacturer Ltd' });
+    if (asPartner.some((c) => c.id === partnerId)) {
+      ok('naming the partner as the bidding entity returns its rows — a default, not a prohibition');
+    } else bad('the entity filter cannot be directed', 'it should default, not forbid');
+
+    await q('DELETE FROM verified_capabilities WHERE id = $1', [partnerId]);
 
     h('6. ACTIVATION IS NOT IDEMPOTENT, AND THAT IS DELIBERATE');
     const again = await refused(() => R.activate(q, full));

@@ -5,7 +5,7 @@
 // are deleted in the finally, with a leak check that asserts sitenex_deals is back to 0 and partners
 // back to 1.
 //
-// Run:  railway ssh 'node scripts/verify-partner-deal-scope-live.js'
+// Run:  railway ssh --service playbookos 'node /app/scripts/verify-partner-deal-scope-live.js'
 
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');

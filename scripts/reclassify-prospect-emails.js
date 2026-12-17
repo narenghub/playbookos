@@ -11,7 +11,7 @@
 // its domain are both there — so it needs no HTTP at all. A full re-scan would take another 9 minutes
 // and hit 577 sites again for data we already hold.
 //
-// Run:  railway ssh 'node scripts/reclassify-prospect-emails.js'          (add --commit to write)
+// Run:  railway ssh --service playbookos 'node /app/scripts/reclassify-prospect-emails.js'          (add --commit to write)
 // Dry run by default: it prints what it WOULD change and writes nothing.
 
 const { query } = require('../src/lib/db');

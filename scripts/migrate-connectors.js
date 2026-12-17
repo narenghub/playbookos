@@ -52,6 +52,11 @@ const ROLLBACK_ORDER = [
   // drops anywhere. Listed before source_connectors to keep the file reading children-first.
   'llm_spend_log',
   'psc_award_benchmarks',
+  // source_call_budget references source_connectors and therefore drops before it. Leaving it out
+  // is how this list failed on 2026-12-02: `cannot drop table source_connectors because other
+  // objects depend on it` — the database refusing to let a stale rollback order half-complete, and
+  // leaving the rollback neither done nor undone.
+  'source_call_budget',
   'source_sync_runs', 'source_connectors',
 ];
 

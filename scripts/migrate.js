@@ -133,7 +133,9 @@ async function main() {
   }
 
   if (has('--check')) {
-    const r = await schemaReady.check(q);
+    // release: false — the migrator runs BEFORE any release is cleared, so asking whether this
+    // commit is already cleared would make a correctly migrated database report itself not ready.
+    const r = await schemaReady.check(q, { release: false });
     log(`\n  schema ready: ${r.ready ? 'YES' : 'NO'}`);
     for (const t of r.missingTables) log(`    missing table:  ${t}`);
     for (const c of r.missingColumns) log(`    missing column: ${c}`);
@@ -152,7 +154,7 @@ async function main() {
 
   // Readiness is checked AFTER applying, through the same code boot will run. A migration that
   // reports success while boot would refuse to start is the failure mode worth catching here.
-  const ready = await schemaReady.check(q);
+  const ready = await schemaReady.check(q, { release: false });
 
   log(`\n${bar()}`);
   if (!out.ok) {

@@ -17,7 +17,7 @@
 //
 // Standalone: nothing imports this, so it does NOT run on boot. Run manually:
 //   node scripts/migrate-product-boundary.js
-//   railway ssh 'node scripts/migrate-product-boundary.js'
+//   railway ssh --service playbookos 'node /app/scripts/migrate-product-boundary.js'
 //
 // THE BACKFILL REFUSES TO RUN TWICE. A re-run cannot tell "revoked" from "never granted", so it
 // would silently re-grant a product somebody deliberately took away. That guard is STRUCTURAL, not

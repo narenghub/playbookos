@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ── RUN THE SPAM GATE OVER THE ROWS THAT PREDATE IT ──────────────────────────
 //
-//   railway ssh 'node scripts/backfill-inquiry-spam.js'              # DRY RUN — changes nothing
-//   railway ssh 'node scripts/backfill-inquiry-spam.js --execute'
+//   railway ssh --service playbookos 'node /app/scripts/backfill-inquiry-spam.js'              # DRY RUN — changes nothing
+//   railway ssh --service playbookos 'node /app/scripts/backfill-inquiry-spam.js --execute'
 //
 // ── WHY ──────────────────────────────────────────────────────────────────────
 //

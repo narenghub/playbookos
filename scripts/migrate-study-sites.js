@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ── A TABLE FOR TRIAL SITES ───────────────────────────────────────────────────
 //
-//   railway ssh 'node scripts/migrate-study-sites.js'
+//   railway ssh --service playbookos 'node /app/scripts/migrate-study-sites.js'
 //
 // Re-runnable: CREATE TABLE IF NOT EXISTS / CREATE INDEX IF NOT EXISTS throughout.
 //

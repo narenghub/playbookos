@@ -11,7 +11,7 @@
 //
 // Standalone on purpose: nothing imports it, so it does NOT run on boot. Run manually:
 //   node scripts/migrate-tool-audit.js
-//   railway ssh 'node scripts/migrate-tool-audit.js'
+//   railway ssh --service playbookos 'node /app/scripts/migrate-tool-audit.js'
 //
 // Manual rollback:
 //   DROP TABLE IF EXISTS tool_call_audit;

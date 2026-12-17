@@ -49,16 +49,41 @@ async function authMiddleware(req, res, next) {
   try {
     row = (await query('SELECT role, is_active FROM users WHERE id = $1', [payload.id])).rows[0];
   } catch (e) {
-    // DB UNREACHABLE. Fall back to the token's claims and say so loudly.
+    // DB UNREACHABLE -> 503. AUTHORIZATION THAT CANNOT BE VERIFIED IS NOT GRANTED.
     //
-    // This is the one place in today's work that deliberately fails OPEN, so the reasoning is written
-    // down. Failing closed here logs every user out during a database blip — and during a DB outage no
-    // route can read data anyway, so the exposure is a role change made within the token's remaining
-    // life, during an outage, which is close to nil. Turning a transient blip into a forced re-login for
-    // the whole company is the larger harm.
-    console.error(`[auth] role lookup FAILED for ${payload.id} — falling back to the token's claims: ${e.message}`);
-    req.user = payload;
-    return next();
+    // THIS USED TO FAIL OPEN: `req.user = payload; return next()`. Its written reasoning was that a
+    // forced re-login for the whole company is the larger harm, and that "during a DB outage no route
+    // can read data anyway, so the exposure is close to nil".
+    //
+    // THAT SECOND CLAUSE IS A PREDICTION, NOT A SAFEGUARD — the distinction this repository keeps a
+    // standing rule about, because the one run where the prediction does not hold is the run nobody is
+    // expecting. It is also checkable, and it does not hold:
+    //
+    //   - `role` came from a SEVEN DAY token. A user demoted from super_admin, or deactivated, kept
+    //     every privilege their token was minted with for the rest of that week, for as long as the
+    //     lookup kept throwing. That is precisely the defect this function was written to fix — a
+    //     stale privileged claim outliving a role change — reappearing on the error path.
+    //   - "no route can read data anyway" assumes every protected route reads THIS database on THIS
+    //     pool. A route that writes to a queue, returns a computed or cached result, calls an outside
+    //     API, or uses another pool is unaffected by the outage, and was handed a privileged
+    //     `req.user` to act with.
+    //   - The guard is a `catch` around ONE SELECT, so any throw reaches it: a pool exhausted by one
+    //     slow query, a transient DNS failure, a statement timeout. The open path was reachable while
+    //     the rest of the database worked perfectly.
+    //
+    // A 503 is the honest answer. The request was not refused on its merits and may succeed in a
+    // moment, which is what `Retry-After` says and what separates this from the 401s below — a client
+    // that treats 401 as "log in again" should not be told that by a blip.
+    //
+    // THE ERROR TEXT STAYS IN THE LOG. A pg failure message can carry a host, a port, a database name
+    // or a role name, so the response says only that authorization could not be verified. A caller
+    // learns nothing about the infrastructure from being told to try again.
+    console.error(`[auth] authorization lookup FAILED for ${payload.id} — refusing with 503, NOT falling back to the token's claims: ${e.message}`);
+    res.set('Retry-After', '5');
+    return res.status(503).json({
+      error: 'Service unavailable',
+      because: 'your current role and account status could not be verified just now',
+    });
   }
 
   // The row is gone: the account was deleted while this token was still valid.

@@ -8,6 +8,10 @@ const { capPerCompany, inFlightByDomain, addSequenceContacts, maxPerCompany } = 
 
 const jsonRes = (body, ok = true, status = 200) => ({ ok, status, json: async () => body, text: async () => JSON.stringify(body) });
 
+// These tests are about the per-company CAP, not authorization. Authorization is tested in
+// email-engine-send-gate.test.js; here the gate is stated as allowing so the cap logic is reached.
+const ALLOWED = { deps: { gate: async () => ({ allowed: true }) } };
+
 test('bms.com replay: 413 contacts at one company → only 3 kept', () => {
   const contacts = Array.from({ length: 413 }, (_, i) => ({ id: `b${i}`, email: `p${i}@bms.com` }));
   const { kept, dropped } = capPerCompany(contacts, {}, 3);
@@ -65,7 +69,7 @@ test('addSequenceContacts enrolls only the capped set', async () => {
     throw new Error('unexpected ' + url);
   };
   try {
-    const r = await addSequenceContacts('seq1', 'generic_manufacturer', 'k', fetchFn);
+    const r = await addSequenceContacts('seq1', 'generic_manufacturer', 'k', fetchFn, ALLOWED);
     assert.deepEqual(enrolled, ['c1', 'c2', 'c4']); // old@bms.com already in flight → only 2 more bms
     assert.equal(r.added, 3);
     assert.equal(r.dropped, 1);
@@ -80,7 +84,7 @@ test('fails closed: in-flight lookup error → nobody enrolled', async () => {
     return jsonRes({}, false, 500);
   };
   try {
-    const r = await addSequenceContacts('seq1', 'compounding_pharmacy', 'k', fetchFn);
+    const r = await addSequenceContacts('seq1', 'compounding_pharmacy', 'k', fetchFn, ALLOWED);
     assert.equal(r.added, 0);
     assert.match(r.error, /500/);
     assert.equal(enrollCalled, false);
