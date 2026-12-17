@@ -106,13 +106,87 @@ function rejectForbidden(req, res) {
 // Which company is this mandate for? The same resolver the autonomous employee uses, with the same
 // two refusals: nothing active is a configuration gap, and more than one active company is
 // genuinely ambiguous. Neither is a server error, so both are 409.
-async function resolveCompany(res) {
+// ── WHICH COMPANY AN OPERATOR IS ACTING ON ──────────────────────────────────
+//
+// Workstream A2b. These are ADMIN routes, and that makes them a different question from the agent
+// routes in office-operations.routes.js. An employee knowing which board it works is answered by
+// `agent_company_assignments` — the employee does not choose. An operator acting on a board DOES
+// choose, and the right answer is whichever one they picked. Resolving both with one function is
+// how an agent ends up working a company nobody assigned it, so these two deliberately differ.
+//
+// ── WHY EXPLICIT SELECTION IS OPT-IN AND NOT THE DEFAULT ───────────────────
+//
+// It was written as the default first, and a test caught it inside a minute:
+// *"the import is authorized by the RUN context, never by a company in the body"* went red, because
+// `POST /office/commercial/import-first20` derives its company from the run it opens — the test
+// passes `companyId: 'co-attacker'` specifically to prove a caller-supplied company is ignored.
+// A helper that reads `companyId` for every route silently changed the authorization surface of
+// every route whose company is DERIVED rather than chosen, which is the label-evasion hazard
+// email-gate.js documents: *"`workflow` is a string the caller picks."*
+//
+// So `allowExplicit` defaults to false and is turned on per route, only where an operator genuinely
+// chooses the board — currently the six read-only GETs. A route that derives its company from a run
+// context never sees a caller's, and cannot be made to by adding a parameter.
+//
+// Precedence once it IS enabled, and each step is doing real work:
+//
+//   1. an explicit `companyId` (query or body) — validated as a real, ACTIVE company. An id for a
+//      suspended or archived company is refused by name rather than acted on, because "the row
+//      exists" is not authorization;
+//   2. no id and exactly one active company — that one. This is what keeps today's single-company
+//      deployment behaving EXACTLY as before: every existing caller omits the parameter;
+//   3. no id and several — refused, WITH THE LIST. The previous refusal said only that the choice
+//      was ambiguous, which told an operator they had a problem and not how to resolve it. The list
+//      is also what the company selector reads, so the surface and the API share one source.
+//
+// It never picks between companies, which is the property the sole-company rule had and must keep.
+async function resolveCompany(res, req = null, { allowExplicit = false } = {}) {
+  const asked = allowExplicit && req
+    && ((req.query && req.query.companyId) || (req.body && req.body.companyId));
+
+  if (asked) {
+    let row;
+    try {
+      row = await query(
+        `SELECT id, status, display_name FROM companies WHERE id = $1 OR slug = $1`, [String(asked)]);
+    } catch (e) {
+      res.status(409).json({ ok: false, refusal: 'company_lookup_failed', detail: e.message });
+      return null;
+    }
+    if (!row.rows.length) {
+      res.status(404).json({ ok: false, refusal: 'unknown_company',
+        detail: `no company matches ${JSON.stringify(String(asked))}` });
+      return null;
+    }
+    if (row.rows[0].status !== 'active') {
+      res.status(409).json({ ok: false, refusal: 'company_not_active',
+        detail: `${row.rows[0].display_name} is ${row.rows[0].status}, so work for it is not `
+          + 'authorized' });
+      return null;
+    }
+    return row.rows[0].id;
+  }
+
   const co = await CM.resolveSoleCompanyForAgent({ query });
-  if (co.refusal) {
-    res.status(409).json({ ok: false, refusal: co.refusal, detail: co.detail || null });
+  if (!co.refusal) return co.companyId;
+
+  // Ambiguity is the one refusal an operator can act on directly, so it carries the choices.
+  if (co.refusal === 'ambiguous_company') {
+    let list = [];
+    try {
+      const r = await query(
+        `SELECT id, slug, display_name FROM companies WHERE status = 'active'
+          ORDER BY created_at, id`);
+      list = r.rows;
+    } catch (_) { /* the refusal still stands without the list */ }
+    res.status(409).json({ ok: false, refusal: co.refusal, detail: co.detail || null,
+      companies: list,
+      remedy: 'pass companyId (id or slug) to name the company this action applies to' });
     return null;
   }
-  return co.companyId;
+
+  res.status(409).json({ ok: false, refusal: co.refusal, detail: co.detail || null });
+  return null;
 }
 
 const actorOf = (req) => (req.user && (req.user.email || req.user.id)) || null;
@@ -307,7 +381,7 @@ router.post('/office/mandate/campaigns/:id/prepare-outreach', authMiddleware, ad
 });
 
 router.get('/office/commercial/discovery/candidates', authMiddleware, adminOnly, async (req, res) => {
-  const companyId = await resolveCompany(res);
+  const companyId = await resolveCompany(res, req, { allowExplicit: true });
   if (!companyId) return;
   const raw = Number(req.query && req.query.limit);
   const limit = Number.isInteger(raw) && raw > 0 && raw <= 200 ? raw : 50;
@@ -521,7 +595,7 @@ router.post('/office/mandate/objectives/:id/activate', authMiddleware, adminOnly
 // URL's host measured against the organisation's declared domain. On 2026-12-15 two addresses
 // failed exactly that test (a conference-hosted CV, a journal author-info tab) and were withheld.
 router.get('/office/commercial/first20-preview', authMiddleware, adminOnly, async (req, res) => {
-  const companyId = await resolveCompany(res);
+  const companyId = await resolveCompany(res, req, { allowExplicit: true });
   if (!companyId) return;
   const dataset = String((req.query && req.query.dataset) || 'medchem');
 
@@ -767,7 +841,7 @@ async function workerExecutionStop() {
 // honest signal that the iMac is off, asleep, or not enrolled — reported as silence rather than
 // smoothed into "ok".
 router.get('/office/worker/status', authMiddleware, adminOnly, async (req, res) => {
-  const companyId = await resolveCompany(res);
+  const companyId = await resolveCompany(res, req, { allowExplicit: true });
   if (!companyId) return;
 
   try {
@@ -1394,7 +1468,7 @@ router.post('/office/mandate/supplier-letters', authMiddleware, adminOnly, async
 });
 
 router.get('/office/mandate', authMiddleware, adminOnly, async (req, res) => {
-  const companyId = await resolveCompany(res);
+  const companyId = await resolveCompany(res, req, { allowExplicit: true });
   if (!companyId) return;
   const out = { ok: true, company_id: companyId, objectives: null, campaigns: null,
     expenditure: null, holds: null };
@@ -1630,7 +1704,7 @@ router.get('/office/mandate', authMiddleware, adminOnly, async (req, res) => {
 // would be the first place a float enters a money path, and once it is in, every downstream reader
 // inherits it.
 router.get('/office/commercial/finance', authMiddleware, adminOnly, async (req, res) => {
-  const companyId = await resolveCompany(res);
+  const companyId = await resolveCompany(res, req, { allowExplicit: true });
   if (!companyId) return;
   const ctx = Object.freeze({ companyId });
   const REC = require('../lib/office/commercial-records');
@@ -1687,7 +1761,7 @@ router.get('/office/commercial/finance', authMiddleware, adminOnly, async (req, 
 //
 // READ ONLY. It changes nothing and holds nothing — it reports.
 router.get('/office/commercial/commissioning', authMiddleware, adminOnly, async (req, res) => {
-  const companyId = await resolveCompany(res);
+  const companyId = await resolveCompany(res, req, { allowExplicit: true });
   if (!companyId) return;
 
   const AUT = require('../lib/autonomy');
