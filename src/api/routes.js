@@ -40,7 +40,7 @@ const { checkGrantChange, routeCountsByProduct, describeChange } = require('../l
 const riResolve = require('../lib/agents/research-intelligence/resolve');
 const riOutreach = require('../lib/agents/research-intelligence/outreach');
 const { runReorderAgent, syncBuyersFromOrders, identifyReorderCandidates } = require('../lib/agents/reorder-agent');
-const { receiveInquiry, processInboundReply, generateQuote, escalateToHuman, runInquiryAgent, pollSalesEmailbox, handleAcceptance, markPaymentReceived, getPipeline, handleStripeEvent } = require('../lib/agents/inquiry-agent');
+const { recordInquiry, followUpInquiry, processInboundReply, generateQuote, escalateToHuman, runInquiryAgent, pollSalesEmailbox, handleAcceptance, markPaymentReceived, getPipeline, handleStripeEvent } = require('../lib/agents/inquiry-agent');
 const { getKPIHierarchy, getBottlenecks, getCrossTeamDependencies, calculateKPIScore } = require('../lib/kpi-engine');
 const { runMorningBriefing, runPerformanceCheck, runEscalationCheck } = require('../lib/agents/orchestrator');
 const { sendWhatsApp } = require('../lib/whatsapp');
@@ -2291,7 +2291,13 @@ router.post('/inquiry/receive', async (req, res) => {
   if (!secret) return res.status(503).json({ error: 'PLAYBOOKOS_WEBHOOK_SECRET not configured' });
   if (!provided || provided !== secret) return res.status(401).json({ error: 'Invalid or missing X-PlaybookOS-Secret header' });
   const b = req.body || {};
-  if (!b.buyer_email || !b.molecule_name) return res.status(400).json({ error: 'buyer_email and molecule_name required' });
+  // A molecule OR a message (2026-12-16): storefront contact-form and CRO study requests name no
+  // molecule, and the agent already handles an enquiry that names none (the sales@ mailbox delivers
+  // them that way). An enquiry with neither carries nothing to qualify and is still refused.
+  const hasMessage = typeof b.message === 'string' && b.message.trim().length > 0;
+  if (!b.buyer_email || (!b.molecule_name && !hasMessage)) {
+    return res.status(400).json({ error: 'buyer_email and either molecule_name or message required' });
+  }
   // ── KILL SWITCH — found by the 27 Oct unauthenticated-endpoint sweep ───────
   //
   // This was not in the original P0.2 scope. It returns 202 and then runs receiveInquiry() in the
@@ -2308,16 +2314,41 @@ router.post('/inquiry/receive', async (req, res) => {
     { enquiry: b },
   );
   if (halt) return res.status(503).json(halt);
-  // Respond immediately, then create the inquiry + send the AI first-response in
-  // the background. receiveInquiry does a synchronous Claude call (~10s), so
-  // blocking on it would time out fast callers (e.g. the storefront forward).
-  res.status(202).json({ status: 'accepted' });
-  receiveInquiry({
+  // ── RECORD FIRST, THEN ACKNOWLEDGE (founder directive 2026-12-14 §2) ──────
+  //
+  // The row is written BEFORE the 202, so the acknowledgement means "recorded" — not "will try" —
+  // and a repeat delivery of the same external_ref can be answered as such. Recording is fast (no
+  // model call); the slow AI first response still runs after the response, as before.
+  //
+  //   first delivery            202 {status:'accepted',  inquiry_id}
+  //   same ref, same enquiry    202 {status:'duplicate', inquiry_id}   nothing else runs
+  //   same ref, other enquiry   409                                    nothing is recorded
+  //   could not record          500 -> the storefront outbox retries; the ref makes that safe
+  const externalRef = (b.external_ref == null || b.external_ref === '') ? null : String(b.external_ref);
+  const data = {
     molecule_name: b.molecule_name, cas_number: b.cas_number, buyer_name: b.buyer_name,
     buyer_email: b.buyer_email, buyer_company: b.buyer_company, country: b.country,
     quantity: b.quantity, quantity_unit: b.quantity_unit, intended_use: b.intended_use,
-    message: b.message, source: b.source || 'abiozen_form',
-  }).catch(e => console.error('[inquiry/receive] receiveInquiry failed:', e.message));
+    message: b.message, source: b.source || 'abiozen_form', external_ref: externalRef,
+  };
+  let rec;
+  try {
+    rec = await recordInquiry(data);
+  } catch (e) {
+    if (e && e.status === 400) return res.status(400).json({ error: e.message });
+    console.error('[inquiry/receive] recordInquiry failed:', e && e.message);
+    return res.status(500).json({ error: 'inquiry could not be recorded' });
+  }
+  if (rec.duplicate && rec.conflict.length) {
+    console.error(`[inquiry/receive] external_ref ${externalRef} reused for a different enquiry (${rec.conflict.join(', ')}); inquiry ${rec.id} kept, delivery refused`);
+    return res.status(409).json({ error: 'external_ref already recorded for a different enquiry',
+      inquiry_id: rec.id, fields: rec.conflict });
+  }
+  if (rec.duplicate) return res.status(202).json({ status: 'duplicate', inquiry_id: rec.id });
+  res.status(202).json({ status: 'accepted', inquiry_id: rec.id });
+  if (rec.spam) return;
+  followUpInquiry(rec.id, data, rec)
+    .catch(e => console.error('[inquiry/receive] follow-up failed:', e.message));
 });
 
 // Stripe webhook — verifies the signature against the RAW body (captured in
