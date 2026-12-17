@@ -554,6 +554,72 @@ let server = null;
     ok(`and the ${cycleTaskIds.length} task(s) it queued are removed, so later sections claim their own`);
   } else bad(`${leftOver.n} cycle task(s) survived cleanup`);
 
+  // ── 2d. AN EXPIRED INSTRUCTION IS NOT OFFERED ───────────────────────────
+  //
+  // Owner directive 2026-12-17: stale tasks must not execute when the machine is enrolled. The
+  // hazard is specific and was measured on production the same day: the cycle queues a task, the
+  // run that initiated it is abandoned safe_stale about an hour later, and the task stays PENDING.
+  // Nothing on the claim path looked at its age, so enrolling a worker would have executed it.
+  //
+  // Asserted here rather than in a unit test because the bound lives in the PICK — it is SQL, and a
+  // unit test of a module that builds SQL proves the string, not the behaviour.
+  head('2d. a task past its staleness window is refused, and a fresh one is not');
+
+  const STALE_TYPE = 'synthetic.echo';          // 60-minute window
+  const staleIds = [];
+
+  const staleTask = await LEASES.enqueueTask(
+    { taskType: STALE_TYPE, payload: { why: 'staleness fixture' }, intentKey: 'rt-stale-1' }, deps);
+  staleIds.push(staleTask.taskId);
+  // Backdate past the window. The fixture's own id, never a time range — these run on production.
+  await query(
+    `UPDATE worker_tasks SET created_at = NOW() - INTERVAL '90 minutes' WHERE id = $1`,
+    [staleTask.taskId]);
+
+  const staleClaim = await LEASES.claimTask({ workerId: W.workerId }, deps);
+  if (!staleClaim.ok && staleClaim.code === 'nothing_claimable_stale'
+      && staleClaim.staleBlocked === 1) {
+    ok('a 90-minute-old synthetic.echo (60-minute window) is refused as nothing_claimable_stale');
+  } else {
+    bad('an expired task was not refused by name', JSON.stringify(staleClaim).slice(0, 300));
+  }
+
+  // The bound must be an AGE bound, not a blanket refusal of the type. Without this assertion a
+  // predicate that excluded everything would pass the check above and break the whole queue.
+  const freshTask = await LEASES.enqueueTask(
+    { taskType: STALE_TYPE, payload: { why: 'fresh control' }, intentKey: 'rt-stale-2' }, deps);
+  staleIds.push(freshTask.taskId);
+  const freshClaim = await LEASES.claimTask({ workerId: W.workerId }, deps);
+  if (freshClaim.ok && freshClaim.taskId === freshTask.taskId) {
+    ok('and a freshly queued task of the SAME type is still claimed — an age bound, not a ban');
+  } else {
+    bad('the age bound refused a fresh task of the same type',
+      JSON.stringify(freshClaim).slice(0, 300));
+  }
+
+  // The sweep makes the expired one visible. It must NOT touch the fresh one.
+  const swept = await LEASES.reflectStaleTasks({ limit: 50 }, deps);
+  const sweptIds = swept.moved.map((m) => m.taskId);
+  const staleRow = await one(`SELECT state FROM worker_tasks WHERE id = $1`, [staleTask.taskId]);
+  if (sweptIds.includes(staleTask.taskId) && staleRow.state === 'NEEDS_RESOLUTION') {
+    ok('reflectStaleTasks moved it to NEEDS_RESOLUTION, so it is actionable rather than invisible');
+  } else {
+    bad('the stale task was not moved to NEEDS_RESOLUTION',
+      `state=${staleRow && staleRow.state} swept=${JSON.stringify(sweptIds)}`);
+  }
+  if (!sweptIds.includes(freshTask.taskId)) {
+    ok('and the sweep left the fresh task alone');
+  } else bad('the sweep moved a task that had not expired');
+
+  // Clean up by recorded id, including the lease the fresh claim opened.
+  await query(`DELETE FROM worker_results WHERE task_id = ANY($1)`, [staleIds]);
+  await query(`DELETE FROM worker_tasks WHERE id = ANY($1)`, [staleIds]);
+  const staleLeft = await one(
+    `SELECT COUNT(*)::int AS n FROM worker_tasks WHERE id = ANY($1)`, [staleIds]);
+  if (Number(staleLeft.n) === 0) {
+    ok(`and the ${staleIds.length} staleness fixture(s) are removed`);
+  } else bad(`${staleLeft.n} staleness fixture(s) survived cleanup`);
+
   // ── 3. NO INBOUND SOCKET ────────────────────────────────────────────────
   head('3. the worker opens no listening socket');
   const afterClient = listeningSockets();
