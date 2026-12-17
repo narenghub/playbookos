@@ -805,9 +805,26 @@ async function resolveSoleCompanyForAgent(deps = {}) {
         + 'empty board' };
   }
   if (rows.length > 1) {
+    // ── WHAT THIS MESSAGE USED TO SAY, AND WHY IT WAS CORRECTED ────────────
+    //
+    // It read "there is no agent-to-company mapping". That was true when written and has not been
+    // true since `agent_company_assignments` and `financial-ownership.resolveCompanyForAgent`
+    // landed: a mapping table, an FK to companies, an `active` flag, an idempotent writer and a
+    // resolver that consults the mapping FIRST and falls back here only for an UNMAPPED agent.
+    //
+    // The code was right and the sentence was wrong, which is the more dangerous way round. On
+    // 2026-12-17 this text was read as evidence that the capability did not exist and reported to
+    // the owner as a missing capability, twice, while the capability sat one module away with gate
+    // coverage in check-commercial-chain-db.js. A refusal is the thing an operator reads when they
+    // are already confused; it does not get to describe the system inaccurately.
+    //
+    // So this now says what is actually true: a mapping exists, THIS agent has none, and the fix
+    // is to map it rather than to build anything.
     return { refusal: 'ambiguous_company',
-      detail: `${rows.length} active companies exist and there is no agent-to-company mapping, so `
-        + 'which board this employee may work is UNKNOWN. Refusing rather than picking one.' };
+      detail: `${rows.length} active companies are active and this caller resolved by the `
+        + 'sole-company rule, which cannot choose between them. Map the agent in '
+        + 'agent_company_assignments (financial-ownership.assignAgentToCompany) and resolve through '
+        + 'resolveCompanyForAgent, which honours that mapping. Refusing rather than picking one.' };
   }
   return { companyId: rows[0].id };
 }
