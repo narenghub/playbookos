@@ -56,6 +56,9 @@ const quoteRef = inqId => `QT-${new Date().getUTCFullYear()}-${String(inqId).rep
 // Create a Stripe Payment Link for a one-off charge (the 50% advance). Returns
 // { url, id } or { error }; never throws.
 async function createStripePaymentLink({ amountCents, productName, metadata = {} }) {
+  // Defence in depth (2026-12-16): the switch is checked here too, so no caller — today's or a
+  // future one — can create a live card payment link while card payments are not authorized.
+  if (!cardPaymentLinksEnabled()) return { error: 'card payment links are disabled (PLAYNEXA_CARD_PAYMENT_LINKS)' };
   const key = process.env.STRIPE_SECRET_KEY;
   if (!stripeConfigured()) return { error: 'STRIPE_SECRET_KEY not configured' };
   const form = new URLSearchParams();
@@ -1066,6 +1069,10 @@ async function handleNegotiation(inquiryId, text) {
 // Stage 6 — acceptance: create a Stripe payment link for the 50% advance and send
 // the secure-payment email. Order creation + team notifications happen on the
 // Stripe webhook (confirmPayment) when the payment actually clears.
+// Exactly 'enabled'. Anything else — unset, 'true', '1', a typo — is off: a switch that money moves
+// through fails closed.
+const cardPaymentLinksEnabled = (env = process.env) => env.PLAYNEXA_CARD_PAYMENT_LINKS === 'enabled';
+
 async function handleAcceptance(inquiryId) {
   const inq = (await query('SELECT * FROM inquiries WHERE id=$1', [inquiryId])).rows[0];
   if (!inq) return { error: 'inquiry not found' };
@@ -1079,17 +1086,32 @@ async function handleAcceptance(inquiryId) {
   const ptl = productTypeLabelFor(pricing, inq.molecule_name);
   const qtyStr = `${inq.quantity_requested || ''}${inq.quantity_unit || ''}`;
 
-  // Stripe Payment Link for the 50% advance.
-  const link = await createStripePaymentLink({
-    amountCents: advance * 100,
-    productName: `Abiozen — ${inq.molecule_name} ${qtyStr} — Order ${ref}`,
-    metadata: { inquiry_id: inquiryId, quote_ref: ref, buyer_email: inq.buyer_email || '', molecule_name: inq.molecule_name || '' },
-  });
+  // ── CARD PAYMENT LINKS ARE OFF UNLESS SEPARATELY AUTHORIZED (founder directive 2026-12-16) ──
+  //
+  // A buyer replying "ACCEPTED" used to create a live Stripe Payment Link here automatically, with
+  // PlayNexa's own key — outside Abiozen's card controls (storefront kill switch, pilot buyers and
+  // packs, Stripe business review). No link is created unless PLAYNEXA_CARD_PAYMENT_LINKS is exactly
+  // 'enabled'. Acceptance, the order record, invoicing on payment (markPaymentReceived), non-card
+  // payment collection, reconciliation and fulfilment are unchanged.
+  const cardLinks = cardPaymentLinksEnabled();
+  const link = cardLinks
+    ? await createStripePaymentLink({
+      amountCents: advance * 100,
+      productName: `Abiozen — ${inq.molecule_name} ${qtyStr} — Order ${ref}`,
+      metadata: { inquiry_id: inquiryId, quote_ref: ref, buyer_email: inq.buyer_email || '', molecule_name: inq.molecule_name || '' },
+    })
+    : { url: null, disabled: true };
 
   const orderDetails = `Order details:\n- Molecule: ${inq.molecule_name}${inq.cas_number ? ` (${inq.cas_number})` : ''}\n- Quantity: ${qtyStr}\n- Advance payment (50%): $${advance.toLocaleString()}\n- Balance due before shipment: $${balance.toLocaleString()}\n- Estimated lead time: ${lead} days from payment confirmation`;
-  const security = `Our payment portal is secured by Stripe — your payment information is never stored on our servers. We accept all major credit cards, ACH bank transfer, and wire transfer.`;
+  // Only what is true of the link itself. The old line also promised ACH and wire, which nobody had
+  // configured.
+  const security = 'The payment page is hosted by Stripe; your card details are never stored on our servers.';
   let body, ctaLabel, ctaUrl;
-  if (link.url) {
+  if (!cardLinks) {
+    body = `Dear ${inq.buyer_name || 'Customer'},\n\nThank you for accepting our quotation ${ref}. We will send you a formal invoice for the 50% advance, with payment instructions, so that we can confirm your order.\n\n${orderDetails}\n\nIf you need the invoice addressed to a specific entity or purchase-order number, just reply to this email with the details.\n\nKind regards,\n${REP_NAME}, Abiozen LLC`;
+    ctaLabel = 'Reply to Continue &rarr;';
+    ctaUrl = null;
+  } else if (link.url) {
     body = `Dear ${inq.buyer_name || 'Customer'},\n\nThank you for accepting our quotation. To confirm your order and initiate production, please complete the 50% advance payment via our secure payment portal using the button below.\n\n${orderDetails}\n\n${security}\n\nOnce payment is confirmed, you'll receive an order confirmation within 2 hours and production will begin immediately.\n\nIf you have any questions, just reply to this email.\n\nWarm regards,\n${REP_NAME}\n${REP_TITLE}, Abiozen LLC`;
     ctaLabel = `Pay Now — $${advance.toLocaleString()} &rarr;`;
     ctaUrl = link.url;
@@ -1101,19 +1123,22 @@ async function handleAcceptance(inquiryId) {
   }
   await sendAndLog(inq, { subject: `Payment Instructions — Order ${ref} | Abiozen LLC`, body, productTypeLabel: ptl, ctaLabel, ctaUrl });
 
-  await query(`UPDATE inquiries SET status='payment_link_sent', accepted_at=NOW(), advance_amount=$2, order_value_usd=$3, quote_ref=$4, payment_link_url=$5, updated_at=NOW() WHERE id=$1`,
+  // payment_pending, never payment_link_sent: the email above is only PREPARED (it waits for
+  // approval), so nothing has been sent at this point, and no status may say otherwise.
+  await query(`UPDATE inquiries SET status='payment_pending', accepted_at=NOW(), advance_amount=$2, order_value_usd=$3, quote_ref=$4, payment_link_url=$5, updated_at=NOW() WHERE id=$1`,
     [inquiryId, advance, total, ref, link.url || null]);
 
   // Keep Naresh in the loop that a deal is at the payment stage.
   const naresh = await getNaresh();
   if (naresh.whatsapp_number) await sendWhatsApp(naresh.whatsapp_number,
-    `✅ QUOTE ACCEPTED — ${inq.buyer_name || 'Buyer'} at ${inq.buyer_company || '?'}\nMolecule: ${inq.molecule_name} | Qty: ${qtyStr}\nValue: $${total.toLocaleString()} | Quote ref: ${ref}\nStripe link sent — awaiting 50% advance $${advance.toLocaleString()}${link.error ? `\n⚠️ Stripe link FAILED (${link.error}) — send a link manually` : ''}`,
+    `✅ QUOTE ACCEPTED — ${inq.buyer_name || 'Buyer'} at ${inq.buyer_company || '?'}\nMolecule: ${inq.molecule_name} | Qty: ${qtyStr}\nValue: $${total.toLocaleString()} | Quote ref: ${ref}\n${cardLinks ? (link.url ? 'Card payment link created; email awaiting approval' : `⚠️ Stripe link FAILED (${link.error})`) : 'Card links disabled: invoice the 50% advance'} — awaiting $${advance.toLocaleString()}`,
     { user_id: naresh.id || null, message_type: 'quote_accepted' }).catch(() => {});
 
   await logAgentActivity({ agent_name: AGENT, action_type: 'quote_accepted', user_id: null,
-    reasoning: `Quote accepted: ${inq.buyer_company || inq.buyer_email} — ${inq.molecule_name} ${qtyStr} = $${total.toLocaleString()} (ref ${ref}). Stripe link ${link.url ? 'sent' : 'FAILED: ' + link.error}.`,
-    source_kpi: 'kpi-sg-sales', output_summary: `inquiry=${inquiryId} ref=${ref} total=${total} advance=${advance} stripe=${link.url ? 'ok' : 'err'}` }).catch(() => {});
-  return { accepted: true, ref, total, advance, payment_link: link.url || null, stripe_error: link.error };
+    reasoning: `Quote accepted: ${inq.buyer_company || inq.buyer_email} — ${inq.molecule_name} ${qtyStr} = $${total.toLocaleString()} (ref ${ref}). ${cardLinks ? (link.url ? 'Card payment link created (email awaiting approval).' : 'Card payment link FAILED: ' + link.error) : 'Card payment links disabled; advance to be invoiced.'}`,
+    source_kpi: 'kpi-sg-sales', output_summary: `inquiry=${inquiryId} ref=${ref} total=${total} advance=${advance} card_link=${cardLinks ? (link.url ? 'created' : 'err') : 'disabled'}` }).catch(() => {});
+  return { accepted: true, status: 'payment_pending', ref, total, advance, payment_link: link.url || null,
+    card_links: cardLinks ? 'enabled' : 'disabled', stripe_error: link.error };
 }
 
 // ── Function 4 — generate + send a formal quote ───────────────────────────────
@@ -2179,5 +2204,5 @@ module.exports = {
   // releaseQuote and sendApprovedBuyerEmail are the only functions here that can reach a buyer.
   sendAndLog, buildBuyerEmail, sendApprovedBuyerEmail, releaseQuote, prepareReviewedReply,
   recordDeliveredBuyerEmail, buyerEmailContext, accountableSignatory,
-  quoteTerms, currentQuoteCommercial,
+  quoteTerms, currentQuoteCommercial, cardPaymentLinksEnabled,
 };
