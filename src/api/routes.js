@@ -4999,7 +4999,13 @@ router.post('/research-intelligence/pipeline/run', authMiddleware, adminOnly, as
     const rawMax = parseInt(req.body?.maxStudies);
     const maxStudies = Math.min(20, Math.max(1, Number.isFinite(rawMax) ? rawMax : DP.DEFAULT_MAX_STUDIES));
 
-    const co = await CM.resolveSoleCompanyForAgent({ query });
+    // This route runs ONE named employee's pipeline, so the company is a property of that employee
+    // rather than something the caller picks. resolveCompanyForAgent reads
+    // `agent_company_assignments` first and falls back to the sole-company rule only when the agent
+    // has no mapping, so a single-company deployment is unchanged and a mapped agent keeps working
+    // once a second company is active.
+    const FO = require('../lib/office/financial-ownership');
+    const co = await FO.resolveCompanyForAgent(DP.AGENT, { query });
     if (co.refusal) return res.status(409).json({ api_version: RESEARCH_INTEL_API_VERSION, error: co.refusal, detail: co.detail || null });
 
     // The caller may tighten the fuses but not loosen them: a request asking for more

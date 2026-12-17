@@ -36,14 +36,35 @@ const BRIEFING = require('../lib/office/briefing');
 
 const router = express.Router();
 
+// ── WHICH COMPANY THIS EMPLOYEE WORKS ───────────────────────────────────────
+//
+// Both routes below concern ONE named employee's work — the ABIOZEN AI Commercial Manager — so the
+// company is a property of that employee, not something a caller picks. `resolveCompanyForAgent`
+// consults `agent_company_assignments` first and falls back to the sole-company rule only when the
+// agent has no mapping, so a single-company deployment behaves exactly as before and a mapped agent
+// keeps working once a second company is active.
+//
+// It is deliberately NOT the resolver the admin routes use. An operator choosing which board to act
+// on is a different question from an employee knowing which board it works, and answering both with
+// one resolver is how an agent ends up working a company nobody assigned it.
+const FO = require('../lib/office/financial-ownership');
+
+async function resolveForManager(res) {
+  const co = await FO.resolveCompanyForAgent(CM.AGENT, { query });
+  if (co.refusal) {
+    // 409, not 500: no active company is a configuration gap, an unmapped agent among several is
+    // genuinely ambiguous, and an unreadable mapping is an unestablished authority. None of them is
+    // the employee malfunctioning, and a 500 would say it was.
+    res.status(409).json({ ok: false, refusal: co.refusal, detail: co.detail || null });
+    return null;
+  }
+  return co;
+}
+
 // ── TRIGGER A SHIFT ─────────────────────────────────────────────────────────
 router.post('/office/commercial-manager/run', authMiddleware, adminOnly, async (req, res) => {
-  const co = await CM.resolveSoleCompanyForAgent({ query });
-  if (co.refusal) {
-    // 409, not 500: no active company is a configuration gap and more than one is genuinely
-    // ambiguous. Neither is the employee malfunctioning, and a 500 would say it was.
-    return res.status(409).json({ ok: false, refusal: co.refusal, detail: co.detail || null });
-  }
+  const co = await resolveForManager(res);
+  if (!co) return;
 
   const maxItems = Number.isFinite(Number((req.body || {}).maxItems))
     ? Math.max(1, Math.min(CM.DEFAULT_MAX_ITEMS, Number((req.body || {}).maxItems)))
@@ -78,10 +99,8 @@ router.post('/office/commercial-manager/run', authMiddleware, adminOnly, async (
 
 // ── THE BRIEFING ────────────────────────────────────────────────────────────
 router.get('/office/briefing', authMiddleware, adminOnly, async (req, res) => {
-  const co = await CM.resolveSoleCompanyForAgent({ query });
-  if (co.refusal) {
-    return res.status(409).json({ ok: false, refusal: co.refusal, detail: co.detail || null });
-  }
+  const co = await resolveForManager(res);
+  if (!co) return;
   try {
     const b = await BRIEFING.buildBriefing(Object.freeze({ companyId: co.companyId }), {
       deps: { query },
