@@ -882,9 +882,10 @@ async function executeApprovedSupplierEmail(approvalId, {
 // (workflow legacy-inquiry-buyer-email, agent inquiry-agent), and does so BEFORE the claim: release
 // spends the approval, so a release attempted while stopped must refuse without spending it.
 //
-// QUOTATIONS ARE REFUSED HERE. A payload carrying commercial terms must be re-checked against live
-// pricing before it is released (releaseQuote's currentCommercial). No caller can compute that yet,
-// so releasing one would send a price nobody re-checked. Replies carry no commercial terms.
+// QUOTATIONS (a payload carrying commercial terms) are recomputed from live data with the same
+// arithmetic generateQuote used, refused here if that cannot be done (expired, pricing gone), and
+// then handed to the existing releaseQuote, which compares every approved term with the live ones
+// before its claim, sends, and is the one place the inquiry becomes quote_sent.
 const BUYER_EMAIL_KIND = 'buyer_email';
 const BUYER_EMAIL_WORKFLOW = 'legacy-inquiry-buyer-email';
 const BUYER_EMAIL_AGENT = 'inquiry-agent';
@@ -928,11 +929,8 @@ async function executeApprovedBuyerEmail(approvalId, {
     return { ...report, ok: false, refusal: 'already_claimed', sent: false,
       detail: 'one decision authorises one release; the first attempt\'s outcome is what needs resolving' };
   }
-  if (carriesCommercialTerms(payload)) {
-    return { ...report, ok: false, refusal: 'quotation_release_not_enabled', sent: false,
-      detail: 'this approval carries commercial terms; a quotation is released only after its terms '
-        + 'are re-checked against live pricing, which no release path performs yet. Nothing was claimed.' };
-  }
+  const isQuotation = carriesCommercialTerms(payload);
+  report.quotation = isQuotation;
   if (row.objective_status !== 'active') {
     return { ...report, ok: false, refusal: 'objective_not_active', sent: false,
       detail: `objective ${row.objective_id} is "${row.objective_status}", not active`,
@@ -959,6 +957,70 @@ async function executeApprovedBuyerEmail(approvalId, {
     return { ...report, ok: false, refusal: 'killswitch_unreadable', detail: e.message, claimWritten: false, sent: false };
   }
 
+  // A QUOTATION IS RE-CHECKED AGAINST LIVE DATA BEFORE THE CLAIM. Price row, quantity, CAS
+  // identity, product type, lead time and validity are recomputed exactly as generateQuote computes
+  // them; releaseBuyerEmail compares every field with the approved terms and refuses on any
+  // difference — before claiming, so a moved price does not spend the decision.
+  const agent = (deps && deps.inquiryAgent) || null;
+  let currentCommercial = null;
+  if (isQuotation) {
+    let cur;
+    try {
+      const IA = agent || require('../agents/inquiry-agent');
+      cur = await IA.currentQuoteCommercial(payload.commercial, payload.inquiry_id, { now });
+    } catch (e) {
+      return { ...report, ok: false, refusal: 'quotation_recheck_failed', detail: e && e.message,
+        claimWritten: false, sent: false };
+    }
+    if (!cur || !cur.ok) {
+      return { ...report, ok: false, refusal: (cur && cur.reason) || 'quotation_recheck_failed',
+        detail: (cur && cur.detail) || null, claimWritten: false, sent: false };
+    }
+    currentCommercial = cur.commercial;
+  }
+
+  // A QUOTATION IS SENT BY THE EXISTING releaseQuote, the one place `quote_sent` is written,
+  // after a delivered send and never before. The executor has already refused everything that
+  // must be refused before a claim (status, claim, stops, live re-check); releaseQuote claims,
+  // compares the live terms with the approved ones, sends and advances the inquiry.
+  if (isQuotation) {
+    let q;
+    try {
+      const IA = agent || require('../agents/inquiry-agent');
+      q = await IA.releaseQuote({ approvalId, releasedBy, currentCommercial, ctx }, deps);
+    } catch (e) {
+      return { ...report, ok: false, refusal: 'release_threw', detail: e && e.message, sent: null,
+        knownUnknown: true,
+        note: 'whether the quotation was claimed or sent is unknown and must be established before any further attempt' };
+    }
+    report.providerMessageId = q.providerMessageId || null;
+    if (q.ok === true && q.delivered === true) {
+      return { ...report, ok: true, sent: true, providerAccepted: true, inquiryStatus: q.status || 'quote_sent',
+        note: 'the provider ACCEPTED the quotation. That is not delivery and not acceptance by the buyer.' };
+    }
+    if (!q.released) {
+      return { ...report, ok: false, refusal: q.reason || 'release_refused', detail: q.detail || null,
+        ...(q.changed ? { changed: q.changed } : {}), sent: false };
+    }
+    report.providerPhase = q.phase || null;
+    if (q.phase === 'transport_unknown') {
+      const exId = await fileSendException(ctx, {
+        id: `ex-buyer-send-${approvalId}`, runId: row.run_id, severity: 'critical',
+        reason: `quotation ${approvalId} outcome is UNKNOWN: ${q.error}. It may have been accepted. `
+          + 'NO AUTOMATIC RETRY. A human must establish what the buyer received.',
+      }, deps);
+      return { ...report, ok: false, refusal: 'send_outcome_unknown', detail: q.error,
+        sent: null, providerAccepted: null, knownUnknown: true, exception_id: exId };
+    }
+    const exId = await fileSendException(ctx, {
+      id: `ex-buyer-send-${approvalId}`, runId: row.run_id, severity: 'critical',
+      reason: `quotation ${approvalId} DEFINITIVELY FAILED (${q.phase}): ${q.error}. The approval stays `
+        + 'spent. NO AUTOMATIC RETRY.',
+    }, deps);
+    return { ...report, ok: false, refusal: 'send_failed_definitively', detail: q.error,
+      sent: false, exception_id: exId };
+  }
+
   let rel;
   try {
     rel = await release(ctx, { approvalId, releasedBy, now }, deps);
@@ -967,7 +1029,8 @@ async function executeApprovedBuyerEmail(approvalId, {
       note: 'whether the claim was written is unknown and must be established before any further attempt' };
   }
   if (!rel.released) {
-    return { ...report, ok: false, refusal: rel.reason, detail: rel.detail || null, sent: false };
+    return { ...report, ok: false, refusal: rel.reason, detail: rel.detail || null,
+      ...(rel.changed ? { changed: rel.changed } : {}), sent: false };
   }
   report.releaseClaimedBy = releasedBy;
 

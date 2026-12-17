@@ -130,11 +130,27 @@ const NOT_REQUIRED_TABLES = Object.freeze([
   // verified check that the table is present on both databases, not an assumption made inside a
   // release candidate. That check is a release-coordinator decision, and this comment is the
   // record that it is outstanding.
+  // office_budget_exceptions (B2.5a) sits with them, and its absence fails in the SAFE direction:
+  // activeBudgetException throws rather than returning null, and the initiator treats an unreadable
+  // exception as NOT an exception — so an objective with no finite budget is SKIPPED rather than
+  // funded. A database without the table starts, serves, and initiates less work, which is the
+  // direction a missing authorization record should err in.
+  'office_budget_exceptions',
   'office_cost_ledger', 'office_approvals', 'office_exceptions', 'office_outcomes',
   'office_assignments', 'office_appointments', 'office_workforce', 'research_prospects',
   // Agent coordination. A missing claim table stops work being claimed; it does not stop the
   // server answering, and the shell does not read it on page load.
   'office_agent_sessions', 'office_work_claims', 'office_work_events',
+  // Persistent agent memory (src/lib/office/memory.js), registered in the chain 2026-12-16. NOT
+  // required to serve: nothing on the serving path reads it, and the one writer — the worker result
+  // route — is deliberately non-fatal, so a database without it answers every request and records
+  // every result. What is lost is the office's recollection of what was done, which is a degraded
+  // capability rather than a dead server.
+  //
+  // Classified here rather than in REQUIRED_TABLES because the test is "can the application serve
+  // without it", not "do we want it". Promoting it would make boot refuse on a database where the
+  // memory step has not yet run, which is exactly the sequence a first deploy goes through.
+  'agent_memory',
   // Autonomy policy. The stop controls read these, and their absence is reported by the advisory
   // rows rather than by refusing to boot — deliberately: a server that will not start cannot be
   // told to stop, so the kill switch must not depend on its own table being present.
@@ -175,6 +191,11 @@ const REQUIRED_COLUMNS = Object.freeze([
   // readiness check that lists only the newest release's columns will keep being surprised by the
   // one before it, so a column the application cannot run without belongs here whatever its age.
   ['outreach', 'partner_id'],
+  // inquiries.external_ref — 2026-12-14. /api/inquiry/receive writes it on every storefront
+  // delivery; without it (and the partial unique index created in the same migration step) every
+  // storefront enquiry would 500. The storefront retries a 500, so nothing is lost, but nothing
+  // arrives either.
+  ['inquiries', 'external_ref'],
 ]);
 
 // ── A CHECK CONSTRAINT IS THE THIRD WAY A MIGRATION APPLIES ONLY PARTLY ─────
@@ -479,5 +500,11 @@ async function assertReadyOrExit(q, { log = console.log, err = console.error, ex
   return r;
 }
 
-module.exports = { check, assertReadyOrExit, REQUIRED_TABLES, NOT_REQUIRED_TABLES, REQUIRED_COLUMNS,
-  REQUIRED_CHECK_VALUES, REQUIRED_TRIGGERS, ADVISORY_ROWS };
+// `checkRelease` is exported so a SECOND entry point can reuse this clearance rule rather than
+// restate it. scripts/worker-api-server.js runs in its own process and needs the same answer, and
+// the thing that must not be duplicated is the IDENTITY rule: on Railway, with no commit identity,
+// the verdict is refusal — a copy of that logic is a second place for it to drift out of agreement
+// with this one. Reading it needs SELECT on release_migrations and nothing more, so an entry point
+// that holds no migration credential can still ask.
+module.exports = { check, checkRelease, assertReadyOrExit, REQUIRED_TABLES, NOT_REQUIRED_TABLES,
+  REQUIRED_COLUMNS, REQUIRED_CHECK_VALUES, REQUIRED_TRIGGERS, ADVISORY_ROWS };

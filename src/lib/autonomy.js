@@ -51,7 +51,23 @@ const SCOPE_TYPES = ['global', 'company', 'agent', 'workflow', 'capability'];
 // Stable capability identifiers, not implementation function names. Reserved but NOT implemented in
 // P0.2: deployment.execute, quote.send, payment.execute, external.post. The namespace is preserved
 // so adding one later is a row, not a migration.
-const CAPABILITIES = ['email.send', 'whatsapp.send', 'llm.call'];
+// `worker.execute` — the capability the macOS worker acts under (M7.1, ported 2026-12-16). It is
+// DELIBERATELY separate from the reserved `deployment.execute`: running a bounded worker task must
+// never implicitly grant permission to deploy software. The two are never aliased and never
+// collapsed for convenience; src/lib/worker/auth.js throws outright if asked to act under the
+// latter, rather than absorbing it as a routine denial.
+//
+// Adding the name HERE is what makes a stop on it expressible. src/lib/worker/auth.js, leases.js and
+// identity-schema.js all already pass 'worker.execute', and matchStop() matches a capability stop
+// against that string — so before this registration a `capability:worker.execute` stop could not be
+// created at all, and the kill switch for the execution node read as protection while halting
+// nothing. That is the same defect shape as a guard whose field never existed.
+//
+// It is NOT added to autonomy-policy's AUTHORIZABLE_CAPABILITIES, and that asymmetry is the point:
+// a STOP on worker execution should always be available, while a standing policy granting an agent
+// unattended worker execution is a materially larger authorization than one granting an email, and
+// belongs to a separate decision rather than arriving as a side effect of making the stop work.
+const CAPABILITIES = ['email.send', 'whatsapp.send', 'llm.call', 'worker.execute'];
 
 const TTL_CONSEQUENTIAL_MS = 1000;
 const TTL_READONLY_MS = 15000;
@@ -474,6 +490,17 @@ const CRON_SCOPES = {
   // and only a global or workflow stop halts it. Registered here so scopesForCron() returns real
   // scopes AND so K8 accepts `workflow=quarter-hourly-office-recovery` as a stoppable target.
   'quarter-hourly-office-recovery':          { company: null,      agent: null },
+  // The autonomous worker cycle and its memory reconciliation (2026-12-16). company is null and the
+  // agent is 'office-initiator' for the reason the initiator itself gives: it checks each company's
+  // stop before opening a run, so a stop on Abiozen halts Abiozen's initiations and leaves the
+  // others running, while one agent stop reaches the whole sweep at once.
+  'office-worker-cycle':                     { company: null,      agent: 'office-initiator' },
+  // Reconciliation is a SEPARATE agent on purpose, not tidiness. It repairs the record of work that
+  // has already finished, so halting new initiation must not also halt the thing that keeps the
+  // ledger honest — and the reverse. It is also deliberately NOT gated on capability:worker.execute
+  // for the same reason: after a halt is exactly when you want the outcome record correct, and a
+  // stop that froze repair would leave a known-wrong ledger with no way to fix it.
+  'office-memory-reconcile':                 { company: null,      agent: 'office-reconciler' },
   // R1 reconciliation. Platform-level like the reaper: reporting unresolved external attempts
   // belongs to no one business, and an operator halting Abiozen should not blind the channel that
   // says which supplier correspondence is in an unknown state.

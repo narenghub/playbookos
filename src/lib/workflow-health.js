@@ -62,6 +62,20 @@ const EXPECTED_INTERVAL_MINUTES = Object.freeze({
   'hourly-25-cphi-reply-sync': 60,                // 25 * * * *
   'hourly-45-inquiry-poll': 60,                   // 45 * * * *
   'hourly-send-reconciliation': 60,               // 41 * * * *
+  // The autonomous worker cycle, '20 * * * *', and its reconciliation, '50 * * * *'. Hourly is the
+  // cadence even though the cycle's intent key is a BUSINESS DAY slot: most firings correctly
+  // decline as duplicates and say so, so "it queued nothing" is its NORMAL state and cannot by
+  // itself distinguish a healthy quiet loop from a schedule that died in December. That is the
+  // whole reason a cadence is declared here rather than inferred from activity.
+  //
+  // BOTH ARE ENV-GATED on WORKER_CYCLE_ACTIVATED=1, and declaring them anyway is the established
+  // pattern — 'commercial-discovery-daily' below is gated the same way. State the cost plainly:
+  // while the gate is unset, staleWorkflows reports both as noRecordAtAll, because a declared
+  // workflow with no rows is indistinguishable from one that never ran. That is accepted here for
+  // the same reason it is accepted there — the alternative is a scheduled cron whose absence can
+  // never be reported, which is the failure this registry exists to prevent.
+  'office-worker-cycle': 60,                      // 20 * * * *
+  'office-memory-reconcile': 60,                  // 50 * * * *
   // The employee's shift fires every third hour, so 180 is the cadence and anything past it means
   // the employee has stopped working. 180 and not 240: a stale window wider than the interval
   // cannot distinguish "one shift was missed" from "the schedule is dead", and an employee that

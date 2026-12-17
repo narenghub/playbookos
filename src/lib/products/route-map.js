@@ -236,6 +236,13 @@ const INTERNAL = [
   // Read-only evidence behind the founder's activation decision: recipients, their source URLs,
   // the approved content and what stays held. Writes nothing.
   'GET /api/office/commercial/first20-preview',
+  // The execution node. 'internal' and not a product: enrolling a machine and assigning it work is
+  // founder authority over the workforce, and a partner account holding any product tier must not
+  // reach it. The task surface itself is company-scoped — enqueueTask validates the company and
+  // refuses an inactive one — but that is isolation WITHIN the boundary, not the boundary.
+  'GET /api/office/worker/status',
+  'POST /api/office/worker/enrollment-token',
+  'POST /api/office/worker/tasks',
   'POST /api/office/commercial/import-first20',
   'POST /api/office/commercial/attest-first20',
   'POST /api/office/commercial/discovery/run',

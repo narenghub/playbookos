@@ -698,6 +698,328 @@ router.post('/office/mandate/objectives/:id/release-mode', authMiddleware, admin
 //
 // Deliberately NOT a second activation door: 'active' is refused here, so turning work ON stays
 // the one route that says so in its own name and in its own note.
+// ── THE EXECUTION NODE, REACHABLE FROM THE APPLICATION ─────────────────────
+//
+// Three routes, added 2026-12-16 with the worker port. They exist because two links of the
+// acceptance chain — Cloud Office → AI employee → assigned task → iMac worker → outcome — had no
+// surface at all, and one of them had no CALLER at all.
+//
+// 1. `enqueueTask` was called from nowhere in the application. Measured: every caller in the
+//    repository was a check script. So the worker would have enrolled, authenticated, polled, and
+//    found an empty queue for ever — the chain broken at its first hop, with every individual
+//    component passing its own tests. A worker that cannot be given work is not an execution node.
+//
+// 2. Minting an enrollment token was a library call and a CLI wrapper. The standing instruction is
+//    that authenticated founder actions belong in the application's own interface — not DevTools,
+//    not SQL, not a console command relayed through a conversation. Enrolling the office iMac is
+//    exactly such an action, so it is a button.
+//
+// WHAT THESE ROUTES DELIBERATELY DO NOT DO
+//
+// They do not mount the worker API. server.js still names neither `worker.routes` nor
+// `createWorkerRouter`, which `scripts/check-worker-api-db.js` asserts by reading the file — the
+// API is served by scripts/worker-api-server.js as a separate service. These routes only ENQUEUE
+// into the task table and MINT identities; they never hand out work themselves.
+//
+// They also do not widen what a worker may run. The enqueue allowlist is COMPUTED from
+// task-types.js rather than written out here, so a type added there with `readOnly: false` cannot
+// arrive in this surface by someone forgetting that this list exists.
+
+const WORKER_IDENTITY = require('../lib/worker/identity');
+const WORKER_LEASES = require('../lib/worker/leases');
+const WORKER_TYPES = require('../lib/worker/task-types');
+
+// `synthetic.crash_test` is excluded by name and everything else is excluded by PROPERTY. The crash
+// test SIGKILLs the worker while it holds a lease — a development instrument for proving lease
+// recovery, never a thing to offer on a founder's console. The rest of the exclusion is
+// `readOnly === true`, read from the registry, so `proposal.draft_once` (readOnly: false) stays out
+// without being mentioned, and so does anything added later that writes.
+const ENQUEUEABLE = Object.freeze(
+  Object.entries(WORKER_TYPES.TASK_TYPES)
+    .filter(([name, d]) => d.readOnly === true && name !== 'synthetic.crash_test')
+    .map(([name]) => name)
+    .sort(),
+);
+
+/**
+ * Is worker execution stopped? Returns the stop row, or `{ unknown: true }`.
+ *
+ * Read as CONSEQUENTIAL, which matters: a capability stop matches read-only paths too, and this is
+ * the stricter read with the 1-second TTL. An unreadable stop table is NOT treated as "not
+ * stopped" — the caller below refuses on `unknown`, because the whole point of a kill switch is
+ * that uncertainty about it resolves towards halting.
+ */
+async function workerExecutionStop() {
+  try {
+    const row = await autonomy.checkStopped(
+      { capability: 'worker.execute' }, { consequential: true, deps: { query } },
+    );
+    return row || null;
+  } catch (e) {
+    return { unknown: true, error: e.message };
+  }
+}
+
+// ── 1. WHAT THE EXECUTION NODE IS DOING ────────────────────────────────────
+//
+// Read-only. Enrolled workers, whether each has been seen recently, the task backlog, and whether
+// execution is stopped. `last_seen_at` is the heartbeat the worker writes, so silence here is the
+// honest signal that the iMac is off, asleep, or not enrolled — reported as silence rather than
+// smoothed into "ok".
+router.get('/office/worker/status', authMiddleware, adminOnly, async (req, res) => {
+  const companyId = await resolveCompany(res);
+  if (!companyId) return;
+
+  try {
+    const [workers, counts, pending, stop] = await Promise.all([
+      WORKER_IDENTITY.listWorkers({ includeRevoked: true }, { query }),
+      WORKER_LEASES.taskStateCounts({ companyId }, { query }).catch(() => ({})),
+      WORKER_LEASES.pendingTaskTypes({ companyId }, { query }).catch(() => []),
+      workerExecutionStop(),
+    ]);
+
+    const now = Date.now();
+    const SILENT_AFTER_MS = 10 * 60 * 1000;
+    const shaped = workers.map((w) => {
+      const seen = w.last_seen_at ? new Date(w.last_seen_at).getTime() : null;
+      return {
+        id: w.id,
+        label: w.label,
+        capabilities: w.capabilities,
+        enrolled_at: w.enrolled_at,
+        last_seen_at: w.last_seen_at,
+        revoked_at: w.revoked_at,
+        revoked_reason: w.revoked_reason,
+        // Three states, not two. "never" is not the same as "silent": one has never connected and
+        // the other has stopped, and they call for different actions.
+        liveness: w.revoked_at ? 'revoked'
+          : seen === null ? 'never_connected'
+            : (now - seen) > SILENT_AFTER_MS ? 'silent' : 'current',
+      };
+    });
+
+    return res.json({
+      ok: true,
+      company_id: companyId,
+      workers: shaped,
+      live_workers: shaped.filter((w) => !w.revoked_at).length,
+      tasks: counts,
+      pending_by_type: pending,
+      enqueueable_task_types: ENQUEUEABLE,
+      execution_stop: stop && stop.unknown
+        ? { stopped: null, detail: `the stop table could not be read (${stop.error})` }
+        : stop
+          ? { stopped: true, by: `${stop.scope_type}:${stop.scope_key}`, reason: stop.reason }
+          : { stopped: false, by: null },
+    });
+  } catch (e) {
+    return res.status(500).json({ ok: false, code: 'worker_status_failed', error: e.message });
+  }
+});
+
+// ── 2. ENROL THE OFFICE iMAC ───────────────────────────────────────────────
+//
+// Mints a single-use enrollment token. The TOKEN IS RETURNED EXACTLY ONCE and is never stored in
+// readable form, never logged, and never written to an audit row — `createEnrollmentToken` keeps
+// only a hash, and `consumeEnrollmentToken` is arbitrated by Postgres so a second use loses.
+//
+// `syntheticOnly` defaults to TRUE in the library on purpose: an operator who says nothing about
+// isolation gets the restricted answer. Widening to a worker that may touch real company data has
+// to be typed, and it is recorded with its reason.
+router.post('/office/worker/enrollment-token', authMiddleware, adminOnly, async (req, res) => {
+  const actor = actorOf(req);
+  if (!actor) return res.status(401).json({ ok: false, code: 'no_authenticated_actor' });
+
+  const label = String((req.body && req.body.label) || '').trim();
+  if (!label) {
+    return res.status(400).json({ ok: false, code: 'label_required',
+      detail: 'an enrollment token needs a label — it is how this machine is identified afterwards' });
+  }
+  const reason = String((req.body && req.body.reason) || '').trim();
+  if (reason.length < 10) {
+    return res.status(400).json({ ok: false, code: 'reason_required',
+      detail: 'a reason of at least 10 characters is required: enrolling an execution node is an '
+        + 'authorization, and the audit row is the only place its author is recorded' });
+  }
+  // Only the literal boolean widens. A truthy value must not be able to unrestrict a worker.
+  const syntheticOnly = req.body && req.body.synthetic_only === false ? false : true;
+
+  try {
+    const minted = await WORKER_IDENTITY.createEnrollmentToken({
+      label, createdBy: actor, syntheticOnly,
+    }, { query });
+
+    // Awaited, and a failure FAILS THE REQUEST — but the identity already exists at this point, so
+    // the response says so explicitly rather than implying nothing happened. An enrollment token
+    // with no recorded author is the thing this must never produce silently.
+    try {
+      await autonomy.recordAutonomyDecision({
+        action: 'WORKER_ENROLLMENT_TOKEN_MINTED',
+        scopeType: 'capability',
+        scopeKey: 'worker.execute',
+        reason,
+        actor,
+        detail: { label, synthetic_only: syntheticOnly, expires_at: minted.expiresAt || null },
+        deps: { query },
+      });
+    } catch (e) {
+      return res.status(500).json({ ok: false, code: 'decision_not_recorded',
+        detail: `an enrollment token was minted for '${label}' but the audit row could not be `
+          + `written (${e.message}). Revoke it and mint again rather than enrolling against an `
+          + 'unrecorded authorization.' });
+    }
+
+    return res.json({
+      ok: true,
+      // The one and only time this value is returned. It is not re-readable from any route.
+      enrollment_token: minted.token,
+      label,
+      synthetic_only: syntheticOnly,
+      expires_at: minted.expiresAt || null,
+      next_step: 'Run `workerctl enroll` in the worker account\'s own login session on the iMac. '
+        + 'The credential goes into that account\'s login Keychain, which is why it cannot be done '
+        + 'remotely from here.',
+      note: 'This token is single-use and is shown once. It is not stored in readable form.',
+    });
+  } catch (e) {
+    return res.status(500).json({ ok: false, code: 'enrollment_token_failed', error: e.message });
+  }
+});
+
+// ── 3. ASSIGN WORK TO THE EXECUTION NODE ───────────────────────────────────
+//
+// The missing first hop. Enqueues one task for one company; the worker claims it on its next poll.
+//
+// This route REFUSES while worker execution is stopped, including when the stop table cannot be
+// read. The worker API re-checks the stop at claim, at every heartbeat and at result acceptance, so
+// a task enqueued now could not execute under a stop anyway — but queueing work during a halt and
+// having it run the moment the halt lifts is not what a kill switch should mean, and `unknown` is a
+// refusal rather than permission.
+router.post('/office/worker/tasks', authMiddleware, adminOnly, async (req, res) => {
+  const actor = actorOf(req);
+  if (!actor) return res.status(401).json({ ok: false, code: 'no_authenticated_actor' });
+  const companyId = await resolveCompany(res);
+  if (!companyId) return;
+
+  const taskType = String((req.body && req.body.task_type) || '').trim();
+  if (!ENQUEUEABLE.includes(taskType)) {
+    return res.status(400).json({ ok: false, code: 'task_type_not_assignable',
+      detail: `'${taskType}' is not assignable from this surface`,
+      assignable: ENQUEUEABLE });
+  }
+  const reason = String((req.body && req.body.reason) || '').trim();
+  if (reason.length < 10) {
+    return res.status(400).json({ ok: false, code: 'reason_required',
+      detail: 'a reason of at least 10 characters is required: this assigns executable work' });
+  }
+
+  const stop = await workerExecutionStop();
+  if (stop && stop.unknown) {
+    return res.status(503).json({ ok: false, code: 'stop_state_unknown',
+      detail: `whether worker execution is stopped could not be established (${stop.error}). `
+        + 'Refusing: uncertainty about a kill switch resolves towards halting, not towards work.' });
+  }
+  if (stop) {
+    return res.status(409).json({ ok: false, code: 'worker_execution_stopped',
+      stopped_by: `${stop.scope_type}:${stop.scope_key}`, reason: stop.reason,
+      detail: 'worker execution is stopped, so no new work is assigned to the execution node' });
+  }
+
+  // ── WHICH OBJECTIVE THIS WORK BELONGS TO ─────────────────────────────────
+  //
+  // Owner decision 2026-12-16: a business task belongs to an authorized company AND objective, and
+  // enqueueTask now refuses a company without one. So the objective is resolved here rather than
+  // left to fail downstream with a message about a foreign key.
+  //
+  // Named explicitly when the caller names it; otherwise the company's single ACTIVE objective. If
+  // several are active the caller must choose — guessing which objective a piece of work belongs to
+  // is the kind of silent attribution that makes an audit trail worthless.
+  let objectiveId = String((req.body && req.body.objective_id) || '').trim() || null;
+  if (!objectiveId) {
+    let actives;
+    try {
+      // Through the accessor, never a predicate here. check-office-scope-discipline.js caught the
+      // first version of this asking `objectives` directly, and it was right to: company scoping
+      // lives in one file so that it cannot be forgotten at one call site out of many.
+      actives = await scope.activeObjectivesForCompany({ companyId }, { query });
+    } catch (e) {
+      return res.status(500).json({ ok: false, code: 'objectives_unreadable', error: e.message });
+    }
+    if (actives.length === 0) {
+      return res.status(409).json({ ok: false, code: 'no_active_objective',
+        detail: 'this company has no ACTIVE objective, so there is nothing for a task to belong to. '
+          + 'Activate an objective first — a draft or paused objective is not a licence to execute.' });
+    }
+    if (actives.length > 1) {
+      return res.status(409).json({ ok: false, code: 'objective_ambiguous',
+        detail: `${actives.length} objectives are active; name one as objective_id so the work is `
+          + 'attributed to the objective it actually belongs to',
+        objectives: actives.map((o) => ({ id: o.id, objective: o.objective })) });
+    }
+    objectiveId = actives[0].id;
+  }
+
+  try {
+    // The intent key is the task's identity for run arbitration, so it carries the actor and a
+    // random suffix: two assignments of the same type for the same company are different intents,
+    // while a double-submitted form is not silently duplicated into two runs.
+    const intentKey = `office-mandate:${taskType}:${companyId}:${crypto.randomBytes(8).toString('hex')}`;
+    const out = await WORKER_LEASES.enqueueTask({
+      taskType,
+      payload: (req.body && req.body.payload && typeof req.body.payload === 'object')
+        ? req.body.payload : {},
+      intentKey,
+      companyId,
+      objectiveId,
+      workflow: 'office-mandate',
+      createdBy: actor,
+    }, { query });
+
+    // enqueueTask REFUSES rather than throwing — an unverifiable or inactive company, an unknown
+    // type, a duplicate intent. A refusal is a 409, not a 500: nothing broke.
+    //
+    // The shape is `{ ok: false, code, detail }`, from leases.js's own `refuse()`. An earlier draft
+    // of this route tested `out.refused`, a field that function never sets — so every refusal would
+    // have been reported to the founder as a successful assignment, with the company check, the
+    // active-company guard and the duplicate-intent guard all silently discarded. That is the
+    // defect shape this engagement keeps finding, and it was found here by reading the function
+    // rather than by trusting the field name.
+    if (out && out.ok === false) {
+      return res.status(409).json({ ok: false, code: out.code, detail: out.detail || null });
+    }
+
+    try {
+      await autonomy.recordAutonomyDecision({
+        action: 'WORKER_TASK_ASSIGNED',
+        scopeType: 'capability',
+        scopeKey: 'worker.execute',
+        reason,
+        actor,
+        detail: { task_type: taskType, company_id: companyId, objective_id: objectiveId,
+          task_id: (out && out.taskId) || null },
+        deps: { query },
+      });
+    } catch (_) {
+      // Deliberately NOT fatal here, and the asymmetry with the mint above is considered. A task is
+      // revocable — it can be cancelled, and `worker_tasks` records its own creator and type — so a
+      // missing audit row is a gap in the narrative, not an unattributable grant of authority. An
+      // enrollment token is not revocable in the same sense: it becomes a credential.
+    }
+
+    return res.json({
+      ok: true,
+      task: out,
+      company_id: companyId,
+      assigned_by: actor,
+      objective_id: objectiveId,
+      note: 'Queued. The worker claims it on its next poll; nothing here hands out work. If no '
+        + 'worker is current, this task waits rather than failing — check /office/worker/status.',
+    });
+  } catch (e) {
+    return res.status(500).json({ ok: false, code: 'task_assign_failed', error: e.message });
+  }
+});
+
 const CEO_STATUSES = Object.freeze(['paused', 'draft', 'met', 'missed', 'cancelled']);
 
 router.post('/office/mandate/objectives/:id/status', authMiddleware, adminOnly, async (req, res) => {

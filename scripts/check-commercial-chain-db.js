@@ -363,6 +363,66 @@ async function main() {
     await q(`DELETE FROM inquiries WHERE id = $1`, [INQ]);
   }
 
+  // ── 9b. ACCEPTANCE WITH CARD PAYMENT LINKS DISABLED (founder directive 2026-12-16) ──
+  //
+  // A buyer's "ACCEPTED" used to create a live Stripe Payment Link with PlayNexa's own key,
+  // outside Abiozen's card controls, and to mark the inquiry payment_link_sent before any email
+  // left. With the switch off (its default): no Stripe call at all, an honest payment_pending, and
+  // the order still proceeds through a recorded non-card payment to invoice and production.
+  {
+    const INQ2 = 'inq-chain-check-accept';
+    const QREF2 = 'ABZ-Q-2026-0091';
+    await q(`INSERT INTO inquiries (id, buyer_email, buyer_company, buyer_name, molecule_name,
+               quantity_requested, quantity_unit, order_value_usd, quote_ref, status, source)
+             VALUES ($1,'buyer@lab.example','Example Lab','B Buyer','C13-Glucose',
+               1,'kg',4000,$2,'quote_sent','manual') ON CONFLICT (id) DO NOTHING`, [INQ2, QREF2]);
+    const AG = require('../src/lib/agents/inquiry-agent');
+    const savedFetch = global.fetch;
+    const savedKey = process.env.STRIPE_SECRET_KEY;
+    const savedSwitch = process.env.PLAYNEXA_CARD_PAYMENT_LINKS;
+    const stripeCalls = [];
+    global.fetch = async (url, opts) => {
+      if (String(url).includes('api.stripe.com')) { stripeCalls.push(String(url)); throw new Error('stripe must not be called'); }
+      return savedFetch(url, opts);
+    };
+    process.env.STRIPE_SECRET_KEY = 'sk_test_check_only_not_a_real_key';   // configured, so only the switch stops it
+    delete process.env.PLAYNEXA_CARD_PAYMENT_LINKS;
+    try {
+      const acc = await AG.handleAcceptance(INQ2);
+      const row = (await q(`SELECT status, payment_link_url, advance_amount FROM inquiries WHERE id=$1`, [INQ2])).rows[0];
+      if (stripeCalls.length === 0) ok('acceptance with card links disabled makes NO Stripe call, even with a key configured');
+      else bad(`acceptance called Stripe: ${JSON.stringify(stripeCalls)}`);
+      if (acc && acc.accepted && acc.card_links === 'disabled' && acc.payment_link === null) {
+        ok('acceptance is still recorded: accepted, card links reported as disabled, no link');
+      } else bad(`handleAcceptance returned ${JSON.stringify(acc)}`);
+      if (row && row.status === 'payment_pending' && row.payment_link_url === null && Number(row.advance_amount) === 2000) {
+        ok('the inquiry is payment_pending with the 50% advance recorded — never payment_link_sent');
+      } else bad(`inquiry after acceptance: ${JSON.stringify(row)}`);
+      const direct = await AG.createStripePaymentLink({ amountCents: 100, productName: 'x' });
+      if (direct && direct.error && /disabled/.test(direct.error) && stripeCalls.length === 0) {
+        ok('createStripePaymentLink itself refuses while the switch is off — no caller can bypass it');
+      } else bad(`createStripePaymentLink with the switch off returned ${JSON.stringify(direct)}`);
+      process.env.PLAYNEXA_CARD_PAYMENT_LINKS = 'true';      // not the exact word: still off
+      const near = await AG.createStripePaymentLink({ amountCents: 100, productName: 'x' });
+      if (near && near.error && stripeCalls.length === 0) ok("a near-miss value ('true') does not turn card links on");
+      else bad(`'true' enabled card links: ${JSON.stringify(near)}`);
+      delete process.env.PLAYNEXA_CARD_PAYMENT_LINKS;
+
+      // The order still proceeds: a recorded non-card payment raises the invoice and starts production.
+      const paid = await AG.markPaymentReceived(INQ2, { amount: 2000 });
+      const after = (await q(`SELECT status FROM inquiries WHERE id=$1`, [INQ2])).rows[0];
+      const inv = await q(`SELECT COUNT(*)::int n FROM invoices WHERE company_id=$1 AND order_ref=$2`, [companyId, QREF2]);
+      if (after.status === 'in_production' && inv.rows[0].n === 1) {
+        ok('a recorded non-card payment still invoices the order and moves it into production');
+      } else bad(`after payment: status=${after.status} invoices=${inv.rows[0].n} result=${JSON.stringify(paid && { ok: paid.ok, error: paid.error })}`);
+    } finally {
+      global.fetch = savedFetch;
+      if (savedKey === undefined) delete process.env.STRIPE_SECRET_KEY; else process.env.STRIPE_SECRET_KEY = savedKey;
+      if (savedSwitch === undefined) delete process.env.PLAYNEXA_CARD_PAYMENT_LINKS; else process.env.PLAYNEXA_CARD_PAYMENT_LINKS = savedSwitch;
+      await q(`DELETE FROM inquiries WHERE id = $1`, [INQ2]);
+    }
+  }
+
   // ── 10. FINANCIAL OWNERSHIP: MAPPING, DURABLE TASKS, BLOCKED FULFILLMENT ──
   //
   // Founder authorization 2026-12-14 item 5. Three properties, each answering a defect that was

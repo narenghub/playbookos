@@ -20,9 +20,13 @@ test('the email shell no longer claims availability', () => {
   assert.match(html, /Enquiry received/);
 });
 
-test('an unlabelled email is not called GMP', () => {
+test('an unlabelled email is not called GMP, or an API', () => {
+  // 2026-12-16: an unclassified product is labelled neutrally. "Pharmaceutical API" was printed on
+  // research and industrial chemicals (2-Aminothiophenol), and the header called every enquiry a
+  // "Pharmaceutical API Marketplace" one.
   assert.doesNotMatch(html, /GMP/);
-  assert.match(html, /Pharmaceutical API/);
+  assert.doesNotMatch(html, /Pharmaceutical API/);
+  assert.match(html, /Product enquiry/);
 });
 
 test('no certification prints unless someone has configured a verified one', () => {
@@ -35,7 +39,10 @@ test('the footer separates the corporate office from the facility', () => {
 });
 
 test('GMP is a label only when a staff-entered pricing row says so', () => {
-  assert.equal(AGENT.productTypeLabelFor(null, 'Cinitapride Hydrogen Tartrate'), 'Pharmaceutical API');
+  // No staff-entered row: unclassified, neutral (2026-12-16). Not "Pharmaceutical API", not GMP.
+  assert.equal(AGENT.productTypeLabelFor(null, 'Cinitapride Hydrogen Tartrate'), 'Product enquiry');
+  assert.equal(AGENT.productTypeLabelFor(null, '2-Aminothiophenol'), 'Product enquiry');
+  assert.equal(AGENT.productTypeLabelFor(null, 'Fmoc-Gly-OH'), 'Research Chemical');
   assert.equal(AGENT.productTypeLabelFor({ gmp_certified: true }, 'Metformin'), 'GMP API');
   assert.equal(AGENT.productTypeLabelFor({ gmp_certified: false }, 'Metformin'), 'Research Chemical');
 });
