@@ -606,7 +606,7 @@ if (!WORKER_CYCLE_ACTIVATED) {
     + 'autonomy_tier_not_supervised) with a finite budget_usd, or an active budget exception. '
     + 'The initiator skips anything else rather than funding it, and says which reason.');
 } else {
-  console.log('[CRON] autonomous worker cycle ACTIVE — hourly at :20, reconciliation at :50.');
+  console.log('[CRON] autonomous worker cycle ACTIVE — hourly at :20, reconciliation at :40.');
   // HOURLY, not daily, and that is safe because the intent key is a BUSINESS DAY slot: the first
   // firing of a day queues, and the rest decline as duplicates and say so. Hourly means an objective
   // activated at midday is picked up the same afternoon instead of the following morning.
@@ -627,10 +627,28 @@ if (!WORKER_CYCLE_ACTIVATED) {
     for (const f of r.refused) console.log(`[CRON]   refused ${f.objectiveId}: ${f.reason}`);
   }));
 
-  // Thirty minutes after the cycle, so a memory the route failed to write is repaired before the
+  // Twenty minutes after the cycle, so a memory the route failed to write is repaired before the
   // next firing rather than a day later. Idempotent by the unique index on (source_run_id, subject),
   // which is what makes an unattended sweep safe rather than merely convenient.
-  cron.schedule('50 * * * *', withAlerts('office-memory-reconcile', async () => {
+  //
+  // ── WHY :40 AND NOT :50 ─────────────────────────────────────────────────
+  //
+  // This was written as '50 * * * *' — thirty minutes after the cycle, which reads as the obvious
+  // choice and was wrong, because `hourly-50-workflow-watchdog` ALSO fires at :50 and its job is to
+  // report on this one. Both fired in the same minute, so the watchdog read this workflow's health
+  // row while this job was still inside it.
+  //
+  // Observed in production on 2026-12-17, the first hour the cycle was activated: at 16:50 the
+  // watchdog moved this workflow from "has no execution record at all" to "has never succeeded —
+  // 0 consecutive failure(s), last error: (none recorded)" — a health row that exists and records
+  // neither outcome, which is exactly what reading a row mid-write looks like. It would then have
+  // reported a successful hourly sweep as unhealthy every hour, against a 60-minute expectation it
+  // meets by exactly zero margin.
+  //
+  // A monitor that cannot see the thing it monitors is worse than no monitor, because it trains the
+  // reader to discount the channel that carries the real failure. Ten minutes of separation is
+  // enough: the sweep is a bounded query over a capped number of runs, not a network job.
+  cron.schedule('40 * * * *', withAlerts('office-memory-reconcile', async () => {
     const { reconcileMemory } = require('./src/lib/office/worker-cycle');
     const r = await reconcileMemory({}, { query });
     if (!r.ok) throw new Error(`${r.code}: ${r.detail}`);
