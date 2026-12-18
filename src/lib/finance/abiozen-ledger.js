@@ -27,7 +27,7 @@ const TIMEOUT_MS = 20000;
 
 const MONEY_FIELDS = Object.freeze([
   'subtotal', 'discount', 'tax', 'shipping_charged', 'total', 'collected', 'outstanding', 'refunded',
-  'net_revenue_usd', 'estimated_goods_cost_usd', 'realized_procurement_cost_usd',
+  'net_order_value_usd', 'estimated_goods_cost_usd', 'realized_procurement_cost_usd',
   'realized_shipping_cost_usd', 'estimated_gross_profit_usd', 'realized_gross_profit_usd',
 ]);
 const TEXT_FIELDS = Object.freeze([
@@ -78,6 +78,7 @@ function readLedger(body) {
     const o = {};
     for (const k of TEXT_FIELDS) o[k] = r[k] === undefined || r[k] === null ? null : String(r[k]);
     for (const k of MONEY_FIELDS) o[k] = money(r[k]);
+    o.fulfilled = r.fulfilled === true;
     o.unknown = Array.isArray(r.unknown) ? r.unknown.map(String) : [];
     if (!CHANNELS.includes(o.channel)) o.unknown.push(`unrecognised_channel:${o.channel}`);
     return o;

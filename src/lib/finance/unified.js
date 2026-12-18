@@ -34,6 +34,7 @@ const INTERNAL_DOMAINS = Object.freeze(['abiozen.com', 'adificetechnologies.com'
 const TEST_ID = /^(ORD-E2E|E2E|TEST|SEED|VERIFY)/i;
 const TEST_NOTE = /\b(e2e|test order|seed|verification)\b/i;
 const PAID_STATES = Object.freeze(['in_production', 'shipped', 'completed']);
+const FULFILLED_STATES = Object.freeze(['completed']);
 const DEFAULT_TARGET_USD = 50000;
 const DUP_AMOUNT_TOLERANCE = 0.01;
 const DUP_DAYS = 14;
@@ -87,7 +88,7 @@ function storefrontSection(ledgerResult, w) {
   for (const o of realised) {
     const c = o.channel || 'other';
     byChannel[c] = byChannel[c] || [];
-    byChannel[c].push(o.net_revenue_usd);
+    byChannel[c].push(o.net_order_value_usd);
   }
   const channels = Object.fromEntries(Object.entries(byChannel).map(([k, v]) => [k, partialSum(v)]));
   const sumF = (rows, f) => partialSum(rows.map((o) => o[f]));
@@ -99,9 +100,11 @@ function storefrontSection(ledgerResult, w) {
     orders_paid: realised.length,
     invoices_issued: booked.filter((o) => o.invoice_number).length,
     invoiced_sales: sumF(booked.filter((o) => o.invoice_number), 'total'),
-    booked_total: sumF(booked, 'total'),
-    realised_net_revenue_usd: sumF(realised, 'net_revenue_usd'),
-    revenue_by_channel_usd: channels,
+    confirmed_order_value: sumF(booked.filter((o) => o.order_status !== 'cancelled'), 'total'),
+    paid_order_value_usd: sumF(realised, 'net_order_value_usd'),
+    paid_order_value_by_channel_usd: channels,
+    customer_advances_and_deposits: sumF(all.filter((o) => !o.fulfilled && o.collected !== null && o.collected > 0
+      && o.payment_status !== 'refunded'), 'collected'),
     collected: sumF(all.filter((o) => o.collected !== null && (inWindow(o.paid_at, w) || inWindow(o.created_on, w))), 'collected'),
     outstanding_receivables: sumF(all.filter((o) => ['unpaid', 'part_paid', 'pending'].includes(o.payment_status)
       && o.outstanding !== null && o.outstanding > 0), 'outstanding'),
@@ -162,8 +165,10 @@ function playnexaSection(rows, storefrontOrders, key, w) {
     available: true,
     orders_booked: inMonth.length,
     orders_payment_confirmed: confirmed.length,
-    booked_total: partialSum(inMonth.map((o) => o.amount)),
-    confirmed_revenue: partialSum(confirmed.map((o) => o.amount)),
+    confirmed_order_value: partialSum(inMonth.map((o) => o.amount)),
+    paid_order_value: partialSum(confirmed.map((o) => o.amount)),
+    customer_advances_and_deposits: partialSum(inMonth.filter((o) => !FULFILLED_STATES.includes(o.status)
+      && o.payment_received_at).map((o) => (o.advance_amount === null || o.advance_amount === undefined ? null : Number(o.advance_amount)))),
     collected: partialSum(inMonth.map((o) => (o.payment_received_at && o.advance_amount !== null
       && o.advance_amount !== undefined ? Number(o.advance_amount) : null))),
     not_recorded_in_playnexa: ['tax', 'shipping', 'discounts', 'refunds', 'procurement_cost',
@@ -181,8 +186,8 @@ function buildUnifiedView({ month, playnexaRows, ledgerResult, targetUsd, bridge
   const pn = playnexaSection(playnexaRows || [], sf.available ? sf.orders : [], bridgeKey, w);
   const dups = sf.available ? probableDuplicates(pn.counted_orders, sf.orders) : [];
   const target = Number.isFinite(Number(targetUsd)) && Number(targetUsd) > 0 ? Number(targetUsd) : DEFAULT_TARGET_USD;
-  const sfRev = sf.available ? sf.realised_net_revenue_usd.value : null;
-  const pnRev = pn.confirmed_revenue.value;
+  const sfRev = sf.available ? sf.paid_order_value_usd.value : null;
+  const pnRev = pn.paid_order_value.value;
   const consolidated = sfRev === null || pnRev === null ? null : r2(sfRev + pnRev);
   // Probable duplicates are UNRESOLVED reconciliation exceptions: the total may be overstated by up
   // to their amount, so it is PROVISIONAL until a person resolves them, and is never shown as final.
@@ -190,32 +195,46 @@ function buildUnifiedView({ month, playnexaRows, ledgerResult, targetUsd, bridge
   const status = consolidated === null ? 'unavailable'
     : (dups.length ? 'provisional_unresolved_reconciliation_exceptions' : 'final');
   const byChannel = {};
-  if (sf.available) Object.assign(byChannel, sf.revenue_by_channel_usd);
-  byChannel.playnexa_direct = pn.confirmed_revenue;
+  if (sf.available) Object.assign(byChannel, sf.paid_order_value_by_channel_usd);
+  byChannel.playnexa_direct = pn.paid_order_value;
   delete pn.counted_orders;
   if (sf.available) delete sf.orders;
   return {
     month, window: w, generated_at: new Date().toISOString(),
     target_usd: target,
-    recognised_revenue: {
+    // Seven figures, kept apart (founder 2026-12-18 13:22). None of them is "recognised revenue".
+    confirmed_order_value: { storefront: sf.available ? sf.confirmed_order_value : null,
+      playnexa: pn.confirmed_order_value, note: 'orders placed in the month, not cancelled; not cash, not revenue' },
+    invoiced_sales: { storefront: sf.available ? sf.invoiced_sales : null, playnexa: null,
+      playnexa_note: 'PlayNexa orders carry no invoice record' },
+    cash_collected: { storefront: sf.available ? sf.collected : null, playnexa: pn.collected,
+      note: 'money actually received; unpaid orders and quotations are never cash' },
+    customer_advances_and_deposits: { storefront: sf.available ? sf.customer_advances_and_deposits : null,
+      playnexa: pn.customer_advances_and_deposits, note: 'cash received against orders not yet delivered' },
+    outstanding_receivables: { storefront: sf.available ? sf.outstanding_receivables : null, playnexa: null,
+      playnexa_note: 'PlayNexa records no balance due per order' },
+    paid_order_value: {
       value_usd: consolidated,
       status,
       possibly_overstated_by_usd: dups.length ? atRisk : 0,
       reconciliation_exceptions: dups.length,
       basis: 'storefront: paid in month, net of tax; PlayNexa: payment-confirmed order value',
+      note: 'PAID ORDER VALUE, not recognised revenue',
     },
-    invoiced_sales: { storefront: sf.available ? sf.invoiced_sales : null, playnexa: null,
-      playnexa_note: 'PlayNexa orders carry no invoice record' },
-    cash_collected: { storefront: sf.available ? sf.collected : null, playnexa: pn.collected,
-      note: 'money actually received; unpaid orders and quotations are never cash' },
+    recognised_revenue: { value_usd: null, status: 'not_determined',
+      note: 'Formal revenue recognition (fulfilment and accounting rules) is pending CPA confirmation; '
+        + 'it is not derived from these records.' },
+    gross_profit_on_paid_orders: sf.available ? {
+      estimated_usd: sf.estimated_gross_profit_usd, realised_usd: sf.realised_gross_profit_usd,
+      playnexa: null, playnexa_note: 'PlayNexa records no costs' } : null,
     consolidated_revenue_usd: consolidated,
     consolidated_revenue_status: status,
     consolidated_revenue_note: consolidated === null
       ? 'not computable: ' + (sf.available ? 'a contributing figure is unknown' : `storefront unavailable (${sf.reason})`)
-      : 'storefront realised net revenue (paid in month, net of tax) + PlayNexa payment-confirmed orders',
+      : 'paid order value: storefront paid in month, net of tax + PlayNexa payment-confirmed orders (not recognised revenue)',
     target_attainment_pct: consolidated === null ? null : r2((consolidated / target) * 100),
     target_attainment_status: status,
-    revenue_by_channel_usd: byChannel,
+    paid_order_value_by_channel_usd: byChannel,
     storefront: sf,
     playnexa: pn,
     probable_duplicates_for_review: dups,
