@@ -1,0 +1,160 @@
+
+══ M7.4 WORKER RUNTIME — REAL CLIENT, REAL API, REAL POSTGRES ══
+
+  ── 1. a worker with no credential obtains one, and only once ──
+
+  ok    enrolled wkr_01a1d57808653d3333ff698d56dee53e over HTTP — the gap M7.4 found in M7.3
+  ok    the same token is refused the second time
+  ok    and a request with no token is refused
+  ok    the token appears in no audit row
+
+  ── 2. synthetic.echo runs end to end ──
+
+  ok    executed and reported in 1ms
+  ok    the stored output is the handler's own validated output
+  --    output: {"steps":0,"echoed":{"n":7,"hello":"world"}}
+  ok    the task is COMPLETED
+  ok    the agent_run is SUCCEEDED and attributed to this exact worker identity
+
+  ── 2a. objective-scoped execution reaches persistent memory ──
+
+  ok    a company-scoped task with no objective is refused (no_objective)
+  ok    one company cannot borrow another company's objective (objective_not_authorized)
+  ok    an objective that does not exist is refused (objective_not_authorized)
+  ok    an authorized company+objective task was enqueued (wtask_cb759ce07c42f170f95d26b2)
+  ok    and the worker executed and reported it
+  ok    the execution run carries the verified company AND objective identity
+  ok    the outcome was remembered as kind=outcome (mem_b5d0cc672f34a6dee173118b)
+  ok    and it is attributed to the worker that executed it, not to whoever assigned the task
+  ok    and its subject is the task type, so a later task can recall it by what was done
+  ok    a diagnostic task wrote no memory, and no memory reached the other company
+  ok    a subsequent authorized task executed under the same objective
+  ok    and it recalls the earlier outcome through the memory accessor (2 row(s))
+  ok    a duplicate report writes no second memory (2 before and after, response 200 {"ok":true,"duplicate":true,"taskId":"wtask_630bc5f6765987cef11d1408","note":"recorded as a proposal. Nothing is transmi)
+  ok    and the duplicate was accepted and recognised as one, so the count above is not vacuous
+
+  ── 2b. a lost memory write is detectable and repairable, not silently lost ──
+
+  ok    with every outcome remembered, the reconciliation query reports no gap
+  ok    a deleted memory is DETECTED as a gap against its run (5b7719c7…)
+  ok    and it is repairable from the retained facts (mem_6874ad967a393db2886bd17b)
+  ok    and the gap closes once it is repaired, so the query is the whole loop
+  ok    repeating the repair leaves exactly one live memory for that run (refused)
+
+  ── 2c. a schedule starts the work, and the queue governs what it may start ──
+
+  ok    the schedule initiated the objective and queued its task (wtask_367a44af442a9bda35463fe6)
+  ok    and it is company- and objective-scoped, of the least consequential type (report.operational_status)
+  ok    a second firing the same business day queues nothing (declined=0 duplicateRuns=1)
+  ok    a STOP on capability:worker.execute refuses the cycle at its source (capability:worker.execute)
+  ok    scheduled reconciliation found 1 gap(s) and repaired 1
+  ok    and running it again leaves exactly one live memory for that run
+  ok    and the 1 task(s) it queued are removed, so later sections claim their own
+
+  ── 2d. a task past its staleness window is refused, and a fresh one is not ──
+
+  ok    a 90-minute-old synthetic.echo (60-minute window) is refused as nothing_claimable_stale
+  ok    and a freshly queued task of the SAME type is still claimed — an age bound, not a ban
+  ok    reflectStaleTasks moved it to NEEDS_RESOLUTION, so it is actionable rather than invisible
+  ok    and the sweep left the fresh task alone
+  ok    and the 2 staleness fixture(s) are removed
+
+  ── 2e. a restricted worker is held off real companies; an unrestricted one keeps them apart ──
+
+  ok    fixtures: two REAL companies and one synthetic, differing only in is_synthetic
+  ok    enrolled a restricted worker wkr_3ab26932f615515a931e53a031328833 (synthetic_only takes its default)
+  ok    and the stored identity really is restricted — the default is asserted, not assumed
+  ok    a restricted worker is refused a REAL company's task (nothing_claimable_synthetic_isolation)
+  ok    and it is still PENDING with no attempt opened — it queued safely, it was not reaped
+  ok    the SAME restricted worker does claim a synthetic company's task — the filter is not blanket
+  ok    two real companies have work queued simultaneously
+  ok    and one unrestricted worker executed both, as the hardware model intends
+  ok    each run carries its OWN company — the second claim did not inherit the first
+  ok    each company remembers exactly its own outcome — one apiece, nothing crossed over
+  ok    and company A's memory contains no trace of company B's task
+  ok    and the 4 isolation fixture(s) are removed
+
+  ── 3. the worker opens no listening socket ──
+
+  ok    no new LISTEN socket appeared (measured: 5 before the test server, 6 with it, 6 after the worker ran)
+  ok    and no worker-client module contains server-creating code
+
+  ── 4. cancelled mid-execution: it stops and reports NOTHING ──
+
+  ok    aborted mid-execution and reported nothing (cancelled by the runtime check…)
+  --    not FAILED: "failed" would claim the work did not happen, and an aborted task may have
+  --    completed its effect before the abort landed.
+  ok    no result row was written for it
+  ok    and the client recorded it as UNRESOLVED locally
+  ok    control: the task WAS claimed and started by this worker before the abort
+  ok    control: still executing when cancelled (429ms elapsed, cancel at 400ms)
+
+  ── 5. a STOP mid-execution does the same ──
+
+  ok    a global STOP aborted the running task
+
+  ── 6. losing its identity mid-execution ──
+
+  ok    a revoked worker stops executing and reports nothing
+
+  ── 7. an allowlisted type with no handler ──
+
+  ok    reported FAILED — a known outcome, not a guess
+  ok    and the reason is structured in the result, not only in a log
+  ok    the executor is honest about its coverage: 7 implemented, 3 declared but not, partitioning all 10 declared types
+
+  ── 8. nothing can make it run arbitrary code ──
+
+  ok    unknown, traversal-shaped and empty type names are all refused before execution
+  ok    the dispatch table is a frozen object: no dynamic require, no eval, no shell
+
+  ── 9. payload and result sizes are bounded on BOTH sides ──
+
+  ok    an oversized payload is refused by the handler, and the refusal is reported
+  ok    the server refuses an oversized result independently (307211 > 262144)
+  --    the client checking its own output is a statement about the client
+
+  ── 10. retries are bounded, jittered, and never re-execute ──
+
+  ok    backoff stays within its cap (2000ms at attempt 3)
+  ok    and is jittered — 40 samples produced many distinct values
+  ok    a 409 refusal is NOT retried — one request, one answer
+
+  ── 11. a restarted worker does not re-execute an abandoned task ──
+
+  ok    a freshly started worker finds nothing to do — the abandoned task is NOT re-offered
+  --    its outcome is unknown, so re-running it is the one thing that must not happen automatically
+  ok    and the task sits at NEEDS_RESOLUTION for a human
+  ok    control: the very next claimable task IS executed — "nothing to do" was a real answer
+
+  ── 12. nothing secret reaches a log line or the diagnostic ──
+
+{"ts":"2026-12-18T17:50:51.149Z","at":"test","runId":"r-1","workerId":"wkr_01a1d57808653d3333ff698d56dee53e"}
+  ok    logLine drops secret, signature, payload and output; keeps runId and workerId
+  ok    the diagnostic contains no secret
+  ok    doctor() reports the Keychain state honestly off-darwin: "not_macos"
+  ok    and does NOT claim the credential is missing merely because this is not macOS
+  ok    and reports zero inbound listeners
+  ok    keychain refuses off-darwin for every operation — there is no file fallback to inherit
+
+  ── 13. macOS installation — verified by parsing, NOT by running ──
+
+  ok    it is an AGENT with RunAtLoad
+  ok    KeepAlive is conditional on exit status
+  ok    ThrottleInterval is raised above the default
+  ok    the plist carries NO credential — the Keychain does
+  ok    it refuses to run as root
+  ok    it refuses an admin account
+  ok    uninstall leaves the logs and says revocation is the real control
+  ok    it states plainly that it has not run on macOS
+  ok    and it enables nothing inbound: no SSH, Remote Management, Screen Sharing or firewall change
+  --    
+  --    NOT VERIFIED BY EXECUTION: launchctl bootstrap/kickstart/bootout, plutil -lint, the
+  --    Keychain write, PlistBuddy, and the account checks. This is Linux. They are syntax-checked
+  --    and the rendered plist parses, and that is the whole of the claim.
+
+PASS  a real worker enrolled, executed synthetic.echo, was cancelled mid-flight,
+      stopped on STOP and on revocation, reported nothing when its outcome was
+      uncertain, never re-executed an abandoned task, opened no listening socket,
+      and leaked no secret to a log or a diagnostic.
+      macOS installation is syntax-verified only — NOT run on Apple hardware.
