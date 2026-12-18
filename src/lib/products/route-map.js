@@ -243,6 +243,10 @@ const INTERNAL = [
   'GET /api/office/worker/status',
   'POST /api/office/worker/enrollment-token',
   'POST /api/office/worker/tasks',
+  // Added 2026-12-18. A restricted worker (every freshly enrolled machine) may claim work only for a
+  // company marked synthetic, and a company-less diagnostic is excluded by the same predicate — so
+  // without this there is nothing a new node may execute and the controlled acceptance cannot run.
+  'POST /api/office/worker/synthetic-company',
   'POST /api/office/commercial/import-first20',
   'POST /api/office/commercial/attest-first20',
   'POST /api/office/commercial/discovery/run',

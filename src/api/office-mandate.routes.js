@@ -140,6 +140,35 @@ function rejectForbidden(req, res) {
 //      is also what the company selector reads, so the surface and the API share one source.
 //
 // It never picks between companies, which is the property the sole-company rule had and must keep.
+// ── WHICH ROUTES MAY NAME A COMPANY, AND WHY THREE WRITES NOW MAY ─────────
+//
+// A2b enabled `allowExplicit` on six read-only GETs. On 2026-12-18 it was extended to three WRITES —
+// objective create, objective activate, task enqueue — and that needs its reason recorded, because
+// "a caller must not choose the company" is otherwise the right instinct.
+//
+// It was forced by commissioning: a restricted worker may execute only a synthetic company's work,
+// and `enqueueTask` refuses a company with no objective (`no_objective`). So the synthetic company
+// needs an objective, and all three of those routes derived the company with no way to be told one —
+// meaning that the moment a second company exists they answer `ambiguous_company` and the fixture
+// cannot be built at all. A multi-tenant office in which new work cannot be declared for a named
+// tenant is not multi-tenant.
+//
+// What makes this safe is that the TENANT BOUNDARY DOES NOT REST ON THESE ROUTES:
+//
+//   · `resolveCompanyContext` takes no company parameter at all — structural, not defensive — so a
+//     named company here never becomes an execution context;
+//   · `agent_runs` welds (objective_id, company_id) to objectives under MATCH FULL, so an objective
+//     cannot be borrowed across companies whatever a caller names (asserted, and mutation-tested, in
+//     check-office-isolation-db.js);
+//   · `enqueueTask` independently verifies the company exists and is active, and fails closed when
+//     that cannot be established;
+//   · every one of these routes is `adminOnly` and writes an audit row.
+//
+// So naming a company chooses WHICH TENANT AN ADMIN IS ACTING FOR. It cannot reach across tenants,
+// which is the thing the instinct is protecting. `/office/commercial/import-first20` is deliberately
+// NOT in this set and must stay out: it operates on data that already exists under a run context,
+// and `office-mandate-routes.test.js` asserts it is authorized by that context and never by a
+// company in the body.
 async function resolveCompany(res, req = null, { allowExplicit = false } = {}) {
   const asked = allowExplicit && req
     && ((req.query && req.query.companyId) || (req.body && req.body.companyId));
@@ -501,7 +530,7 @@ router.post('/office/mandate/objectives', authMiddleware, adminOnly, async (req,
     }
   }
 
-  const companyId = await resolveCompany(res);
+  const companyId = await resolveCompany(res, req, { allowExplicit: true });
   if (!companyId) return;
 
   // The schema's vocabulary, read from the schema rather than restated: P0–P3, defaulting to P1.
@@ -564,7 +593,7 @@ router.post('/office/mandate/objectives', authMiddleware, adminOnly, async (req,
 router.post('/office/mandate/objectives/:id/activate', authMiddleware, adminOnly, async (req, res) => {
   const actor = actorOf(req);
   if (!actor) return res.status(401).json({ ok: false, code: 'no_authenticated_actor' });
-  const companyId = await resolveCompany(res);
+  const companyId = await resolveCompany(res, req, { allowExplicit: true });
   if (!companyId) return;
   try {
     // ceoSetObjectiveStatus takes a companyId and no context ON PURPOSE: an agent-reachable path
@@ -801,6 +830,7 @@ router.post('/office/mandate/objectives/:id/release-mode', authMiddleware, admin
 
 const WORKER_IDENTITY = require('../lib/worker/identity');
 const WORKER_LEASES = require('../lib/worker/leases');
+const SYNTHETIC_ISOLATION = require('../lib/worker/synthetic-isolation');
 const WORKER_TYPES = require('../lib/worker/task-types');
 
 // `synthetic.crash_test` is excluded by name and everything else is excluded by PROPERTY. The crash
@@ -960,6 +990,82 @@ router.post('/office/worker/enrollment-token', authMiddleware, adminOnly, async 
   }
 });
 
+// ── 2b. CREATE A SYNTHETIC COMPANY, SO AN ENROLLED MACHINE HAS SOMETHING TO DO ──
+//
+// A restricted worker — which is every freshly enrolled machine, since `synthetic_only` defaults to
+// true — may claim work only for a company marked synthetic, and a company-less diagnostic is
+// excluded by the same predicate (`NULL IN (SELECT …)` is NULL, never true; verified in
+// `check-worker-runtime-db.js` §2e). So with no synthetic company in existence, a newly enrolled
+// iMac can execute NOTHING — not even `synthetic.echo` — and the controlled acceptance that must
+// precede real-company activation cannot be performed at all.
+//
+// This creates one. It does NOT expose `setCompanySynthetic`, which stays off every route for the
+// reason its own comment gives: flipping an EXISTING company reaches all the real work already
+// under it. `createSyntheticCompany` is insert-only and refuses to return a company it did not
+// create unless that company is already synthetic, so the one thing it cannot do is widen what a
+// restricted worker may be handed.
+router.post('/office/worker/synthetic-company', authMiddleware, adminOnly, async (req, res) => {
+  const actor = actorOf(req);
+  if (!actor) return res.status(401).json({ ok: false, code: 'no_authenticated_actor' });
+
+  const slug = String((req.body && req.body.slug) || '').trim().toLowerCase();
+  if (!slug) {
+    return res.status(400).json({ ok: false, code: 'slug_required',
+      detail: `a slug is required and must start with "${SYNTHETIC_ISOLATION.SYNTHETIC_SLUG_PREFIX}"`
+        + ' so the fixture is recognisable as one wherever it is listed' });
+  }
+  const reason = String((req.body && req.body.reason) || '').trim();
+  if (reason.length < 10) {
+    return res.status(400).json({ ok: false, code: 'reason_required',
+      detail: 'a reason of at least 10 characters is required: a synthetic company is the only kind '
+        + 'of company a restricted worker may execute against, and the audit row is the only place '
+        + 'its author is recorded' });
+  }
+
+  try {
+    const company = await SYNTHETIC_ISOLATION.createSyntheticCompany(
+      { slug, displayName: (req.body && req.body.display_name) || null, actor }, { query });
+
+    try {
+      await autonomy.recordAutonomyDecision({
+        action: company.created ? 'SYNTHETIC_COMPANY_CREATED' : 'SYNTHETIC_COMPANY_REUSED',
+        scopeType: 'company',
+        scopeKey: company.id,
+        reason,
+        actor,
+        detail: { slug: company.slug, created: company.created, is_synthetic: company.is_synthetic },
+        deps: { query },
+      });
+    } catch (e) {
+      return res.status(500).json({ ok: false, code: 'decision_not_recorded',
+        detail: `company ${company.id} ${company.created ? 'was created' : 'already existed'} but `
+          + `the audit row could not be written (${e.message}). Do not enqueue work against it until `
+          + 'the authorization is recorded.' });
+    }
+
+    return res.json({
+      ok: true,
+      company_id: company.id,
+      slug: company.slug,
+      display_name: company.display_name,
+      is_synthetic: company.is_synthetic,
+      created: company.created,
+      next_step: company.created
+        ? 'Create an objective for it (POST /office/mandate/objectives with this company_id) at the '
+          + 'supervised tier with a finite budget_usd, activate it, then enqueue one synthetic.echo.'
+        : 'This synthetic company already existed and was reused. Nothing was changed.',
+    });
+  } catch (e) {
+    // The refusals this function raises are caller errors, not server faults: a non-synthetic
+    // collision or a slug that does not announce itself as a fixture.
+    const caller = /must start with|already exists and is NOT synthetic|lowercase letters/.test(e.message);
+    return res.status(caller ? 400 : 500).json({
+      ok: false, code: caller ? 'synthetic_company_refused' : 'synthetic_company_failed',
+      error: e.message,
+    });
+  }
+});
+
 // ── 3. ASSIGN WORK TO THE EXECUTION NODE ───────────────────────────────────
 //
 // The missing first hop. Enqueues one task for one company; the worker claims it on its next poll.
@@ -972,7 +1078,7 @@ router.post('/office/worker/enrollment-token', authMiddleware, adminOnly, async 
 router.post('/office/worker/tasks', authMiddleware, adminOnly, async (req, res) => {
   const actor = actorOf(req);
   if (!actor) return res.status(401).json({ ok: false, code: 'no_authenticated_actor' });
-  const companyId = await resolveCompany(res);
+  const companyId = await resolveCompany(res, req, { allowExplicit: true });
   if (!companyId) return;
 
   const taskType = String((req.body && req.body.task_type) || '').trim();

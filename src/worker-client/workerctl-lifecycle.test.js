@@ -476,3 +476,44 @@ test('CONTROL: the shim is driving the real script, not a copy of it', () => {
   assert.match(src, /wait_for_teardown/, 'and must contain the function under test');
   assert.ok(src.length > 5_000);
 });
+
+// ── DEFECT 9 — A REFERENCED FILE THAT WAS NEVER COMMITTED (2026-12-18) ──────
+//
+// `cmd_enroll` has called `node "$WORKER_DIR/installer/macos/enroll.js"` since the installer was
+// written. That file did not exist and had never been committed, so `workerctl enroll` died on a
+// missing module at the one step the entire execution chain depends on — found while commissioning
+// the iMac live, with the operator sitting at the machine.
+//
+// NOTHING COULD HAVE CAUGHT IT. `bash -n` parses syntax and cannot see a path that will not resolve
+// at runtime; the plist parse checks a different file; the lifecycle tests above shim `launchctl`
+// and `security` and never reach the enrol branch, because reaching it means spending a real token
+// against a real server. `keychain.js::writeSecret` even documents itself as "used once, by the
+// enrolment step of the installer" — written for a caller that did not exist.
+//
+// So the assertion is structural and cheap: every file this script hands to `node` must be a file.
+// It is deliberately not a test OF enrolment — it is a test that the script's own references
+// resolve, which is the class of defect that hid here.
+test('every file workerctl hands to node exists', () => {
+  const src = fs.readFileSync(WORKERCTL, 'utf8');
+  const referenced = [...src.matchAll(/node\s+"\$WORKER_DIR\/([^"]+)"/g)].map((m) => m[1]);
+
+  // The control: if this finds nothing, the regex has drifted away from the script and the test
+  // would pass by examining an empty list.
+  assert.ok(referenced.length > 0,
+    'found no `node "$WORKER_DIR/…"` invocations — the pattern no longer matches the script, so '
+    + 'this test is not checking anything');
+
+  const repoRoot = path.join(__dirname, '..', '..');
+  const missing = [...new Set(referenced)].filter(
+    (rel) => !fs.existsSync(path.join(repoRoot, rel)));
+
+  assert.deepEqual(missing, [],
+    `workerctl invokes node on ${missing.length} path(s) that do not exist: ${missing.join(', ')}. `
+    + 'An installer that references a file it does not ship fails at the moment somebody runs it.');
+
+  // And the one that was missing is named explicitly, so a future deletion fails here by name
+  // rather than only inside a generic list.
+  assert.ok(referenced.includes('installer/macos/enroll.js'),
+    'cmd_enroll must still invoke installer/macos/enroll.js — if enrolment moved, this test and '
+    + 'the installer have diverged');
+});

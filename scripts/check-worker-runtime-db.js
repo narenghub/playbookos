@@ -665,6 +665,46 @@ let server = null;
     ok('fixtures: two REAL companies and one synthetic, differing only in is_synthetic');
   } else bad('the isolation fixtures are not in the expected state', JSON.stringify(flagMap));
 
+  // CREATING A SYNTHETIC COMPANY — the capability that had to exist for an enrolled machine to have
+  // anything at all it may execute, and the one direction in which it must never work.
+  const made = await ISO.createSyntheticCompany(
+    { slug: 'synthetic-runtime-made', displayName: 'Runtime fixture', actor: 'runtime-check' },
+    { query });
+  if (made.created === true && made.is_synthetic === true && made.id === 'co-synthetic-runtime-made') {
+    ok('createSyntheticCompany creates a company that is synthetic from birth');
+  } else bad('createSyntheticCompany did not create a synthetic company', JSON.stringify(made));
+
+  const again = await ISO.createSyntheticCompany({ slug: 'synthetic-runtime-made' }, { query });
+  if (again.created === false && again.is_synthetic === true) {
+    ok('and calling it twice reuses the existing one rather than reporting a second creation');
+  } else bad('the second call did not report reuse', JSON.stringify(again));
+
+  // A slug that does not announce itself as a fixture is refused, so a synthetic company cannot
+  // wear a real company's name.
+  let prefixRefused = null;
+  try { await ISO.createSyntheticCompany({ slug: 'acme-pharma' }, { query }); } catch (e) { prefixRefused = e.message; }
+  if (prefixRefused && /must start with/.test(prefixRefused)) {
+    ok('a slug without the synthetic- prefix is refused');
+  } else bad('a slug without the prefix was accepted', String(prefixRefused));
+
+  // THE SECURITY PROPERTY. A real company already wearing a synthetic- slug must NOT come back from
+  // a function named createSyntheticCompany: returning it is how a caller hands real data to a
+  // restricted worker while believing it did the opposite.
+  await query(
+    `INSERT INTO companies (id, slug, display_name, status, is_synthetic)
+     VALUES ('co-synthetic-trap', 'synthetic-trap', 'Trap', 'active', false)
+     ON CONFLICT (id) DO NOTHING`);
+  let trapRefused = null;
+  try { await ISO.createSyntheticCompany({ slug: 'synthetic-trap' }, { query }); } catch (e) { trapRefused = e.message; }
+  if (trapRefused && /is NOT synthetic/.test(trapRefused)) {
+    ok('and an existing NON-synthetic company is refused, not returned — it is insert-only');
+  } else bad('a non-synthetic company was returned by createSyntheticCompany', String(trapRefused));
+  const trapStill = await one(
+    `SELECT is_synthetic FROM companies WHERE id = 'co-synthetic-trap'`);
+  if (trapStill && trapStill.is_synthetic === false) {
+    ok('and the refusal left its is_synthetic flag untouched — nothing was widened');
+  } else bad('the trap company was modified', JSON.stringify(trapStill));
+
   // A RESTRICTED worker — enrolled exactly as a new machine is, by taking the default.
   const rTok = await IDENTITY.createEnrollmentToken(
     { syntheticOnly: true, createdBy: await isoAdmin(query), label: 'runtime-restricted' }, deps);
@@ -708,6 +748,27 @@ let server = null;
   } else bad('the refused task did not queue safely',
     `state=${untouched && untouched.state} attempts=${noAttempt && noAttempt.n}`);
 
+  // A COMPANY-LESS TASK IS REFUSED TOO, AND THIS DECIDES WHAT A NEW MACHINE CAN DO AT ALL.
+  //
+  // `synthetic.echo` normally carries neither company nor objective (worker.routes.js: "A DIAGNOSTIC
+  // TASK REACHES NONE OF THIS"), so the obvious assumption is that a diagnostic is always safe to
+  // run. It is not claimable by a restricted worker: the predicate is
+  // `company_id IN (SELECT id FROM companies WHERE is_synthetic)`, and `NULL IN (…)` is NULL, never
+  // true. So a freshly enrolled machine — restricted by default — can execute NOTHING until some
+  // company is explicitly marked synthetic.
+  const nullCoTask = await LEASES.enqueueTask(
+    { taskType: 'synthetic.echo', payload: { hello: 'no-company' }, intentKey: 'iso-nullco' }, deps);
+  if (nullCoTask.ok) isoIds.push(nullCoTask.taskId);
+  const nullCoClaim = await LEASES.claimTask(
+    { workerId: rEnrolled.workerId, taskId: nullCoTask.taskId }, deps);
+  if (!nullCoClaim.ok) {
+    ok(`and a COMPANY-LESS diagnostic is refused as well (${nullCoClaim.code}) — a restricted `
+      + 'machine cannot even echo until a company is marked synthetic');
+  } else {
+    bad('a restricted worker claimed a company-less task — NULL passed the synthetic predicate',
+      JSON.stringify(nullCoClaim));
+  }
+
   // THE CONTROL. Without this the refusal above proves nothing: a predicate that excludes
   // everything would pass it. The same restricted worker must still claim synthetic work.
   const synTask = await LEASES.enqueueTask(
@@ -724,9 +785,11 @@ let server = null;
   // of `ORDER BY created_at`, where the unrestricted worker below would claim it and both
   // interleaved runs would come back under company A. Retire it so the interleaving measures the
   // interleaving.
-  await LEASES.cancelTask(realTask.taskId,
-    { reason: 'isolation fixture retired after proving safe queueing', actor: 'runtime-check' },
-    deps);
+  for (const retire of [realTask.taskId, nullCoTask.taskId]) {
+    await LEASES.cancelTask(retire,
+      { reason: 'isolation fixture retired after proving safe queueing', actor: 'runtime-check' },
+      deps);
+  }
 
   // THE INTERLEAVING the owner named. One unrestricted worker, two real companies, both queued at
   // once. The question is not whether it may claim them — by design it may — but whether each
