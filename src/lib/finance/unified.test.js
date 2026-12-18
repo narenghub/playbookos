@@ -113,3 +113,30 @@ test('the route keeps its gates: auth, revenue tier, company check, audit, no st
   assert.doesNotMatch(body, /ABIOZEN_DATABASE_URL/);
   assert.doesNotMatch(body, /req\.(query|body)\.company/);
 });
+
+test('probable duplicates make consolidated revenue PROVISIONAL, never final, with the amount at risk', () => {
+  const rows = [pn({ id: 'maybe', amount: 1070, buyer_email: 'Buyer@Uni.edu', order_date: '2026-12-09' })];
+  const v = F.buildUnifiedView({ month: '2026-12', playnexaRows: rows, ledgerResult: ledgerOk([sf()]), bridgeKey: KEY });
+  assert.equal(v.recognised_revenue.status, 'provisional_unresolved_reconciliation_exceptions');
+  assert.equal(v.consolidated_revenue_status, v.recognised_revenue.status);
+  assert.equal(v.target_attainment_status, v.recognised_revenue.status);
+  assert.equal(v.recognised_revenue.possibly_overstated_by_usd, 1070);
+  assert.equal(v.reconciliation_exceptions[0].status, 'unresolved');
+});
+
+test('no exceptions: final; recognised, invoiced and collected are reported separately', () => {
+  const v = F.buildUnifiedView({ month: '2026-12', playnexaRows: [pn()], bridgeKey: KEY, ledgerResult: ledgerOk([
+    sf(), sf({ order_ref: 'U1', payment_status: 'unpaid', collected: 0, outstanding: 1070, paid_at: null, invoice_number: 'INV-2' })]) });
+  assert.equal(v.recognised_revenue.status, 'final');
+  assert.equal(v.recognised_revenue.value_usd, 3020);                // unpaid U1 not recognised
+  assert.equal(v.invoiced_sales.storefront.value, 2140);            // both invoiced
+  assert.equal(v.cash_collected.storefront.value, 1070);            // only the paid one is cash
+  assert.equal(v.cash_collected.playnexa.value, 1000);              // advance actually received
+});
+
+test('storefront unavailable: status unavailable, not final and not zero', () => {
+  const v = F.buildUnifiedView({ month: '2026-12', playnexaRows: [], ledgerResult: { ok: false, reason: 'x' }, bridgeKey: KEY });
+  assert.equal(v.recognised_revenue.status, 'unavailable');
+  assert.equal(v.recognised_revenue.value_usd, null);
+  assert.equal(v.cash_collected.storefront, null);
+});

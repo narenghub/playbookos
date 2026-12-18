@@ -98,6 +98,7 @@ function storefrontSection(ledgerResult, w) {
     orders_booked: booked.length,
     orders_paid: realised.length,
     invoices_issued: booked.filter((o) => o.invoice_number).length,
+    invoiced_sales: sumF(booked.filter((o) => o.invoice_number), 'total'),
     booked_total: sumF(booked, 'total'),
     realised_net_revenue_usd: sumF(realised, 'net_revenue_usd'),
     revenue_by_channel_usd: channels,
@@ -183,6 +184,11 @@ function buildUnifiedView({ month, playnexaRows, ledgerResult, targetUsd, bridge
   const sfRev = sf.available ? sf.realised_net_revenue_usd.value : null;
   const pnRev = pn.confirmed_revenue.value;
   const consolidated = sfRev === null || pnRev === null ? null : r2(sfRev + pnRev);
+  // Probable duplicates are UNRESOLVED reconciliation exceptions: the total may be overstated by up
+  // to their amount, so it is PROVISIONAL until a person resolves them, and is never shown as final.
+  const atRisk = r2(dups.reduce((t, d) => t + (Number(d.amount) || 0), 0));
+  const status = consolidated === null ? 'unavailable'
+    : (dups.length ? 'provisional_unresolved_reconciliation_exceptions' : 'final');
   const byChannel = {};
   if (sf.available) Object.assign(byChannel, sf.revenue_by_channel_usd);
   byChannel.playnexa_direct = pn.confirmed_revenue;
@@ -191,15 +197,29 @@ function buildUnifiedView({ month, playnexaRows, ledgerResult, targetUsd, bridge
   return {
     month, window: w, generated_at: new Date().toISOString(),
     target_usd: target,
+    recognised_revenue: {
+      value_usd: consolidated,
+      status,
+      possibly_overstated_by_usd: dups.length ? atRisk : 0,
+      reconciliation_exceptions: dups.length,
+      basis: 'storefront: paid in month, net of tax; PlayNexa: payment-confirmed order value',
+    },
+    invoiced_sales: { storefront: sf.available ? sf.invoiced_sales : null, playnexa: null,
+      playnexa_note: 'PlayNexa orders carry no invoice record' },
+    cash_collected: { storefront: sf.available ? sf.collected : null, playnexa: pn.collected,
+      note: 'money actually received; unpaid orders and quotations are never cash' },
     consolidated_revenue_usd: consolidated,
+    consolidated_revenue_status: status,
     consolidated_revenue_note: consolidated === null
       ? 'not computable: ' + (sf.available ? 'a contributing figure is unknown' : `storefront unavailable (${sf.reason})`)
       : 'storefront realised net revenue (paid in month, net of tax) + PlayNexa payment-confirmed orders',
     target_attainment_pct: consolidated === null ? null : r2((consolidated / target) * 100),
+    target_attainment_status: status,
     revenue_by_channel_usd: byChannel,
     storefront: sf,
     playnexa: pn,
     probable_duplicates_for_review: dups,
+    reconciliation_exceptions: dups.map((d) => ({ ...d, status: 'unresolved' })),
     definitions: {
       authority: 'storefront transactions: abiozen.com; PlayNexa transactions: PlayNexa',
       unknown: 'null means not recorded or not reachable — never zero',
