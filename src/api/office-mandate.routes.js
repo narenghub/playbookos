@@ -140,6 +140,35 @@ function rejectForbidden(req, res) {
 //      is also what the company selector reads, so the surface and the API share one source.
 //
 // It never picks between companies, which is the property the sole-company rule had and must keep.
+// ── WHICH ROUTES MAY NAME A COMPANY, AND WHY THREE WRITES NOW MAY ─────────
+//
+// A2b enabled `allowExplicit` on six read-only GETs. On 2026-12-18 it was extended to three WRITES —
+// objective create, objective activate, task enqueue — and that needs its reason recorded, because
+// "a caller must not choose the company" is otherwise the right instinct.
+//
+// It was forced by commissioning: a restricted worker may execute only a synthetic company's work,
+// and `enqueueTask` refuses a company with no objective (`no_objective`). So the synthetic company
+// needs an objective, and all three of those routes derived the company with no way to be told one —
+// meaning that the moment a second company exists they answer `ambiguous_company` and the fixture
+// cannot be built at all. A multi-tenant office in which new work cannot be declared for a named
+// tenant is not multi-tenant.
+//
+// What makes this safe is that the TENANT BOUNDARY DOES NOT REST ON THESE ROUTES:
+//
+//   · `resolveCompanyContext` takes no company parameter at all — structural, not defensive — so a
+//     named company here never becomes an execution context;
+//   · `agent_runs` welds (objective_id, company_id) to objectives under MATCH FULL, so an objective
+//     cannot be borrowed across companies whatever a caller names (asserted, and mutation-tested, in
+//     check-office-isolation-db.js);
+//   · `enqueueTask` independently verifies the company exists and is active, and fails closed when
+//     that cannot be established;
+//   · every one of these routes is `adminOnly` and writes an audit row.
+//
+// So naming a company chooses WHICH TENANT AN ADMIN IS ACTING FOR. It cannot reach across tenants,
+// which is the thing the instinct is protecting. `/office/commercial/import-first20` is deliberately
+// NOT in this set and must stay out: it operates on data that already exists under a run context,
+// and `office-mandate-routes.test.js` asserts it is authorized by that context and never by a
+// company in the body.
 async function resolveCompany(res, req = null, { allowExplicit = false } = {}) {
   const asked = allowExplicit && req
     && ((req.query && req.query.companyId) || (req.body && req.body.companyId));
@@ -501,7 +530,7 @@ router.post('/office/mandate/objectives', authMiddleware, adminOnly, async (req,
     }
   }
 
-  const companyId = await resolveCompany(res);
+  const companyId = await resolveCompany(res, req, { allowExplicit: true });
   if (!companyId) return;
 
   // The schema's vocabulary, read from the schema rather than restated: P0–P3, defaulting to P1.
@@ -564,7 +593,7 @@ router.post('/office/mandate/objectives', authMiddleware, adminOnly, async (req,
 router.post('/office/mandate/objectives/:id/activate', authMiddleware, adminOnly, async (req, res) => {
   const actor = actorOf(req);
   if (!actor) return res.status(401).json({ ok: false, code: 'no_authenticated_actor' });
-  const companyId = await resolveCompany(res);
+  const companyId = await resolveCompany(res, req, { allowExplicit: true });
   if (!companyId) return;
   try {
     // ceoSetObjectiveStatus takes a companyId and no context ON PURPOSE: an agent-reachable path
@@ -1049,7 +1078,7 @@ router.post('/office/worker/synthetic-company', authMiddleware, adminOnly, async
 router.post('/office/worker/tasks', authMiddleware, adminOnly, async (req, res) => {
   const actor = actorOf(req);
   if (!actor) return res.status(401).json({ ok: false, code: 'no_authenticated_actor' });
-  const companyId = await resolveCompany(res);
+  const companyId = await resolveCompany(res, req, { allowExplicit: true });
   if (!companyId) return;
 
   const taskType = String((req.body && req.body.task_type) || '').trim();
