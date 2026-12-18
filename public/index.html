@@ -619,13 +619,53 @@ document.addEventListener('click', () => {
   document.querySelectorAll('.actions-menu').forEach(m => { m.style.display = 'none'; });
 });
 
+// ── opts.timeoutMs — OPT-IN, BECAUSE A HANG IS NOT A FAILURE ────────────────
+//
+// On 2026-12-18 the Commercial Workforce surface sat on the shell's "Loading..." for half an hour
+// while the operator was mid-commissioning. Nothing was broken server-side: `cwLoad` performs SIX
+// SEQUENTIAL reads, each wrapped so "a failure is REPORTED, not swallowed" — but a request that
+// never ANSWERS is not a failure, it is silence, and `fetch` waits for silence indefinitely. One
+// slow route therefore takes the whole surface down and reports nothing, which is the same
+// silent-failure shape as the 30 Sep outage: a screen that hangs cannot be reported, while one
+// that fails visibly can.
+//
+// The timeout is OPT-IN and absent by default on purpose. Several callers here are deliberately
+// long-running — a discovery run, a commercial-manager pass, anything that waits on a model — and a
+// blanket default would convert working features into spurious failures. So a READ that a human is
+// waiting behind passes a bound; a job that is expected to take minutes passes nothing and keeps
+// today's behaviour exactly.
 const API = (path, opts={}) => {
   // For a FormData body, DON'T set Content-Type — the browser must set the
   // multipart boundary itself (used by the Issue 4c reference-image upload).
   const isForm = (typeof FormData !== 'undefined') && opts.body instanceof FormData;
   const headers = isForm ? {} : {'Content-Type':'application/json'};
   if (token) headers['Authorization'] = `Bearer ${token}`;
-  return fetch('/api' + path, {...opts, headers: {...headers, ...(opts.headers||{})}}).then(r=>r.json());
+
+  const { timeoutMs, ...rest } = opts;
+  const bounded = typeof timeoutMs === 'number' && timeoutMs > 0
+    && typeof AbortController !== 'undefined';
+  const ctl = bounded ? new AbortController() : null;
+  const started = Date.now();
+  const timer = bounded ? setTimeout(() => ctl.abort(), timeoutMs) : null;
+
+  return fetch('/api' + path, {
+    ...rest,
+    headers: {...headers, ...(opts.headers||{})},
+    ...(ctl ? { signal: ctl.signal } : {}),
+  })
+    .then(r => r.json())
+    .catch((e) => {
+      // An abort is reported as what it is — a route that did not answer in time, named, with the
+      // elapsed time — rather than as the browser's generic "The user aborted a request", which
+      // reads like something the operator did.
+      if (ctl && ctl.signal.aborted) {
+        throw new Error(`${path} did not answer within ${timeoutMs}ms `
+          + `(waited ${Date.now() - started}ms). The request was given up on, not refused — the `
+          + 'route may still be running server-side.');
+      }
+      throw e;
+    })
+    .finally(() => { if (timer) clearTimeout(timer); });
 };
 
 const fmt = v => '$' + Math.round(v).toLocaleString();
@@ -2692,21 +2732,42 @@ window.cwLoad = async function cwLoad() {
   const out = {};
   // Each read is independent and a failure is REPORTED, not swallowed: a surface that renders an
   // empty section for an unreadable one tells the founder his office is idle when it is unreadable.
+  // A BOUND, AND SIX AT ONCE INSTEAD OF SIX IN A ROW (2026-12-18).
+  //
+  // These were sequential and unbounded, so one route that never answered held the entire surface
+  // on the shell's "Loading..." indefinitely — which is what happened to the operator for half an
+  // hour during live commissioning, with nothing wrong server-side and nothing reported.
+  //
+  // Sequential bought nothing: the comment below already says each read is independent, and none
+  // consumes another's output. In a row, six bounds would stack to six times the wait before the
+  // founder saw anything; at once, the surface appears after the slowest single read and names the
+  // one that did not answer.
+  const READ_TIMEOUT_MS = 25000;
   const read = async (path) => {
     try {
-      const r = await API(path);
+      const r = await API(path, { timeoutMs: READ_TIMEOUT_MS });
       const bad = window.cwFailed(r);
       return bad ? { unreadable: bad } : r;
     } catch (e) {
+      // Carries the path and the elapsed time for a timeout, so an unreadable section says WHICH
+      // route went quiet rather than only that something did.
       return { unreadable: e.message };      // a genuine network failure, which API does throw on
     }
   };
-  out.mandate = await read('/office/mandate');
-  out.stops = await read('/autonomy/stops');
-  out.candidates = await read('/office/commercial/discovery/candidates?limit=25');
-  out.finance = await read('/office/commercial/finance');
-  out.commissioning = await read('/office/commercial/commissioning');
-  out.worker = await read('/office/worker/status');
+  const [mandate, stops, candidates, finance, commissioning, worker] = await Promise.all([
+    read('/office/mandate'),
+    read('/autonomy/stops'),
+    read('/office/commercial/discovery/candidates?limit=25'),
+    read('/office/commercial/finance'),
+    read('/office/commercial/commissioning'),
+    read('/office/worker/status'),
+  ]);
+  out.mandate = mandate;
+  out.stops = stops;
+  out.candidates = candidates;
+  out.finance = finance;
+  out.commissioning = commissioning;
+  out.worker = worker;
   window._cwState.mandate = out.mandate;
   window._cwState.stops = out.stops;
   window._cwState.candidates = out.candidates;
