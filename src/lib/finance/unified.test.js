@@ -1,0 +1,115 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+const F = require('./unified');
+
+const KEY = 'k-test';
+const ledgerOk = (orders, excluded = {}) => ({ ok: true, ledger: { orders, excluded, truncated: false, generated_at: 'x' } });
+const sf = (o) => ({
+  order_ref: 'ABZ1001', created_on: '2026-12-05', channel: 'quotation', order_type: 'RFQ', order_status: 'processing',
+  currency: 'USD', customer_ref: F.customerRef('buyer@uni.edu', KEY), invoice_number: 'INV-1', subtotal: 1000,
+  discount: 0, tax: 50, shipping_charged: 20, total: 1070, payment_status: 'paid', payment_method: 'bank_transfer',
+  paid_at: '2026-12-10', paid_at_basis: 'bank_receipt', collected: 1070, outstanding: 0, refunded: 0,
+  net_revenue_usd: 1020, estimated_goods_cost_usd: 600, realized_procurement_cost_usd: 610,
+  realized_shipping_cost_usd: 30, estimated_gross_profit_usd: 420, realized_gross_profit_usd: 380, unknown: [], ...o });
+const pn = (o) => ({ id: 'p1', order_date: '2026-12-08', amount: 2000, status: 'in_production', payment_confirmed: 1,
+  notes: 'Q-1 · Acme · inquiry 9', buyer_email: 'lab@acme.com', advance_amount: 1000,
+  payment_received_at: '2026-12-08', ...o });
+
+test('consolidated revenue = storefront realised net + PlayNexa confirmed, with channels and target', () => {
+  const v = F.buildUnifiedView({ month: '2026-12', playnexaRows: [pn()], ledgerResult: ledgerOk([sf()]), targetUsd: 50000, bridgeKey: KEY });
+  assert.equal(v.storefront.realised_net_revenue_usd.value, 1020);
+  assert.equal(v.playnexa.confirmed_revenue.value, 2000);
+  assert.equal(v.consolidated_revenue_usd, 3020);
+  assert.equal(v.target_attainment_pct, 6.04);
+  assert.equal(v.revenue_by_channel_usd.quotation.value, 1020);
+  assert.equal(v.revenue_by_channel_usd.playnexa_direct.value, 2000);
+  assert.equal(v.storefront.realised_gross_profit_usd.value, 380);
+  assert.equal(v.storefront.tax_collected.value, 50);
+});
+
+test('an unreachable storefront is UNAVAILABLE, never $0, and blocks the consolidated total', () => {
+  const v = F.buildUnifiedView({ month: '2026-12', playnexaRows: [pn()], ledgerResult: { ok: false, reason: 'HTTP 503' }, bridgeKey: KEY });
+  assert.equal(v.storefront.available, false);
+  assert.equal(v.consolidated_revenue_usd, null);
+  assert.equal(v.target_attainment_pct, null);
+  assert.match(v.consolidated_revenue_note, /storefront unavailable \(HTTP 503\)/);
+  assert.equal(v.playnexa.confirmed_revenue.value, 2000);  // PlayNexa still reported
+});
+
+test('an unknown cost makes the total null while saying how much IS known', () => {
+  const v = F.buildUnifiedView({ month: '2026-12', playnexaRows: [], bridgeKey: KEY,
+    ledgerResult: ledgerOk([sf(), sf({ order_ref: 'ABZ1002', realized_gross_profit_usd: null, unknown: ['realized_procurement_cost'] })]) });
+  const g = v.storefront.realised_gross_profit_usd;
+  assert.equal(g.value, null);
+  assert.equal(g.known, 380);
+  assert.deepEqual([g.orders_known, g.orders_unknown], [1, 1]);
+});
+
+test('certain duplicates are removed from PlayNexa: webhook copies, storefront ids, notes naming a storefront order', () => {
+  const rows = [pn({ id: 'w1', notes: 'buyer: x@uni.edu · source: abiozen-webhook' }),
+    pn({ id: 'ABZ1001' }), pn({ id: 'n1', notes: 'paid against ABZ1001' }), pn({ id: 'keep' })];
+  const v = F.buildUnifiedView({ month: '2026-12', playnexaRows: rows, ledgerResult: ledgerOk([sf()]), bridgeKey: KEY });
+  assert.deepEqual(v.playnexa.certain_duplicates_removed.map((d) => d.id).sort(), ['ABZ1001', 'n1', 'w1']);
+  assert.equal(v.playnexa.confirmed_revenue.value, 2000);   // only "keep"
+});
+
+test('probable duplicates are LISTED for review and NOT subtracted', () => {
+  const rows = [pn({ id: 'maybe', amount: 1070, buyer_email: 'Buyer@Uni.edu', order_date: '2026-12-09' })];
+  const v = F.buildUnifiedView({ month: '2026-12', playnexaRows: rows, ledgerResult: ledgerOk([sf()]), bridgeKey: KEY });
+  assert.equal(v.probable_duplicates_for_review.length, 1);
+  assert.equal(v.probable_duplicates_for_review[0].storefront_order, 'ABZ1001');
+  assert.equal(v.playnexa.confirmed_revenue.value, 1070);     // still counted
+});
+
+test('internal, test and cancelled PlayNexa orders are excluded and listed', () => {
+  const rows = [pn({ id: 'i', buyer_email: 'naren@abiozen.com' }), pn({ id: 'ORD-E2E-1' }),
+    pn({ id: 'c', status: 'cancelled' }), pn({ id: 't', notes: 'verification test order' })];
+  const v = F.buildUnifiedView({ month: '2026-12', playnexaRows: rows, ledgerResult: ledgerOk([]), bridgeKey: KEY });
+  assert.equal(v.playnexa.orders_booked, 0);
+  assert.deepEqual(v.playnexa.excluded.map((e) => e.reason).sort(), ['cancelled', 'internal', 'test', 'test']);
+});
+
+test('PlayNexa collected uses recorded advances only; a confirmed order with no advance is unknown', () => {
+  const rows = [pn(), pn({ id: 'p2', advance_amount: null, payment_received_at: null })];
+  const v = F.buildUnifiedView({ month: '2026-12', playnexaRows: rows, ledgerResult: ledgerOk([]), bridgeKey: KEY });
+  assert.equal(v.playnexa.collected.value, null);
+  assert.equal(v.playnexa.collected.known, 1000);
+});
+
+test('receivables: only unpaid / part-paid storefront orders with a recorded balance', () => {
+  const v = F.buildUnifiedView({ month: '2026-12', playnexaRows: [], bridgeKey: KEY, ledgerResult: ledgerOk([
+    sf({ order_ref: 'A', payment_status: 'part_paid', collected: 300, outstanding: 770, paid_at: null }),
+    sf({ order_ref: 'B', payment_status: 'unpaid', collected: 0, outstanding: 1070, paid_at: null }),
+    sf({ order_ref: 'C' })]) });
+  assert.equal(v.storefront.outstanding_receivables.value, 1840);
+});
+
+test('a payment this month on an order booked earlier counts as this month\'s revenue', () => {
+  const v = F.buildUnifiedView({ month: '2026-12', playnexaRows: [], bridgeKey: KEY,
+    ledgerResult: ledgerOk([sf({ created_on: '2026-11-20', paid_at: '2026-12-02' })]) });
+  assert.equal(v.storefront.realised_net_revenue_usd.value, 1020);
+  assert.equal(v.storefront.orders_booked, 0);
+});
+
+test('month validation and default target', () => {
+  assert.throws(() => F.monthWindow('2026-13'));
+  assert.deepEqual(F.monthWindow('2026-12'), { from: '2026-12-01', to: '2027-01-01' });
+  const v = F.buildUnifiedView({ month: '2026-12', playnexaRows: [], ledgerResult: ledgerOk([]), bridgeKey: KEY });
+  assert.equal(v.target_usd, 50000);
+});
+
+test('the route keeps its gates: auth, revenue tier, company check, audit, no storefront database', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', '..', 'api', 'routes.js'), 'utf8');
+  const start = src.indexOf("router.get('/finance/unified'");
+  assert.ok(start > 0, 'route missing');
+  const body = src.slice(start, src.indexOf('\nrouter.', start + 10));
+  assert.match(body, /router\.get\('\/finance\/unified', authMiddleware, requireTier\('revenue'\)/);
+  assert.match(body, /resolveCompanyForReadSession/);
+  assert.match(body, /slug !== 'abiozen'/);
+  assert.match(body, /INSERT INTO finance_view_audit/);
+  assert.doesNotMatch(body, /ABIOZEN_DATABASE_URL/);
+  assert.doesNotMatch(body, /req\.(query|body)\.company/);
+});

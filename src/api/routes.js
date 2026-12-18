@@ -1117,6 +1117,65 @@ router.get('/orders', authMiddleware, requireTier('revenue'), async (req, res) =
   } catch(e) { res.status(500).json({ error: e.message }); }
 });
 
+// ── UNIFIED ABIOZEN + PLAYNEXA FINANCIAL VIEW (founder GO 2026-12-18) ────────────────────────────
+// GET /api/finance/unified?month=YYYY-MM. Same gate as the revenue routes above (signed in,
+// `revenue` tier, read). TENANT: the company comes from the kernel read-session resolver, which
+// refuses an ambiguous tenancy rather than guessing; the storefront ledger belongs to Abiozen, so a
+// session resolved to any other company is refused. Every read is recorded in finance_view_audit
+// (append-only). Storefront data arrives read-only over the bridge (lib/finance/abiozen-ledger.js);
+// ABIOZEN_DATABASE_URL is not used. Unknown figures are null, never 0 (lib/finance/unified.js).
+router.get('/finance/unified', authMiddleware, requireTier('revenue'), async (req, res) => {
+  const FIN = require('../lib/finance/unified');
+  const LEDGER = require('../lib/finance/abiozen-ledger');
+  const { resolveCompanyForReadSession } = require('../lib/office/context');
+  const month = String(req.query.month || new Date().toISOString().slice(0, 7));
+  let w;
+  try { w = FIN.monthWindow(month); } catch (e) { return res.status(400).json({ error: e.message }); }
+  let company;
+  try {
+    const ctx = await resolveCompanyForReadSession({ userId: req.user.id });
+    company = (await query('SELECT id, slug FROM companies WHERE id = $1', [ctx.companyId])).rows[0];
+  } catch (e) {
+    return res.status(409).json({ error: 'company not resolvable', detail: e.message });
+  }
+  if (!company || company.slug !== 'abiozen') {
+    return res.status(403).json({ error: 'the Abiozen storefront ledger is not part of this company' });
+  }
+  const audit = async (outcome, detail) => {
+    try {
+      await query(`INSERT INTO finance_view_audit (id, company_id, actor, actor_role, month, outcome, detail)
+                   VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb)`,
+        [crypto.randomUUID(), company.id, req.user.email || req.user.id, req.user.role || null, month,
+          outcome, JSON.stringify(detail || {})]);
+    } catch (e) { console.error('[finance] AUDIT WRITE FAILED:', e.message); }
+  };
+  try {
+    const [pn, tgt, ledger] = await Promise.all([
+      query(`SELECT o.id, o.order_date, o.amount, o.status, o.payment_confirmed, o.notes,
+                    i.buyer_email, i.advance_amount, i.payment_received_at
+               FROM orders o LEFT JOIN inquiries i ON i.order_id = o.id
+              WHERE o.order_date >= $1 AND o.order_date < $2`, [w.from, w.to]),
+      query(`SELECT target_value FROM targets WHERE period_type='monthly' AND period_key=$1 AND metric='revenue'`, [month])
+        .catch(() => ({ rows: [] })),
+      // Storefront window starts 60 days early so a payment this month on an older order is seen.
+      LEDGER.fetchLedger(process.env, {
+        from: new Date(Date.parse(w.from) - 60 * 86400000).toISOString().slice(0, 10), to: w.to }),
+    ]);
+    const tv = Number(tgt.rows[0] && tgt.rows[0].target_value);
+    const envT = Number(process.env.ABIOZEN_MONTHLY_REVENUE_TARGET_USD);
+    const target = tv > 0 ? tv : (envT > 0 ? envT : FIN.DEFAULT_TARGET_USD);
+    const view = FIN.buildUnifiedView({ month, playnexaRows: pn.rows, ledgerResult: ledger,
+      targetUsd: target, bridgeKey: (process.env.ABIOZEN_BRIDGE_KEY || '').trim() });
+    view.target_source = tv > 0 ? 'targets table' : (envT > 0 ? 'ABIOZEN_MONTHLY_REVENUE_TARGET_USD' : 'founder target $50,000');
+    await audit(ledger.ok ? 'ok' : 'storefront_unavailable', { consolidated: view.consolidated_revenue_usd });
+    res.set('Cache-Control', 'no-store');
+    res.json(view);
+  } catch (e) {
+    await audit('error', { error: e.message });
+    res.status(500).json({ error: e.message });
+  }
+});
+
 router.get('/dashboard/summary', authMiddleware, async (req, res) => {
   try {
     const today = new Date().toISOString().slice(0, 10);
