@@ -315,11 +315,22 @@ test('every mandate route is behind authMiddleware and adminOnly', () => {
   // first hop while every component passed its own tests. The second exists because minting an
   // enrollment token was a library call and a CLI wrapper, and enrolling the office iMac is a
   // founder action that belongs in the application rather than in a console command.
-  assert.equal(routes.length, 19,
-    'nineteen routes: two creates, two activations, one status change, one release-mode decision, '
+  // THE NINETEENTH DOOR is POST /office/worker/synthetic-company, added 2026-12-18. A restricted
+  // worker — every freshly enrolled machine, since synthetic_only defaults to true — may claim work
+  // only for a company marked synthetic, and a company-less diagnostic is excluded by the same
+  // predicate (NULL IN (SELECT …) is NULL, never true). With no synthetic company in existence and
+  // no route to create one, a newly enrolled iMac could execute NOTHING, not even synthetic.echo,
+  // so the controlled acceptance that must precede real-company activation could not be run. This
+  // door opens that in the safe direction only: it is insert-only and refuses to hand back a
+  // company it did not create unless that company is already synthetic. setCompanySynthetic stays
+  // off every route, as its own comment requires — flipping an EXISTING company reaches all the
+  // real work already under it, which is a different act from creating an empty one.
+  assert.equal(routes.length, 20,
+    'twenty routes: two creates, two activations, one status change, one release-mode decision, '
     + 'one founder-activation preview (read-only), '
     + 'four reads, one import, one supplier-letter prepare, one discovery run-now, one attestation, '
-    + 'one campaign prepare, and three for the execution node (status, enrollment token, assign)');
+    + 'one campaign prepare, three for the execution node (status, enrollment token, assign), and '
+    + 'one synthetic-company create without which a restricted node has nothing it may execute');
   for (const r of routes) {
     const names = r.stack.map((s) => s.handle.name);
     assert.ok(names.length >= 3,

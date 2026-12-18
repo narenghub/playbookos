@@ -115,6 +115,79 @@ async function setCompanySynthetic(companyId, isSynthetic, { query }) {
 }
 
 /**
+ * Create a NEW company that is synthetic from birth. INSERT ONLY — it can never make an existing
+ * company synthetic.
+ *
+ * ── WHY THIS IS EXPOSED WHEN `setCompanySynthetic` IS NOT ──────────────────
+ *
+ * The comment above `setCompanySynthetic` is right and stands: deciding that an EXISTING company's
+ * data may be handed to a restricted worker is a reviewed act against a database, because that
+ * company already holds real work and flipping the flag reaches all of it at once. Nothing here
+ * changes that, and that function stays off every route.
+ *
+ * Creating a company is the opposite act. A row inserted with `is_synthetic = true` and nothing in
+ * it hands a restricted worker exactly nothing: there are no objectives, no tasks, no campaigns and
+ * no memory under it until somebody puts them there deliberately. The flag is not a decision about
+ * existing data because there is no existing data.
+ *
+ * ── WHY IT HAD TO EXIST (2026-12-18) ──────────────────────────────────────
+ *
+ * `worker_identities.synthetic_only` defaults to true, so a freshly enrolled machine may claim work
+ * only for a company marked synthetic. `NULL IN (SELECT …)` is NULL and never true, so a
+ * company-less diagnostic is excluded by the same predicate — verified in
+ * `check-worker-runtime-db.js` §2e. With no synthetic company in existence and no route to make
+ * one, a newly enrolled worker can execute NOTHING, not even `synthetic.echo`, and the controlled
+ * acceptance that must precede real-company activation cannot be run at all. That is the deadlock
+ * this opens, and it opens it in the safe direction only.
+ *
+ * The `synthetic-` slug prefix is enforced rather than suggested: a fixture company should be
+ * recognisable as one in every list it ever appears in, and a synthetic company wearing a real
+ * company's name is its own hazard.
+ */
+const SYNTHETIC_SLUG_PREFIX = 'synthetic-';
+
+async function createSyntheticCompany({ slug, displayName = null, actor = null }, { query }) {
+  if (!slug || typeof slug !== 'string') throw new Error('createSyntheticCompany needs a slug');
+  const clean = slug.trim().toLowerCase();
+  if (!clean.startsWith(SYNTHETIC_SLUG_PREFIX)) {
+    throw new Error(`a synthetic company's slug must start with "${SYNTHETIC_SLUG_PREFIX}" so it is `
+      + 'recognisable as a fixture wherever it is listed');
+  }
+  if (!/^[a-z0-9-]{1,60}$/.test(clean)) {
+    throw new Error('slug must be lowercase letters, digits and hyphens, at most 60 characters');
+  }
+
+  const id = `co-${clean}`;
+  const name = (displayName && String(displayName).trim()) || clean;
+
+  // INSERT ONLY. No ON CONFLICT ... DO UPDATE anywhere in this function, by design: the one thing
+  // it must be unable to do is reach a row it did not create.
+  const r = await query(
+    `INSERT INTO companies (id, slug, display_name, status, is_synthetic)
+     VALUES ($1, $2, $3, 'active', true)
+     ON CONFLICT (id) DO NOTHING
+     RETURNING id, slug, display_name, is_synthetic`,
+    [id, clean, name]);
+
+  if (r.rows.length) return { ...r.rows[0], created: true, actor: actor || null };
+
+  // The id was taken. Report what is actually there rather than pretending to have created it —
+  // and refuse outright if the existing row is NOT synthetic, because returning a real company from
+  // a function named `createSyntheticCompany` is how a caller ends up handing real data to a
+  // restricted worker while believing it did the opposite.
+  const existing = await query(
+    `SELECT id, slug, display_name, is_synthetic, status FROM companies WHERE id = $1`, [id]);
+  const row = existing.rows[0];
+  if (!row) throw new Error(`company ${id} could neither be created nor read back`);
+  if (row.is_synthetic !== true) {
+    throw new Error(`company ${id} already exists and is NOT synthetic — refusing to return it. `
+      + 'Marking an existing company synthetic is a reviewed act against the database '
+      + '(setCompanySynthetic), deliberately not reachable from here');
+  }
+  return { ...row, created: false, actor: actor || null };
+}
+
+/**
  * READ-ONLY. What migration 62 would affect in a database that does not yet have it.
  *
  * Owner, sixth directive: *"Before applying migration 62 to the actual development database,
@@ -194,4 +267,10 @@ async function inventoryForMigration62(query) {
   };
 }
 
-module.exports = { installSyntheticIsolation, setCompanySynthetic, inventoryForMigration62 };
+module.exports = {
+  installSyntheticIsolation,
+  setCompanySynthetic,
+  createSyntheticCompany,
+  SYNTHETIC_SLUG_PREFIX,
+  inventoryForMigration62,
+};
