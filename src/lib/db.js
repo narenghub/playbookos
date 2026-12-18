@@ -165,6 +165,12 @@ async function initDB() {
       notes TEXT, created_at TEXT DEFAULT NOW()
     );
     ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_confirmed INTEGER DEFAULT 0;
+    -- Who read the unified financial view, when, for which month (2026-12-18). Append-only.
+    CREATE TABLE IF NOT EXISTS finance_view_audit (
+      id TEXT PRIMARY KEY, company_id TEXT NOT NULL, actor TEXT NOT NULL, actor_role TEXT,
+      month TEXT NOT NULL, outcome TEXT NOT NULL, detail JSONB DEFAULT '{}'::jsonb,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
     CREATE TABLE IF NOT EXISTS github_stats (
       id TEXT PRIMARY KEY, github_username TEXT NOT NULL, stat_date TEXT NOT NULL,
       commits INTEGER DEFAULT 0, prs_opened INTEGER DEFAULT 0,

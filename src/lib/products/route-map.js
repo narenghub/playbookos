@@ -284,6 +284,8 @@ const INTERNAL = [
 const ABIOZEN = [
   // revenue, orders, catalogue, company metrics
   'GET /api/orders', 'POST /api/orders', 'POST /api/orders/webhook',
+  // unified Abiozen storefront + PlayNexa financial view (2026-12-18)
+  'GET /api/finance/unified',
   // Inbound courier events — shipment, transit and delivery — recorded through the existing
   // transitions. Same product as orders, because that is what they move.
   'POST /api/courier/event',
