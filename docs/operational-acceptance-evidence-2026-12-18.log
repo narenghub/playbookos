@@ -1,0 +1,215 @@
+
+── STAGE 0: MIGRATE, THEN BOOT — the order production uses
+[db] Seeded initial admin user: cloud-office-acceptance@example.invalid
+✅ PostgreSQL database ready. 1 admin account(s); super_admin: NONE
+✅ Phase 2 tables ready
+✅ Schema migrations applied (owner columns + legacy role remap + email_campaigns)
+✅ Research-intelligence schema applied (clinical_studies, study_molecules)
+✅ Research-intelligence Phase 3 schema applied (research_organizations, research_contacts, research_outreach + clinical_studies.resolved_organization_id)
+    ok    migration chain: 87 step(s), 0 required failures
+    ok    every table the acceptance needs is present (10)
+    ok    server answered /health on the MIGRATED database
+    ok    STILL ALIVE 6s later — the boot gate resolved and held
+    ok    the capture transport is installed IN THE SERVER — provider calls are observable
+
+── STAGE 1: AUTHENTICATED FOUNDER AUTHORITY
+    ok    the mandate refuses an anonymous caller (401)
+    ok    the mandate refuses a forged token (401)
+    ok    logged in through the REAL auth endpoint (token 273 chars)
+    ok    the authenticated founder reads the mandate
+    ok    the mandate reports the CONFIGURED ceiling ($2 here), not the pilot constant
+
+── STAGE 3: VALID CAMPAIGN-SPECIFIC AUTHORIZATION — entirely through the real routes
+    note  the sole company is co-abiozen
+    ok    the founder created an objective through the route (ob-f1bbf5d1-1fa1-41ea-99d1-f94545b4d764)
+    ok    and activated it through the route
+    ok    a DRAFT campaign exists (camp-acceptance)
+    ok    creation established a PENDING campaign-specific authorization (ap-c40f9eef-4536-4c01-a34f-eeb2c44d0340-authorize_campaign)
+    ok    and it is bound to this campaign and this version
+    ok    and to the objective's operating policy
+    ok    a campaign with no objective is refused — there is no operating policy to bind
+    ok    refused at the boundary with approval_not_granted
+    ok    a PENDING authorization does not activate the campaign — NOTHING reached the provider (capture log still 0)
+    ok    the authenticated founder approved it through the real approvals route
+    ok    the decision is recorded with who made it and why (cloud-office-acceptance@example.invalid)
+    ok    and the SELF-APPROVAL is recorded in the stored resolution, not merely displayed
+    ok    the APPROVED, BOUND authorization activates the campaign
+    ok    refused at the boundary with authorization_for_another_campaign
+    ok    the first campaign's authorization does not activate the second — NOTHING reached the provider (capture log still 0)
+    ok    and the second campaign is still a draft
+    ok    refused at the boundary with unrelated_approval
+    ok    an approved SUPPLIER LETTER does not activate a campaign — NOTHING reached the provider (capture log still 0)
+
+── STAGE 9: EMERGENCY SUSPENSION AND THE EXTERNAL-COMMUNICATION HOLD
+    ok    the founder reads the stop state through the authenticated application
+    ok    stored workflow:governed-rfq-release through the application
+    ok    stored workflow:demand-pipeline through the application
+    ok    the STORED state carries workflow:governed-rfq-release — read back through the application
+    ok    the STORED state carries workflow:demand-pipeline — read back through the application
+    ok    the supplier RFQ release is STOPPED by the stored hold (workflow:governed-rfq-release)
+    ok    the prospect outreach release is STOPPED by the stored hold (workflow:demand-pipeline)
+    ok    a user invitation is NOT stopped — the hold is scoped to Cloud Office
+    ok    a legacy customer inquiry reply is NOT stopped — the hold is scoped to Cloud Office
+    ok    a GLOBAL emergency suspension is storable through the application
+    ok    and it stops every sender, Cloud Office or not
+    ok    and the founder can lift it through the same surface
+
+── STAGE 10: PROVIDER OUTCOME RECONCILIATION — the only stage that lets a send through
+    ok    a verified research contact exists to address
+    ok    an approved prospect-outreach approval exists, frozen to its bytes
+    ok    refused with confirmation_required
+    ok    a release without the typed confirmation is refused — NOTHING reached the provider (capture log still 0)
+    ok    refused with 423 stopped_by_policy — STOPPED_BY_POLICY: workflow:demand-pipeline — Cloud Office external co
+    ok    and nothing durable was written for it
+    ok    a fully approved, confirmed, founder-released send is HELD — NOTHING reached the provider (capture log still 0)
+    ok    and the approval is still unreleased, so it can be released once the hold is lifted
+    ok    lifted workflow:demand-pipeline through the application
+    ok    lifted workflow:governed-rfq-release through the application
+    ok    exactly ONE message reached the provider
+    ok    and it went to the verified recipient, nobody else
+    ok    with the approved subject
+    ok    and the released bytes are the approved bytes
+    ok    under exactly the sender identity the approval froze
+    ok    the route reports the send as done
+    ok    the provider outcome is recorded (sent)
+    ok    the approval is marked released, by cloud-office-acceptance@example.invalid
+    ok    the replay is refused (409 not_releasable)
+    ok    the same approval cannot be released a second time — NOTHING reached the provider (capture log still 1)
+    ok    and exactly one campaign send slot was consumed by this release, not two
+
+── STAGE 4: AUTONOMOUS POLICY ENFORCEMENT
+    ok    the objective states its policy (release_mode=explicit, tier=bounded, approvals=all_consequential)
+    ok    an AUTONOMOUS release is refused while the objective requires an explicit one — NOTHING reached the provider (capture log still 1)
+    ok    refused with explicit_release_required
+    ok    the human path is not refused for that reason (approval_time_unknown), so the policy check discriminates
+    ok    and nothing in the execution path changed the objective's autonomy tier
+
+── STAGE 6: RECIPIENT VERIFICATION
+    ok    the audience accepted 2 parseable address(es)
+    ok    an unparseable address is not in the audience
+    ok    no two accepted addresses differ only by case or spacing
+    ok    an unparseable address is not eligible (address_unparseable)
+
+── STAGE 7: SUPPRESSION AND DUPLICATE PREVENTION
+    ok    a verified address under an active campaign is eligible
+    ok    content the campaign does not permit is refused (content_not_permitted)
+    ok    a send is recorded (touch 1, total 2)
+    ok    a second touch within the frequency window is refused (too_soon_since_last_touch)
+    ok    a suppressed address is refused (suppressed)
+    ok    an unsubscribe through one campaign binds another, as a suppression (suppressed)
+    ok    the suppression is readable as a state, not inferred
+    ok    three concurrent claims against a 2-touch cap: exactly TWO recorded
+    ok    and their touch numbers are distinct (1, 2)
+    ok    and none exceeds the per-recipient cap
+    ok    and the third is refused (slot_refused)
+    ok    the campaign's own counters see the sends ({"sends":4,"bounces":0,"complaints":0,"unsubscribes":0})
+
+── STAGE 14: UNATTENDED STANDING-POLICY EXECUTION — authorization to transport, no human in the loop
+    ok    the run records its acting agent (abiozen-commercial-manager)
+    ok    the objective now permits a release on approval
+    ok    policy proposed (pol-acceptance-14, status=pending)
+    ok    the enactment approval is PENDING — a policy cannot enact itself
+    ok    the founder APPROVED those exact terms
+    ok    the enacting human holds an enacting role (admin)
+    ok    policy ENACTED on the founder's approved decision
+    ok    AUTHORIZED BY STANDING POLICY with no human in the loop (pol-acceptance-14)
+    ok    and the row records WHO authorized it (policy:pol-acceptance-14@v1 (authority cloud-office-acceptan)
+[capture-transport] installed (mode=accept, log=/var/tmp/cloud-office-acceptance-capture-506.log) — intercepting api.resend.com only
+[capture-transport] accept #1 to="dana.r@westbrook-bio.invalid" subject="Abiozen — building blocks and intermediates"
+Email result: {"id":"capture-1-1797604749263"} 
+    ok    exactly ONE message reached the capture transport, unattended
+    ok    and it went to the verified recipient, nobody else
+    ok    and the released bytes are the authorized bytes
+    ok    the approval is recorded as released (by abiozen-commercial-manager)
+    ok    and a usage unit was claimed against the daily cap (used=1)
+    ok    the in-process capture was removed again, so later stages are unaffected
+    ok    the next action came back PENDING — it needs a human again
+    ok    a REVOKED policy no longer authorizes the same action — NOTHING reached the provider (capture log still 2)
+
+── STAGE 8: OBJECTIVE PAUSE AND CAMPAIGN TERMINATION
+    ok    an approved action under an ACTIVE objective is not refused for the objective — NOTHING reached the provider (capture log still 2)
+    ok    while active it refuses for another reason (frozen_payload_incomplete), so the pause test is meaningful
+    ok    the founder paused the objective through the application
+    ok    and the STORED status is paused
+    ok    a PAUSED objective stops the release at the execution boundary — NOTHING reached the provider (capture log still 2)
+    ok    refused with objective_not_active (paused)
+    ok    the campaign is terminated
+    ok    a terminated campaign sends nothing further (campaign_terminated)
+    ok    and no campaign resolves as the one to act under (none)
+
+── STAGE 11: HUMAN WORKFORCE ASSIGNMENT
+    ok    an active workforce member exists
+    ok    work is assigned to that named human
+    ok    and that human can read their own assignment
+    ok    and another employee cannot read it
+    ok    membership is readable as a state, which is what the employee surface gates on
+    ok    a revoked member is reported as revoked, not as absent
+
+── STAGE 5: PERSISTENT TASK EXECUTION
+    ok    an active objective exists for this stage
+    ok    a PAUSED objective opens no run at all — the pause bites before any work begins
+    ok    a run opened under the objective (475854cb…)
+    ok    the same intent key is reported as a duplicate and opens no second run
+    ok    a different intent opens a new run, so a retry is not a reuse
+    ok    the run context is frozen and carries the company derived from the objective
+    ok    the run is durable, with its state and intent recorded (CREATED)
+
+── STAGE 12: CONTINUOUS EXECUTION AND RECOVERY
+    note  email_log has no digest column — the outbound ledger's widening did not run here
+    ok    the send has a ledger row carrying status, provider, approval_id
+    ok    the send is recorded as resolved (sent, resend)
+    ok    and the ledger row names the approval it was released under
+    note  crash recovery is covered by scripts/check-office-recovery-db.js, a separate gate step; this stage establishes that a resolved attempt carries its approval and digest
+    ok    the application is still healthy after the whole run (ok)
+    ok    and the mandate surface still answers (200)
+
+── STAGE 13: INTEGRATED LEAD-TO-REVENUE — the money half, through the real routes
+    ok    a confirmed order raises an invoice and records the advance
+    ok    the finance surface answers the authenticated founder with JSON, not the SPA
+    ok    and the invoice is visible THERE, not only in the table it was written to
+    note  the finance surface does not project order_ref — the order is identifiable only through the derived invoice_number
+    ok    the outstanding balance is $12,500.00 as a stored figure, and the invoice reads part_paid
+    ok    the courier webhook refuses a forged secret (401)
+    ok    a financial failure opens a durable reconciliation task
+    ok    and the courier webhook REFUSES to ship it (409) — at the route, not in the UI
+    ok    once resolved, the shipment is accepted (200)
+    ok    a fulfillment row exists and carries a shipped_at
+    ok    delivery is accepted (200)
+    ok    and delivered_at is recorded, so delivery is a fact rather than a claim
+    ok    the balance payment is recorded against the same invoice, which is now paid
+    ok    and the order is collected in full — balance 0, invoice paid
+    note  revenue surface reported {"invoices_paid":1,"collected_cents":2500000,"first_payment_at":"2026-12-18T14:39:09.368Z","last_payment_at":"2026-12-18T14:39:09.447Z"} — read, not asserted
+    ok    a re-read of the settled chain — NOTHING reached the provider (capture log still 2)
+
+── STAGE 2: COMPANY ISOLATION — last, because it creates the second tenant
+    ok    two companies exist (2) — an isolation claim over one tenant proves nothing
+    ok    a campaign exists in the OTHER company
+    ok    this company cannot read the other tenant's campaign
+    ok    activating another tenant's campaign from this company is refused — NOTHING reached the provider (capture log still 2)
+    ok    and the other tenant's campaign is still a draft
+    ok    with two companies the mandate refuses rather than picking one (409)
+
+── RESULT ─────────────────────────────────────────────────────
+   stages executed: 15
+     · 0 MIGRATE, THEN BOOT — the order production uses
+     · 1 AUTHENTICATED FOUNDER AUTHORITY
+     · 3 VALID CAMPAIGN-SPECIFIC AUTHORIZATION — entirely through the real routes
+     · 9 EMERGENCY SUSPENSION AND THE EXTERNAL-COMMUNICATION HOLD
+     · 10 PROVIDER OUTCOME RECONCILIATION — the only stage that lets a send through
+     · 4 AUTONOMOUS POLICY ENFORCEMENT
+     · 6 RECIPIENT VERIFICATION
+     · 7 SUPPRESSION AND DUPLICATE PREVENTION
+     · 14 UNATTENDED STANDING-POLICY EXECUTION — authorization to transport, no human in the loop
+     · 8 OBJECTIVE PAUSE AND CAMPAIGN TERMINATION
+     · 11 HUMAN WORKFORCE ASSIGNMENT
+     · 5 PERSISTENT TASK EXECUTION
+     · 12 CONTINUOUS EXECUTION AND RECOVERY
+     · 13 INTEGRATED LEAD-TO-REVENUE — the money half, through the real routes
+     · 2 COMPANY ISOLATION — last, because it creates the second tenant
+   146 passed · 0 failed · 2 message(s) reached the capture transport in total
+   notes:
+     · the sole company is co-abiozen
+     · email_log has no digest column — the outbound ledger's widening did not run here
+     · crash recovery is covered by scripts/check-office-recovery-db.js, a separate gate step; this stage establishes that a resolved attempt carries its approval and digest
+     · the finance surface does not project order_ref — the order is identifiable only through the derived invoice_number
+     · revenue surface reported {"invoices_paid":1,"collected_cents":2500000,"first_payment_at":"2026-12-18T14:39:09.368Z","last_payment_at":"2026-12-18T14:39:09.447Z"} — read, not asserted

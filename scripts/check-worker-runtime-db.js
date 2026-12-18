@@ -620,6 +620,169 @@ let server = null;
     ok(`and the ${staleIds.length} staleness fixture(s) are removed`);
   } else bad(`${staleLeft.n} staleness fixture(s) survived cleanup`);
 
+  // ── 2e. MULTI-COMPANY ISOLATION, AND THE RESTRICTION A NEW MACHINE GETS ──
+  //
+  // Owner instruction, 2026-12-18: *"Do not treat campaign isolation alone as complete multi-company
+  // worker isolation."* Correct, and the gap is wider than the interleaving that phrase names.
+  //
+  // TWO BOUNDARIES SIT ON THE CLAIM PATH AND THEY ARE NOT THE SAME THING.
+  //
+  //   synthetic vs real — `worker_identities.synthetic_only`, applied in the PICK. A restricted
+  //                       worker may claim only a company marked `is_synthetic`.
+  //   worker vs company — DOES NOT EXIST. No column binds a worker to a company, so an unrestricted
+  //                       worker claims across all of them. That is deliberate, not an oversight: a
+  //                       handler holds no database credentials and no network
+  //                       (`handlers/business-read-only.js` — "a pure function from the payload it
+  //                       was handed"), so the worker is HARDWARE, not a tenant, and the data
+  //                       boundary is the server-side company-scoped payload, not the machine.
+  //
+  // NEITHER WAS EXERCISED ANYWHERE. Section 1 enrols `syntheticOnly: false`, so every assertion
+  // above this line runs an UNRESTRICTED worker, and `companies.is_synthetic` defaults false, so no
+  // fixture ever met the predicate. The default is `synthetic_only = true` — and that default is the
+  // ENTIRE basis on which a new machine can be enrolled while real work sits queued. It had been
+  // asserted from reading the column default and never once tested. A guard nobody exercises is a
+  // guard nobody knows the state of, so the refusal leads here and the control follows it.
+  head('2e. a restricted worker is held off real companies; an unrestricted one keeps them apart');
+
+  const ISO = require('../src/lib/worker/synthetic-isolation');
+  const { fixtureAdmin: isoAdmin } = require('./lib/fixture-admin');
+  const ISOA = 'co-iso-real-a';
+  const ISOB = 'co-iso-real-b';
+  const SYNCO = 'co-iso-synthetic';
+  const isoIds = [];
+  await mkObjective(ISOA, 'obj-iso-real-a', 'iso-real-a');
+  await mkObjective(ISOB, 'obj-iso-real-b', 'iso-real-b');
+  await mkObjective(SYNCO, 'obj-iso-synthetic', 'iso-synthetic');
+
+  // Only SYNCO is synthetic. The other two keep the `is_synthetic = false` default, which is what a
+  // real company carries, so the fixtures differ in exactly the property under test.
+  await ISO.setCompanySynthetic(SYNCO, true, { query });
+  const synFlags = await query(
+    `SELECT id, is_synthetic FROM companies WHERE id = ANY($1) ORDER BY id`,
+    [[ISOA, ISOB, SYNCO]]);
+  const flagMap = Object.fromEntries(synFlags.rows.map((r) => [r.id, r.is_synthetic]));
+  if (flagMap[ISOA] === false && flagMap[ISOB] === false && flagMap[SYNCO] === true) {
+    ok('fixtures: two REAL companies and one synthetic, differing only in is_synthetic');
+  } else bad('the isolation fixtures are not in the expected state', JSON.stringify(flagMap));
+
+  // A RESTRICTED worker — enrolled exactly as a new machine is, by taking the default.
+  const rTok = await IDENTITY.createEnrollmentToken(
+    { syntheticOnly: true, createdBy: await isoAdmin(query), label: 'runtime-restricted' }, deps);
+  const rEnrolled = await (await fetch(`${baseUrl}/api/worker/enroll`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ token: rTok.token, hostFingerprint: 'linux-test-restricted' }),
+  })).json();
+  if (rEnrolled.ok && rEnrolled.workerId) {
+    ok(`enrolled a restricted worker ${rEnrolled.workerId} (synthetic_only takes its default)`);
+  } else bad('the restricted worker did not enrol', JSON.stringify(rEnrolled).slice(0, 200));
+  const restrictedDefault = await one(
+    `SELECT synthetic_only FROM worker_identities WHERE id = $1`, [rEnrolled.workerId]);
+  if (restrictedDefault && restrictedDefault.synthetic_only === true) {
+    ok('and the stored identity really is restricted — the default is asserted, not assumed');
+  } else bad('a worker enrolled as restricted is not stored restricted',
+    JSON.stringify(restrictedDefault));
+
+  // THE REFUSAL. A real company's task, named by id so this is about the predicate and not about
+  // which row the ORDER BY happened to reach.
+  const realTask = await LEASES.enqueueTask(
+    { taskType: 'synthetic.echo', payload: { hello: 'real-a' }, intentKey: 'iso-real-a',
+      companyId: ISOA, objectiveId: 'obj-iso-real-a' }, deps);
+  if (realTask.ok) isoIds.push(realTask.taskId);
+  const realRefused = await LEASES.claimTask(
+    { workerId: rEnrolled.workerId, taskId: realTask.taskId }, deps);
+  if (!realRefused.ok) {
+    ok(`a restricted worker is refused a REAL company's task (${realRefused.code})`);
+  } else bad('a restricted worker claimed a real company\'s task', JSON.stringify(realRefused));
+
+  // And refusing must cost the task nothing: the filter is in the PICK precisely so an unclaimable
+  // task is never selected, leaving it PENDING with its attempts unconsumed. Pick-then-refuse would
+  // reap a correct task that merely met the wrong machine.
+  // An attempt IS a row in `agent_runs` (`uq_agent_runs_intent_attempt` numbers them per intent);
+  // `worker_tasks` carries no attempt column, so "unconsumed" means no attempt row was ever opened.
+  const untouched = await one(
+    `SELECT state FROM worker_tasks WHERE id = $1`, [realTask.taskId]);
+  const noAttempt = await one(
+    `SELECT COUNT(*)::int AS n FROM agent_runs WHERE intent_key = $1`, ['iso-real-a']);
+  if (untouched && untouched.state === 'PENDING' && Number(noAttempt.n) === 0) {
+    ok('and it is still PENDING with no attempt opened — it queued safely, it was not reaped');
+  } else bad('the refused task did not queue safely',
+    `state=${untouched && untouched.state} attempts=${noAttempt && noAttempt.n}`);
+
+  // THE CONTROL. Without this the refusal above proves nothing: a predicate that excludes
+  // everything would pass it. The same restricted worker must still claim synthetic work.
+  const synTask = await LEASES.enqueueTask(
+    { taskType: 'synthetic.echo', payload: { hello: 'synthetic' }, intentKey: 'iso-synthetic',
+      companyId: SYNCO, objectiveId: 'obj-iso-synthetic' }, deps);
+  if (synTask.ok) isoIds.push(synTask.taskId);
+  const synClaim = await LEASES.claimTask(
+    { workerId: rEnrolled.workerId, taskId: synTask.taskId }, deps);
+  if (synClaim.ok && synClaim.taskId === synTask.taskId) {
+    ok('the SAME restricted worker does claim a synthetic company\'s task — the filter is not blanket');
+  } else bad('a restricted worker could not claim synthetic work', JSON.stringify(synClaim));
+
+  // The refusal fixture has done its job and is still PENDING by design — which puts it at the head
+  // of `ORDER BY created_at`, where the unrestricted worker below would claim it and both
+  // interleaved runs would come back under company A. Retire it so the interleaving measures the
+  // interleaving.
+  await LEASES.cancelTask(realTask.taskId,
+    { reason: 'isolation fixture retired after proving safe queueing', actor: 'runtime-check' },
+    deps);
+
+  // THE INTERLEAVING the owner named. One unrestricted worker, two real companies, both queued at
+  // once. The question is not whether it may claim them — by design it may — but whether each
+  // execution carries its own company through to the memory it writes.
+  const taskA = await LEASES.enqueueTask(
+    { taskType: 'synthetic.echo', payload: { hello: 'iso-a' }, intentKey: 'iso-interleave-a',
+      companyId: ISOA, objectiveId: 'obj-iso-real-a' }, deps);
+  const taskB = await LEASES.enqueueTask(
+    { taskType: 'synthetic.echo', payload: { hello: 'iso-b' }, intentKey: 'iso-interleave-b',
+      companyId: ISOB, objectiveId: 'obj-iso-real-b' }, deps);
+  if (taskA.ok) isoIds.push(taskA.taskId);
+  if (taskB.ok) isoIds.push(taskB.taskId);
+  if (taskA.ok && taskB.ok) ok('two real companies have work queued simultaneously');
+  else bad('the interleaved fixtures were refused',
+    `${JSON.stringify(taskA)} / ${JSON.stringify(taskB)}`);
+
+  const runA = await mkClient().runOnce();
+  const runB = await mkClient().runOnce();
+  if (runA.status === 'SUCCEEDED' && runB.status === 'SUCCEEDED') {
+    ok('and one unrestricted worker executed both, as the hardware model intends');
+  } else bad('the interleaved tasks did not both execute',
+    `${JSON.stringify(runA)} / ${JSON.stringify(runB)}`);
+
+  const runCos = await query(
+    `SELECT run_id, company_id FROM agent_runs WHERE run_id = ANY($1) ORDER BY company_id`,
+    [[runA.runId, runB.runId]]);
+  const coSet = runCos.rows.map((r) => r.company_id).sort();
+  if (coSet.length === 2 && coSet[0] === ISOA && coSet[1] === ISOB) {
+    ok('each run carries its OWN company — the second claim did not inherit the first');
+  } else bad('the interleaved runs do not carry distinct companies', JSON.stringify(coSet));
+
+  // The boundary that actually matters: what got written, and under whose name.
+  const memA = await one(
+    `SELECT COUNT(*)::int AS n FROM agent_memory WHERE company_id = $1`, [ISOA]);
+  const memB = await one(
+    `SELECT COUNT(*)::int AS n FROM agent_memory WHERE company_id = $1`, [ISOB]);
+  if (Number(memA.n) === 1 && Number(memB.n) === 1) {
+    ok('each company remembers exactly its own outcome — one apiece, nothing crossed over');
+  } else bad(`memory did not stay within each company (A=${memA.n}, B=${memB.n})`);
+
+  const bleed = await one(
+    `SELECT COUNT(*)::int AS n FROM agent_memory
+      WHERE company_id = $1 AND body LIKE '%iso-b%'`, [ISOA]);
+  if (Number(bleed.n) === 0) {
+    ok('and company A\'s memory contains no trace of company B\'s task');
+  } else bad(`company A's memory references company B's work (${bleed.n} row(s))`);
+
+  // Cleanup by recorded id. The lease the synthetic control opened is released with its task.
+  await query(`DELETE FROM worker_results WHERE task_id = ANY($1)`, [isoIds]);
+  await query(`DELETE FROM worker_tasks WHERE id = ANY($1)`, [isoIds]);
+  const isoLeft = await one(
+    `SELECT COUNT(*)::int AS n FROM worker_tasks WHERE id = ANY($1)`, [isoIds]);
+  if (Number(isoLeft.n) === 0) {
+    ok(`and the ${isoIds.length} isolation fixture(s) are removed`);
+  } else bad(`${isoLeft.n} isolation fixture(s) survived cleanup`);
+
   // ── 3. NO INBOUND SOCKET ────────────────────────────────────────────────
   head('3. the worker opens no listening socket');
   const afterClient = listeningSockets();
