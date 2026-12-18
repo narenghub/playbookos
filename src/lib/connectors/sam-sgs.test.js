@@ -57,6 +57,29 @@ test('assertShape throws without a total — a truncated harvest must not look f
   assert.throws(() => SGS.assertShape({ _embedded: { results: [] } }, 'x'), /totalElements/);
 });
 
+// ── THE SHAPE PRODUCTION ACTUALLY RETURNED ─────────────────────────────────
+//
+// On 2026-12-18 the harvest failed three times reporting "the response shape has changed". It had
+// not: the captured keys were ["_links","page"], and HAL omits `_embedded` entirely for an empty
+// result set. A well-formed empty page was being diagnosed as a rename, which sends the reader to
+// the parser when the question is why the source returned nothing.
+//
+// Zero records is still a failure — `runHarvestAndImport` raises it with the right remedy
+// ("ZERO RECORDS SEEN IS A FAILURE, NOT AN EMPTY DAY"). It is simply a different failure, and
+// naming it correctly is the whole value of the guard.
+test('a HAL empty page is an empty harvest, not a changed shape', () => {
+  const r = SGS.assertShape({ _links: {}, page: { totalElements: 0 } }, 'naics=424690 page=0');
+  assert.deepEqual(r, { results: [], total: 0, emptyPage: true });
+});
+
+test('but a missing results wrapper against a NON-zero total is still a changed shape', () => {
+  // The carve-out requires a readable ZERO. Any other total means records exist and cannot be read,
+  // which is the rename case and must stay loud.
+  assert.throws(
+    () => SGS.assertShape({ _links: {}, page: { totalElements: 7 } }, 'x'),
+    /no _embedded.results array .* but reports 7 total element\(s\)/);
+});
+
 test('an empty first page against a non-zero total is an ERROR, not an empty harvest', async () => {
   await assert.rejects(
     SGS.harvest({ allowUnmetered: true, naics: ['325412'], psc: [], fetchImpl: ok(page([], 232)) }),

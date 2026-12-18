@@ -359,17 +359,47 @@ function assertShape(payload, context) {
     throw new HarvestError(`SAM.gov returned a non-object payload (${context})`);
   }
   const embedded = payload._embedded;
-  if (!embedded || !Array.isArray(embedded.results)) {
-    throw new HarvestError(
-      `SAM.gov payload has no _embedded.results array (${context}) — the response shape has changed`,
-      { keys: Object.keys(payload).slice(0, 20) });
-  }
   const page = payload.page;
+
+  // ── AN EMPTY PAGE IS NOT A CHANGED SHAPE ───────────────────────────────────
+  //
+  // This threw on a missing `_embedded` outright, and on 2026-12-18 that produced two confidently
+  // wrong diagnoses. The harvest succeeded at 00:20, 03:20 and 06:20 and then failed at 09:20,
+  // 12:20 and 15:20 reporting "the response shape has changed". It had not. The captured keys were
+  // `["_links","page"]`: HAL omits `_embedded` ENTIRELY for an empty result set, so a well-formed
+  // page carrying zero results is indistinguishable, to this check, from a renamed wrapper.
+  //
+  // The two need different handling and the difference is not cosmetic. A renamed wrapper means
+  // nobody can read this source until the parser is updated. Zero results means the source answered
+  // and said there is nothing — which for a NAICS with standing federal activity in the hundreds is
+  // still alarming, but it is a DIFFERENT alarm, and `runHarvestAndImport` already raises it
+  // precisely ("ZERO RECORDS SEEN IS A FAILURE, NOT AN EMPTY DAY") with the right remedy attached.
+  //
+  // So: trust `page.totalElements`, which is present in both cases, to tell them apart. An empty
+  // page with a zero total is returned as an empty harvest and caught downstream by the check built
+  // for it. Anything else still throws here, now carrying the total so the next failure says how
+  // many records the source believes it has.
+  // The `_embedded` check still leads, because a payload that has lost BOTH wrappers is a wholesale
+  // rename and the useful diagnosis names the results wrapper. The empty-page exemption is a narrow
+  // carve-out inside it, and it requires a READABLE zero total — never merely an absent one.
+  if (!embedded || !Array.isArray(embedded.results)) {
+    if (page && typeof page.totalElements === 'number' && page.totalElements === 0) {
+      // Well-formed, and empty. Loudness belongs to the zero-records guard, not here.
+      return { results: [], total: 0, emptyPage: true };
+    }
+    const reports = (page && typeof page.totalElements === 'number')
+      ? ` but reports ${page.totalElements} total element(s)` : '';
+    throw new HarvestError(
+      `SAM.gov payload has no _embedded.results array (${context})${reports} — the response shape has changed`,
+      { keys: Object.keys(payload).slice(0, 20), page: page || null });
+  }
+
   if (!page || typeof page.totalElements !== 'number') {
     throw new HarvestError(
       `SAM.gov payload has no page.totalElements (${context}) — cannot tell a finished harvest from a truncated one`,
       { keys: Object.keys(payload).slice(0, 20) });
   }
+
   return { results: embedded.results, total: page.totalElements };
 }
 
