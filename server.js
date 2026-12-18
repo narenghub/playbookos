@@ -1587,6 +1587,7 @@ cron.schedule('10 9 * * 1-5', withAlerts('weekday-910cst-outreach-agent', async 
 cron.schedule('7,22,37,52 * * * *', withAlerts('quarter-hourly-office-recovery', async (firedAt) => {
   const { instrumentedRun } = require('./src/lib/run-ledger');
   const recovery = require('./src/lib/office/recovery');
+  const LEASES_FOR_SWEEP = require('./src/lib/worker/leases');
 
   const out = await instrumentedRun(
     {
@@ -1607,7 +1608,35 @@ cron.schedule('7,22,37,52 * * * *', withAlerts('quarter-hourly-office-recovery',
             + `${x.exception_id ? `, exception ${x.exception_id}` : ''})`);
         }
       }
-      return r;
+
+      // STALE TASKS ARE A DIFFERENT TABLE FROM STALE RUNS, AND HAD NO SWEEPER.
+      //
+      // `recovery.reap` above abandons stale `agent_runs`. It never looks at `worker_tasks`, so a
+      // task queued past its type's `maxQueueAgeMinutes` was refused at claim
+      // (`nothing_claimable_stale`) and then sat PENDING indefinitely — correctly never executed,
+      // but invisible, which is the half of the owner's 2026-12-17 instruction that the claim-time
+      // refusal does not satisfy: *"Do not allow stale, cancelled or unauthorized tasks to execute
+      // automatically upon iMac enrollment"* is met by the refusal; *"verify that queued tasks
+      // remain valid"* needs somebody to be able to SEE the invalid ones.
+      //
+      // `reflectStaleTasks` was written and gate-tested with the age bound (2106966) and then left
+      // with no caller in production, which made the sweep real only in the gate. Here is its
+      // caller. It moves an expired task to NEEDS_RESOLUTION, deliberately not CANCELLED: cancelled
+      // asserts somebody decided against the work, and nobody did — the instruction merely went
+      // stale before a worker existed to take it.
+      //
+      // It belongs in this workflow rather than a new one because it is the same job (make a stuck
+      // thing actionable) on the same cadence, and `quarter-hourly-office-recovery` is already in
+      // CRON_SCOPES, so the watchdog already watches it.
+      const stale = await LEASES_FOR_SWEEP.reflectStaleTasks({ limit: 200 });
+      if (stale.moved.length) {
+        console.log(`[CRON] office recovery: ${stale.moved.length} stale task(s) -> NEEDS_RESOLUTION`);
+        for (const x of stale.moved) {
+          console.log(`[CRON] office recovery: task ${x.taskId} (${x.taskType}) expired unclaimed`);
+        }
+      }
+
+      return { ...r, staleTasksMoved: stale.moved.length };
     },
   );
 
