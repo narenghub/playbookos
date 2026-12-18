@@ -894,6 +894,11 @@ router.get('/office/worker/status', authMiddleware, adminOnly, async (req, res) 
         last_seen_at: w.last_seen_at,
         revoked_at: w.revoked_at,
         revoked_reason: w.revoked_reason,
+        // READ-ONLY. The property that decides whether this machine may claim real company work,
+        // and until 2026-12-18 it was visible only by querying the database. `!== false` mirrors
+        // leases.js exactly rather than restating the rule: anything but an explicit false is
+        // restricted, so an absent or unknown value reads as restricted here too.
+        synthetic_only: w.synthetic_only !== false,
         // Three states, not two. "never" is not the same as "silent": one has never connected and
         // the other has stopped, and they call for different actions.
         liveness: w.revoked_at ? 'revoked'

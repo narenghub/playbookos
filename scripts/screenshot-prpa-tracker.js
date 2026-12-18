@@ -115,7 +115,56 @@ async function main() {
     const token = signToken(admin);
 
     // Import and assess through the real endpoints, so the page shows what the product produces.
-    const csv = fs.readFileSync(path.join(__dirname, '..', 'fixtures', 'sam-opportunities-real-2026-11-06.csv'), 'utf8');
+    // ── THE NOTICES ARE REAL; THEIR DEADLINES ARE RE-BASED (2026-12-18) ──────
+    //
+    // The fixture is a genuine SAM.gov export from 2026-11-06, and that is its value — the page is
+    // photographed rendering what the product actually produces. But a deadline is a DATE, and the
+    // board's default `work` filter hides any row whose deadline has passed (BAR_KINDS.DEADLINE_PASSED).
+    // So the fixture decays: on 2026-11-07 the earliest row dropped out and this check went red, and
+    // by 2026-12-18 only 2 of 80 rows survived the bar. The check confirms the deadline on one of
+    // them, which left at most one that could still render `unconfirmed` — and none did.
+    //
+    // This is the failure mode the comment below already names: "A check that fails by calendar is
+    // worse than no check." The 2026-11-07 fix chose the decision row through the API rather than by
+    // SQL, which repaired that one assertion and left the underlying decay untouched.
+    //
+    // So every deadline is shifted by a WHOLE NUMBER OF DAYS, chosen so the earliest lands
+    // LEAD_DAYS in the future. Relative gaps between notices are preserved exactly, the times of day
+    // are preserved, and nothing else in the file is touched — the titles, agencies, NAICS codes,
+    // set-asides and descriptions remain the real export. The committed fixture is NOT rewritten;
+    // the shift happens here, at import, so what is in git stays the genuine 11-06 export.
+    //
+    // NOT WEAKENED: every assertion still has to pass against the rendered page, including
+    // `unconfirmed`. Re-basing makes rows VISIBLE; it does not make any claim about them true. A
+    // page that throws mid-render, or renders without the unconfirmed marker, still fails.
+    const RAW_CSV = fs.readFileSync(path.join(__dirname, '..', 'fixtures', 'sam-opportunities-real-2026-11-06.csv'), 'utf8');
+    const DEADLINE_RE = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00/g;
+    const LEAD_DAYS = 3;
+    const stamps = RAW_CSV.match(DEADLINE_RE) || [];
+    if (!stamps.length) {
+      bad('no response deadlines found in the fixture — the shift below would be a silent no-op');
+      throw new Error('stop');
+    }
+    const earliestMs = Math.min(...stamps.map((x) => new Date(x).getTime()));
+    const shiftDays = Math.round(
+      ((Date.now() + (LEAD_DAYS * 86400000)) - earliestMs) / 86400000);
+    const csv = RAW_CSV.replace(DEADLINE_RE, (stamp) => {
+      const d = new Date(stamp);
+      d.setUTCDate(d.getUTCDate() + shiftDays);
+      return d.toISOString().replace(/\.\d{3}Z$/, '+00:00');
+    });
+    // The control. If the shift silently failed to move anything the check must say so, rather than
+    // going green on a fixture that is still expired.
+    const shifted = csv.match(DEADLINE_RE) || [];
+    const newEarliestMs = Math.min(...shifted.map((x) => new Date(x).getTime()));
+    if (shifted.length === stamps.length && newEarliestMs > Date.now()) {
+      ok(`re-based ${stamps.length} real deadline(s) by ${shiftDays} day(s); the earliest is now `
+        + `${new Date(newEarliestMs).toISOString()}, so the board has live rows to render`);
+    } else {
+      bad('the deadline re-base did not move the fixture into the future',
+        `count ${shifted.length}/${stamps.length}, earliest ${new Date(newEarliestMs).toISOString()}`);
+      throw new Error('stop');
+    }
     const post = (p, body) => new Promise((resolve, reject) => {
       const payload = JSON.stringify(body);
       const req = http.request({

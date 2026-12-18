@@ -722,6 +722,22 @@ let server = null;
   } else bad('a worker enrolled as restricted is not stored restricted',
     JSON.stringify(restrictedDefault));
 
+  // AND IT IS VISIBLE TO THE OPERATOR. `synthetic_only` decides whether a machine may touch real
+  // company data and was readable only by querying the database directly, which left the single
+  // most consequential property of a worker invisible on the surface that owns the decision. The
+  // route renders what listWorkers returns, so the assertion belongs on listWorkers.
+  const listed = await IDENTITY.listWorkers({ includeRevoked: true }, deps);
+  const restrictedRow = listed.find((w) => w.id === rEnrolled.workerId);
+  const unrestrictedRow = listed.find((w) => w.id === W.workerId);
+  if (restrictedRow && restrictedRow.synthetic_only === true
+      && unrestrictedRow && unrestrictedRow.synthetic_only === false) {
+    ok('listWorkers reports synthetic_only, and distinguishes the restricted worker from the free one');
+  } else {
+    bad('synthetic_only is not reported distinctly by listWorkers',
+      `restricted=${restrictedRow && restrictedRow.synthetic_only}, `
+      + `unrestricted=${unrestrictedRow && unrestrictedRow.synthetic_only}`);
+  }
+
   // THE REFUSAL. A real company's task, named by id so this is about the predicate and not about
   // which row the ORDER BY happened to reach.
   const realTask = await LEASES.enqueueTask(

@@ -403,7 +403,13 @@ async function findWorker(workerId, deps = {}) {
 
 async function listWorkers({ includeRevoked = false } = {}, deps = {}) {
   const r = await q(deps)(
-    `SELECT id, label, capabilities, enrolled_at, last_seen_at, revoked_at, revoked_reason
+    // `synthetic_only` is SELECTED but never written here — it is read-only to this module and to
+    // every route that renders it. Added 2026-12-18 because it decides whether an enrolled machine
+    // may touch real company data and was readable only by querying the database directly, which
+    // left the single most consequential property of a worker invisible to the operator who owns
+    // the decision. Reading it changes nothing; `setSyntheticOnly` is deliberately not here.
+    `SELECT id, label, capabilities, enrolled_at, last_seen_at, revoked_at, revoked_reason,
+            synthetic_only
        FROM ${SCHEMA.TABLES.identities}
       ${includeRevoked ? '' : 'WHERE revoked_at IS NULL'}
       ORDER BY enrolled_at DESC`,
