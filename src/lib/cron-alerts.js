@@ -267,7 +267,21 @@ function withAlerts(name, fn, deps = {}) {
       } catch (alertErr) {
         console.error(`[ALERT FAIL] ${name}: ${alertErr.message}`);
       }
-      console.error(`[CRON FAIL] ${name}:`, e.message);
+      // ── PRINT THE DETAIL THE ERROR WENT TO THE TROUBLE OF CARRYING ──────
+      //
+      // Several checkers attach structured diagnostics to the error they throw — sam-sgs.js's
+      // `assertShape` attaches `{ keys: Object.keys(payload) }` precisely so that a changed
+      // upstream response can be identified from the log. Printing `e.message` alone threw that
+      // away, so on 2026-12-18 the SAM.gov harvest failed twice reporting that the response shape
+      // had changed while the record of WHAT it changed to — the one fact needed to fix it — was
+      // discarded one line from where it had been captured.
+      //
+      // A diagnostic that is gathered and then dropped is worse than one that was never gathered,
+      // because the guard reads as thorough while the next person still has to reproduce the
+      // failure by hand against a live third party.
+      const detail = e && e.detail;
+      console.error(`[CRON FAIL] ${name}:`, e.message,
+        detail ? `| detail: ${JSON.stringify(detail).slice(0, 600)}` : '');
     }
   };
   wrapped.cronName = name;           // read by heartbeats.monitoredCron to register the schedule
