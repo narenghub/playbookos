@@ -41,16 +41,32 @@
 // The database declines the second and enqueueTask reports it. A "have I already queued today?"
 // check here would be a second arbiter, correct only while every future writer remembers it.
 //
-// ── THE TASK TYPE IS THE LEAST CONSEQUENTIAL ONE ON PURPOSE ─────────────────
+// ── THE TASK TYPE WAS A CONSTANT, AND THE CONSTANT WAS THE DEFECT ───────────
 //
-// `report.operational_status` is read-only and cloud-eligible: it summarises facts already in the
-// database and sends nothing. An autonomous loop should start by proving it runs, not by choosing
-// what a business does — so the type is a named constant with one value rather than a parameter a
-// caller can widen, and widening it is a decision somebody makes deliberately in this file.
+// It read: *"the type is a named constant with one value rather than a parameter a caller can
+// widen, and widening it is a decision somebody makes deliberately in this file."* The caution was
+// sound and the consequence was not. `report.operational_status` is read-only and cloud-eligible,
+// but its handler is a pure FORMATTER of facts somebody else measured, and this file sent it
+// `{ objectiveId, day }` — no facts, no as_of. It threw on its first guard, every time, for every
+// cycle-initiated task ever queued.
+//
+// That went unseen for as long as it did because no worker was connected to production: the tasks
+// expired unclaimed rather than failing, so the queue looked busy and nothing looked broken. On
+// 2026-12-19 the office iMac claimed one and failed it twice in four minutes.
+//
+// So the type is now SELECTED, from this company's own recent outcomes, and the payload is BUILT
+// and VALIDATED before anything is queued — `operational-facts.js`, which is the retrieval layer
+// `task-types.js` has claimed existed since 2026-11-26 and which had never been written. The
+// governance the constant was protecting is kept, and moved somewhere it can hold: a type is
+// selectable only if a payload builder exists for it, so the cycle cannot choose work whose input
+// nobody can produce. Widening the set is still a deliberate act — it now means writing a builder.
 
 'use strict';
 
-/** Read-only, cloud-eligible, sends nothing. See the note above before changing it. */
+/**
+ * Historical. Kept as the DEFAULT only, because the cycle no longer hardcodes a type.
+ * `check-worker-runtime-db.js` also reads it to recognise a cycle-queued task.
+ */
 const CYCLE_TASK_TYPE = 'report.operational_status';
 const CYCLE_WORKFLOW = 'office-worker-cycle';
 const DEFAULT_CAP = 5;
@@ -117,14 +133,55 @@ async function runWorkerCycle({ companyId = null, cap = DEFAULT_CAP } = {}, deps
       refused.push({ objectiveId, reason: 'initiated_without_identity' });
       continue;
     }
-    // Derived, not random: one task per objective per business day, arbitrated by
-    // uq_worker_tasks_intent rather than by a check in this file.
-    const intentKey = `${CYCLE_WORKFLOW}:${CYCLE_TASK_TYPE}:${objectiveId}:${day}`;
+    // ── SELECT, BUILD, VALIDATE, THEN QUEUE ────────────────────────────────
+    //
+    // In that order, and nothing is queued until all four have passed. The previous version did the
+    // fourth step only, which is how it spent weeks queueing a payload its handler could not read.
+    const FACTS = deps.operationalFacts || require('./operational-facts');
+
+    let choice;
+    try {
+      choice = await FACTS.selectNextTaskType({ companyId: coId }, deps);
+    } catch (e) {
+      refused.push({ objectiveId, reason: 'selection_threw', detail: e.message });
+      continue;
+    }
+    // A decline is a RESULT, not a failure: every candidate type is currently failing, or the
+    // outcome history could not be read. Queueing anyway is what this rewrite exists to stop.
+    if (choice.decline) {
+      declined.push({ objectiveId, companyId: coId, reason: choice.reason, detail: choice.detail });
+      continue;
+    }
+
+    let payload;
+    try {
+      payload = await FACTS.buildCyclePayload(choice.taskType, { companyId: coId }, { asOf: day }, deps);
+    } catch (e) {
+      refused.push({ objectiveId, reason: 'payload_build_failed',
+        detail: `${choice.taskType}: ${e.message}` });
+      continue;
+    }
+
+    // The handler's guards, applied here. A payload that cannot be read on arrival must not be
+    // queued: a task that is certain to fail still consumes a claim, a lease and an attempt, and
+    // reports a failure that looks like a worker problem.
+    const problems = FACTS.validateCyclePayload(choice.taskType, payload);
+    if (problems.length) {
+      refused.push({ objectiveId, reason: 'payload_invalid',
+        detail: `${choice.taskType}: ${problems.join('; ')}` });
+      continue;
+    }
+
+    // Derived, not random: one task per objective per business day PER TYPE, arbitrated by
+    // uq_worker_tasks_intent rather than by a check in this file. The type is in the key because it
+    // is now selected — leaving it out would let a change of selection collide with the day's
+    // earlier task and report a duplicate where a different kind of work was intended.
+    const intentKey = `${CYCLE_WORKFLOW}:${choice.taskType}:${objectiveId}:${day}`;
     let out;
     try {
       out = await LEASES.enqueueTask({
-        taskType: CYCLE_TASK_TYPE,
-        payload: { objectiveId, day },
+        taskType: choice.taskType,
+        payload,
         intentKey,
         companyId: coId,
         objectiveId,
@@ -135,8 +192,12 @@ async function runWorkerCycle({ companyId = null, cap = DEFAULT_CAP } = {}, deps
       refused.push({ objectiveId, reason: 'enqueue_threw', detail: e.message });
       continue;
     }
-    if (out && out.ok) queued.push({ objectiveId, companyId: coId, taskId: out.taskId });
-    else if (out && out.code === 'duplicate_intent') declined.push({ objectiveId, reason: out.code });
+    // The selected type and WHY it was selected are reported, not just the id: a log line saying a
+    // task was queued, without which kind or on what basis, is what made the constant invisible.
+    if (out && out.ok) {
+      queued.push({ objectiveId, companyId: coId, taskId: out.taskId,
+        taskType: choice.taskType, basis: choice.basis, detail: choice.detail });
+    } else if (out && out.code === 'duplicate_intent') declined.push({ objectiveId, reason: out.code });
     else refused.push({ objectiveId, reason: (out && out.code) || 'unknown', detail: out && out.detail });
   }
 

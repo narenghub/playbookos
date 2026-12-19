@@ -483,10 +483,24 @@ let server = null;
     const qt = await one(
       `SELECT company_id, objective_id, task_type, workflow FROM worker_tasks WHERE id = $1`,
       [cyc1.queued[0].taskId]);
+    // The type is SELECTED from this company's outcomes as of 2026-12-19, so pinning it to one
+    // constant would assert the defect rather than the behaviour. What must hold is that whatever
+    // was chosen is a type the cycle is permitted to choose — i.e. one a payload builder exists
+    // for — because that is the governance that replaced the constant.
+    const FACTS = require('../src/lib/office/operational-facts');
     if (qt && qt.company_id === CYCCO && qt.objective_id === CYCOBJ
-        && qt.task_type === CYCLE.CYCLE_TASK_TYPE) {
-      ok(`and it is company- and objective-scoped, of the least consequential type (${qt.task_type})`);
+        && FACTS.CYCLE_TASK_TYPES.includes(qt.task_type)) {
+      ok(`and it is company- and objective-scoped, of a selectable read-only type (${qt.task_type})`);
     } else bad('the queued task is not properly scoped', JSON.stringify(qt));
+
+    // AND ITS PAYLOAD IS ONE ITS HANDLER CAN READ. This is the assertion whose absence let the
+    // cycle queue `{objectiveId, day}` at a handler requiring `{facts, as_of}` for weeks: every
+    // check covered scoping, identity and duplicate prevention, and none covered whether the thing
+    // being queued could be executed at all.
+    const qp = await one(`SELECT payload FROM worker_tasks WHERE id = $1`, [cyc1.queued[0].taskId]);
+    const problems = FACTS.validateCyclePayload(qt && qt.task_type, qp && qp.payload);
+    if (!problems.length) ok('and its payload satisfies that handler\'s own guards');
+    else bad('the queued payload would be refused by its handler', problems.join('; '));
   }
 
   // DUPLICATE PREVENTION IS STRUCTURAL. A second firing on the same business day must decline, and

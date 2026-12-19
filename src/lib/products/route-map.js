@@ -247,6 +247,13 @@ const INTERNAL = [
   // company marked synthetic, and a company-less diagnostic is excluded by the same predicate — so
   // without this there is nothing a new node may execute and the controlled acceptance cannot run.
   'POST /api/office/worker/synthetic-company',
+  // Added 2026-12-19. The retire companion: a fixture that can be created and not put away leaves a
+  // second company active, which refuses every admin route still on the sole-company rule. The
+  // assignment route creates the agent->company mapping that refusal recommends, which until now
+  // had no door at all.
+  'GET /api/office/worker/outcomes',
+  'POST /api/office/worker/synthetic-company/retire',
+  'POST /api/office/mandate/agent-assignment',
   'POST /api/office/commercial/import-first20',
   'POST /api/office/commercial/attest-first20',
   'POST /api/office/commercial/discovery/run',

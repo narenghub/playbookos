@@ -140,11 +140,27 @@ function rejectForbidden(req, res) {
 //      is also what the company selector reads, so the surface and the API share one source.
 //
 // It never picks between companies, which is the property the sole-company rule had and must keep.
-// ── WHICH ROUTES MAY NAME A COMPANY, AND WHY THREE WRITES NOW MAY ─────────
+// ── WHICH ROUTES MAY NAME A COMPANY, AND WHY THE WRITES NOW MAY ───────────
 //
 // A2b enabled `allowExplicit` on six read-only GETs. On 2026-12-18 it was extended to three WRITES —
 // objective create, objective activate, task enqueue — and that needs its reason recorded, because
 // "a caller must not choose the company" is otherwise the right instinct.
+//
+// On 2026-12-19 it was extended to the REMAINING admin writes — objective release-mode, objective
+// status, campaign create, campaign activate, campaign prepare-outreach — for a reason the first
+// three did not yet show: the acceptance run proved the half-migrated surface is worse than either
+// end of it. With two companies active, those five answered `ambiguous_company` while their own
+// refusal text said "remedy: pass companyId (id or slug)" — advice the route could not honour,
+// because it called resolveCompany(res) and so never read the parameter it was recommending. An
+// operator following the error exactly still failed. Worse, the objective STATUS route is how a
+// runaway objective is paused, so the ambiguity that a second company introduces was also removing
+// the control for containing it.
+//
+// The campaign routes are in the set deliberately. They carry the authorized communication identity,
+// which is the strongest argument for keeping a caller away from the company — but naming a tenant
+// is not authorizing a transmission: the external-communication HOLD is enforced at the sending
+// boundary, not by which company a campaign record belongs to. Leaving them out would reproduce this
+// exact defect for whoever next activates a second company.
 //
 // It was forced by commissioning: a restricted worker may execute only a synthetic company's work,
 // and `enqueueTask` refuses a company with no objective (`no_objective`). So the synthetic company
@@ -356,7 +372,7 @@ router.post('/office/commercial/attest-first20', authMiddleware, adminOnly, asyn
 router.post('/office/mandate/campaigns/:id/prepare-outreach', authMiddleware, adminOnly, async (req, res) => {
   const actor = actorOf(req);
   if (!actor) return res.status(401).json({ ok: false, code: 'no_authenticated_actor' });
-  const companyId = await resolveCompany(res);
+  const companyId = await resolveCompany(res, req, { allowExplicit: true });
   if (!companyId) return;
   const rawMax = Number(req.body && req.body.maxDrafts);
   const bridge = require('../lib/agents/demand-pipeline/campaign-bridge');
@@ -715,7 +731,7 @@ router.get('/office/commercial/first20-preview', authMiddleware, adminOnly, asyn
 router.post('/office/mandate/objectives/:id/release-mode', authMiddleware, adminOnly, async (req, res) => {
   const actor = actorOf(req);
   if (!actor) return res.status(401).json({ ok: false, code: 'no_authenticated_actor' });
-  const companyId = await resolveCompany(res);
+  const companyId = await resolveCompany(res, req, { allowExplicit: true });
   if (!companyId) return;
 
   const mode = String((req.body && req.body.release_mode) || '').trim();
@@ -926,6 +942,43 @@ router.get('/office/worker/status', authMiddleware, adminOnly, async (req, res) 
   }
 });
 
+// ── 1b. WHY WORK FAILED ────────────────────────────────────────────────────
+//
+// `/office/worker/status` reports counts. During the 2026-12-19 acceptance it reported
+// `{completed: 2, failed: 2}` and nothing anywhere said why — diagnosing a deterministic handler
+// failure took reading handler source, and the executing machine's own log was unreachable. An
+// office whose failures are legible only on the machine that produced them cannot be operated from
+// the cloud, which is the premise of the whole thing.
+//
+// Deliberately a separate door from `status`: status is polled, and attaching a history to a polled
+// endpoint makes every poll pay for it. `limit` is capped in the query helper, not here, so the cap
+// holds for every caller rather than for the ones that go through this route.
+//
+// A failure reason comes back in full. A SUCCESS output does not — only its byte size and top-level
+// keys. Task outputs carry business records (`retrieve.business_data` returns exactly that), and
+// paginating those through an operator console is a different act from saying what happened.
+router.get('/office/worker/outcomes', authMiddleware, adminOnly, async (req, res) => {
+  const companyId = await resolveCompany(res, req, { allowExplicit: true });
+  if (!companyId) return;
+  try {
+    const rows = await WORKER_LEASES.recentTaskOutcomes(
+      { companyId }, { limit: req.query && req.query.limit }, { query });
+    const failed = rows.filter((r) => r.result_status === 'FAILED');
+    return res.json({
+      ok: true,
+      company_id: companyId,
+      outcomes: rows,
+      // Stated rather than left to be counted off the list, because "is anything failing" is the
+      // question this endpoint is opened to answer.
+      failing_task_types: [...new Set(failed.map((r) => r.task_type))].sort(),
+      unreported: rows.filter((r) => r.result_status === null
+        && !['PENDING', 'LEASED'].includes(String(r.state))).length,
+    });
+  } catch (e) {
+    return res.status(500).json({ ok: false, code: 'outcomes_failed', error: e.message });
+  }
+});
+
 // ── 2. ENROL THE OFFICE iMAC ───────────────────────────────────────────────
 //
 // Mints a single-use enrollment token. The TOKEN IS RETURNED EXACTLY ONCE and is never stored in
@@ -1068,6 +1121,145 @@ router.post('/office/worker/synthetic-company', authMiddleware, adminOnly, async
       ok: false, code: caller ? 'synthetic_company_refused' : 'synthetic_company_failed',
       error: e.message,
     });
+  }
+});
+
+// Retire a synthetic fixture. The companion to the route above, missing until 2026-12-19: the
+// acceptance run could build a fixture and had no authorized way to put it away, so the fixture
+// stayed active and a second active company blocked the admin surface. `retireSyntheticCompany`
+// carries `AND is_synthetic = true` in its own predicate, so this route cannot archive a real
+// tenant however it is called.
+router.post('/office/worker/synthetic-company/retire', authMiddleware, adminOnly, async (req, res) => {
+  const actor = actorOf(req);
+  if (!actor) return res.status(401).json({ ok: false, code: 'no_authenticated_actor' });
+
+  const companyId = String((req.body && req.body.company_id) || '').trim();
+  if (!companyId) {
+    return res.status(400).json({ ok: false, code: 'company_id_required',
+      detail: 'company_id (id or slug) names the fixture to retire. It is taken from the body and '
+        + 'not resolved, because retiring the company a caller happens to be scoped to is exactly '
+        + 'the mistake this route must not make' });
+  }
+  const reason = String((req.body && req.body.reason) || '').trim();
+  if (reason.length < 10) {
+    return res.status(400).json({ ok: false, code: 'reason_required',
+      detail: 'a reason of at least 10 characters is required: archiving a company stops work for '
+        + 'it, and the audit row is the only place the decision is recorded' });
+  }
+
+  try {
+    const out = await SYNTHETIC_ISOLATION.retireSyntheticCompany({ companyId, actor }, { query });
+
+    try {
+      await autonomy.recordAutonomyDecision({
+        action: out.retired ? 'SYNTHETIC_COMPANY_RETIRED' : 'SYNTHETIC_COMPANY_ALREADY_RETIRED',
+        scopeType: 'company',
+        scopeKey: out.id,
+        reason,
+        actor,
+        detail: { slug: out.slug, status: out.status, retired: out.retired },
+        deps: { query },
+      });
+    } catch (e) {
+      return res.status(500).json({ ok: false, code: 'decision_not_recorded',
+        detail: `company ${out.id} is ${out.status} but the audit row could not be written `
+          + `(${e.message}).` });
+    }
+
+    return res.json({
+      ok: true,
+      company_id: out.id,
+      slug: out.slug,
+      status: out.status,
+      retired: out.retired,
+      note: out.retired
+        ? 'Archived. Work for it is no longer authorized: resolveCompany refuses a non-active '
+          + 'company by name, its objectives stop being eligible for initiation, and enqueueTask '
+          + 'fails closed. Objectives under it keep their rows and their history.'
+        : 'Already archived. Nothing was changed.',
+    });
+  } catch (e) {
+    const caller = /no company matches|NOT a synthetic fixture/.test(e.message);
+    return res.status(caller ? 400 : 500).json({
+      ok: false, code: caller ? 'retire_refused' : 'retire_failed', error: e.message,
+    });
+  }
+});
+
+// ── 2b. WHICH COMPANY AN AGENT WORKS ───────────────────────────────────────
+//
+// `resolveCompanyForAgent` consults `agent_company_assignments` first and falls back to the
+// sole-company rule. With one company the fallback always answered, so the table was never written
+// and nothing needed to write it. With two, the fallback refuses — and the refusal names this
+// mapping as the remedy while no route existed to create it. That is the gap this closes: the
+// instruction an operator was given was not executable.
+//
+// It is NOT a tenant boundary. The mapping says which company an agent's own scheduled work belongs
+// to; it grants no cross-tenant reach, because `resolveCompanyContext` still takes no company
+// parameter and `agent_runs` still welds (objective_id, company_id) under MATCH FULL.
+router.post('/office/mandate/agent-assignment', authMiddleware, adminOnly, async (req, res) => {
+  const actor = actorOf(req);
+  if (!actor) return res.status(401).json({ ok: false, code: 'no_authenticated_actor' });
+
+  const agentName = String((req.body && req.body.agent_name) || '').trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9-]{2,63}$/.test(agentName)) {
+    return res.status(400).json({ ok: false, code: 'agent_name_required',
+      detail: 'agent_name must be lowercase letters, digits and hyphens (3-64 chars), e.g. '
+        + `${JSON.stringify(CM.AGENT)} — the name the agent resolves under, not a display label` });
+  }
+  const reason = String((req.body && req.body.reason) || '').trim();
+  if (reason.length < 10) {
+    return res.status(400).json({ ok: false, code: 'reason_required',
+      detail: 'a reason of at least 10 characters is required: this decides which tenant an '
+        + "agent's scheduled work is filed under" });
+  }
+
+  const companyId = await resolveCompany(res, req, { allowExplicit: true });
+  if (!companyId) return;
+
+  const FO = require('../lib/office/financial-ownership');
+  try {
+    const row = await FO.assignAgentToCompany(
+      Object.freeze({ companyId }),
+      { agentName, assignedBy: actor, note: reason },
+      { query });
+
+    try {
+      await autonomy.recordAutonomyDecision({
+        action: 'AGENT_COMPANY_ASSIGNED',
+        scopeType: 'company',
+        scopeKey: companyId,
+        reason,
+        actor,
+        detail: { agent_name: row.agent_name, company_id: row.company_id, active: row.active },
+        deps: { query },
+      });
+    } catch (e) {
+      return res.status(500).json({ ok: false, code: 'decision_not_recorded',
+        detail: `${row.agent_name} was mapped to ${row.company_id} but the audit row could not be `
+          + `written (${e.message}).` });
+    }
+
+    // Read it back THROUGH the resolver the agent actually uses, rather than reporting the row we
+    // just wrote. A mapping that is present but not honoured — an inactive company, an unreadable
+    // table — is the failure this route exists to fix, so the response states what the agent will
+    // now resolve, and says plainly when that is still a refusal.
+    const resolved = await FO.resolveCompanyForAgent(row.agent_name, { query });
+    return res.json({
+      ok: true,
+      agent_name: row.agent_name,
+      company_id: row.company_id,
+      active: row.active,
+      assigned_by: actor,
+      resolves_to: resolved.refusal
+        ? { refusal: resolved.refusal, detail: resolved.detail }
+        : { company_id: resolved.companyId, basis: resolved.basis },
+      note: resolved.refusal
+        ? 'The mapping was written but the agent still does not resolve — see resolves_to.'
+        : `${row.agent_name} now resolves by explicit mapping rather than by the sole-company rule.`,
+    });
+  } catch (e) {
+    return res.status(500).json({ ok: false, code: 'assignment_failed', error: e.message });
   }
 });
 
@@ -1220,7 +1412,7 @@ router.post('/office/mandate/objectives/:id/status', authMiddleware, adminOnly, 
     return res.status(400).json({ ok: false, code: 'bad_status',
       detail: `status must be one of ${CEO_STATUSES.join(', ')}; got ${JSON.stringify(req.body && req.body.status)}` });
   }
-  const companyId = await resolveCompany(res);
+  const companyId = await resolveCompany(res, req, { allowExplicit: true });
   if (!companyId) return;
   try {
     const row = await scope.ceoSetObjectiveStatus({ companyId, id: req.params.id, status, actor }, { query });
@@ -1314,7 +1506,7 @@ router.post('/office/mandate/campaigns', authMiddleware, adminOnly, async (req, 
     return res.status(400).json({ ok: false, code: 'ends_at_in_past', detail: endsAt.toISOString() });
   }
 
-  const companyId = await resolveCompany(res);
+  const companyId = await resolveCompany(res, req, { allowExplicit: true });
   if (!companyId) return;
   const ctx = Object.freeze({ companyId });
 
@@ -1428,7 +1620,7 @@ router.post('/office/mandate/campaigns/:id/activate', authMiddleware, adminOnly,
         + 'list is not authorization to send' });
   }
 
-  const companyId = await resolveCompany(res);
+  const companyId = await resolveCompany(res, req, { allowExplicit: true });
   if (!companyId) return;
   const ctx = Object.freeze({ companyId });
 

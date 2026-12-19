@@ -188,6 +188,51 @@ async function createSyntheticCompany({ slug, displayName = null, actor = null }
 }
 
 /**
+ * Retire a synthetic fixture company: status -> 'archived'.
+ *
+ * The companion to `createSyntheticCompany`, and added for the same reason that one was: the
+ * 2026-12-19 acceptance run could CREATE a fixture and then had no authorized way to put it away,
+ * so the fixture stayed active, a second active company blocked every admin route still resolving
+ * by the sole-company rule, and the only remaining options were to leave it or to edit the database
+ * by hand. Neither is an operating procedure.
+ *
+ * SCOPED TO SYNTHETIC ROWS BY THE PREDICATE, not by a check the caller can forget: the UPDATE
+ * carries `AND is_synthetic = true`, so a real tenant cannot be retired through this path however
+ * it is called. Archiving a real company stops that tenant's work — `resolveCompany` refuses a
+ * non-active company by name, objectives for it stop being eligible, and `enqueueTask` fails closed
+ * — which is exactly why this function must be unable to do it.
+ *
+ * Idempotent: retiring an already-archived fixture reports it as already retired rather than
+ * failing, because cleanup that cannot be re-run is cleanup nobody runs twice after a partial one.
+ */
+async function retireSyntheticCompany({ companyId, actor = null }, { query }) {
+  if (!companyId || typeof companyId !== 'string') {
+    throw new Error('retireSyntheticCompany needs a companyId');
+  }
+  const id = companyId.trim();
+
+  const r = await query(
+    `UPDATE companies SET status = 'archived'
+      WHERE (id = $1 OR slug = $1) AND is_synthetic = true AND status <> 'archived'
+      RETURNING id, slug, display_name, status, is_synthetic`, [id]);
+  if (r.rows.length) return { ...r.rows[0], retired: true, actor: actor || null };
+
+  // Nothing was updated. Say WHICH of the three reasons, because "no rows" covers a company that
+  // does not exist, one that is real, and one already put away — and only the middle one is a
+  // mistake worth stopping on.
+  const found = await query(
+    `SELECT id, slug, display_name, status, is_synthetic FROM companies
+      WHERE id = $1 OR slug = $1`, [id]);
+  const row = found.rows[0];
+  if (!row) throw new Error(`no company matches ${JSON.stringify(id)}`);
+  if (row.is_synthetic !== true) {
+    throw new Error(`${row.display_name} is NOT a synthetic fixture — refusing to archive it. `
+      + 'Retiring a real tenant stops its work and is not something this path may do');
+  }
+  return { ...row, retired: false, actor: actor || null };
+}
+
+/**
  * READ-ONLY. What migration 62 would affect in a database that does not yet have it.
  *
  * Owner, sixth directive: *"Before applying migration 62 to the actual development database,
@@ -271,6 +316,7 @@ module.exports = {
   installSyntheticIsolation,
   setCompanySynthetic,
   createSyntheticCompany,
+  retireSyntheticCompany,
   SYNTHETIC_SLUG_PREFIX,
   inventoryForMigration62,
 };

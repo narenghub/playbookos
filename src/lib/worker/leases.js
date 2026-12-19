@@ -1010,9 +1010,59 @@ async function pendingTaskTypes({ companyId } = {}, deps = {}) {
   return r.rows;
 }
 
+/**
+ * Recent task outcomes for a company: what ran, how it ended, and WHY it failed.
+ *
+ * Added 2026-12-19, because the acceptance run could see that work had failed and not one word
+ * about why. `taskStateCounts` answered `{completed: 2, failed: 2}` and no route went further, so
+ * diagnosing a deterministic handler failure meant reading handler source and trying to reach the
+ * executing machine's own log. An autonomous office whose failures are only legible on the machine
+ * that produced them is not operable from the cloud, which is the whole premise.
+ *
+ * WHAT IT RETURNS, AND WHAT IT DELIBERATELY DOES NOT. A failure reason is returned in full: that is
+ * the point, and `{code, error}` is what the client submits for a FAILED verdict. A SUCCESS output
+ * is NOT returned — only its shape (byte size and top-level keys). Task outputs carry business data
+ * (`retrieve.business_data` returns exactly that), and a list endpoint that paginates real business
+ * records through an operator console is a different thing from one that says what happened. The
+ * size and keys are enough to see that a result arrived and is the expected shape; reading the
+ * record itself belongs to the surface that owns that record.
+ *
+ * Ordered newest first and capped, because this is a console read and an unbounded history query
+ * against a growing table is a slow page that gets abandoned.
+ */
+async function recentTaskOutcomes({ companyId } = {}, { limit = 25 } = {}, deps = {}) {
+  if (!companyId) throw new Error('recentTaskOutcomes requires a companyId');
+  const n = Math.min(Math.max(Number(limit) || 25, 1), 100);
+  const r = await q(deps)(
+    `SELECT t.id              AS task_id,
+            t.task_type,
+            t.state,
+            t.objective_id,
+            t.workflow,
+            t.created_by,
+            t.created_at,
+            t.resolved_at,
+            res.status        AS result_status,
+            res.worker_id,
+            res.submitted_at,
+            res.output -> 'failure' ->> 'code'  AS failure_code,
+            res.output -> 'failure' ->> 'error' AS failure_error,
+            CASE WHEN res.status = 'SUCCEEDED'
+                 THEN pg_column_size(res.output) END AS output_bytes,
+            CASE WHEN res.status = 'SUCCEEDED' AND jsonb_typeof(res.output) = 'object'
+                 THEN (SELECT array_agg(k ORDER BY k)
+                         FROM jsonb_object_keys(res.output) AS k) END AS output_keys
+       FROM ${SCHEMA.TABLES.tasks} t
+       LEFT JOIN ${SCHEMA.TABLES.results} res ON res.task_id = t.id
+      WHERE t.company_id = $1
+      ORDER BY COALESCE(t.resolved_at, t.created_at) DESC, t.created_at DESC
+      LIMIT ${n}`, [companyId]);
+  return r.rows;
+}
+
 module.exports = {
   migrateWorkerTasks,
-  taskStateCounts, pendingTaskTypes,
+  taskStateCounts, pendingTaskTypes, recentTaskOutcomes,
   enqueueTask, claimTask, heartbeat, submitResult, cancelTask,
   reflectAbandonedLeases, reflectStaleTasks,
   reattemptEligibility, releaseLeasesOfWorker, MAX_RESULT_BYTES,

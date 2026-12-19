@@ -623,8 +623,22 @@ if (!WORKER_CYCLE_ACTIVATED) {
       + `queued=${r.queued.length} declined=${r.declined.length} refused=${r.refused.length} `
       + `skipped=${r.skipped.length}`);
     // Refusals are printed individually: a governance refusal that only appears as a count is a
-    // refusal nobody reads.
-    for (const f of r.refused) console.log(`[CRON]   refused ${f.objectiveId}: ${f.reason}`);
+    // refusal nobody reads. The same now goes for what was QUEUED and on what basis, and for a
+    // DECLINE: while the task type was a constant, "queued=1" carried no information about what had
+    // been chosen, and a cycle that queued a task its handler could not read looked identical to
+    // one that worked. The detail is what distinguishes them.
+    for (const f of r.refused) {
+      console.log(`[CRON]   refused ${f.objectiveId}: ${f.reason}`
+        + `${f.detail ? ` — ${f.detail}` : ''}`);
+    }
+    for (const d of r.declined) {
+      console.log(`[CRON]   declined ${d.objectiveId}: ${d.reason}`
+        + `${d.detail ? ` — ${d.detail}` : ''}`);
+    }
+    for (const q of r.queued) {
+      console.log(`[CRON]   queued ${q.taskId} ${q.taskType || '?'} for ${q.objectiveId}`
+        + `${q.basis ? ` (${q.basis}${q.detail ? `: ${q.detail}` : ''})` : ''}`);
+    }
   }));
 
   // Twenty minutes after the cycle, so a memory the route failed to write is repaired before the

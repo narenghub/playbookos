@@ -1622,6 +1622,30 @@ async function listWorkforce(ctx, { includeInactive = false } = {}, deps = {}) {
 }
 
 /**
+ * One row per live assignment, carrying only who holds it and whether it is done.
+ *
+ * `report.employee_task_status` counts `completed` against everything else and needs the ROWS, not
+ * the aggregate `workloadByUser` or `assignmentPerformance` return. `listActiveAssignments` is the
+ * natural candidate and is wrong for it: it selects live rows without `completed_at`, so every task
+ * would arrive statusless and the report would state "0 completed" for a company that had completed
+ * work — the exact false measurement that handler is written to avoid.
+ *
+ * Completion lives on the live row (`completeAssignment` sets `completed_at` and does NOT release),
+ * so released_at IS NULL is still the right filter and the status is derived here.
+ */
+async function assignmentStatusRows(ctx, deps = {}) {
+  assertContext(ctx);
+  const res = await q(deps)(
+    `SELECT owner_user_id,
+            CASE WHEN completed_at IS NOT NULL THEN 'completed' ELSE 'open' END AS status
+       FROM office_assignments
+      WHERE company_id = $1 AND released_at IS NULL`,
+    [ctx.companyId]
+  );
+  return res.rows || [];
+}
+
+/**
  * Live open workload per person, counted from the assignments themselves.
  *
  * Not a stored counter on the directory row: a counter and the assignments it describes drift the
@@ -1753,7 +1777,7 @@ module.exports = {
   listObjectives, getObjective, listOpenExceptions, listPendingApprovals, spendToday, listOutcomes,
   recordCost, openException, resolveException, requestApproval, decideApproval, supersedeApproval,
   recordOutcome,
-  listActiveAssignments, assignWorklistItem, releaseWorklistItem,
+  listActiveAssignments, assignmentStatusRows, assignWorklistItem, releaseWorklistItem,
   activeWorkforceMember, recordAssignmentProgress, ownsLiveAssignment,
   listAppointmentsForOwner,
   listOpenAppointments, scheduleAppointment, setAppointmentStatus,

@@ -325,12 +325,27 @@ test('every mandate route is behind authMiddleware and adminOnly', () => {
   // company it did not create unless that company is already synthetic. setCompanySynthetic stays
   // off every route, as its own comment requires — flipping an EXISTING company reaches all the
   // real work already under it, which is a different act from creating an empty one.
-  assert.equal(routes.length, 20,
-    'twenty routes: two creates, two activations, one status change, one release-mode decision, '
+  // THE TWENTIETH AND TWENTY-FIRST DOORS, added 2026-12-19, both because the acceptance run proved
+  // the surface was half-migrated. POST /office/worker/synthetic-company/retire is the companion to
+  // the nineteenth: a fixture could be CREATED and not put away, so it stayed active, and a second
+  // active company refuses every admin route still resolving by the sole-company rule — including
+  // the objective STATUS route, which is how a runaway objective is paused. Create-without-retire
+  // left the only options as leaving it or editing the database by hand. Its predicate carries
+  // `AND is_synthetic = true`, so it cannot archive a real tenant however it is called.
+  // POST /office/mandate/agent-assignment writes the agent->company mapping that
+  // resolveCompanyForAgent consults first. With one company its sole-company fallback always
+  // answered, so the table was never written and nothing needed to write it; with two it refuses
+  // and NAMES that mapping as the remedy — while no route existed to create it, so the instruction
+  // an operator was handed was not executable. It is not a tenant boundary: resolveCompanyContext
+  // still takes no company parameter and agent_runs still welds (objective_id, company_id).
+  assert.equal(routes.length, 23,
+    'twenty-three routes: two creates, two activations, one status change, one release-mode decision, '
     + 'one founder-activation preview (read-only), '
     + 'four reads, one import, one supplier-letter prepare, one discovery run-now, one attestation, '
-    + 'one campaign prepare, three for the execution node (status, enrollment token, assign), and '
-    + 'one synthetic-company create without which a restricted node has nothing it may execute');
+    + 'one campaign prepare, three for the execution node (status, enrollment token, assign), '
+    + 'one synthetic-company create without which a restricted node has nothing it may execute, '
+    + 'one synthetic-company retire without which the fixture cannot be put away, and one '
+    + 'agent-company assignment without which the ambiguity refusal recommends an unreachable fix');
   for (const r of routes) {
     const names = r.stack.map((s) => s.handle.name);
     assert.ok(names.length >= 3,
