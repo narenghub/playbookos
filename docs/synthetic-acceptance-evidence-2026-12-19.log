@@ -1,0 +1,83 @@
+Controlled synthetic acceptance — production
+============================================
+Authorized by the founder 2026-12-18 19:17 local ("GO ... controlled synthetic acceptance in
+production tonight ... Do not remove synthetic isolation or authorize real-company execution
+under this approval").
+
+Deployed commit: b462b68212a31ee12c302bcd811090d58db134b5 (playbookos + playbookos-worker-api)
+Worker:          wkr_30ccb443fa71a7b43a5a9c834a93d12e  "office-imac"  synthetic_only=true
+Company:         co-synthetic-acceptance  (is_synthetic=true, created 01:18 UTC)
+Objective:       ob-8897db0a-0588-45a6-b60d-dffafce2858c  supervised, budget 1.00, active 01:21 UTC
+
+PRECONDITIONS ASSERTED BEFORE ANY EXECUTION
+  ok   the enrolled worker is restricted            synthetic_only = true
+  ok   no unrestricted node exists at all           exactly one worker in the register
+  ok   execution stop state recorded as found       stopped = false (acknowledged by founder)
+
+VERIFIED
+  ok   manual task -> claim -> execute -> report    wtask_64e9bc2bbc663a3f0536c8a7  synthetic.echo
+  ok   repeat execution, same worker                wtask_22bf89f6eac9f39bb26d199d  synthetic.echo
+       both completed inside ~90s of being queued; tasks.completed = 2
+  ok   company-scoped persistent memory written     memory reconciliation 01:40 UTC found 0 gaps
+       server.js:655 returns silently only when found === 0; a throw would have logged
+       [CRON FAIL] office-memory-reconcile, which did not appear. Evidence not authored tonight.
+  ok   AUTONOMOUS INITIATION                        02:20:04 worker cycle
+       01:20:08  considered=5 initiated=0 queued=0 declined=0 refused=0 skipped=4
+       02:20:04  considered=6 initiated=1 queued=1 declined=0 refused=0 skipped=4
+       The objective became eligible on its own (AUTHORIZED_TIER='supervised', budget set) and
+       the office queued work for it unprompted. Nobody handed it a task.
+  ok   continuous operation                         heartbeat watchdog checked=50 missed=0
+       worker last_seen 02:23:17, liveness current, ~73 min after enrolment
+  ok   isolation permitted synthetic work only      restricted worker claimed synthetic-company
+       tasks; no real-company task was claimable by it
+
+NOT VERIFIED — and why
+  --   outcome-informed subsequent task SELECTION
+       worker-cycle.js:54 CYCLE_TASK_TYPE = 'report.operational_status' is a hardcoded constant.
+       The cycle enqueues the same type every time regardless of any prior outcome. Autonomous
+       INITIATION is proven; autonomous SELECTION is not implemented. This is the B1/B2 item.
+
+DEFECT A — the autonomous cycle enqueues a task its own handler cannot accept  (DETERMINISTIC)
+  worker-cycle.js:127   payload: { objectiveId, day }
+  business-read-only.js:61  if (!Array.isArray(payload.facts)) throw
+  business-read-only.js:62  payload.as_of must match /^\d{4}-\d{2}-\d{2}$/
+  The payload carries neither facts nor as_of, so the handler throws on its first guard.
+  Observed:  02:20 cycle-initiated task            FAILED
+             wtask_594f9eb51ee6c3b2b1e5110d        FAILED  (deliberate reproduction, same type,
+                                                            same company, same worker)
+             two synthetic.echo tasks              COMPLETED
+  2/2 failures against 2/2 successes isolates the fault to the handler contract, not to the
+  chain, the isolation filter, connectivity or the worker.
+  Payload is not enriched in transit: leases.js:321 selects payload from the row and
+  worker.routes.js:244 passes out.payload through unchanged. Read, not inferred.
+  CONSEQUENCE: the autonomous cycle has never successfully executed a task and structurally
+  could not have. It was invisible because no worker was connected to production — those tasks
+  expired unclaimed (observed: wtask_66eeec58cd4ebc975640dcf6 report.operational_status
+  "expired unclaimed") rather than failing. Tonight is the first time anything claimed one.
+
+DEFECT B — no failure reason is readable from production
+  /office/worker/status returns counts only (tasks.failed = 2). No route exposes why a task
+  failed. The worker API logs results nowhere (boot lines only). Diagnosis tonight required
+  reading the handler source, and the iMac's own log was unreachable (desktop bridge down).
+
+DEFECT C — a second active company blocks admin routes, and the refusal advertises a remedy
+            those routes do not implement
+  Creating the fixture made two companies active, so every caller still using the sole-company
+  rule refuses. Three routes took an explicit company today (objective create, activate, task
+  enqueue) and worked all night. The rest call resolveCompany(res) without req, so they never
+  read ?companyId — yet their refusal says "remedy: pass companyId (id or slug)".
+  Observed on POST /office/mandate/objectives/:id/status with ?companyId= supplied: refused.
+  Unaffected: the hourly crons, which name their company explicitly.
+  Affected: GET /office/briefing and the remaining mandate/worker admin routes.
+  This is NOT a fixture artifact. It is what happens the first time a second REAL company is
+  activated under the approved multi-company scope.
+
+CLEANUP — NOT DONE, and it cannot be done through an authorized path
+  The objective cannot be paused: POST /office/mandate/objectives/:id/status refuses
+  (defect C). The fixture company cannot be deactivated: no company-status route exists.
+  The agent mapping the refusal recommends cannot be created:
+  financial-ownership.assignAgentToCompany has no API route.
+  No direct production database write was made to force any of this.
+  Standing state: the fixture company and its active objective remain. The cycle will queue one
+  failing report.operational_status for it per business day until defect A or the objective's
+  status is addressed.
