@@ -121,6 +121,38 @@ async function main() {
     }
   }
 
+  // ── A RENDER HOST THAT DOES NOT EXIST (2026-12-18) ────────────────────────
+  //
+  // PARSING IS NOT RENDERING, and neither is REGISTRATION. The Commercial Workforce surface sat on
+  // the shell's "Loading..." for an hour in front of the founder while every check above passed:
+  // the script parsed, the page was registered, the entry points were present. It painted nothing
+  // because `cwRender` and the page function both read `getElementById('page-content')`, an id that
+  // exists NOWHERE in the document, and returned on their own null-host guard.
+  //
+  // index.html already records this exact failure for the Approvals screen on 2026-11-11. It
+  // happened twice because nothing checked it — a null-host guard is indistinguishable from a quiet
+  // success, and that is the 2026-09-30 shape one level up.
+  //
+  // So: every id a `const host = getElementById('…')` reaches for must be an id this document
+  // actually contains. Scoped to that idiom on purpose — a blanket check over every
+  // getElementById would flag elements legitimately created at runtime and become noise nobody
+  // reads, which is the failure mode this is trying to prevent.
+  const hostRefs = [...src.matchAll(/const\s+host\s*=\s*document\.getElementById\(\s*['"]([^'"]+)['"]\s*\)/g)]
+    .map((m) => m[1]);
+  const uniqueHosts = [...new Set(hostRefs)];
+  if (!uniqueHosts.length) {
+    console.log('  --    no `const host = getElementById(...)` render hosts found to check');
+  }
+  for (const id of uniqueHosts) {
+    const present = new RegExp(`id=["']${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}["']`).test(src);
+    if (present) console.log(`  ok    render host #${id} exists in the document`);
+    else {
+      console.log(`  FAIL  render host #${id} is referenced but NO element has that id — `
+        + 'whatever renders into it paints nothing and leaves the shell on "Loading..."');
+      failures.push(`render host #${id} does not exist in the document`);
+    }
+  }
+
   if (failures.length) {
     console.error(`\nFAIL — ${failures.length} problem(s). The application will not render.`);
     failures.forEach(f => console.error(`  ${f}`));

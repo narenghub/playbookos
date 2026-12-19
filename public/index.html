@@ -2844,7 +2844,11 @@ window.cwHold = async function cwHold(scopeKey, on, scopeType) {
 };
 
 window.cwRender = function cwRender() {
-  const host = document.getElementById('page-content');
+  // 'content', NOT 'page-content'. The latter exists nowhere in this document, so this returned on
+  // its own null-host guard having painted nothing, and the shell's "Loading..." stayed on screen
+  // for ever — for an hour, in front of the founder, on 2026-12-18. Identical to the Approvals
+  // screen of 2026-11-11, which index.html already records under "PARSING IS NOT RENDERING".
+  const host = document.getElementById('content');
   if (!host) return;
   const st = window._cwState;
   const E = window.cwEsc;
@@ -3518,7 +3522,7 @@ window.faRender = function faRender() {
 };
 
 window.commercialWorkforcePage = async function commercialWorkforcePage() {
-  const host = document.getElementById('page-content');
+  const host = document.getElementById('content');   // see cwRender: 'page-content' exists nowhere
   if (host) host.innerHTML = '<p style="color:var(--gray);font-size:13px">Reading the mandate surface…</p>';
   await window.cwLoad();
   window.cwRender();
