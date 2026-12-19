@@ -154,3 +154,98 @@ test('the as_of day can be pinned, so a report is filed for the day it describes
     { asOf: '2026-01-02' }, { query: async () => ({ rows: [] }) });
   assert.equal(as_of, '2026-01-02');
 });
+
+// ── PROCUREMENT: BUSINESS WORK, AND THE BOUNDARY IT NEEDS ──────────────────
+
+const SE_STUB = {
+  SQL: { rfq: 'rfq', suppliers: 'suppliers', consumed: 'consumed', replies: 'replies', dmf: 'dmf' },
+  dmfTerms: () => ({ exact: [], like: [] }),
+  approvalsForRfq: async () => [],
+  buildEvidence: ({ suppliers }) => suppliers.map((s) => ({
+    supplier: s,
+    eligible: s.id !== 'sup-consumed',
+    dmfSafe: s.id === 'sup-a' ? [{ dmf_number: '1' }] : [],
+    sent: 5, replied: 3,
+  })),
+};
+
+function procurementDeps({ ownerSlugFound = true, rfqOpen = true } = {}) {
+  return {
+    supplierEvidence: SE_STUB,
+    query: async (sql, params) => {
+      if (/FROM companies WHERE slug/.test(sql)) {
+        return { rows: ownerSlugFound ? [{ id: 'co-owner' }] : [] };
+      }
+      if (/FROM rfq_requests WHERE status/.test(sql)) {
+        return { rows: rfqOpen ? [{ id: 'rfq-1' }] : [] };
+      }
+      if (sql === 'rfq') return { rows: [{ id: 'rfq-1', molecule_name: 'Clopidogrel', gmp_required: 1 }] };
+      if (sql === 'suppliers') {
+        return { rows: [
+          { id: 'sup-a', name: 'A Labs', gmp_certified: 1, avg_response_days: 2 },
+          { id: 'sup-consumed', name: 'Consumed Ltd', gmp_certified: 1, avg_response_days: 2 },
+        ] };
+      }
+      return { rows: [] };
+    },
+  };
+}
+
+test('procurement refuses to build for a company that does not own the single-tenant tables', async () => {
+  await assert.rejects(
+    () => OF.gatherProcurementCandidates({ companyId: 'co-synthetic-acceptance' }, {}, procurementDeps()),
+    /carry no company_id and belong to/,
+    'real supplier records must not be assembled for another company, synthetic least of all');
+});
+
+test('and it builds for the company that does own them', async () => {
+  const p = await OF.gatherProcurementCandidates({ companyId: 'co-owner' }, {}, procurementDeps());
+  assert.equal(p.rfq_id, 'rfq-1');
+  assert.deepEqual(OF.validateCyclePayload('analysis.procurement', p), []);
+});
+
+test('a supplier already consumed by a live attempt is not ranked', async () => {
+  const p = await OF.gatherProcurementCandidates({ companyId: 'co-owner' }, {}, procurementDeps());
+  assert.deepEqual(p.candidates.map((c) => c.supplier_id), ['sup-a'],
+    'ranking a supplier we cannot contact would top the list with an unusable choice');
+});
+
+test('approvals is left unset rather than invented, so it cannot reorder anything', async () => {
+  const p = await OF.gatherProcurementCandidates({ companyId: 'co-owner' }, {}, procurementDeps());
+  for (const c of p.candidates) {
+    assert.equal(Object.prototype.hasOwnProperty.call(c, 'approvals'), false);
+  }
+});
+
+test('no open RFQ refuses rather than ranking an empty list', async () => {
+  await assert.rejects(
+    () => OF.gatherProcurementCandidates({ companyId: 'co-owner' }, {}, procurementDeps({ rfqOpen: false })),
+    /awaiting a supplier decision/);
+});
+
+test('procurement is not an applicable type for a company that does not own the data', async () => {
+  const forOther = await OF.applicableTaskTypes({ companyId: 'co-synthetic-acceptance' }, procurementDeps());
+  assert.ok(!forOther.includes('analysis.procurement'));
+  assert.ok(forOther.includes('report.operational_status'), 'the reports still apply to every company');
+
+  const forOwner = await OF.applicableTaskTypes({ companyId: 'co-owner' }, procurementDeps());
+  assert.ok(forOwner.includes('analysis.procurement'));
+});
+
+test('applicability fails CLOSED when the owner cannot be resolved', async () => {
+  const types = await OF.applicableTaskTypes({ companyId: 'co-owner' },
+    procurementDeps({ ownerSlugFound: false }));
+  assert.ok(!types.includes('analysis.procurement'),
+    'an unreadable owner lookup must not make single-tenant data available');
+});
+
+test('selection never offers a company a type that does not apply to it', async () => {
+  const deps = procurementDeps();
+  const base = deps.query;
+  deps.query = async (sql, params) => {
+    if (/FROM worker_tasks/.test(sql) || /worker_results/.test(sql)) return { rows: [] };
+    return base(sql, params);
+  };
+  const r = await OF.selectNextTaskType({ companyId: 'co-synthetic-acceptance' }, deps);
+  assert.notEqual(r.taskType, 'analysis.procurement');
+});

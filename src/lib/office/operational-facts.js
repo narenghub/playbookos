@@ -166,17 +166,142 @@ async function gatherEmployeeTaskStatus({ companyId } = {}, deps = {}) {
   };
 }
 
+// ══ PROCUREMENT: RANK THE SUPPLIERS ON AN OPEN RFQ ══════════════════════════
+//
+// The first capability here that is business work rather than reporting: it orders the suppliers on
+// a live RFQ by recorded evidence, which is a step toward a purchase order. `analysis.procurement`
+// has had a handler since 2026-11-26 and no retriever, exactly like the two reports did.
+//
+// ── IT IS RESTRICTED TO ONE COMPANY, AND THAT IS NOT A CONVENIENCE ──────────
+//
+// `rfq_requests`, `suppliers`, `supplier_outreach_log`, `dmf_holders` and `rfq_responses` carry NO
+// company_id. The whole procurement domain predates the multi-company model and is single-tenant.
+// So a payload built from it belongs to the one company whose data it is, and handing it to a task
+// for any other company would put real supplier records, contact state and DMF evidence in front of
+// whichever worker claimed it — including the restricted node, whose entire purpose is that it sees
+// only fixture data.
+//
+// Hence `appliesTo`: this type is not selectable for a company that does not own the rows. The
+// owner is resolved BY SLUG rather than by a hardcoded id, because an id differs between dev and
+// production and a guard that is wrong in one of them is not a guard.
+//
+// The real fix is a company_id on those tables plus a backfill; until that exists this boundary is
+// the honest one, and it fails closed — an unreadable owner lookup refuses rather than allows.
+const PROCUREMENT_OWNER_SLUG = 'abiozen';
+
+async function procurementOwnerId({ query }) {
+  const r = await query(`SELECT id FROM companies WHERE slug = $1`, [PROCUREMENT_OWNER_SLUG]);
+  if (!r.rows.length) throw new Error(`no company with slug '${PROCUREMENT_OWNER_SLUG}' owns the procurement tables`);
+  return r.rows[0].id;
+}
+
+/** Which RFQ to rank: the one named, else the oldest still awaiting a supplier decision. */
+const RFQ_AWAITING_DECISION = ['pending', 'sent', 'responded', 'compared'];
+
+async function gatherProcurementCandidates({ companyId } = {}, { rfqId = null } = {}, deps = {}) {
+  ctxFor(companyId);
+  const query = deps.query || require('../db').query;
+  const SE = deps.supplierEvidence || require('./supplier-evidence');
+
+  const owner = await procurementOwnerId({ query });
+  if (companyId !== owner) {
+    throw new Error(`the procurement tables carry no company_id and belong to '${PROCUREMENT_OWNER_SLUG}'`
+      + `; refusing to build a payload from them for ${companyId}`);
+  }
+
+  let rfq;
+  if (rfqId) {
+    rfq = (await query(SE.SQL.rfq, [rfqId])).rows[0];
+    if (!rfq) throw new Error(`no RFQ ${rfqId}`);
+  } else {
+    const open = await query(
+      `SELECT id FROM rfq_requests WHERE status = ANY($1) ORDER BY created_at ASC LIMIT 1`,
+      [RFQ_AWAITING_DECISION]);
+    // No open RFQ is not an error state and not an empty report: there is nothing to rank, so the
+    // cycle must queue NOTHING rather than a task that ranks an empty list and looks like an answer.
+    if (!open.rows.length) throw new Error('no RFQ is awaiting a supplier decision');
+    rfq = (await query(SE.SQL.rfq, [open.rows[0].id])).rows[0];
+  }
+
+  const [suppliers, consumed, replies, approvals] = await Promise.all([
+    query(SE.SQL.suppliers, []).then((r) => r.rows),
+    query(SE.SQL.consumed, [rfq.id]).then((r) => r.rows),
+    query(SE.SQL.replies, []).then((r) => r.rows),
+    SE.approvalsForRfq(rfq.id, { query }).then((r) => (r && r.rows) || r || []).catch(() => []),
+  ]);
+  const terms = SE.dmfTerms(rfq.molecule_name);
+  const dmfRows = (await query(SE.SQL.dmf, [terms.exact || [], terms.like || []])
+    .catch(() => ({ rows: [] }))).rows;
+
+  const evidence = SE.buildEvidence({ rfq, suppliers, consumed, replies, dmfRows, approvals });
+
+  // Only suppliers that could actually be approached. One already consumed by a live attempt is not
+  // a ranking candidate — ranking it would put a supplier we cannot contact at the top of a list
+  // whose purpose is to choose who to contact.
+  const candidates = evidence.filter((e) => e.eligible).map((e) => ({
+    supplier_id: e.supplier.id,
+    name: e.supplier.name,
+    dmf: e.dmfSafe.length > 0,
+    gmp: Number(e.supplier.gmp_certified) === 1,
+    responsiveness: responsivenessLabel(e.supplier.avg_response_days, e.sent, e.replied),
+    // `approvals` is DELIBERATELY NOT POPULATED. The handler reads `Number(c.approvals) || 0` and
+    // caps it at 3, and this schema has no per-supplier approval count to put there. The approval
+    // rows it does have are OUR outreach approvals, and a supplier holding one is ineligible above
+    // — so mapping them here would reward exactly the suppliers that cannot be approached. Left
+    // unset it is 0 for every candidate, a constant that cannot reorder anything.
+  }));
+
+  if (!candidates.length) {
+    throw new Error(`RFQ ${rfq.id} has no eligible supplier to rank`);
+  }
+  return { rfq_id: rfq.id, candidates };
+}
+
+/**
+ * fast / normal / slow, or absent.
+ *
+ * The handler scores only those three words and treats anything else as 0, so a supplier with no
+ * measured response time must NOT be given one. "Never contacted" and "slow" are different facts.
+ */
+function responsivenessLabel(avgDays, sent, replied) {
+  if (!sent || !replied) return null;          // no reply on record — nothing measured
+  const d = Number(avgDays);
+  if (!Number.isFinite(d) || d <= 0) return null;
+  if (d <= 3) return 'fast';
+  if (d <= 10) return 'normal';
+  return 'slow';
+}
+
 // ── WHICH TASK TYPES THE CYCLE MAY CHOOSE ──────────────────────────────────
 //
 // A type belongs here only if this module can build a payload its handler accepts. That is the
 // governance: the cycle cannot select work whose input nobody can produce, which is the entire
 // defect of 2026-12-19 expressed as a constraint instead of a constant.
+//
+// `appliesTo` is the second half of it, added when procurement arrived: a builder may exist and
+// still not be usable for a given company, and a type that is selectable but always refuses at
+// build time would fill the cycle with refusals every hour. Applicability is asked BEFORE
+// selection, so a type that does not apply is simply not a candidate.
 const PAYLOAD_BUILDERS = Object.freeze({
-  'report.operational_status': async (args, opts, deps) => {
-    const { as_of, facts } = await gatherOperationalFacts(args, opts, deps);
-    return { as_of, facts };
+  'report.operational_status': {
+    build: async (args, opts, deps) => {
+      const { as_of, facts } = await gatherOperationalFacts(args, opts, deps);
+      return { as_of, facts };
+    },
+    appliesTo: async () => true,
   },
-  'report.employee_task_status': async (args, opts, deps) => gatherEmployeeTaskStatus(args, deps),
+  'report.employee_task_status': {
+    build: async (args, opts, deps) => gatherEmployeeTaskStatus(args, deps),
+    appliesTo: async () => true,
+  },
+  'analysis.procurement': {
+    build: async (args, opts, deps) => gatherProcurementCandidates(args, opts, deps),
+    // Fails closed: an owner lookup that throws makes the type inapplicable, not available.
+    appliesTo: async ({ companyId }, deps) => {
+      const query = deps.query || require('../db').query;
+      try { return companyId === await procurementOwnerId({ query }); } catch (_) { return false; }
+    },
+  },
 });
 
 const CYCLE_TASK_TYPES = Object.freeze(Object.keys(PAYLOAD_BUILDERS));
@@ -209,6 +334,12 @@ function validateCyclePayload(taskType, payload) {
   } else if (taskType === 'report.employee_task_status') {
     if (!Array.isArray(payload.employees)) problems.push('employees must be an array');
     if (!Array.isArray(payload.tasks)) problems.push('tasks must be an array');
+  } else if (taskType === 'analysis.procurement') {
+    if (!Array.isArray(payload.candidates)) problems.push('candidates must be an array');
+    else if (!payload.candidates.length) problems.push('candidates is empty — there is nothing to rank');
+    else if (payload.candidates.some((c) => !c || !c.supplier_id)) {
+      problems.push('every candidate must carry a supplier_id');
+    }
   } else {
     problems.push(`${taskType} has no payload builder, so the cycle may not select it`);
   }
@@ -217,9 +348,26 @@ function validateCyclePayload(taskType, payload) {
 
 /** Build the payload for a cycle-selected type, or throw naming the type. */
 async function buildCyclePayload(taskType, { companyId } = {}, opts = {}, deps = {}) {
-  const build = PAYLOAD_BUILDERS[taskType];
-  if (!build) throw new Error(`no payload builder for ${taskType}`);
-  return build({ companyId }, opts, deps);
+  const entry = PAYLOAD_BUILDERS[taskType];
+  if (!entry) throw new Error(`no payload builder for ${taskType}`);
+  return entry.build({ companyId }, opts, deps);
+}
+
+/**
+ * The types this company may actually be given work of.
+ *
+ * Asked before selection rather than after, so a type that cannot apply never becomes a candidate
+ * and never turns into an hourly refusal. Applicability failing closed is deliberate: a company
+ * that cannot be confirmed as the owner of single-tenant data does not get that data.
+ */
+async function applicableTaskTypes({ companyId } = {}, deps = {}) {
+  const out = [];
+  for (const type of CYCLE_TASK_TYPES) {
+    try {
+      if (await PAYLOAD_BUILDERS[type].appliesTo({ companyId }, deps)) out.push(type);
+    } catch (_) { /* inapplicable, not available */ }
+  }
+  return out;
 }
 
 /**
@@ -264,9 +412,19 @@ async function selectNextTaskType({ companyId } = {}, deps = {}) {
     if (!lastTerminal.has(row.task_type)) lastTerminal.set(row.task_type, row);
   }
 
+  const applicable = await applicableTaskTypes({ companyId }, deps);
+  if (!applicable.length) {
+    return {
+      decline: true,
+      reason: 'no_applicable_task_type',
+      detail: 'no cycle task type applies to this company — every builder either has no payload for '
+        + 'it or refuses to hand it data it does not own',
+    };
+  }
+
   const blocked = [];
   const open = [];
-  for (const type of CYCLE_TASK_TYPES) {
+  for (const type of applicable) {
     const last = lastTerminal.get(type);
     if (last && last.result_status === 'FAILED') {
       blocked.push({
@@ -310,6 +468,10 @@ async function selectNextTaskType({ companyId } = {}, deps = {}) {
 module.exports = {
   gatherOperationalFacts,
   gatherEmployeeTaskStatus,
+  gatherProcurementCandidates,
+  applicableTaskTypes,
+  responsivenessLabel,
+  PROCUREMENT_OWNER_SLUG,
   buildCyclePayload,
   validateCyclePayload,
   selectNextTaskType,
