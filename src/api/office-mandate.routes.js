@@ -854,9 +854,19 @@ const WORKER_TYPES = require('../lib/worker/task-types');
 // recovery, never a thing to offer on a founder's console. The rest of the exclusion is
 // `readOnly === true`, read from the registry, so `proposal.draft_once` (readOnly: false) stays out
 // without being mentioned, and so does anything added later that writes.
+// `implemented: false` is the third filter, added 2026-12-19. Without it this list offered
+// `synthetic.sleep` and `desktop.capture_once` — both read-only, neither with a handler in
+// executor.js — so either could be queued through the API today and would end in `no_handler` on
+// the first claim. Nobody had hit it because nothing enqueued them, which is exactly how the cycle's
+// unreadable payload stayed hidden for weeks: work that cannot execute, waiting for someone to ask
+// for it. `desktop.capture_once`'s own summary says "not implemented"; the registry now says so in
+// a field the API reads. `task-type-implementation.test.js` ties the flag to the real handler table
+// so the two cannot drift apart.
 const ENQUEUEABLE = Object.freeze(
   Object.entries(WORKER_TYPES.TASK_TYPES)
-    .filter(([name, d]) => d.readOnly === true && name !== 'synthetic.crash_test')
+    .filter(([name, d]) => d.readOnly === true
+      && d.implemented !== false
+      && name !== 'synthetic.crash_test')
     .map(([name]) => name)
     .sort(),
 );

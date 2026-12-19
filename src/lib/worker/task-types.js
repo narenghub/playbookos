@@ -95,6 +95,9 @@ const TASK_TYPES = Object.freeze({
     summary: 'waits, so lease expiry, heartbeat and cancellation can be exercised for real',
     reexecutable: true,
     readOnly: true,
+    // No handler is registered in executor.js, so a claim ends in `no_handler`. Declared rather
+    // than discovered: see the note on `implemented` below.
+    implemented: false,
     ceilingMinutes: 10,
     maxQueueAgeMinutes: 60,
     execution: EXECUTION.CLOUD_ELIGIBLE,
@@ -200,6 +203,10 @@ const TASK_TYPES = Object.freeze({
     summary: 'produces a single draft proposal record — repeating it would duplicate that record',
     reexecutable: false,
     readOnly: false,
+    // No handler in executor.js. It is also the ONLY non-read-only type, so it is excluded
+    // from ENQUEUEABLE on that ground too — but the flag states the real reason, which is
+    // that nothing can execute it. Wiring it needs the approval boundary first: it writes.
+    implemented: false,
     ceilingMinutes: 20,
     maxQueueAgeMinutes: 720,
     execution: EXECUTION.CLOUD_ELIGIBLE,
@@ -220,6 +227,7 @@ const TASK_TYPES = Object.freeze({
       + 'the gui_session_required class has a case',
     reexecutable: true,
     readOnly: true,
+    implemented: false,
     ceilingMinutes: 5,
     maxQueueAgeMinutes: 120,
     execution: EXECUTION.GUI_SESSION_REQUIRED,
