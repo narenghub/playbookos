@@ -447,6 +447,85 @@ async function gatherPropertyScreening({ companyId } = {}, { asOf = null, limit 
   return { asOf: today, properties };
 }
 
+// ══ BUSINESS DATA RETRIEVAL: AN ALLOWLIST, NOT A QUERY SURFACE ══════════════
+//
+// `retrieve.business_data` has had a handler since M7 and no retriever. Its handler returns the
+// rows AS GIVEN and says why: *"the governance happened at retrieval, where the dataset came off an
+// allowlist and the projection off that dataset's declared fields. A handler that reshaped them
+// here would be undoing that."* So every control lives here, and there are four of them, matching
+// the founder's authorization of 2026-12-20 one for one:
+//
+//   company-scoped            every dataset declares its owning company and refuses any other
+//   objective-authorized      a retrieval with no objective is REFUSED, not run unattributed
+//   minimum necessary fields  the dataset declares its columns; nothing else is selected, so a
+//                             column added to the table later is not silently exported
+//   sensitive records         contact identity is excluded BY OMISSION FROM THE SELECT, not
+//                             filtered afterwards — a filter is a thing that can be forgotten,
+//                             a column that was never selected cannot leak
+//
+// There is deliberately NO caller-supplied dataset, table, column, filter or limit. A retriever
+// that took any of those would be a query surface with an allowlist bolted on, and the allowlist
+// would be the only thing between the office iMac and an arbitrary read of the business.
+//
+// ── WHY `inquiries` IS THE ONE DATASET HERE ────────────────────────────────
+//
+// It is the commercial pipeline — buyer request to quote to order — so it is the retrieval that
+// supports revenue work. Starting with one fully-decided dataset rather than several half-decided
+// ones is the same judgement as reporting one real fact kind in daily operations: each additional
+// dataset is a separate decision about which fields are necessary and which are sensitive, and
+// those decisions do not generalise.
+const BUSINESS_DATASETS = Object.freeze({
+  'inquiries.open': Object.freeze({
+    ownerSlug: 'abiozen',
+    summary: 'commercial inquiries not yet closed',
+    // Declared, and the SELECT below lists exactly these. buyer_name, buyer_email and
+    // apollo_contact_id are ABSENT: they identify a person, the worklist does not need them to
+    // prioritise an inquiry, and the iMac has no business holding them. buyer_company stays — a
+    // company is not a person, and which firms are asking is the commercial substance.
+    fields: Object.freeze(['id', 'molecule_name', 'cas_number', 'buyer_company', 'buyer_type',
+      'quantity_requested', 'quantity_unit', 'status', 'priority', 'created_at']),
+    sql: `SELECT id, molecule_name, cas_number, buyer_company, buyer_type,
+                 quantity_requested, quantity_unit, status, priority, created_at
+            FROM inquiries
+           WHERE status <> 'closed'
+           ORDER BY created_at DESC NULLS LAST
+           LIMIT 200`,
+  }),
+});
+
+const BUSINESS_DATASET_KEYS = Object.freeze(Object.keys(BUSINESS_DATASETS));
+
+/**
+ * One allowlisted dataset, projected to its declared fields, for the company that owns it.
+ *
+ * `objectiveId` is required. A retrieval of business records with nothing to attribute it to is
+ * precisely the unattributed data access the authorization excludes, and defaulting it to "the
+ * company's current objective" would invent the attribution rather than carry it.
+ */
+async function gatherBusinessData({ companyId } = {}, { dataset = null, objectiveId = null } = {}, deps = {}) {
+  ctxFor(companyId);
+  const query = deps.query || require('../db').query;
+
+  if (!objectiveId) {
+    throw new Error('business data retrieval requires an objective to authorize it');
+  }
+  const key = dataset || BUSINESS_DATASET_KEYS[0];
+  const spec = BUSINESS_DATASETS[key];
+  if (!spec) throw new Error(`${key} is not an allowlisted dataset`);
+
+  await assertSingleTenantOwner(companyId, spec.ownerSlug, `${key} source`, { query });
+
+  const r = await query(spec.sql);
+  const rows = (r.rows || []).map((row) => {
+    const out = {};
+    for (const f of spec.fields) out[f] = row[f] === undefined ? null : row[f];
+    return out;
+  });
+  if (!rows.length) throw new Error(`${key} has no rows to retrieve`);
+
+  return { dataset: key, fields: spec.fields.slice(), rows, objective_id: objectiveId };
+}
+
 // ── WHICH TASK TYPES THE CYCLE MAY CHOOSE ──────────────────────────────────
 //
 // A type belongs here only if this module can build a payload its handler accepts. That is the
@@ -481,6 +560,14 @@ const PAYLOAD_BUILDERS = Object.freeze({
     appliesTo: async ({ companyId }, deps) => {
       const query = deps.query || require('../db').query;
       try { return companyId === await singleTenantOwnerId(ESTATENEX_OWNER_SLUG, { query }); } catch (_) { return false; }
+    },
+  },
+  'retrieve.business_data': {
+    build: async (args, opts, deps) => gatherBusinessData(args, opts, deps),
+    appliesTo: async ({ companyId }, deps) => {
+      const query = deps.query || require('../db').query;
+      const slug = BUSINESS_DATASETS[BUSINESS_DATASET_KEYS[0]].ownerSlug;
+      try { return companyId === await singleTenantOwnerId(slug, { query }); } catch (_) { return false; }
     },
   },
   'analysis.procurement': {
@@ -541,6 +628,26 @@ function validateCyclePayload(taskType, payload) {
     if (typeof payload.asOf !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(payload.asOf)) {
       problems.push('asOf must be YYYY-MM-DD');
     }
+  } else if (taskType === 'retrieve.business_data') {
+    if (!Array.isArray(payload.rows)) problems.push('rows must be an array');
+    else if (!payload.rows.length) problems.push('rows is empty — there is nothing to retrieve');
+    if (!Array.isArray(payload.fields) || !payload.fields.length) {
+      problems.push('fields must be a non-empty array');
+    }
+    if (!BUSINESS_DATASETS[payload.dataset]) {
+      problems.push(`dataset '${payload.dataset}' is not allowlisted`);
+    } else if (Array.isArray(payload.fields)) {
+      // The projection must be the DECLARED set, not a superset of it: a row carrying a column the
+      // dataset never declared is the leak this whole design is built to prevent.
+      const declared = new Set(BUSINESS_DATASETS[payload.dataset].fields);
+      const extra = payload.fields.filter((f) => !declared.has(f));
+      if (extra.length) problems.push(`fields not declared by ${payload.dataset}: ${extra.join(', ')}`);
+      for (const row of payload.rows || []) {
+        const leaked = Object.keys(row || {}).filter((k) => !declared.has(k));
+        if (leaked.length) { problems.push(`a row carries undeclared columns: ${leaked.join(', ')}`); break; }
+      }
+    }
+    if (!payload.objective_id) problems.push('objective_id is required to authorize a retrieval');
   } else if (taskType === 'analysis.procurement') {
     if (!Array.isArray(payload.candidates)) problems.push('candidates must be an array');
     else if (!payload.candidates.length) problems.push('candidates is empty — there is nothing to rank');
@@ -678,6 +785,9 @@ module.exports = {
   gatherProcurementCandidates,
   gatherDailyOperations,
   gatherPropertyScreening,
+  gatherBusinessData,
+  BUSINESS_DATASETS,
+  BUSINESS_DATASET_KEYS,
   screeningRow,
   ESTATENEX_OWNER_SLUG,
   inquiryUnitsInGrams,

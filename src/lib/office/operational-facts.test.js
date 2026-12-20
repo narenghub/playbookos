@@ -412,3 +412,91 @@ test('the handler reconciles its own sections against the property count', async
   out.propertyCount = 99;   // a report whose parts no longer add up to its whole
   assert.ok(H.validateOutput(out).some((x) => /sections sum to 2 but propertyCount is 99/.test(x)));
 });
+
+// ── BUSINESS DATA RETRIEVAL: FOUR CONTROLS, EACH TESTED ────────────────────
+
+const INQ_ROW = {
+  id: 'i1', molecule_name: 'Clopidogrel', cas_number: '113665-84-2', buyer_company: 'Acme Pharma',
+  buyer_type: 'generic_manufacturer', quantity_requested: 5, quantity_unit: 'kg', status: 'new',
+  priority: 'high', created_at: '2026-12-01',
+  // Present in the table and MUST NOT travel.
+  buyer_name: 'A Person', buyer_email: 'person@example.com', apollo_contact_id: 'ac-1',
+  intended_use: 'confidential', country: 'US',
+};
+
+function businessDeps({ ownerFound = true, rows = [INQ_ROW] } = {}) {
+  return {
+    query: async (sql) => {
+      if (/FROM companies WHERE slug/.test(sql)) return { rows: ownerFound ? [{ id: 'co-owner' }] : [] };
+      if (/FROM inquiries/.test(sql)) return { rows };
+      return { rows: [] };
+    },
+  };
+}
+
+test('a retrieval with no objective is refused, not run unattributed', async () => {
+  await assert.rejects(
+    () => OF.gatherBusinessData({ companyId: 'co-owner' }, { dataset: 'inquiries.open' }, businessDeps()),
+    /requires an objective to authorize it/);
+});
+
+test('a dataset that is not allowlisted is refused', async () => {
+  await assert.rejects(
+    () => OF.gatherBusinessData({ companyId: 'co-owner' },
+      { dataset: 'inquiries.everything', objectiveId: 'ob-1' }, businessDeps()),
+    /is not an allowlisted dataset/);
+});
+
+test('another company cannot retrieve this company-scoped dataset', async () => {
+  await assert.rejects(
+    () => OF.gatherBusinessData({ companyId: 'co-synthetic-acceptance' },
+      { dataset: 'inquiries.open', objectiveId: 'ob-1' }, businessDeps()),
+    /carry no company_id and belong to/);
+});
+
+test('CONTACT IDENTITY DOES NOT TRAVEL, even though the source row carries it', async () => {
+  const p = await OF.gatherBusinessData({ companyId: 'co-owner' },
+    { dataset: 'inquiries.open', objectiveId: 'ob-1' }, businessDeps());
+  const serialised = JSON.stringify(p);
+  for (const secret of ['A Person', 'person@example.com', 'ac-1', 'confidential']) {
+    assert.equal(serialised.includes(secret), false, `${secret} reached the payload`);
+  }
+  assert.deepEqual(Object.keys(p.rows[0]).sort(),
+    OF.BUSINESS_DATASETS['inquiries.open'].fields.slice().sort(),
+    'a row must carry exactly the declared fields — no more, and not fewer');
+});
+
+test('the commercial substance DOES travel, so the retrieval is worth running', async () => {
+  const p = await OF.gatherBusinessData({ companyId: 'co-owner' },
+    { dataset: 'inquiries.open', objectiveId: 'ob-1' }, businessDeps());
+  assert.equal(p.rows[0].molecule_name, 'Clopidogrel');
+  assert.equal(p.rows[0].buyer_company, 'Acme Pharma', 'a company is not a person');
+  assert.equal(p.rows[0].quantity_unit, 'kg');
+  assert.equal(p.objective_id, 'ob-1');
+});
+
+test('an empty dataset refuses rather than retrieving nothing', async () => {
+  await assert.rejects(
+    () => OF.gatherBusinessData({ companyId: 'co-owner' },
+      { dataset: 'inquiries.open', objectiveId: 'ob-1' }, businessDeps({ rows: [] })),
+    /has no rows to retrieve/);
+});
+
+test('every declared field is actually selected by its dataset query', () => {
+  for (const [key, spec] of Object.entries(OF.BUSINESS_DATASETS)) {
+    for (const f of spec.fields) {
+      assert.ok(new RegExp(`\\b${f}\\b`).test(spec.sql),
+        `${key} declares '${f}' but its SQL does not select it`);
+    }
+  }
+});
+
+test('no dataset declares a field that identifies a person', () => {
+  const FORBIDDEN = ['buyer_name', 'buyer_email', 'apollo_contact_id', 'intended_use', 'assigned_to_user_id'];
+  for (const [key, spec] of Object.entries(OF.BUSINESS_DATASETS)) {
+    for (const f of FORBIDDEN) {
+      assert.equal(spec.fields.includes(f), false, `${key} declares '${f}'`);
+      assert.equal(new RegExp(`\\b${f}\\b`).test(spec.sql), false, `${key} selects '${f}'`);
+    }
+  }
+});

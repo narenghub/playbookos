@@ -155,7 +155,12 @@ async function runWorkerCycle({ companyId = null, cap = DEFAULT_CAP } = {}, deps
 
     let payload;
     try {
-      payload = await FACTS.buildCyclePayload(choice.taskType, { companyId: coId }, { asOf: day }, deps);
+      // The objective travels INTO the build. `retrieve.business_data` requires it — a retrieval of
+      // business records with nothing to attribute it to is the unattributed access the founder's
+      // authorization of 2026-12-20 excludes — and the builder refuses without it rather than
+      // inventing an attribution from the company's current objective.
+      payload = await FACTS.buildCyclePayload(
+        choice.taskType, { companyId: coId }, { asOf: day, objectiveId }, deps);
     } catch (e) {
       refused.push({ objectiveId, reason: 'payload_build_failed',
         detail: `${choice.taskType}: ${e.message}` });
