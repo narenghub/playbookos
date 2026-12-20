@@ -254,6 +254,9 @@ const INTERNAL = [
   'GET /api/office/worker/outcomes',
   'POST /api/office/worker/synthetic-company/retire',
   'POST /api/office/mandate/agent-assignment',
+  // Added 2026-12-20. Registering a real tenant: until now the only company-creation door forced a
+  // `synthetic-` slug, so admitting a real company meant a hand-written INSERT against production.
+  'POST /api/office/mandate/company',
   'POST /api/office/commercial/import-first20',
   'POST /api/office/commercial/attest-first20',
   'POST /api/office/commercial/discovery/run',

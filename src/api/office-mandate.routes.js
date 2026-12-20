@@ -68,6 +68,7 @@ const CM = require('../lib/office/commercial-manager');
 // run to attach to (office_approvals.run_id is NOT NULL — "an approval must attach to the run that
 // will act") and the objective's approval policy to bind. Both are existing infrastructure.
 const RUNS = require('../lib/office/run');
+const COMPANY_REGISTRY = require('../lib/office/company-registry');
 const approval = require('../lib/office/approval');
 
 const router = express.Router();
@@ -1192,6 +1193,82 @@ router.post('/office/worker/synthetic-company/retire', authMiddleware, adminOnly
     const caller = /no company matches|NOT a synthetic fixture/.test(e.message);
     return res.status(caller ? 400 : 500).json({
       ok: false, code: caller ? 'retire_refused' : 'retire_failed', error: e.message,
+    });
+  }
+});
+
+// Register a REAL tenant. Added 2026-12-20, authorized the same day.
+//
+// Before this the only company-creation door on any route forced a `synthetic-` slug, so admitting
+// a real company meant a hand-written INSERT against production — which carries no reason, no actor
+// and no audit row. `createRealCompany` is insert-only and refuses to return a synthetic fixture,
+// so it cannot point live commercial work at a test tenant, and it cannot edit a company that
+// already exists.
+router.post('/office/mandate/company', authMiddleware, adminOnly, async (req, res) => {
+  const actor = actorOf(req);
+  if (!actor) return res.status(401).json({ ok: false, code: 'no_authenticated_actor' });
+
+  const slug = String((req.body && req.body.slug) || '').trim().toLowerCase();
+  if (!slug) {
+    return res.status(400).json({ ok: false, code: 'slug_required',
+      detail: 'a slug is required: it is the tenant\'s name in every scope predicate, and company '
+        + 'ids differ between dev and production while slugs do not' });
+  }
+  const reason = String((req.body && req.body.reason) || '').trim();
+  if (reason.length < 10) {
+    return res.status(400).json({ ok: false, code: 'reason_required',
+      detail: 'a reason of at least 10 characters is required: admitting a tenant is the decision '
+        + 'that makes real work possible under it, and the audit row is the only place its author '
+        + 'is recorded' });
+  }
+
+  try {
+    const company = await COMPANY_REGISTRY.createRealCompany(
+      { slug, displayName: (req.body && req.body.display_name) || null, actor }, { query });
+
+    try {
+      await autonomy.recordAutonomyDecision({
+        action: company.created ? 'COMPANY_REGISTERED' : 'COMPANY_REGISTRATION_REUSED',
+        scopeType: 'company',
+        scopeKey: company.id,
+        reason,
+        actor,
+        detail: {
+          slug: company.slug,
+          created: company.created,
+          is_synthetic: company.is_synthetic,
+          display_name: company.display_name,
+        },
+        deps: { query },
+      });
+    } catch (e) {
+      return res.status(500).json({ ok: false, code: 'decision_not_recorded',
+        detail: `company ${company.id} ${company.created ? 'was created' : 'already existed'} but `
+          + `the audit row could not be written (${e.message}). Do not create objectives or enqueue `
+          + 'work against it until the authorization is recorded.' });
+    }
+
+    return res.json({
+      ok: true,
+      company_id: company.id,
+      slug: company.slug,
+      display_name: company.display_name,
+      is_synthetic: company.is_synthetic,
+      status: company.status,
+      created: company.created,
+      next_step: company.created
+        ? 'Assign an agent to it (POST /office/mandate/agent-assignment), create an objective '
+          + '(POST /office/mandate/objectives with this company_id) at the supervised tier with a '
+          + 'finite budget_usd, then activate it. Note that a SECOND active company makes every '
+          + 'route still on the sole-company rule require an explicit ?companyId.'
+        : 'This company already existed and was reused. Nothing was changed — this route cannot '
+          + 'edit a company, including its display_name.',
+    });
+  } catch (e) {
+    const caller = /must not start with|lowercase letters|is reserved|at most 200|needs a slug|IS synthetic/
+      .test(e.message);
+    return res.status(caller ? 400 : 500).json({
+      ok: false, code: caller ? 'company_refused' : 'company_failed', error: e.message,
     });
   }
 });

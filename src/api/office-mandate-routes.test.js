@@ -338,11 +338,21 @@ test('every mandate route is behind authMiddleware and adminOnly', () => {
   // and NAMES that mapping as the remedy — while no route existed to create it, so the instruction
   // an operator was handed was not executable. It is not a tenant boundary: resolveCompanyContext
   // still takes no company parameter and agent_runs still welds (objective_id, company_id).
-  assert.equal(routes.length, 23,
-    'twenty-three routes: two creates, two activations, one status change, one release-mode decision, '
+  // THE TWENTY-FOURTH DOOR, added 2026-12-20. POST /office/mandate/company registers a REAL tenant.
+  // Until it existed the only company-creation door on any route was the nineteenth, which forces a
+  // `synthetic-` slug — so admitting a real company (EstateNex, authorized that day) meant a
+  // hand-written INSERT against production, carrying no reason, no actor and no audit row. It is the
+  // mirror of the nineteenth and inherits both of its structural properties: insert-only, so it
+  // cannot reach a row it did not create, and it refuses to return a company of the wrong kind — the
+  // nineteenth will not hand back a real company, this will not hand back a synthetic fixture.
+  // Neither can convert one into the other; that is still setCompanySynthetic, reachable from no
+  // route at all.
+  assert.equal(routes.length, 24,
+    'twenty-four routes: three creates, two activations, one status change, one release-mode decision, '
     + 'one founder-activation preview (read-only), '
     + 'four reads, one import, one supplier-letter prepare, one discovery run-now, one attestation, '
     + 'one campaign prepare, three for the execution node (status, enrollment token, assign), '
+    + 'one real-company registration without which admitting a tenant means a hand-written INSERT, '
     + 'one synthetic-company create without which a restricted node has nothing it may execute, '
     + 'one synthetic-company retire without which the fixture cannot be put away, and one '
     + 'agent-company assignment without which the ambiguity refusal recommends an unreachable fix');
