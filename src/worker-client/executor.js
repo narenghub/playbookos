@@ -47,6 +47,7 @@ const HANDLERS = Object.freeze({
   // payload: no database handle, no network, no filesystem — see the file's own header for why the
   // facts arrive in the payload rather than being fetched.
   'report.daily_operations': require('./handlers/report-daily-operations'),
+  'report.property_screening': require('./handlers/report-property-screening'),
   // B3.5 (requirement 3, 2026-11-26): four READ-ONLY business capabilities, so an autonomous office
   // can do something a person would ask for rather than echo a payload back. All four are pure
   // functions of their payload — the retrieval is server-side and company-scoped in

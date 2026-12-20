@@ -222,6 +222,22 @@ const TASK_TYPES = Object.freeze({
   // Not implemented and enqueued by nothing. GUI_SESSION_REQUIRED is strictly narrower than
   // hardware: this needs somebody logged in, which is the distinction B4.4b turns on — a machine
   // can be up, enrolled and executing with no desktop session at all.
+  // ── ESTATENEX ACQUISITION SCREENING ──────────────────────────────────────
+  //
+  // Renders the screening worklist: which properties sit at which stage and what evidence each
+  // needs to advance. The STAGE IS NOT DECIDED HERE OR ON THE WORKER — the server calls
+  // readiness.dossier(), which runs the authoritative classification engine, and the handler only
+  // renders what it is given (founder decision 2026-12-19, Option 2: do not duplicate investment
+  // policies). Read-only and cloud-eligible: it reads nothing and sends nothing.
+  'report.property_screening': {
+    summary: 'renders the EstateNex acquisition screening worklist from stages the server already '
+      + 'classified, with the evidence each property needs to advance',
+    reexecutable: true,
+    readOnly: true,
+    ceilingMinutes: 15,
+    maxQueueAgeMinutes: 1440,
+    execution: EXECUTION.CLOUD_ELIGIBLE,
+  },
   'desktop.capture_once': {
     summary: 'captures one screenshot of a logged-in desktop session — not implemented; exists so '
       + 'the gui_session_required class has a case',

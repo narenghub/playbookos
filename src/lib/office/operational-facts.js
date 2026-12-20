@@ -189,10 +189,37 @@ async function gatherEmployeeTaskStatus({ companyId } = {}, deps = {}) {
 // the honest one, and it fails closed — an unreadable owner lookup refuses rather than allows.
 const PROCUREMENT_OWNER_SLUG = 'abiozen';
 
-async function procurementOwnerId({ query }) {
-  const r = await query(`SELECT id FROM companies WHERE slug = $1`, [PROCUREMENT_OWNER_SLUG]);
-  if (!r.rows.length) throw new Error(`no company with slug '${PROCUREMENT_OWNER_SLUG}' owns the procurement tables`);
+/**
+ * The company that owns a single-tenant domain's rows.
+ *
+ * Three domains now need this and every one of them turned out the same way: procurement
+ * (`rfq_requests`, `suppliers`, `dmf_holders`, …), commercial inquiries (`inquiries`) and EstateNex
+ * (its property table) carry NO company_id. They all predate the multi-company model, so each
+ * belongs to the single company that operates it, and a capability built on them may be offered to
+ * that company and to nobody else.
+ *
+ * Resolved by SLUG, not by a hardcoded id: an id differs between dev and production, and a guard
+ * that is wrong in one of them is not a guard. It THROWS when the owner cannot be resolved, and
+ * every caller turns that into "inapplicable" rather than "allowed".
+ */
+async function singleTenantOwnerId(slug, { query }) {
+  const r = await query(`SELECT id FROM companies WHERE slug = $1`, [slug]);
+  if (!r.rows.length) throw new Error(`no company with slug '${slug}' owns this single-tenant domain`);
   return r.rows[0].id;
+}
+
+async function procurementOwnerId({ query }) {
+  return singleTenantOwnerId(PROCUREMENT_OWNER_SLUG, { query });
+}
+
+/** Refuse to assemble another company's single-tenant rows. Shared by every such builder. */
+async function assertSingleTenantOwner(companyId, slug, domain, { query }) {
+  const owner = await singleTenantOwnerId(slug, { query });
+  if (companyId !== owner) {
+    throw new Error(`the ${domain} tables carry no company_id and belong to '${slug}'`
+      + `; refusing to build a payload from them for ${companyId}`);
+  }
+  return owner;
 }
 
 /** Which RFQ to rank: the one named, else the oldest still awaiting a supplier decision. */
@@ -272,6 +299,154 @@ function responsivenessLabel(avgDays, sent, replied) {
   return 'slow';
 }
 
+// ══ DAILY OPERATIONS: THE COMMERCIAL PIPELINE ═══════════════════════════════
+//
+// `report.daily_operations` has had a handler since M7.6 and no retriever. Its contract is
+// `{asOf, facts: [{id, kind, molecule, status, units}]}` over a CLOSED set of five kinds:
+// assay, batch, qc_check, inquiry, shipment.
+//
+// FOUR OF THOSE FIVE HAVE NO TABLE IN THIS DATABASE. There is no assays table, no qc_checks, no
+// shipments; `opportunity_import_batches` is a federal import batch, not a manufacturing batch. So
+// this retriever reports the one kind that exists — `inquiry` — and reports it completely. That is
+// not a thin report by choice: it is the whole of what the database can honestly say today, and a
+// report that invented the other four sections would be worse than a short one.
+//
+// Inquiries are also the kind that matters commercially: they are the pipeline from a buyer
+// request to a quote to an order.
+const INQUIRY_OWNER_SLUG = 'abiozen';
+
+/**
+ * Inquiry workflow state -> the handler's three buckets.
+ *
+ * An interpretation, so it is written down rather than inlined. `order_placed` counts as CLOSED
+ * because the inquiry itself is finished — it converted; the order is a different record with its
+ * own life. `human_requested` is BLOCKED because it is waiting on a person, which is exactly what
+ * that bucket is for in an operations report.
+ */
+const INQUIRY_STATUS_BUCKET = Object.freeze({
+  new: 'open',
+  in_conversation: 'open',
+  quote_sent: 'open',
+  order_placed: 'closed',
+  closed: 'closed',
+  human_requested: 'blocked',
+});
+
+/**
+ * Quantities normalised to GRAMS.
+ *
+ * The handler does `b.units += units`, so it adds them. `quantity_unit` is 'g' or 'kg', and adding
+ * kilograms to grams would produce a number that looks like a total and is not one.
+ */
+function inquiryUnitsInGrams(quantity, unit) {
+  const q = Number(quantity);
+  if (!Number.isFinite(q) || q < 0) return 0;
+  if (unit === 'kg') return q * 1000;
+  if (unit === 'g') return q;
+  return 0;
+}
+
+async function gatherDailyOperations({ companyId } = {}, { asOf = null } = {}, deps = {}) {
+  ctxFor(companyId);
+  const query = deps.query || require('../db').query;
+  await assertSingleTenantOwner(companyId, INQUIRY_OWNER_SLUG, 'inquiry', { query });
+
+  const r = await query(
+    `SELECT id, molecule_name, status, quantity_requested, quantity_unit
+       FROM inquiries
+      ORDER BY created_at DESC NULLS LAST
+      LIMIT 500`);
+
+  const facts = [];
+  for (const row of r.rows || []) {
+    const bucket = INQUIRY_STATUS_BUCKET[row.status];
+    // An unmapped status is DROPPED rather than bucketed as 'open'. The CHECK constraint lists six
+    // values; if a seventh is added, this retriever must be told what it means, and until then
+    // putting it in a bucket would file a state nobody has classified.
+    if (!bucket) continue;
+    facts.push({
+      id: String(row.id),
+      kind: 'inquiry',
+      molecule: row.molecule_name || null,
+      status: bucket,
+      // 0 here means "no quantity stated", which the handler cannot distinguish from a measured
+      // zero — its schema has no unmeasured value for units. So the units TOTAL in this report is a
+      // floor, not a measurement. The COUNTS are complete and are the figure to read.
+      units: inquiryUnitsInGrams(row.quantity_requested, row.quantity_unit),
+    });
+  }
+
+  if (!facts.length) throw new Error('no inquiry has a status this retriever can classify');
+  return { asOf: asOf || businessToday(), facts };
+}
+
+// ══ ESTATENEX SCREENING: THE SERVER CLASSIFIES, THE WORKER RENDERS ══════════
+//
+// Founder decision, 2026-12-19, Option 2: *"worker assembles the evidence, server classifies using
+// the existing authoritative investment engine. Do not duplicate investment policies."*
+//
+// So this retriever calls `readiness.dossier()`, which is the path that already ends in
+// `classification.classify()` — the one engine, holding the ceilings from policy.js. The stage,
+// outcome, reason and evidence-to-advance come OUT of that call and travel to the worker as data.
+// Nothing here re-derives any of them, and the handler contains no stage rule either.
+//
+// ── IT IS INERT UNTIL AN ESTATENEX COMPANY EXISTS, ON PURPOSE ──────────────
+//
+// The EstateNex property table carries no company_id, exactly like procurement and inquiries.
+// But unlike those two there is no company row that owns it: the only real company is 'abiozen',
+// and EstateNex is a different business. EstateNex is a PRODUCT in the route-boundary model, which
+// is a separate thing from office TENANCY, so "which company owns these properties" has no answer
+// in the data today.
+//
+// Rather than attach real-estate records to the pharmaceutical company because it happens to be
+// the only one, the owner is resolved by the slug below. No such company exists, so `appliesTo`
+// returns false for every company and the capability is offered to nobody. Creating that company
+// activates it; until then it ships tested and inert. That is the fail-closed reading of "restrict
+// retrieved records to the authorized company".
+const ESTATENEX_OWNER_SLUG = 'estatenex';
+
+/** Only the fields the worklist needs. No owner names, no occupant details, no correspondence. */
+function screeningRow(d) {
+  const c = d.classification || {};
+  return {
+    property_id: d.property_id,
+    address: d.address || null,
+    stage: c.stage,
+    outcome: c.outcome || null,
+    reason: c.reason || null,
+    evidence_to_advance: Array.isArray(c.evidence_to_advance) ? c.evidence_to_advance : [],
+    ceiling_cents: c.ceiling_cents === undefined ? null : c.ceiling_cents,
+    asking_price_cents: c.asking_price_cents === undefined ? null : c.asking_price_cents,
+  };
+}
+
+async function gatherPropertyScreening({ companyId } = {}, { asOf = null, limit = 100 } = {}, deps = {}) {
+  ctxFor(companyId);
+  const query = deps.query || require('../db').query;
+  await assertSingleTenantOwner(companyId, ESTATENEX_OWNER_SLUG, 'estatenex property', { query });
+
+  const READINESS = deps.readiness || require('../estatenex/readiness');
+  const today = asOf || businessToday();
+  const n = Math.min(Math.max(Number(limit) || 100, 1), 250);
+
+  // Enumerated THROUGH the EstateNex module, not by naming its tables. `isolation.test.js` enforces
+  // that no file outside EstateNex references an estatenex_ table, and it caught this function
+  // reaching into that schema directly on its first run — the same class of catch
+  // as check-office-scope-discipline on the assignments query. One module owns the table names.
+  const ids = await READINESS.researchedPropertyIds(query, { limit: n });
+
+  const properties = [];
+  for (const id of ids) {
+    const d = await READINESS.dossier(query, id, { today });
+    // A property whose dossier will not build, or which the engine did not classify, is OMITTED
+    // rather than given a stage here. Guessing one is the single thing this design exists to avoid.
+    if (d && d.classification && d.classification.stage) properties.push(screeningRow(d));
+  }
+
+  if (!properties.length) throw new Error('no researched property has a classification to report');
+  return { asOf: today, properties };
+}
+
 // ── WHICH TASK TYPES THE CYCLE MAY CHOOSE ──────────────────────────────────
 //
 // A type belongs here only if this module can build a payload its handler accepts. That is the
@@ -293,6 +468,20 @@ const PAYLOAD_BUILDERS = Object.freeze({
   'report.employee_task_status': {
     build: async (args, opts, deps) => gatherEmployeeTaskStatus(args, deps),
     appliesTo: async () => true,
+  },
+  'report.daily_operations': {
+    build: async (args, opts, deps) => gatherDailyOperations(args, opts, deps),
+    appliesTo: async ({ companyId }, deps) => {
+      const query = deps.query || require('../db').query;
+      try { return companyId === await singleTenantOwnerId(INQUIRY_OWNER_SLUG, { query }); } catch (_) { return false; }
+    },
+  },
+  'report.property_screening': {
+    build: async (args, opts, deps) => gatherPropertyScreening(args, opts, deps),
+    appliesTo: async ({ companyId }, deps) => {
+      const query = deps.query || require('../db').query;
+      try { return companyId === await singleTenantOwnerId(ESTATENEX_OWNER_SLUG, { query }); } catch (_) { return false; }
+    },
   },
   'analysis.procurement': {
     build: async (args, opts, deps) => gatherProcurementCandidates(args, opts, deps),
@@ -334,6 +523,24 @@ function validateCyclePayload(taskType, payload) {
   } else if (taskType === 'report.employee_task_status') {
     if (!Array.isArray(payload.employees)) problems.push('employees must be an array');
     if (!Array.isArray(payload.tasks)) problems.push('tasks must be an array');
+  } else if (taskType === 'report.daily_operations') {
+    if (!Array.isArray(payload.facts)) problems.push('facts must be an array');
+    else if (!payload.facts.length) problems.push('facts is empty — there is nothing to report');
+    else if (payload.facts.some((f) => !f || !f.id || !f.kind || !f.status)) {
+      problems.push('every fact must carry an id, a kind and a status');
+    }
+    if (typeof payload.asOf !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(payload.asOf)) {
+      problems.push('asOf must be YYYY-MM-DD');
+    }
+  } else if (taskType === 'report.property_screening') {
+    if (!Array.isArray(payload.properties)) problems.push('properties must be an array');
+    else if (!payload.properties.length) problems.push('properties is empty — there is nothing to screen');
+    else if (payload.properties.some((p) => !p || !p.property_id || !p.stage)) {
+      problems.push('every property must carry a property_id and a stage');
+    }
+    if (typeof payload.asOf !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(payload.asOf)) {
+      problems.push('asOf must be YYYY-MM-DD');
+    }
   } else if (taskType === 'analysis.procurement') {
     if (!Array.isArray(payload.candidates)) problems.push('candidates must be an array');
     else if (!payload.candidates.length) problems.push('candidates is empty — there is nothing to rank');
@@ -469,6 +676,12 @@ module.exports = {
   gatherOperationalFacts,
   gatherEmployeeTaskStatus,
   gatherProcurementCandidates,
+  gatherDailyOperations,
+  gatherPropertyScreening,
+  screeningRow,
+  ESTATENEX_OWNER_SLUG,
+  inquiryUnitsInGrams,
+  INQUIRY_STATUS_BUCKET,
   applicableTaskTypes,
   responsivenessLabel,
   PROCUREMENT_OWNER_SLUG,

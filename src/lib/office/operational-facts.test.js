@@ -249,3 +249,166 @@ test('selection never offers a company a type that does not apply to it', async 
   const r = await OF.selectNextTaskType({ companyId: 'co-synthetic-acceptance' }, deps);
   assert.notEqual(r.taskType, 'analysis.procurement');
 });
+
+// ── DAILY OPERATIONS: ONE REAL KIND, REPORTED COMPLETELY ───────────────────
+
+function inquiryDeps(rows, { ownerFound = true } = {}) {
+  return {
+    query: async (sql) => {
+      if (/FROM companies WHERE slug/.test(sql)) return { rows: ownerFound ? [{ id: 'co-owner' }] : [] };
+      if (/FROM inquiries/.test(sql)) return { rows };
+      return { rows: [] };
+    },
+  };
+}
+
+const INQ = [
+  { id: 'i1', molecule_name: 'Clopidogrel', status: 'new', quantity_requested: 100, quantity_unit: 'g' },
+  { id: 'i2', molecule_name: 'Atorvastatin', status: 'order_placed', quantity_requested: 2, quantity_unit: 'kg' },
+  { id: 'i3', molecule_name: 'Metformin', status: 'human_requested', quantity_requested: null, quantity_unit: null },
+  { id: 'i4', molecule_name: 'Unknownium', status: 'some_future_status', quantity_requested: 5, quantity_unit: 'g' },
+];
+
+test('daily operations refuses a company that does not own the inquiries', async () => {
+  await assert.rejects(
+    () => OF.gatherDailyOperations({ companyId: 'co-synthetic-acceptance' }, {}, inquiryDeps(INQ)),
+    /carry no company_id and belong to/);
+});
+
+test('kilograms are converted to grams, because the handler ADDS units', async () => {
+  const p = await OF.gatherDailyOperations({ companyId: 'co-owner' }, {}, inquiryDeps(INQ));
+  const byId = Object.fromEntries(p.facts.map((f) => [f.id, f]));
+  assert.equal(byId.i1.units, 100);
+  assert.equal(byId.i2.units, 2000, '2 kg must not be added to a gram total as the number 2');
+});
+
+test('an unmapped status is dropped, not bucketed as open', async () => {
+  const p = await OF.gatherDailyOperations({ companyId: 'co-owner' }, {}, inquiryDeps(INQ));
+  assert.equal(p.facts.some((f) => f.id === 'i4'), false,
+    'a seventh status nobody has classified must not be filed under a bucket by default');
+  assert.equal(p.facts.length, 3);
+});
+
+test('order_placed closes the inquiry; human_requested blocks it', async () => {
+  const p = await OF.gatherDailyOperations({ companyId: 'co-owner' }, {}, inquiryDeps(INQ));
+  const byId = Object.fromEntries(p.facts.map((f) => [f.id, f]));
+  assert.equal(byId.i2.status, 'closed');
+  assert.equal(byId.i3.status, 'blocked');
+  assert.equal(byId.i1.status, 'open');
+});
+
+test('a quantity that was never stated contributes 0, and the count still includes it', async () => {
+  const p = await OF.gatherDailyOperations({ companyId: 'co-owner' }, {}, inquiryDeps(INQ));
+  const i3 = p.facts.find((f) => f.id === 'i3');
+  assert.equal(i3.units, 0);
+  assert.ok(i3, 'an inquiry with no stated quantity is still an inquiry and must be counted');
+});
+
+test('nothing classifiable refuses rather than filing an empty report', async () => {
+  await assert.rejects(
+    () => OF.gatherDailyOperations({ companyId: 'co-owner' }, {}, inquiryDeps([])),
+    /no inquiry has a status this retriever can classify/);
+});
+
+test('the gathered payload satisfies the daily-operations handler', async () => {
+  const p = await OF.gatherDailyOperations({ companyId: 'co-owner' }, {}, inquiryDeps(INQ));
+  assert.deepEqual(OF.validateCyclePayload('report.daily_operations', p), []);
+  for (const f of p.facts) assert.equal(f.kind, 'inquiry');
+});
+
+test('every bucket the map produces is one the handler accepts', () => {
+  for (const [state, bucket] of Object.entries(OF.INQUIRY_STATUS_BUCKET)) {
+    assert.ok(['open', 'closed', 'blocked'].includes(bucket), `${state} -> ${bucket} is not a handler bucket`);
+  }
+});
+
+// ── ESTATENEX SCREENING: THE SERVER CLASSIFIES ─────────────────────────────
+
+function screeningDeps({ ownerFound = false, dossiers = {} } = {}) {
+  return {
+    readiness: {
+      dossier: async (_q, id) => dossiers[id] || null,
+      researchedPropertyIds: async () => Object.keys(dossiers).map(Number),
+    },
+    query: async (sql) => {
+      if (/FROM companies WHERE slug/.test(sql)) return { rows: ownerFound ? [{ id: 'co-estatenex' }] : [] };
+      return { rows: [] };
+    },
+  };
+}
+
+const DOSSIERS = {
+  11: { property_id: 11, address: '1 Elm St', owner_name: 'SHOULD NOT TRAVEL',
+    classification: { stage: 'screened', evidence_to_advance: ['a title commitment'], ceiling_cents: 6500000, asking_price_cents: 5900000 } },
+  12: { property_id: 12, address: '2 Oak Ave',
+    classification: { stage: 'rejected_or_deferred', outcome: 'deferred', reason: 'asking above the ceiling', evidence_to_advance: ['a price reduction'] } },
+  13: { property_id: 13, address: '3 Pine Rd', classification: null },
+};
+
+test('EstateNex screening is inert until an EstateNex company exists', async () => {
+  const types = await OF.applicableTaskTypes({ companyId: 'co-owner' }, screeningDeps({ ownerFound: false }));
+  assert.ok(!types.includes('report.property_screening'),
+    'with no owning company the capability must be offered to nobody, not attached to whichever '
+    + 'company happens to be the only real one');
+});
+
+test('and it refuses to build for a company that is not that owner', async () => {
+  await assert.rejects(
+    () => OF.gatherPropertyScreening({ companyId: 'co-abiozen' }, {}, screeningDeps({ ownerFound: true, dossiers: DOSSIERS })),
+    /carry no company_id and belong to/);
+});
+
+test('the stage comes from the engine and is never derived here', async () => {
+  const p = await OF.gatherPropertyScreening({ companyId: 'co-estatenex' }, {},
+    screeningDeps({ ownerFound: true, dossiers: DOSSIERS }));
+  const byId = Object.fromEntries(p.properties.map((x) => [x.property_id, x]));
+  assert.equal(byId[11].stage, 'screened');
+  assert.equal(byId[12].outcome, 'deferred');
+  assert.equal(byId[12].reason, 'asking above the ceiling');
+});
+
+test('a property the engine did not classify is omitted, not given a stage', async () => {
+  const p = await OF.gatherPropertyScreening({ companyId: 'co-estatenex' }, {},
+    screeningDeps({ ownerFound: true, dossiers: DOSSIERS }));
+  assert.equal(p.properties.some((x) => x.property_id === 13), false);
+  assert.equal(p.properties.length, 2);
+});
+
+test('only the worklist fields travel — no owner or occupant detail', () => {
+  const row = OF.screeningRow(DOSSIERS[11]);
+  assert.deepEqual(Object.keys(row).sort(), [
+    'address', 'asking_price_cents', 'ceiling_cents', 'evidence_to_advance', 'outcome',
+    'property_id', 'reason', 'stage',
+  ]);
+  assert.equal(JSON.stringify(row).includes('SHOULD NOT TRAVEL'), false);
+});
+
+test('the gathered payload satisfies the screening handler, and the handler renders it', async () => {
+  const p = await OF.gatherPropertyScreening({ companyId: 'co-estatenex' }, {},
+    screeningDeps({ ownerFound: true, dossiers: DOSSIERS }));
+  assert.deepEqual(OF.validateCyclePayload('report.property_screening', p), []);
+
+  const H = require('../../worker-client/handlers/report-property-screening');
+  const out = await H.run(p, null);
+  assert.deepEqual(H.validateOutput(out), []);
+  assert.equal(out.propertyCount, 2);
+  assert.equal(out.totals.advancing, 1);
+  assert.equal(out.totals.stopped, 1);
+  assert.equal(out.classified_by, 'server (estatenex classification engine)');
+});
+
+test('the handler refuses a stage it has never heard of rather than bucketing it', async () => {
+  const H = require('../../worker-client/handlers/report-property-screening');
+  await assert.rejects(
+    () => H.run({ asOf: '2026-12-20', properties: [{ property_id: 1, stage: 'invented_stage' }] }, null),
+    /not a known stage/);
+});
+
+test('the handler reconciles its own sections against the property count', async () => {
+  const H = require('../../worker-client/handlers/report-property-screening');
+  const out = await H.run({ asOf: '2026-12-20',
+    properties: [{ property_id: 1, stage: 'screened' }, { property_id: 2, stage: 'verified' }] }, null);
+  assert.deepEqual(H.validateOutput(out), []);
+  out.propertyCount = 99;   // a report whose parts no longer add up to its whole
+  assert.ok(H.validateOutput(out).some((x) => /sections sum to 2 but propertyCount is 99/.test(x)));
+});

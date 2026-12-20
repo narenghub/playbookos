@@ -222,6 +222,22 @@ function dailyScreen(x) {
     cash_required_at_ceiling_cents: x.capital_screen.cash_required_at_ceiling_cents, downside_max_offer_cents: x.capital_screen.downside_max_offer_cents, decision: x.decision };
 }
 
+/**
+ * The property ids a stage can be derived for: those with comparable sales researched, which is
+ * what makes a valuation — and therefore a classification — possible at all. The same population
+ * `dailySummary` screens.
+ *
+ * Exported so callers outside EstateNex can enumerate without naming an estatenex_ table.
+ * `isolation.test.js` enforces that boundary, and it caught `operational-facts.js` reaching for
+ * `estatenex_comparable_sales` directly on its first run. The rule is what keeps this schema's
+ * shape changeable: one module owns the table names, everybody else asks it.
+ */
+async function researchedPropertyIds(q, { limit = 100 } = {}) {
+  const n = Math.min(Math.max(Number(limit) || 100, 1), 250);
+  const r = await q(`SELECT DISTINCT subject_property_id AS id FROM estatenex_comparable_sales ORDER BY 1 LIMIT ${n}`);
+  return (r.rows || []).map((x) => Number(x.id));
+}
+
 async function dossier(q, propertyId, opts = {}) {
   const d = await dossierCore(q, propertyId, opts);
   if (d) {
@@ -403,4 +419,4 @@ async function runDailyCycle(q, { today, by, trigger = 'manual', env = process.e
   return { id: row.id, created_at: row.created_at, status, summary };
 }
 
-module.exports = { dailyScreen, financedMaxOffer, capitalPlan, capitalScreen, CAPITAL_SCREEN, dossier, valuationFor, compInputs, subjectOf, renovationFor, gatesFor, load, dailySummary, runDailyCycle, cycleEnabled, BASE, OPERATING_RADIUS_MILES };
+module.exports = { dailyScreen, researchedPropertyIds, financedMaxOffer, capitalPlan, capitalScreen, CAPITAL_SCREEN, dossier, valuationFor, compInputs, subjectOf, renovationFor, gatesFor, load, dailySummary, runDailyCycle, cycleEnabled, BASE, OPERATING_RADIUS_MILES };
