@@ -235,6 +235,51 @@ async function resolveCompany(res, req = null, { allowExplicit = false } = {}) {
   return null;
 }
 
+// The same resolution, reported rather than enforced. `resolveCompany` writes a 409 and returns
+// null, which is right for a route whose whole answer is company-scoped — a write that does not
+// know its tenant must not proceed.
+//
+// It is wrong for a route that is only PARTLY company-scoped. /office/worker/status resolves a
+// company to scope two informational count fields, and refused the entire response when it could
+// not — hiding the worker list, liveness, the execution stop and the mint control, none of which
+// are company-scoped at all (`listWorkers` takes no company). On 2026-12-21 that left the founder
+// unable to see or act on his own execution node because a second company was active, which is a
+// fixture's side effect standing between him and the machine.
+//
+// Returns the company when it resolves, and otherwise the refusal as DATA, having sent nothing.
+async function resolveCompanyQuietly(req) {
+  const asked = (req.query && req.query.companyId) || null;
+  if (asked) {
+    try {
+      const row = await query(
+        `SELECT id, status, display_name FROM companies WHERE id = $1 OR slug = $1`, [String(asked)]);
+      if (!row.rows.length) {
+        return { refusal: 'unknown_company', detail: `no company matches ${JSON.stringify(String(asked))}` };
+      }
+      if (row.rows[0].status !== 'active') {
+        return { refusal: 'company_not_active',
+          detail: `${row.rows[0].display_name} is ${row.rows[0].status}` };
+      }
+      return { companyId: row.rows[0].id };
+    } catch (e) {
+      return { refusal: 'company_lookup_failed', detail: e.message };
+    }
+  }
+
+  const co = await CM.resolveSoleCompanyForAgent({ query });
+  if (!co.refusal) return { companyId: co.companyId };
+
+  let list = [];
+  if (co.refusal === 'ambiguous_company') {
+    try {
+      const r = await query(
+        `SELECT id, slug, display_name FROM companies WHERE status = 'active' ORDER BY created_at, id`);
+      list = r.rows;
+    } catch (_) { /* the refusal still stands without the list */ }
+  }
+  return { refusal: co.refusal, detail: co.detail || null, companies: list };
+}
+
 const actorOf = (req) => (req.user && (req.user.email || req.user.id)) || null;
 
 // ── OBJECTIVES ──────────────────────────────────────────────────────────────
@@ -898,14 +943,19 @@ async function workerExecutionStop() {
 // honest signal that the iMac is off, asleep, or not enrolled — reported as silence rather than
 // smoothed into "ok".
 router.get('/office/worker/status', authMiddleware, adminOnly, async (req, res) => {
-  const companyId = await resolveCompany(res, req, { allowExplicit: true });
-  if (!companyId) return;
+  // Reported, not enforced — see resolveCompanyQuietly. The execution node is not a tenant-scoped
+  // object, and refusing to describe it because two companies are active is a worse failure than
+  // not knowing which company's task counts to show.
+  const resolved = await resolveCompanyQuietly(req);
+  const companyId = resolved.companyId || null;
 
   try {
     const [workers, counts, pending, stop] = await Promise.all([
       WORKER_IDENTITY.listWorkers({ includeRevoked: true }, { query }),
-      WORKER_LEASES.taskStateCounts({ companyId }, { query }).catch(() => ({})),
-      WORKER_LEASES.pendingTaskTypes({ companyId }, { query }).catch(() => []),
+      // null, never {}. "0 pending tasks" and "which company's tasks was not decided" are
+      // different sentences, and only one of them is a measurement.
+      companyId ? WORKER_LEASES.taskStateCounts({ companyId }, { query }).catch(() => null) : null,
+      companyId ? WORKER_LEASES.pendingTaskTypes({ companyId }, { query }).catch(() => null) : null,
       workerExecutionStop(),
     ]);
 
@@ -937,6 +987,15 @@ router.get('/office/worker/status', authMiddleware, adminOnly, async (req, res) 
     return res.json({
       ok: true,
       company_id: companyId,
+      // Present only when the company did not resolve, so the page can say WHY the counts are
+      // absent and offer the choice, instead of rendering the whole node as unreadable.
+      company_refusal: companyId ? null : {
+        refusal: resolved.refusal || null,
+        detail: resolved.detail || null,
+        companies: resolved.companies || [],
+        remedy: 'pass companyId (id or slug) to scope the task counts. The worker list, liveness, '
+          + 'execution stop and enrollment are not company-scoped and are reported above regardless.',
+      },
       workers: shaped,
       live_workers: shaped.filter((w) => !w.revoked_at).length,
       tasks: counts,

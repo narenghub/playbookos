@@ -3387,13 +3387,37 @@ window.wkRender = function wkRender() {
     h += '</table>';
   }
 
+  // ── WHICH COMPANY THE COUNTS BELONG TO ───────────────────────────────────
+  // The server now reports an unresolved company instead of refusing the whole node. Everything
+  // above this line — the worker list, liveness, the execution stop, enrollment — is not
+  // company-scoped and is true regardless; only the counts below need a company.
+  if (w.company_refusal) {
+    const cr = w.company_refusal;
+    const cos = Array.isArray(cr.companies) ? cr.companies : [];
+    h += '<div style="background:#FFF8E6;border:1px solid #E6CF8B;border-radius:6px;padding:10px;'
+      + 'margin-bottom:12px;font-size:13px"><strong>Task counts not scoped</strong> \u2014 '
+      + E(cr.refusal || 'company unresolved')
+      + (cos.length ? '. Active companies: ' + cos.map(function (c) {
+        return E(c.display_name || c.slug || c.id);
+      }).join(', ') : '')
+      + '.<div style="margin-top:6px">The execution node itself is not company-scoped, so '
+      + 'enrollment and the worker list above are unaffected.</div></div>';
+  }
+
   // ── THE BACKLOG ──────────────────────────────────────────────────────────
-  const tasks = w.tasks || {};
-  const keys = Object.keys(tasks);
-  h += '<div style="font-size:13px;margin-bottom:12px">Tasks: '
-    + (keys.length ? keys.map(function (k) { return E(k) + ' ' + E(String(tasks[k])); }).join(' · ')
-      : 'none for this company')
-    + '</div>';
+  // null is not {}. "none for this company" asserts a measurement; when the company was never
+  // decided, no count was taken and saying "none" would be false.
+  if (w.tasks === null || w.tasks === undefined) {
+    h += '<div style="font-size:13px;margin-bottom:12px;color:var(--gray)">Tasks: not measured \u2014 '
+      + 'no company was scoped</div>';
+  } else {
+    const tasks = w.tasks;
+    const keys = Object.keys(tasks);
+    h += '<div style="font-size:13px;margin-bottom:12px">Tasks: '
+      + (keys.length ? keys.map(function (k) { return E(k) + ' ' + E(String(tasks[k])); }).join(' · ')
+        : 'none for this company')
+      + '</div>';
+  }
 
   // ── ENROL ────────────────────────────────────────────────────────────────
   if (st.token) {
