@@ -3261,7 +3261,7 @@ window.faCancel = function faCancel() { window._faState.confirm = null; window.c
 // exactly once by the server and is deliberately NOT persisted anywhere — not in localStorage, not
 // in the status route, nowhere. If it is lost before `workerctl enroll` runs, the correct recovery
 // is to mint another, which is why that is cheap and single-use.
-window._wkState = { busy: null, last: null, confirm: null, token: null, label: '', taskType: '' };
+window._wkState = { busy: null, last: null, confirm: null, token: null, label: '', taskType: '', companyId: '' };
 
 window.wkAsk = function wkAsk(kind) { window._wkState.confirm = kind; window.cwRender(); };
 window.wkCancel = function wkCancel() { window._wkState.confirm = null; window.cwRender(); };
@@ -3305,7 +3305,11 @@ window.wkAct = async function wkAct(kind) {
     assign: {
       label: 'assigning a task to the execution node',
       run: function () {
-        return API('/office/worker/tasks', { method: 'POST', body: JSON.stringify({
+        // companyId goes in the QUERY STRING, not the body: the route reads req.query, and
+        // FORBIDDEN_BODY_KEYS rejects a companyId in the body outright.
+        return API('/office/worker/tasks'
+          + (st.companyId ? '?companyId=' + encodeURIComponent(st.companyId) : ''),
+        { method: 'POST', body: JSON.stringify({
           task_type: st.taskType,
           reason: 'Founder assigned work to the execution node from the Commercial Workforce surface',
         }) });
@@ -3466,10 +3470,36 @@ window.wkRender = function wkRender() {
     opts += '<option value="' + E(types[j]) + '"' + (st.taskType === types[j] ? ' selected' : '')
       + '>' + E(types[j]) + '</option>';
   }
-  h += '<div><select onchange="window.wkField(\'taskType\',this.value)" '
+  // WHICH TENANT THE WORK IS FOR. The assign route accepts ?companyId and has since the explicit
+  // company work, but this surface never sent it — so with two companies active the one control
+  // that queues real executable work answered `ambiguous_company`, which is how an authorized
+  // procurement task sat unrunnable while the page offered a button for it.
+  //
+  // There is deliberately NO DEFAULT. The page knows the active companies and could pick the first,
+  // and picking for the operator is exactly the mistake: assigning real commercial work to the
+  // wrong tenant is worse than making someone choose. The button stays disabled until a company is
+  // selected, on the same ground the task type does.
+  var coSel = '';
+  var needsCo = false;
+  if (w.company_refusal && Array.isArray(w.company_refusal.companies)
+      && w.company_refusal.companies.length) {
+    needsCo = true;
+    var cs = w.company_refusal.companies;
+    coSel = '<select onchange="window.wkField(\'companyId\',this.value)" '
+      + 'style="padding:6px 8px;border:1px solid var(--line);border-radius:6px;font-size:13px;'
+      + 'margin-right:8px"><option value="">which company\u2026</option>';
+    for (var k = 0; k < cs.length; k++) {
+      coSel += '<option value="' + E(cs[k].id) + '"' + (st.companyId === cs[k].id ? ' selected' : '')
+        + '>' + E(cs[k].display_name || cs[k].slug || cs[k].id) + '</option>';
+    }
+    coSel += '</select>';
+  }
+
+  h += '<div>' + coSel + '<select onchange="window.wkField(\'taskType\',this.value)" '
     + 'style="padding:6px 8px;border:1px solid var(--line);border-radius:6px;font-size:13px;margin-right:8px">'
     + opts + '</select>'
-    + B('Assign to execution node', "window.wkAct('assign')", st.busy || !st.taskType)
+    + B('Assign to execution node', "window.wkAct('assign')",
+      st.busy || !st.taskType || (needsCo && !st.companyId))
     + '</div>';
 
   if (st.last) {
