@@ -3346,10 +3346,22 @@ window.wkRender = function wkRender() {
   }
   if (!w) return '<div style="font-size:13px;color:var(--gray)">not loaded yet</div>';
 
-  const B = function (label, call, disabled) {
+  // A DISABLED BUTTON MUST LOOK LIKE A DISABLED BUTTON, NOT LIKE NOTHING.
+  //
+  // This filled a disabled button with `var(--line)` — the same token as its own border — so on a
+  // light theme it was grey-on-grey and read as absent. On 2026-12-21 the founder selected a task
+  // type, could not see the Assign button because he had not yet chosen a company, and reported
+  // "there is no button to do something else". The control was on screen and working.
+  //
+  // So: keep the white ground, dim the TEXT, and say why it is disabled on hover. A greyed label
+  // reads as "not yet", which is the truth; an invisible rectangle reads as "this feature is
+  // missing", which is not.
+  const B = function (label, call, disabled, why) {
     return '<button onclick="' + call + ';return false"' + (disabled ? ' disabled' : '')
+      + (disabled && why ? ' title="' + E(why) + '"' : '')
       + ' style="padding:7px 12px;margin-right:8px;border:1px solid var(--line);border-radius:6px;'
-      + 'background:' + (disabled ? 'var(--line)' : '#fff') + ';cursor:' + (disabled ? 'default' : 'pointer')
+      + 'background:#fff;color:' + (disabled ? 'var(--gray)' : 'inherit')
+      + ';cursor:' + (disabled ? 'not-allowed' : 'pointer')
       + ';font-size:13px">' + E(label) + '</button>';
   };
 
@@ -3499,8 +3511,22 @@ window.wkRender = function wkRender() {
     + 'style="padding:6px 8px;border:1px solid var(--line);border-radius:6px;font-size:13px;margin-right:8px">'
     + opts + '</select>'
     + B('Assign to execution node', "window.wkAct('assign')",
-      st.busy || !st.taskType || (needsCo && !st.companyId))
+      st.busy || !st.taskType || (needsCo && !st.companyId),
+      'choose ' + (needsCo && !st.companyId ? 'a company' : '')
+      + (needsCo && !st.companyId && !st.taskType ? ' and ' : '')
+      + (!st.taskType ? 'the work' : '') + ' first')
     + '</div>';
+
+  // Say what is missing IN THE PAGE, not only in a hover title. A tooltip does not exist on a
+  // touch device and is easy to never discover; the reason a button will not respond belongs where
+  // the person is already looking.
+  if (!st.busy && (!st.taskType || (needsCo && !st.companyId))) {
+    const missing = [];
+    if (needsCo && !st.companyId) missing.push('a company');
+    if (!st.taskType) missing.push('the work to assign');
+    h += '<div style="margin-top:6px;font-size:12px;color:var(--gray)">Choose '
+      + missing.join(' and ') + ' to enable Assign.</div>';
+  }
 
   if (st.last) {
     h += '<div style="margin-top:12px;font-size:13px;color:'
