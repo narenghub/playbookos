@@ -152,6 +152,18 @@ function schedulerBlock(name, env = process.env) {
 // `deps` follows the injection pattern already used by src/lib/agents/gate.js: it exists so the
 // kill-switch guard can be tested with a spy proving fn() was never REACHED, rather than inferred
 // from the absence of output. Production calls pass nothing.
+// Crons that only READ. See the long note at the checkStopped call below for why this exists and
+// what it does not loosen. Adding a name here is a claim that the job transmits nothing externally
+// and spends nothing — audit the job before you make it.
+const READ_ONLY_CRONS = new Set([
+  // Reads public federal solicitations and writes import batches. Verified: no email path, no model
+  // call. src/api/prpa.routes.js
+  'sam-gov-harvest-3h',
+  // Reads grants.gov and persists sync runs. Verified: no email path, no model call.
+  // src/lib/connectors/grants-gov-job.js
+  'grants-gov-harvest-6h',
+]);
+
 function withAlerts(name, fn, deps = {}) {
   // ── FORWARD THE ARGUMENTS. ───────────────────────────────────────────────
   //
@@ -202,7 +214,31 @@ function withAlerts(name, fn, deps = {}) {
       // still pass — the guard would then be tested against scopes nothing in production uses.
       const { scopesForCron } = require('./autonomy');
       const { checkStopped, recordRefusal } = deps.autonomy || require('./autonomy');
-      const blocked = await checkStopped(scopesForCron(name), { consequential: true, deps });
+      // ── READ-ONLY CRONS ARE NOT STOPPED BY AN INSTRUCTION ABOUT ACTING ─────
+      //
+      // This passed `consequential: true` for all 37 crons unconditionally. autonomy.matchStop
+      // already draws the distinction the platform needs — "Read-only reasoning is stopped only by
+      // a stop on its own capability. Every other scope is an instruction about ACTING, and
+      // thinking is not acting" — but no scheduled job ever reached that branch, so the separation
+      // existed in one file and was contradicted in another.
+      //
+      // The consequence, found on 2026-12-21: a company-wide external-communication HOLD placed on
+      // 2026-12-13 had also stopped SAM.gov harvesting, Grants.gov harvesting, inbound inquiry
+      // triage and reply synchronisation for eight days. None of those transmit anything. So the
+      // commercial funnel was empty not because discovery was failing but because discovery had
+      // been switched off by a hold aimed at outreach — while the operator's own dashboard reported
+      // that discovery was unaffected.
+      //
+      // A read-only cron REMAINS STOPPABLE, and that is why this is safe: matchStop still honours a
+      // `capability`-scoped stop for read-only work, so harvesting can be halted precisely. What it
+      // no longer inherits is a hold whose subject is sending.
+      //
+      // The list is STATIC AND CENTRAL, deliberately. A per-call-site boolean is how every job
+      // quietly becomes read-only; one reviewable set is how that stays a decision. Membership is
+      // earned by auditing the job: it must neither transmit externally nor spend. Both entries
+      // below were verified to contain zero email paths and zero model calls.
+      const consequential = !READ_ONLY_CRONS.has(name);
+      const blocked = await checkStopped(scopesForCron(name), { consequential, deps });
       if (blocked) {
         console.warn(`[STOPPED_BY_POLICY] ${name}: ${blocked.scope_type}`
           + `${blocked.scope_key ? `:${blocked.scope_key}` : ''} — ${blocked.reason}`);
@@ -382,4 +418,7 @@ module.exports = {
   // Exported for the tests and for scripts/audit-environment-isolation.js, which must be able to
   // report what this environment's scheduler will actually run rather than infer it from source.
   cronMode, schedulerBlock, CRON_MODES, DISCOVERY_JOBS,
+  // Exported so a test can assert WHICH jobs claim read-only status, rather than that some job
+  // somewhere does. A set that grows unnoticed is the failure mode this guards against.
+  READ_ONLY_CRONS,
 };
