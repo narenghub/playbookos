@@ -3184,7 +3184,11 @@ window.cwRender = function cwRender() {
     + card('4 · Effective expenditure limits', spendHtml)
     + card('5 · Workforce execution and findings', candHtml)
     + card('6 · Revenue, collections and fulfillment (read-only)', finHtml)
-    + card('7 \u00b7 Execution node (office iMac)', window.wkRender());
+    // Wrapped in an id so a choice can redraw this section alone. wkRender() returns the section's
+    // inner HTML, so the wrapper lives HERE and not inside it — otherwise each redraw would nest
+    // another wrapper inside the last.
+    + card('7 \u00b7 Execution node (office iMac)',
+      '<div id="wk-body">' + window.wkRender() + '</div>');
 };
 
 // ── FOUNDER ACTIVATION, WITHOUT A CONSOLE ───────────────────────────────────
@@ -3266,6 +3270,26 @@ window._wkState = { busy: null, last: null, confirm: null, token: null, label: '
 window.wkAsk = function wkAsk(kind) { window._wkState.confirm = kind; window.cwRender(); };
 window.wkCancel = function wkCancel() { window._wkState.confirm = null; window.cwRender(); };
 window.wkField = function wkField(name, value) { window._wkState[name] = value; };
+
+// ── A CHOICE MUST REDRAW THE THING THAT DEPENDS ON IT ──────────────────────
+//
+// wkField writes state and nothing else. wkRender() runs ONCE, from the page render at the call
+// site — there is no polling redraw for this section. So every control whose `disabled` depends on
+// state was frozen at whatever the first render decided, and the Assign button could never become
+// enabled by selecting anything. It had been that way since the button gained its first condition;
+// adding the company selector gave it a second one and made it permanent rather than intermittent.
+//
+// On 2026-12-21 the founder selected the task type, watched the button stay grey, and reported "I
+// cannot click" — correctly. The page was telling him to choose, then ignoring the choice.
+//
+// wkPick is for the SELECTS only. The label field uses `oninput`, and redrawing on every keystroke
+// would tear the focus out of the box mid-word; a `change` event fires after the choice is
+// committed, which is exactly when a redraw is safe.
+window.wkPick = function wkPick(name, value) {
+  window._wkState[name] = value;
+  const el = document.getElementById('wk-body');
+  if (el) el.innerHTML = window.wkRender();
+};
 
 window.wkAct = async function wkAct(kind) {
   const st = window._wkState;
@@ -3497,7 +3521,7 @@ window.wkRender = function wkRender() {
       && w.company_refusal.companies.length) {
     needsCo = true;
     var cs = w.company_refusal.companies;
-    coSel = '<select onchange="window.wkField(\'companyId\',this.value)" '
+    coSel = '<select onchange="window.wkPick(\'companyId\',this.value)" '
       + 'style="padding:6px 8px;border:1px solid var(--line);border-radius:6px;font-size:13px;'
       + 'margin-right:8px"><option value="">which company\u2026</option>';
     for (var k = 0; k < cs.length; k++) {
@@ -3507,7 +3531,7 @@ window.wkRender = function wkRender() {
     coSel += '</select>';
   }
 
-  h += '<div>' + coSel + '<select onchange="window.wkField(\'taskType\',this.value)" '
+  h += '<div>' + coSel + '<select onchange="window.wkPick(\'taskType\',this.value)" '
     + 'style="padding:6px 8px;border:1px solid var(--line);border-radius:6px;font-size:13px;margin-right:8px">'
     + opts + '</select>'
     + B('Assign to execution node', "window.wkAct('assign')",
