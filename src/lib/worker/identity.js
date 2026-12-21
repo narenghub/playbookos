@@ -291,8 +291,33 @@ async function createEnrollmentToken({
         + 'requires createdBy naming an administrator. A privileged grant attributed to nobody is '
         + 'the hole this refusal closes');
     }
+    // Resolve by EMAIL OR ID. This lookup was id-only, and on 2026-12-21 it refused the founder's
+    // own authorized widening with "naren@abiozen.com is not a user" — because every route in this
+    // codebase names its actor through `actorOf`, which returns `req.user.email || req.user.id`,
+    // i.e. the email. So the guard was handed an email and asked the id column.
+    //
+    // The user exists: authMiddleware looks `payload.id` up in `users` on every request and
+    // answers 401 if the row is gone or inactive, so an authenticated caller is a live user row by
+    // construction. The refusal was not detecting a missing administrator; it was a field mismatch
+    // wearing the costume of a security finding, which is the more dangerous shape — it reads like
+    // the control working.
+    //
+    // Email-or-id is already this codebase's convention for naming an actor: the three
+    // opportunity-schema triggers resolve `email = NEW.x OR id = NEW.x`. The id-only lookup was the
+    // outlier. Matching is case-insensitive on email because an address is not case-sensitive in
+    // its domain part and callers do not normalise.
+    //
+    // The guard itself was right and is unchanged: a widened grant still has to name a live,
+    // internal, admin-or-super_admin account. Only the lookup is fixed.
     const actor = await q(deps)(
-      'SELECT id, role, is_active FROM users WHERE id = $1', [String(createdBy)]);
+      `SELECT id, email, role, is_active FROM users
+        WHERE id = $1 OR lower(email) = lower($1)`, [String(createdBy)]);
+    if (actor.rows.length > 1) {
+      // Belt and braces: an id that also matches another row's email would make "who authorized
+      // this" ambiguous, and a privileged grant must not rest on an ambiguous actor.
+      throw new Error(`createdBy ${createdBy} matches ${actor.rows.length} user records, so the `
+        + 'authorizing administrator is ambiguous');
+    }
     const u = actor.rows[0];
     if (!u) throw new Error(`createdBy ${createdBy} is not a user, so it cannot authorize a widened grant`);
     if (!u.is_active) throw new Error(`createdBy ${createdBy} is a deactivated account`);
