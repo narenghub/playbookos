@@ -3282,6 +3282,26 @@ window.wkAct = async function wkAct(kind) {
         }) });
       },
     },
+    // The separate decision, as its own action. Added 2026-12-20 because `synthetic_only` is
+    // WRITE-ONCE at the database level (trg_worker_identity_grants_write_once), so an enrolled
+    // worker cannot be widened by editing its row — widening happens only by issuing a new token,
+    // which is an authorized act with an operator on it. Until this existed the founder had
+    // authorized unrestricted execution and had no way to perform it: every button on this page
+    // minted a restricted token.
+    //
+    // It is a second BUTTON rather than a checkbox on the first, deliberately. A checkbox is left
+    // ticked; a distinct click with its own confirmation is a decision taken each time.
+    mintUnrestricted: {
+      label: 'minting an UNRESTRICTED enrollment token',
+      run: function () {
+        return API('/office/worker/enrollment-token', { method: 'POST', body: JSON.stringify({
+          label: st.label || 'office-imac',
+          synthetic_only: false,
+          reason: 'Founder authorized unrestricted execution for the office iMac after successful '
+            + 'unattended synthetic acceptance',
+        }) });
+      },
+    },
     assign: {
       label: 'assigning a task to the execution node',
       run: function () {
@@ -3300,7 +3320,10 @@ window.wkAct = async function wkAct(kind) {
     const bad = window.cwFailed(r);
     st.last = { kind: kind, failed: bad, body: r };
     // Held in memory for this render only, and only when the server actually returned one.
-    if (!bad && kind === 'mint' && r && r.enrollment_token) st.token = r.enrollment_token;
+    if (!bad && (kind === 'mint' || kind === 'mintUnrestricted') && r && r.enrollment_token) {
+      st.token = r.enrollment_token;
+      st.tokenRestricted = (kind === 'mint');
+    }
   } catch (e) {
     st.last = { kind: kind, failed: String((e && e.message) || e), body: null };
   }
@@ -3376,6 +3399,10 @@ window.wkRender = function wkRender() {
   if (st.token) {
     h += '<div style="background:#F2F7F3;border:1px solid #BBD6C2;border-radius:6px;padding:10px;'
       + 'margin-bottom:12px;font-size:13px"><strong>Enrollment token (shown once)</strong>'
+      + ' \u2014 ' + (st.tokenRestricted === false
+        ? '<strong style="color:#9A2B2A">UNRESTRICTED</strong>: the worker enrolled with it may claim '
+          + 'real-company work'
+        : '<strong>RESTRICTED</strong>: synthetic-only work')
       + '<div style="font-family:ui-monospace,Menlo,monospace;font-size:12px;word-break:break-all;'
       + 'margin:8px 0">' + E(st.token) + '</div>'
       + 'Run <code>workerctl enroll</code> in the worker account\u2019s own login session on the iMac. '
@@ -3387,11 +3414,23 @@ window.wkRender = function wkRender() {
       + 'RESTRICTED \u2014 synthetic-only work, which is a separate decision to widen.</div>'
       + '<div style="margin-bottom:12px">' + B('Mint', "window.wkAct('mint')", st.busy)
       + B('Cancel', 'window.wkCancel()', st.busy) + '</div>';
+  } else if (st.confirm === 'mintUnrestricted') {
+    h += '<div style="background:#FDF2F2;border:1px solid #E3B3B2;border-radius:6px;padding:10px;'
+      + 'margin-bottom:12px;font-size:13px"><strong>Mint an UNRESTRICTED token for '
+      + E(st.label || 'office-imac') + '?</strong><div style="margin-top:6px">A worker enrolled '
+      + 'with this token may claim work for <strong>real companies</strong>, not only synthetic '
+      + 'fixtures. The grant is write-once: it cannot be narrowed afterwards by editing the row \u2014 '
+      + 'only by revoking the worker and enrolling it again.</div>'
+      + '<div style="margin-top:6px">Revoke the restricted worker after the new one reports in, so '
+      + 'two identities are not live for one machine.</div></div>'
+      + '<div style="margin-bottom:12px">' + B('Mint unrestricted', "window.wkAct('mintUnrestricted')", st.busy)
+      + B('Cancel', 'window.wkCancel()', st.busy) + '</div>';
   } else {
     h += '<div style="margin-bottom:8px"><input value="' + E(st.label) + '" placeholder="office-imac" '
       + 'oninput="window.wkField(\'label\',this.value)" '
       + 'style="padding:6px 8px;border:1px solid var(--line);border-radius:6px;font-size:13px;margin-right:8px"/>'
-      + B('Mint enrollment token', "window.wkAsk('mint')", st.busy) + '</div>';
+      + B('Mint enrollment token', "window.wkAsk('mint')", st.busy)
+      + B('Mint UNRESTRICTED token', "window.wkAsk('mintUnrestricted')", st.busy) + '</div>';
   }
 
   // ── ASSIGN ───────────────────────────────────────────────────────────────
