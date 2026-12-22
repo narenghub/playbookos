@@ -502,6 +502,37 @@ async function spendToday(ctx, deps = {}) {
   return res.rows[0];
 }
 
+// Attributable provider cost per model, for the company, over all recorded time.
+//
+// `spendToday` answers the BUDGET question — what has this company spent since UTC midnight. This
+// answers the UNIT ECONOMICS question — what has it spent in total, split by model, which is the
+// marginal input to a price per delivered intelligence record.
+//
+// It keeps spendToday's treatment of unmeasured calls, and for the same reason: a call whose cost
+// could not be measured is counted in `unknown_calls`, never summed as zero. A cost-per-record
+// figure built by dividing a total that silently omits unmeasured calls is wrong in the direction
+// that makes a price look safe.
+async function costByModel(ctx, deps = {}) {
+  assertContext(ctx);
+  const res = await q(deps)(
+    `SELECT model,
+            COUNT(*)::int AS calls,
+            COUNT(*) FILTER (WHERE NOT cost_known)::int AS unknown_calls,
+            COALESCE(SUM(cost_usd) FILTER (WHERE cost_known), 0)::float8 AS cost_usd,
+            COALESCE(SUM(tokens_input), 0)::bigint AS tokens_input,
+            COALESCE(SUM(tokens_output), 0)::bigint AS tokens_output,
+            MIN(at) AS first_at,
+            MAX(at) AS last_at
+       FROM office_cost_ledger
+      WHERE company_id = $1
+      GROUP BY model
+      ORDER BY 4 DESC
+      LIMIT 50`,
+    [ctx.companyId]
+  );
+  return res.rows;
+}
+
 async function listOutcomes(ctx, deps = {}) {
   assertContext(ctx);
   const res = await q(deps)(
@@ -1774,7 +1805,7 @@ module.exports = {
   createObjective, setObjectiveStatus, ceoSetObjectiveStatus, setObjectiveReleaseMode,
   activeObjectivesForCompany, bootstrapObjectivesForInitiation, activeBudgetException,
   activeObjectivesForApproval,
-  listObjectives, getObjective, listOpenExceptions, listPendingApprovals, spendToday, listOutcomes,
+  listObjectives, getObjective, listOpenExceptions, listPendingApprovals, spendToday, costByModel, listOutcomes,
   recordCost, openException, resolveException, requestApproval, decideApproval, supersedeApproval,
   recordOutcome,
   listActiveAssignments, assignmentStatusRows, assignWorklistItem, releaseWorklistItem,

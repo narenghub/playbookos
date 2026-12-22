@@ -491,6 +491,111 @@ const BUSINESS_DATASETS = Object.freeze({
            ORDER BY created_at DESC NULLS LAST
            LIMIT 200`,
   }),
+
+  // ── DEMAND INTELLIGENCE, AUTHORIZED 2026-12-22 ────────────────────────────
+  //
+  // Three datasets, each a fixed SELECT over its declared fields, added under the same rules as
+  // `inquiries.open`: no caller-supplied table, column, filter or limit, and a declared field list
+  // the SELECT matches exactly.
+  //
+  // WHY THESE READ CLINICALTRIALS.GOV TABLES AND NOT THE CONTACT TABLES.
+  // `research_contacts` exists and is NOT exposed here. Apollo's standard terms license its data
+  // for internal business use only and forbid distributing or selling business contact information
+  // to third parties, so a contact row cannot lawfully reach a customer deliverable. Every field
+  // below comes from `clinical_studies` and `study_sites`, which are ClinicalTrials.gov records, or
+  // from `study_molecules`, which is Abiozen's own inference. That is the whole reason the offering
+  // is sellable, so the exclusion is structural here rather than a filter someone has to remember.
+
+  'demand.metrics': Object.freeze({
+    ownerSlug: 'abiozen',
+    summary: 'volume, freshness, provenance completeness and incompleteness of demand records',
+    // One row. Counts and dates only — no record identifies an institution or a person, because
+    // this dataset answers "how much and how fresh", not "who".
+    fields: Object.freeze(['studies_total', 'studies_recruiting', 'studies_with_phase',
+      'studies_with_registry_id', 'studies_missing_registry_id', 'sites_total',
+      'sites_anonymised', 'sites_named', 'molecules_inferred', 'studies_with_molecule',
+      'oldest_study_start', 'newest_study_start', 'sites_parsed_last_30d', 'duplicate_registry_ids']),
+    sql: `SELECT
+             (SELECT count(*)::int FROM clinical_studies)                                    AS studies_total,
+             (SELECT count(*)::int FROM clinical_studies WHERE overall_status = 'RECRUITING') AS studies_recruiting,
+             (SELECT count(*)::int FROM clinical_studies WHERE phase IS NOT NULL AND phase <> '') AS studies_with_phase,
+             (SELECT count(*)::int FROM clinical_studies WHERE nct_id IS NOT NULL AND nct_id <> '') AS studies_with_registry_id,
+             (SELECT count(*)::int FROM clinical_studies WHERE nct_id IS NULL OR nct_id = '')   AS studies_missing_registry_id,
+             (SELECT count(*)::int FROM study_sites)                                          AS sites_total,
+             (SELECT count(*)::int FROM study_sites WHERE anonymised)                         AS sites_anonymised,
+             (SELECT count(*)::int FROM study_sites WHERE NOT anonymised AND facility IS NOT NULL
+                AND facility <> '')                                                           AS sites_named,
+             (SELECT count(*)::int FROM study_molecules)                                      AS molecules_inferred,
+             (SELECT count(DISTINCT study_id)::int FROM study_molecules)                      AS studies_with_molecule,
+             (SELECT min(start_date) FROM clinical_studies)                                   AS oldest_study_start,
+             (SELECT max(start_date) FROM clinical_studies)                                   AS newest_study_start,
+             (SELECT count(*)::int FROM study_sites
+               WHERE parsed_at > NOW() - INTERVAL '30 days')                                  AS sites_parsed_last_30d,
+             (SELECT count(*)::int FROM (
+                SELECT nct_id FROM clinical_studies
+                 WHERE nct_id IS NOT NULL AND nct_id <> ''
+                 GROUP BY nct_id HAVING count(*) > 1) d)                                      AS duplicate_registry_ids`,
+  }),
+
+  'demand.economics': Object.freeze({
+    ownerSlug: 'abiozen',
+    summary: 'attributable AI provider cost and processing volume for this company, by model',
+    // Provider cost only. `office_cost_ledger` carries AI PROVIDER cost and nothing else, so this
+    // is the MARGINAL cost input and must never be presented as the fully allocated cost of
+    // delivering a subscription — infrastructure, human verification, support and onboarding are
+    // not in that table and cannot be derived from it.
+    //
+    // READ THROUGH THE SCOPED ACCESSOR, not inline SQL. The first version of this dataset queried
+    // the cost ledger table directly and `check-office-scope-discipline.js` refused it, correctly:
+    // kernel tables are reached only through scope.js. (This sentence deliberately does not name
+    // that table next to the word that precedes a table name in SQL — the guard reads source as
+    // text, and prose carrying the pattern it scans for trips it, which is how the comment
+    // explaining this violation became the violation.) That guard also caught a second error the
+    // inline SQL carried — it summed `cost_usd` without regard to `cost_known`, where the accessor
+    // counts unmeasured calls separately. A cost-per-record figure built on a total that quietly
+    // omits unmeasured calls is wrong in the direction that makes a price look safe.
+    fields: Object.freeze(['model', 'calls', 'unknown_calls', 'cost_usd', 'tokens_input',
+      'tokens_output', 'first_at', 'last_at']),
+    accessor: 'costByModel',
+  }),
+
+  'demand.signals': Object.freeze({
+    ownerSlug: 'abiozen',
+    summary: 'commercially permissible demand signals — public registry records plus own inference',
+    // The CUSTOMER-FACING record. Every field is either a ClinicalTrials.gov value or Abiozen's own
+    // molecule inference. No contact column is selected, and `evidence_basis` states which half of
+    // the row is verified and which is inferred, so a customer can tell them apart without being
+    // told separately.
+    fields: Object.freeze(['registry_id', 'institution', 'study_title', 'stage', 'status',
+      'start_date', 'therapeutic_area', 'inferred_molecule', 'inferred_cas', 'evidence_basis',
+      'source', 'site_city', 'site_country', 'record_parsed_at']),
+    sql: `SELECT cs.nct_id                       AS registry_id,
+                 COALESCE(ss.facility, cs.institution) AS institution,
+                 cs.brief_title                  AS study_title,
+                 cs.phase                        AS stage,
+                 cs.overall_status               AS status,
+                 cs.start_date                   AS start_date,
+                 cs.therapeutic_area             AS therapeutic_area,
+                 sm.molecule_name                AS inferred_molecule,
+                 sm.cas_number                   AS inferred_cas,
+                 CASE WHEN sm.molecule_name IS NULL
+                      THEN 'registry record verified; no molecule inferred'
+                      ELSE 'registry record verified; molecule inferred by Abiozen from study text'
+                 END                             AS evidence_basis,
+                 'ClinicalTrials.gov'            AS source,
+                 ss.city                         AS site_city,
+                 ss.country                      AS site_country,
+                 ss.parsed_at                    AS record_parsed_at
+            FROM clinical_studies cs
+            LEFT JOIN study_sites ss
+              ON ss.nct_id = cs.nct_id AND NOT ss.anonymised
+            LEFT JOIN study_molecules sm
+              ON sm.study_id = cs.nct_id
+           WHERE cs.nct_id IS NOT NULL AND cs.nct_id <> ''
+             AND cs.overall_status = 'RECRUITING'
+           ORDER BY cs.start_date DESC NULLS LAST
+           LIMIT 100`,
+  }),
 });
 
 const BUSINESS_DATASET_KEYS = Object.freeze(Object.keys(BUSINESS_DATASETS));
@@ -503,7 +608,7 @@ const BUSINESS_DATASET_KEYS = Object.freeze(Object.keys(BUSINESS_DATASETS));
  * company's current objective" would invent the attribution rather than carry it.
  */
 async function gatherBusinessData({ companyId } = {}, { dataset = null, objectiveId = null } = {}, deps = {}) {
-  ctxFor(companyId);
+  const ctx = ctxFor(companyId);
   const query = deps.query || require('../db').query;
 
   if (!objectiveId) {
@@ -515,7 +620,12 @@ async function gatherBusinessData({ companyId } = {}, { dataset = null, objectiv
 
   await assertSingleTenantOwner(companyId, spec.ownerSlug, `${key} source`, { query });
 
-  const r = await query(spec.sql);
+  // A dataset is EITHER a fixed SELECT over tables it owns, OR a named accessor in scope.js for a
+  // kernel table that may only be reached that way. Neither form takes a caller-supplied table,
+  // column, filter or limit, so the allowlist still decides everything.
+  const r = spec.accessor
+    ? { rows: await require('./scope')[spec.accessor](ctx, deps) }
+    : await query(spec.sql);
   const rows = (r.rows || []).map((row) => {
     const out = {};
     for (const f of spec.fields) out[f] = row[f] === undefined ? null : row[f];

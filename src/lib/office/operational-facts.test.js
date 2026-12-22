@@ -482,11 +482,25 @@ test('an empty dataset refuses rather than retrieving nothing', async () => {
     /has no rows to retrieve/);
 });
 
+// A dataset states its query in ONE of two forms: an inline fixed SELECT, or the name of a
+// company-scoped accessor in scope.js for a kernel table that may only be reached that way. Both
+// tests below have to see the real query text whichever form it is, because a check that reads
+// `spec.sql` on an accessor dataset tests `undefined` — which passes every assertion vacuously and
+// would have quietly stopped guarding the dataset it matters most for.
+function effectiveSql(spec) {
+  if (spec.sql) return spec.sql;
+  const fn = require('./scope')[spec.accessor];
+  assert.equal(typeof fn, 'function', `accessor '${spec.accessor}' is not exported by scope.js`);
+  return fn.toString();
+}
+
 test('every declared field is actually selected by its dataset query', () => {
   for (const [key, spec] of Object.entries(OF.BUSINESS_DATASETS)) {
+    assert.ok(spec.sql || spec.accessor, `${key} states neither a query nor an accessor`);
+    const sql = effectiveSql(spec);
     for (const f of spec.fields) {
-      assert.ok(new RegExp(`\\b${f}\\b`).test(spec.sql),
-        `${key} declares '${f}' but its SQL does not select it`);
+      assert.ok(new RegExp(`\\b${f}\\b`).test(sql),
+        `${key} declares '${f}' but its query does not select it`);
     }
   }
 });
@@ -494,10 +508,21 @@ test('every declared field is actually selected by its dataset query', () => {
 test('no dataset declares a field that identifies a person', () => {
   const FORBIDDEN = ['buyer_name', 'buyer_email', 'apollo_contact_id', 'intended_use', 'assigned_to_user_id'];
   for (const [key, spec] of Object.entries(OF.BUSINESS_DATASETS)) {
+    const sql = effectiveSql(spec);
     for (const f of FORBIDDEN) {
       assert.equal(spec.fields.includes(f), false, `${key} declares '${f}'`);
-      assert.equal(new RegExp(`\\b${f}\\b`).test(spec.sql), false, `${key} selects '${f}'`);
+      assert.equal(new RegExp(`\\b${f}\\b`).test(sql), false, `${key} selects '${f}'`);
     }
+  }
+});
+
+// The customer-facing dataset is the one that leaves the building, so it is asserted directly
+// rather than only through the shared rules above: no contact table may be joined into it at all.
+test('the customer-facing demand dataset touches no contact table', () => {
+  const sql = effectiveSql(OF.BUSINESS_DATASETS['demand.signals']);
+  for (const t of ['research_contacts', 'hr_contacts', 'contacts', 'apollo']) {
+    assert.equal(new RegExp(`\\b${t}\\b`, 'i').test(sql), false,
+      `demand.signals reaches '${t}' — Apollo-derived contact data cannot enter a deliverable`);
   }
 });
 
