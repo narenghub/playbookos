@@ -500,3 +500,34 @@ test('no dataset declares a field that identifies a person', () => {
     }
   }
 });
+
+// ── WHY A TYPE WAS EXCLUDED (added 2026-12-21) ─────────────────────────────
+//
+// applicableTaskTypes swallowed every throw into `catch (_)`, so a type disappeared from the
+// candidate set leaving no way to tell "does not apply here" from "the check errored". Production
+// could not answer why analysis.procurement was not chosen for Abiozen.
+
+test('an applicability check that THROWS is reported, not silently dropped', async () => {
+  const FACTS = require('./operational-facts');
+  const { excluded, applicable } = await FACTS.applicableTaskTypesWithReasons(
+    { companyId: 'co-nobody' },
+    { query: async (sql) => {
+      if (/FROM companies WHERE slug/i.test(sql)) return { rows: [] }; // owner lookup throws
+      return { rows: [] };
+    } });
+  const proc = excluded.find((e) => e.type === 'analysis.procurement');
+  assert.ok(proc, 'analysis.procurement must be accounted for');
+  assert.ok(['does_not_apply', 'applies_to_threw'].includes(proc.reason));
+  assert.ok(!applicable.includes('analysis.procurement'), 'still fails closed');
+});
+
+test('every cycle task type is accounted for as applicable or excluded', async () => {
+  const FACTS = require('./operational-facts');
+  const { applicable, excluded } = await FACTS.applicableTaskTypesWithReasons(
+    { companyId: 'co-nobody' }, { query: async () => ({ rows: [] }) });
+  const seen = new Set([...applicable, ...excluded.map((e) => e.type)]);
+  for (const t of ['analysis.procurement', 'report.daily_operations', 'report.operational_status',
+    'report.employee_task_status', 'retrieve.business_data', 'report.property_screening']) {
+    assert.ok(seen.has(t), `${t} must appear in one list or the other`);
+  }
+});

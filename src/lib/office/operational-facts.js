@@ -674,14 +674,33 @@ async function buildCyclePayload(taskType, { companyId } = {}, opts = {}, deps =
  * and never turns into an hourly refusal. Applicability failing closed is deliberate: a company
  * that cannot be confirmed as the owner of single-tenant data does not get that data.
  */
-async function applicableTaskTypes({ companyId } = {}, deps = {}) {
-  const out = [];
+// WHY A TYPE WAS LEFT OUT, NOT JUST THAT IT WAS.
+//
+// This swallowed every throw into `catch (_)`, so a type vanished from the applicable set with no
+// trace and no way to tell "this does not apply here" from "the check errored". On 2026-12-21 the
+// cycle chose report.daily_operations for Abiozen when analysis.procurement should have sorted
+// ahead of it — both never-run, and `analysis` precedes `report` alphabetically — and production
+// could not say which of the two had happened to it.
+//
+// Failing closed is still right: a builder whose applicability cannot be established must not be
+// handed a company's data. What was wrong was failing closed SILENTLY. The reason is recorded and
+// logged; nothing about the decision changes.
+async function applicableTaskTypesWithReasons({ companyId } = {}, deps = {}) {
+  const applicable = [];
+  const excluded = [];
   for (const type of CYCLE_TASK_TYPES) {
     try {
-      if (await PAYLOAD_BUILDERS[type].appliesTo({ companyId }, deps)) out.push(type);
-    } catch (_) { /* inapplicable, not available */ }
+      if (await PAYLOAD_BUILDERS[type].appliesTo({ companyId }, deps)) applicable.push(type);
+      else excluded.push({ type, reason: 'does_not_apply' });
+    } catch (e) {
+      excluded.push({ type, reason: 'applies_to_threw', detail: String(e && e.message).slice(0, 200) });
+    }
   }
-  return out;
+  return { applicable, excluded };
+}
+
+async function applicableTaskTypes({ companyId } = {}, deps = {}) {
+  return (await applicableTaskTypesWithReasons({ companyId }, deps)).applicable;
 }
 
 /**
@@ -726,13 +745,14 @@ async function selectNextTaskType({ companyId } = {}, deps = {}) {
     if (!lastTerminal.has(row.task_type)) lastTerminal.set(row.task_type, row);
   }
 
-  const applicable = await applicableTaskTypes({ companyId }, deps);
+  const { applicable, excluded } = await applicableTaskTypesWithReasons({ companyId }, deps);
   if (!applicable.length) {
     return {
       decline: true,
       reason: 'no_applicable_task_type',
       detail: 'no cycle task type applies to this company — every builder either has no payload for '
         + 'it or refuses to hand it data it does not own',
+      excluded,
     };
   }
 
@@ -776,10 +796,12 @@ async function selectNextTaskType({ companyId } = {}, deps = {}) {
       ? `last succeeded ${chosen.lastSucceededAt}`
       : 'has not run for this company',
     blocked,
+    excluded,
   };
 }
 
 module.exports = {
+  applicableTaskTypesWithReasons,
   gatherOperationalFacts,
   gatherEmployeeTaskStatus,
   gatherProcurementCandidates,

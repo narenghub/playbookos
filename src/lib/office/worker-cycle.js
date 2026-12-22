@@ -201,7 +201,10 @@ async function runWorkerCycle({ companyId = null, cap = DEFAULT_CAP } = {}, deps
     // task was queued, without which kind or on what basis, is what made the constant invisible.
     if (out && out.ok) {
       queued.push({ objectiveId, companyId: coId, taskId: out.taskId,
-        taskType: choice.taskType, basis: choice.basis, detail: choice.detail });
+        taskType: choice.taskType, basis: choice.basis, detail: choice.detail,
+        // WHICH TYPES WERE NOT CANDIDATES, AND WHY. Without this a chosen type looks like the only
+        // option when it was merely the first survivor of checks nobody can see.
+        excluded: choice.excluded || [] });
     } else if (out && out.code === 'duplicate_intent') declined.push({ objectiveId, reason: out.code });
     else refused.push({ objectiveId, reason: (out && out.code) || 'unknown', detail: out && out.detail });
   }

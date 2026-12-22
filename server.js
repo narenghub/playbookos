@@ -636,6 +636,12 @@ if (!WORKER_CYCLE_ACTIVATED) {
         + `${d.detail ? ` — ${d.detail}` : ''}`);
     }
     for (const q of r.queued) {
+      if (Array.isArray(q.excluded) && q.excluded.length) {
+        // Logged beside the choice so "why not procurement?" is answerable from production rather
+        // than by reasoning about code that swallowed the reason.
+        console.log(`[CRON]     not candidates: ${q.excluded
+          .map((x) => `${x.type}(${x.reason}${x.detail ? `: ${x.detail}` : ''})`).join(' · ')}`);
+      }
       console.log(`[CRON]   queued ${q.taskId} ${q.taskType || '?'} for ${q.objectiveId}`
         + `${q.basis ? ` (${q.basis}${q.detail ? `: ${q.detail}` : ''})` : ''}`);
     }
