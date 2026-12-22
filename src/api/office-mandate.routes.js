@@ -69,6 +69,7 @@ const CM = require('../lib/office/commercial-manager');
 // will act") and the objective's approval policy to bind. Both are existing infrastructure.
 const RUNS = require('../lib/office/run');
 const COMPANY_REGISTRY = require('../lib/office/company-registry');
+const CLOUD = require('../lib/worker/cloud-claimer');
 const approval = require('../lib/office/approval');
 
 const router = express.Router();
@@ -1328,6 +1329,65 @@ router.post('/office/mandate/company', authMiddleware, adminOnly, async (req, re
       .test(e.message);
     return res.status(caller ? 400 : 500).json({
       ok: false, code: caller ? 'company_refused' : 'company_failed', error: e.message,
+    });
+  }
+});
+
+// Provision the cloud execution identity. Added 2026-12-22, authorized the same day.
+//
+// Cloud-eligible work — every report.*, analysis.procurement, retrieve.business_data — needs
+// nothing from the office iMac: the server gathers the facts and the handler is a pure formatter,
+// which is why those runs take 2–6 ms. Until this existed, that work still queued for one machine
+// in one office, and waited whenever it was restricted, asleep or mid-redeploy.
+//
+// The identity is enrolled with NO execution capabilities, so the claim query itself excludes
+// `desktop.capture_once` and `synthetic.crash_test`. Railway cannot take hardware work even if
+// something queues it; that waits for the iMac, which is the division of labour.
+router.post('/office/worker/cloud-claimer/provision', authMiddleware, adminOnly, async (req, res) => {
+  const actor = actorOf(req);
+  if (!actor) return res.status(401).json({ ok: false, code: 'no_authenticated_actor' });
+
+  const reason = String((req.body && req.body.reason) || '').trim();
+  if (reason.length < 10) {
+    return res.status(400).json({ ok: false, code: 'reason_required',
+      detail: 'a reason of at least 10 characters is required: this creates an identity that may '
+        + 'claim real-company work, and the audit row is the only place its author is recorded' });
+  }
+
+  try {
+    const out = await CLOUD.provisionCloudWorker({ actor }, { query });
+
+    try {
+      await autonomy.recordAutonomyDecision({
+        action: out.created ? 'CLOUD_CLAIMER_PROVISIONED' : 'CLOUD_CLAIMER_ALREADY_PRESENT',
+        scopeType: 'workflow',
+        scopeKey: 'cloud-claimer',
+        reason,
+        actor,
+        detail: { worker_id: out.workerId, created: out.created, capabilities: [] },
+        deps: { query },
+      });
+    } catch (e) {
+      return res.status(500).json({ ok: false, code: 'decision_not_recorded',
+        detail: `the cloud identity ${out.created ? 'was created' : 'already existed'} (${out.workerId}) `
+          + `but the audit row could not be written (${e.message}).` });
+    }
+
+    return res.json({
+      ok: true,
+      worker_id: out.workerId,
+      created: out.created,
+      capabilities: [],
+      note: 'Enrolled with no execution capabilities, so it can claim only cloud-eligible work. '
+        + 'Hardware and GUI task types remain exclusive to the office iMac. The claim is atomic, so '
+        + 'Railway and the iMac cannot execute the same task twice.',
+    });
+  } catch (e) {
+    // The widening guard's refusals are the caller's to fix (a non-admin actor, a deactivated
+    // account); everything else is ours.
+    const caller = /is not a user|deactivated|admin or super_admin|ambiguous/.test(e.message);
+    return res.status(caller ? 400 : 500).json({
+      ok: false, code: caller ? 'provision_refused' : 'provision_failed', error: e.message,
     });
   }
 });

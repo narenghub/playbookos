@@ -495,6 +495,18 @@ const CRON_SCOPES = {
   // stop before opening a run, so a stop on Abiozen halts Abiozen's initiations and leaves the
   // others running, while one agent stop reaches the whole sweep at once.
   'office-worker-cycle':                     { company: null,      agent: 'office-initiator' },
+  // The Railway-side claimer (2026-12-22). company and agent are BOTH null, deliberately, and this
+  // is the declaration rather than an omission — the gate requires every withAlerts name to appear
+  // here, and it is right to: a cron absent from this map silently escapes company and agent stops.
+  //
+  // Null company is the correct value, not a convenience. This cron claims work for whichever
+  // company queued it, and every per-task control already runs inside claimTask: the kill switch,
+  // the worker authorization, the company scope and the synthetic predicate. Those are the SAME
+  // gates the office iMac passes. Giving the cloud an extra company-level gate the iMac does not
+  // have would mean two execution environments governed differently for identical work, when the
+  // operating model is that PlayNexa One governs both centrally. A global or workflow stop still
+  // halts it, which is the level this process actually operates at.
+  'cloud-claimer-2m':                        { company: null,      agent: null },
   // Reconciliation is a SEPARATE agent on purpose, not tidiness. It repairs the record of work that
   // has already finished, so halting new initiation must not also halt the thing that keeps the
   // ledger honest — and the reverse. It is also deliberately NOT gated on capability:worker.execute

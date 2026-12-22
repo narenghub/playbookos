@@ -257,6 +257,9 @@ const INTERNAL = [
   // Added 2026-12-20. Registering a real tenant: until now the only company-creation door forced a
   // `synthetic-` slug, so admitting a real company meant a hand-written INSERT against production.
   'POST /api/office/mandate/company',
+  // Added 2026-12-22. Provisions the Railway-side execution identity so cloud-eligible work stops
+  // depending on one machine in one office.
+  'POST /api/office/worker/cloud-claimer/provision',
   'POST /api/office/commercial/import-first20',
   'POST /api/office/commercial/attest-first20',
   'POST /api/office/commercial/discovery/run',

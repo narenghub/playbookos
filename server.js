@@ -668,6 +668,43 @@ if (!WORKER_CYCLE_ACTIVATED) {
   // A monitor that cannot see the thing it monitors is worse than no monitor, because it trains the
   // reader to discount the channel that carries the real failure. Ten minutes of separation is
   // enough: the sweep is a bounded query over a capped number of runs, not a network job.
+  // ── RAILWAY CLAIMS CLOUD-ELIGIBLE WORK ───────────────────────────────────
+  //
+  // Every 2 minutes, not hourly: this is a CLAIMER, not an initiator. The cycle above decides what
+  // work exists; this only picks up work already queued, and a task that waits an hour for a
+  // formatter that runs in 3 ms is the delay this file exists to remove.
+  //
+  // Its cron name is deliberately NOT in CRON_SCOPES, so it inherits no company scope. Per-task
+  // governance happens inside claimTask — the kill switch, the worker authorization, the company
+  // and synthetic predicates — which is the SAME gate the iMac passes. Giving the cloud an extra
+  // company-level gate the iMac does not have would mean two execution environments governed
+  // differently for identical work, and the operating model is that PlayNexa One governs both
+  // centrally.
+  //
+  // WRITTEN `0-58/2` AND NOT THE ASTERISK-SLASH-2 FORM, WHICH IS NOT A STYLE CHOICE. Several tests
+  // in this repo read server.js as TEXT and strip comments first with a block-comment regex. A
+  // cron string written the usual way supplies a block-comment TERMINATOR, which closes an opener
+  // appearing innocently inside a comment 22,000 characters earlier and blanks out everything
+  // between them — including the sitenex intake mount, which three tests then cannot find.
+  // intake-mount.test.js warns about exactly this class: "Four source-reading tests in this repo
+  // have been broken by prose that happened to contain the pattern they scanned for." This comment
+  // spells the form out in words for the same reason: writing it literally re-breaks them.
+  cron.schedule('0-58/2 * * * *', withAlerts('cloud-claimer-2m', async () => {
+    const CLOUD = require('./src/lib/worker/cloud-claimer');
+    const r = await CLOUD.runCloudClaimCycle({}, { query });
+    if (!r.provisioned) return; // said once at boot below; not every two minutes
+    for (const x of r.results) {
+      if (x.at === 'executed') {
+        console.log(`[CRON] cloud-claimer executed ${x.taskId} ${x.taskType} -> ${x.status}`
+          + `${x.code ? ` (${x.code})` : ''} in ${x.ms}ms`);
+      } else {
+        console.log(`[CRON] cloud-claimer ${x.at}`
+          + `${x.code ? ` ${x.code}` : ''}${x.detail ? ` — ${x.detail}` : ''}`
+          + `${x.error ? ` — ${x.error}` : ''}`);
+      }
+    }
+  }, { query }));
+
   cron.schedule('40 * * * *', withAlerts('office-memory-reconcile', async () => {
     const { reconcileMemory } = require('./src/lib/office/worker-cycle');
     const r = await reconcileMemory({}, { query });

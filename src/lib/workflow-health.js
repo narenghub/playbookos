@@ -75,6 +75,11 @@ const EXPECTED_INTERVAL_MINUTES = Object.freeze({
   // the same reason it is accepted there — the alternative is a scheduled cron whose absence can
   // never be reported, which is the failure this registry exists to prevent.
   'office-worker-cycle': 60,                      // 20 * * * *
+  // Runs every 2 minutes; 10 allows four consecutive misses before it is called stale, which is
+  // long enough to ride out a deploy and short enough that a dead claimer is noticed in minutes
+  // rather than at the next morning's report. The whole point of this worker is that execution
+  // stops depending on one machine, so its own silence must be visible quickly.
+  'cloud-claimer-2m': 10,                         // 0-58/2 * * * *
   'office-memory-reconcile': 60,                  // 50 * * * *
   // The employee's shift fires every third hour, so 180 is the cadence and anything past it means
   // the employee has stopped working. 180 and not 240: a stale window wider than the interval

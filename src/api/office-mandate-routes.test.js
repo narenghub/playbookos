@@ -347,8 +347,15 @@ test('every mandate route is behind authMiddleware and adminOnly', () => {
   // nineteenth will not hand back a real company, this will not hand back a synthetic fixture.
   // Neither can convert one into the other; that is still setCompanySynthetic, reachable from no
   // route at all.
-  assert.equal(routes.length, 24,
-    'twenty-four routes: three creates, two activations, one status change, one release-mode decision, '
+  // THE TWENTY-FIFTH DOOR, added 2026-12-22. POST /office/worker/cloud-claimer/provision creates
+  // the Railway-side execution identity. Cloud-eligible work — every report.*,
+  // analysis.procurement, retrieve.business_data — needs nothing from the office iMac: the server
+  // gathers the facts and the handler is a pure formatter, which is why those runs take 0-6 ms.
+  // Until this existed, that work still queued for one machine in one office and waited whenever it
+  // was restricted, asleep or mid-redeploy. The identity is enrolled with NO execution
+  // capabilities, so the claim query itself keeps hardware and GUI types exclusive to the iMac.
+  assert.equal(routes.length, 25,
+    'twenty-five routes: three creates, one cloud-claimer provision, two activations, one status change, one release-mode decision, '
     + 'one founder-activation preview (read-only), '
     + 'four reads, one import, one supplier-letter prepare, one discovery run-now, one attestation, '
     + 'one campaign prepare, three for the execution node (status, enrollment token, assign), '
