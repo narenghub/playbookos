@@ -2698,7 +2698,15 @@ window.prpaCommandPage = async function prpaCommandPage() {
 // page's siblings before. Declared BEFORE `const pages = {` and attached with pages['...'] after it,
 // because a function declaration inside that object literal is a syntax error that kills the SPA.
 
-window._cwState = { mandate: null, stops: null, candidates: null, runs: null, finance: null, commissioning: null, busy: null, last: null };
+window._cwState = { mandate: null, stops: null, candidates: null, runs: null, finance: null,
+  commissioning: null, busy: null, last: null,
+  // WHICH COMPANY THIS SURFACE IS ABOUT. Four of its six reads resolve a company and refuse
+  // when two are active, and this page never sent one — so sections 1, 2, 4, 5 and 6 read
+  // `unreadable — ambiguous_company` from the moment a second company existed, which is the
+  // whole commercial half of the dashboard. The routes have accepted ?companyId since the
+  // explicit-company work; only the caller was missing. Retiring the fixture would have hidden
+  // this rather than fixed it, and PlayNexa One has to carry several real businesses.
+  companyId: null, companies: null };
 
 window.cwEsc = function cwEsc(v) {
   if (v === null || v === undefined) return '';
@@ -2754,13 +2762,19 @@ window.cwLoad = async function cwLoad() {
       return { unreadable: e.message };      // a genuine network failure, which API does throw on
     }
   };
+  // The company travels with every read that takes one. /autonomy/stops is deliberately NOT given
+  // it: stops are scoped by their own scope_type and a company parameter there would mean something
+  // different from what it means on the other five.
+  const co = window._cwState.companyId;
+  const q = co ? `companyId=${encodeURIComponent(co)}` : '';
+  const withCo = (path) => (q ? path + (path.includes('?') ? '&' : '?') + q : path);
   const [mandate, stops, candidates, finance, commissioning, worker] = await Promise.all([
-    read('/office/mandate'),
+    read(withCo('/office/mandate')),
     read('/autonomy/stops'),
-    read('/office/commercial/discovery/candidates?limit=25'),
-    read('/office/commercial/finance'),
-    read('/office/commercial/commissioning'),
-    read('/office/worker/status'),
+    read(withCo('/office/commercial/discovery/candidates?limit=25')),
+    read(withCo('/office/commercial/finance')),
+    read(withCo('/office/commercial/commissioning')),
+    read(withCo('/office/worker/status')),
   ]);
   out.mandate = mandate;
   out.stops = stops;
@@ -2768,6 +2782,12 @@ window.cwLoad = async function cwLoad() {
   out.finance = finance;
   out.commissioning = commissioning;
   out.worker = worker;
+  // THE COMPANY LIST, LEARNED FROM A REFUSAL AND KEPT.
+  // Only an unscoped read reports `companies`, so once a company is chosen the list stops coming
+  // back. Keeping it is what lets the picker still offer the other company after the first choice.
+  const refusal = (worker && worker.company_refusal) || (mandate && mandate.companies ? mandate : null);
+  const list = refusal && Array.isArray(refusal.companies) ? refusal.companies : null;
+  if (list && list.length) window._cwState.companies = list;
   window._cwState.mandate = out.mandate;
   window._cwState.stops = out.stops;
   window._cwState.candidates = out.candidates;
@@ -2841,6 +2861,18 @@ window.cwHold = async function cwHold(scopeKey, on, scopeType) {
       body: JSON.stringify({ scope_type: st, scope_key: scopeKey, reason: reason }),
     });
   });
+};
+
+window.cwSetCompany = async function cwSetCompany(id) {
+  // Re-READ, not re-render: the company is a parameter of four server reads, so changing it has to
+  // fetch again. Re-rendering alone would relabel the surface while showing the other company's
+  // numbers, which is the one failure mode a multi-company dashboard must not have.
+  window._cwState.companyId = id || null;
+  window._cwState.busy = id ? 'loading company' : null;
+  window.cwRender();
+  await window.cwLoad();
+  window._cwState.busy = null;
+  window.cwRender();
 };
 
 window.cwRender = function cwRender() {
@@ -3172,11 +3204,39 @@ window.cwRender = function cwRender() {
     return h;
   })();
 
+  // THE PICKER. Four reads on this surface resolve a company, so the surface has to say which one
+  // it is about. No default: picking the wrong company silently is worse than asking, and these
+  // are separate businesses whose numbers must never be read as one.
+  let picker = '';
+  const cos = st.companies;
+  if (cos && cos.length > 1) {
+    const opts = cos.map(function (c) {
+      const id = c.id || c.company_id;
+      const nm = c.display_name || c.name || c.slug || id;
+      return '<option value="' + E(id) + '"' + (st.companyId === id ? ' selected' : '') + '>'
+        // The refusal selects id, slug and display_name only — no is_synthetic flag. The fixture is
+        // still identifiable because company-registry.js refuses the `synthetic-` prefix to a real
+        // company, so the prefix is reserved and marking on it cannot mislabel a real business.
+        + E(nm) + (String(c.slug || '').startsWith('synthetic-') ? ' (synthetic fixture)' : '')
+        + '</option>';
+    }).join('');
+    picker = '<div style="border:1px solid var(--line);border-radius:8px;padding:12px;margin-bottom:14px">'
+      + '<label style="font-size:12px;color:var(--gray);text-transform:uppercase;display:block;'
+      + 'margin-bottom:6px">Company</label>'
+      + '<select onchange="window.cwSetCompany(this.value)" style="padding:7px 10px;border:1px solid '
+      + 'var(--line);border-radius:6px;font-size:13px;min-width:260px">'
+      + '<option value="">— choose a company —</option>' + opts + '</select>'
+      + (st.companyId ? '' : '<div style="font-size:12px;color:var(--gray);margin-top:8px">'
+          + 'Objective, discovery, finance and commissioning each read one company. Choose one to '
+          + 'load them.</div>')
+      + '</div>';
+  }
   host.innerHTML = '<h2 style="margin:0 0 4px">Commercial Workforce</h2>'
     + '<p style="color:var(--gray);font-size:13px;margin:0 0 16px">Commissioning and operating the '
     + 'autonomous commercial workforce. Every control here calls a route that already existed.</p>'
     + (st.busy ? '<div style="font-size:13px;margin-bottom:12px">Working: ' + E(st.busy) + '…</div>' : '')
     + last
+    + picker
     + card('0 \u00b7 Founder activation', window.faRender())
     + card('1 \u00b7 What is blocking commercial execution', commHtml)
     + card('2 · Commercial objective', objHtml)
