@@ -1611,6 +1611,29 @@ cron.schedule('10 9 * * 1-5', withAlerts('weekday-910cst-outreach-agent', async 
   // wonder whether it is wired at all.
   console.log(`[BOOT] research ingest: Mondays 06:20 CST · limit `
     + `${process.env.RESEARCH_INGEST_LIMIT || '200'} awards · always on (it sends nothing)`);
+
+  // WHETHER THE CLOUD CLAIMER HAS AN IDENTITY, SAID ONCE.
+  //
+  // The 2-minute cron returns silently when no cloud worker is provisioned, and logs nothing when a
+  // provisioned worker finds no work. Those two states are indistinguishable from the logs, so
+  // "confirm the production cloud identity is active" — a founder verification requirement — had no
+  // answer anywhere: not in the logs, not at boot, and not without an authenticated call.
+  //
+  // Reading the absence of claim lines as "no worker" is exactly the inference that produced a false
+  // overnight report on 2026-12-22, when four tasks had in fact been leased and succeeded. One line
+  // that states the fact is worth more than any amount of reasoning about missing lines.
+  // A promise chain, not await: this boot block is a synchronous IIFE, and making it async to
+  // report one line would change when every line below it prints.
+  require('./src/lib/worker/cloud-claimer').findCloudWorker({ query }).then(function (w) {
+    console.log(w
+      ? `[BOOT] cloud claimer: ACTIVE — worker ${w.id} · claims cloud-eligible work every 2 minutes`
+      : '[BOOT] cloud claimer: NOT PROVISIONED — the 2-minute cron returns silently until an admin '
+        + 'provisions it from Commercial Workforce, section 7');
+  }).catch(function (e) {
+    // A read failure is not an absent worker, and must not be reported as one.
+    console.log('[BOOT] cloud claimer: UNKNOWN — could not read the worker identity: '
+      + String((e && e.message) || e).slice(0, 200));
+  });
 })();
 
 // ── K4 ACTIVATION: THE STALE-RUN REAPER ──────────────────────────────────────
