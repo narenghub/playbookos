@@ -3386,6 +3386,25 @@ window.wkAct = async function wkAct(kind) {
         }) });
       },
     },
+    // PROVISION THE CLOUD CLAIMER.
+    // The route has existed since the cloud-claimer work and had NO control on this page, so the
+    // founder authorized continuous cloud execution and had no way to perform it — the same gap as
+    // the unrestricted mint above, and the third time a route shipped without its button.
+    //
+    // The identity it provisions declares NO execution capabilities, which is the structural
+    // least-privilege filter in task-types.js: a worker with no declared capabilities can claim
+    // cloud-eligible work and nothing else. It cannot take desktop.capture_once or
+    // synthetic.crash_test, which demand hardware and GUI. Company isolation, the claim predicate
+    // and every per-task stop are the same gates the iMac passes.
+    provisionCloud: {
+      label: 'provisioning the production cloud claimer',
+      run: function () {
+        return API('/office/worker/cloud-claimer/provision', { method: 'POST', body: JSON.stringify({
+          reason: 'Founder authorized continuous cloud operations so authorized business work runs '
+            + 'independently of local desktop availability',
+        }) });
+      },
+    },
     assign: {
       label: 'assigning a task to the execution node',
       run: function () {
@@ -3555,6 +3574,24 @@ window.wkRender = function wkRender() {
       + 'style="padding:6px 8px;border:1px solid var(--line);border-radius:6px;font-size:13px;margin-right:8px"/>'
       + B('Mint enrollment token', "window.wkAsk('mint')", st.busy)
       + B('Mint UNRESTRICTED token', "window.wkAsk('mintUnrestricted')", st.busy) + '</div>';
+  }
+
+  // ── CLOUD CLAIMER ────────────────────────────────────────────────────────
+  if (st.confirm === 'provisionCloud') {
+    h += '<div style="border:1px solid var(--line);border-left:3px solid var(--navy);border-radius:6px;'
+      + 'padding:10px;margin-bottom:12px;font-size:13px">'
+      + '<div><strong>Provision the production cloud claimer?</strong></div>'
+      + '<div style="margin-top:6px">Railway will claim and execute authorized cloud-eligible work '
+      + 'every two minutes, independently of the iMac. The identity declares <strong>no execution '
+      + 'capabilities</strong>, so it can take cloud-eligible work and nothing else \u2014 never '
+      + 'desktop capture or anything needing local hardware.</div>'
+      + '<div style="margin-top:6px">Both nodes claim through the same atomic lease, so Railway and '
+      + 'the iMac cannot execute one task twice.</div></div>'
+      + '<div style="margin-bottom:12px">' + B('Provision', "window.wkAct('provisionCloud')", st.busy)
+      + B('Cancel', 'window.wkCancel()', st.busy) + '</div>';
+  } else {
+    h += '<div style="margin-bottom:12px">'
+      + B('Provision cloud claimer', "window.wkAsk('provisionCloud')", st.busy) + '</div>';
   }
 
   // ── ASSIGN ───────────────────────────────────────────────────────────────
