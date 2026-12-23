@@ -3325,7 +3325,7 @@ window.faCancel = function faCancel() { window._faState.confirm = null; window.c
 // exactly once by the server and is deliberately NOT persisted anywhere — not in localStorage, not
 // in the status route, nowhere. If it is lost before `workerctl enroll` runs, the correct recovery
 // is to mint another, which is why that is cheap and single-use.
-window._wkState = { busy: null, last: null, confirm: null, token: null, label: '', taskType: '', companyId: '' };
+window._wkState = { busy: null, last: null, confirm: null, token: null, label: '', taskType: '', companyId: '', dataset: '' };
 
 window.wkAsk = function wkAsk(kind) { window._wkState.confirm = kind; window.cwRender(); };
 window.wkCancel = function wkCancel() { window._wkState.confirm = null; window.cwRender(); };
@@ -3414,6 +3414,11 @@ window.wkAct = async function wkAct(kind) {
           + (st.companyId ? '?companyId=' + encodeURIComponent(st.companyId) : ''),
         { method: 'POST', body: JSON.stringify({
           task_type: st.taskType,
+          // retrieve.business_data is the only enqueueable type that needs an input the REQUESTER
+          // chooses. Every other handler is a formatter whose payload the server gathers at claim
+          // time. Sent only for that type, so no other task carries a field its handler would refuse.
+          ...(st.taskType === 'retrieve.business_data' && st.dataset
+            ? { payload: { dataset: st.dataset } } : {}),
           reason: 'Founder assigned work to the execution node from the Commercial Workforce surface',
         }) });
       },
@@ -3628,25 +3633,50 @@ window.wkRender = function wkRender() {
     coSel += '</select>';
   }
 
+  // WHICH DATASET THE RETRIEVAL IS FOR.
+  //
+  // `retrieve.business_data` is the only enqueueable type that needs an input the REQUESTER chooses:
+  // every other handler is a formatter whose payload the server gathers at claim time. Until this
+  // existed the work dropdown offered the type while the control sent no payload, so assigning it
+  // enqueued a task the handler would refuse — a failure that surfaced minutes later with nothing
+  // naming the missing input. Fourth control of this shape to be missing behind a working route.
+  //
+  // The options come from the SERVER's allowlist (`business_datasets`), not a list kept in step by
+  // hand, and there is no default for the same reason the company has none: retrieving the wrong
+  // dataset is a worse outcome than making someone choose.
+  const datasets = Array.isArray(w.business_datasets) ? w.business_datasets : [];
+  const needsDs = st.taskType === 'retrieve.business_data';
+  let dsSel = '';
+  if (needsDs) {
+    dsSel = '<select onchange="window.wkPick(\'dataset\',this.value)" '
+      + 'style="padding:6px 8px;border:1px solid var(--line);border-radius:6px;font-size:13px;'
+      + 'margin-right:8px"><option value="">which dataset\u2026</option>';
+    for (var d = 0; d < datasets.length; d++) {
+      dsSel += '<option value="' + E(datasets[d]) + '"'
+        + (st.dataset === datasets[d] ? ' selected' : '') + '>' + E(datasets[d]) + '</option>';
+    }
+    dsSel += '</select>';
+  }
+
+  const missingBits = [];
+  if (needsCo && !st.companyId) missingBits.push('a company');
+  if (!st.taskType) missingBits.push('the work to assign');
+  if (needsDs && !st.dataset) missingBits.push('a dataset');
+
   h += '<div>' + coSel + '<select onchange="window.wkPick(\'taskType\',this.value)" '
     + 'style="padding:6px 8px;border:1px solid var(--line);border-radius:6px;font-size:13px;margin-right:8px">'
-    + opts + '</select>'
+    + opts + '</select>' + dsSel
     + B('Assign to execution node', "window.wkAct('assign')",
-      st.busy || !st.taskType || (needsCo && !st.companyId),
-      'choose ' + (needsCo && !st.companyId ? 'a company' : '')
-      + (needsCo && !st.companyId && !st.taskType ? ' and ' : '')
-      + (!st.taskType ? 'the work' : '') + ' first')
+      st.busy || missingBits.length > 0,
+      missingBits.length ? ('choose ' + missingBits.join(' and ') + ' first') : '')
     + '</div>';
 
   // Say what is missing IN THE PAGE, not only in a hover title. A tooltip does not exist on a
   // touch device and is easy to never discover; the reason a button will not respond belongs where
   // the person is already looking.
-  if (!st.busy && (!st.taskType || (needsCo && !st.companyId))) {
-    const missing = [];
-    if (needsCo && !st.companyId) missing.push('a company');
-    if (!st.taskType) missing.push('the work to assign');
+  if (!st.busy && missingBits.length) {
     h += '<div style="margin-top:6px;font-size:12px;color:var(--gray)">Choose '
-      + missing.join(' and ') + ' to enable Assign.</div>';
+      + missingBits.join(' and ') + ' to enable Assign.</div>';
   }
 
   if (st.last) {

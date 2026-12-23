@@ -69,6 +69,9 @@ const CM = require('../lib/office/commercial-manager');
 // will act") and the objective's approval policy to bind. Both are existing infrastructure.
 const RUNS = require('../lib/office/run');
 const COMPANY_REGISTRY = require('../lib/office/company-registry');
+// The dataset allowlist lives with the datasets, not in a copy here: a second list is a list that
+// drifts, and the one that drifts is always the one the UI shows.
+const FACTS = require('../lib/office/operational-facts');
 const CLOUD = require('../lib/worker/cloud-claimer');
 const approval = require('../lib/office/approval');
 
@@ -1002,6 +1005,11 @@ router.get('/office/worker/status', authMiddleware, adminOnly, async (req, res) 
       tasks: counts,
       pending_by_type: pending,
       enqueueable_task_types: ENQUEUEABLE,
+      // The dataset allowlist, so the UI's selector is populated from the server rather than from a
+      // list someone keeps in sync by hand. retrieve.business_data is the only enqueueable type that
+      // needs an input chosen by the REQUESTER: every other handler is a formatter whose payload the
+      // server gathers at claim time, so there is nothing for an operator to pick.
+      business_datasets: FACTS.BUSINESS_DATASET_KEYS,
       execution_stop: stop && stop.unknown
         ? { stopped: null, detail: `the stop table could not be read (${stop.error})` }
         : stop
@@ -1490,6 +1498,26 @@ router.post('/office/worker/tasks', authMiddleware, adminOnly, async (req, res) 
       detail: `'${taskType}' is not assignable from this surface`,
       assignable: ENQUEUEABLE });
   }
+  // THE DATASET IS VALIDATED HERE, AT ASSIGNMENT, not left to fail on first claim.
+  //
+  // Before this, the work dropdown offered retrieve.business_data while the assign control sent no
+  // payload, so assigning it enqueued a task the handler would refuse — the founder saw a task that
+  // simply failed, minutes later, with nothing naming the missing input. Validating at enqueue turns
+  // that into an immediate, specific refusal naming the datasets that exist.
+  if (taskType === 'retrieve.business_data') {
+    const ds = String((req.body && req.body.payload && req.body.payload.dataset) || '').trim();
+    if (!ds) {
+      return res.status(400).json({ ok: false, code: 'dataset_required',
+        detail: 'retrieve.business_data needs a dataset; choose one of: '
+          + FACTS.BUSINESS_DATASET_KEYS.join(', ') });
+    }
+    if (!FACTS.BUSINESS_DATASET_KEYS.includes(ds)) {
+      return res.status(400).json({ ok: false, code: 'dataset_not_allowlisted',
+        detail: `${ds} is not an allowlisted dataset; choose one of: `
+          + FACTS.BUSINESS_DATASET_KEYS.join(', ') });
+    }
+  }
+
   const reason = String((req.body && req.body.reason) || '').trim();
   if (reason.length < 10) {
     return res.status(400).json({ ok: false, code: 'reason_required',
