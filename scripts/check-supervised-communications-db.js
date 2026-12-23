@@ -112,8 +112,9 @@ async function main() {
   const founder = (await rows(`SELECT id, email FROM users WHERE role IN ('admin','super_admin') LIMIT 1`))[0];
   const person = (id, email, role) => q(`INSERT INTO users (id, name, email, role, password_hash, is_active) VALUES ($1,$1,$2,$3,'x',1)`, [id, email, role]);
   await person('sales-person', 'sales.person@abiozen.com', 'business_dev'); await person('developer', 'dev@abiozen.com', 'dev_team');
-  await q(`INSERT INTO objectives (id, company_id, objective, priority, autonomy_tier, approval_policy, status, created_by)
-           VALUES ('obj-check', $1, 'Answer buyers', 'P1', 'supervised', 'all_consequential', 'active', 'check')`, [co]);
+  await scope.createObjective({ id: 'obj-check', companyId: co, objective: 'Answer buyers', priority: 'P1',
+    autonomyTier: 'supervised', approvalPolicy: 'all_consequential', createdBy: 'check' }, { query: q });
+  await scope.ceoSetObjectiveStatus({ companyId: co, id: 'obj-check', status: 'active', actor: 'check' }, { query: q });
   await require('../src/lib/office/financial-ownership').assignAgentToCompany(ctx, { agentName: 'inquiry-agent', assignedBy: 'check' }, { query: q });
   for (const [t, k] of [...HOLD.LIFT, ['capability', 'whatsapp.send']]) await autonomy.stop({ scope_type: t, scope_key: k, reason: 'External communication on HOLD', actor: 'founder' });
 
