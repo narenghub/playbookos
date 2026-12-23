@@ -5,7 +5,7 @@ const { query } = require('../db');
 const { runClaudeAnalysis } = require('../core');
 const { getAppId, getSearchKey, getAnalyticsKey } = require('../algolia-keys');
 const { sendEmail, sendEmailOrReport } = require('../mailer');
-const { getCEOUser, extractClaudeText } = require('../agent-core');
+const { getCEOUser, extractClaudeText, enqueueApproval } = require('../agent-core');
 const { sendCronAlert } = require('../cron-alerts');
 const { getGoogleAccessToken: getGoogleToken, SCOPES, serviceAccountConfigured } = require('../google-auth');
 
@@ -476,11 +476,10 @@ async function runMarketIntelligence({ dryRun = false, weekStart } = {}) {
     const key = miNorm(r.molecule_name);
     if (queuedThisWeek.has(key)) { tasksSkipped++; return; } // already queued this week — skip
     queuedThisWeek.add(key);
-    await query(
-      `INSERT INTO approval_queue (id, agent_name, action_type, action_payload, requested_for_user_id, status, priority)
-       VALUES ($1,'market-intelligence',$2,$3,$4,'pending',$5)`,
-      [crypto.randomUUID(), actionType, JSON.stringify({ task, molecule: r.molecule_name, cas: r.cas_number, gmp_status: r.gmp_status, week_start: week }), ownerUserId, priority]
-    );
+    // Through the shared door, so a molecule still waiting from an earlier week is not queued again.
+    await enqueueApproval({ agent_name: 'market-intelligence', action_type: actionType, priority,
+      requested_for_user_id: ownerUserId,
+      action_payload: { task, molecule: r.molecule_name, cas: r.cas_number, gmp_status: r.gmp_status, week_start: week } });
     tasksQueued++;
   };
 

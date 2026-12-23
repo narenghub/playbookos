@@ -1203,6 +1203,7 @@ cron.schedule('30 1 * * *', withAlerts('daily-130cst-dev-seo-ist-briefing', asyn
 // Skips weekends and US federal holidays (isWorkday, evaluated in CST). The cron
 // still fires daily; the guard inside decides whether to send.
 cron.schedule('0 7 * * *', withAlerts('daily-7cst-ceo-briefing', async () => {
+  await require('./src/lib/office/workforce-monitor').reportDaily({ query }); // in-app feed; no email
   const status = workdayStatus();
   if (!status.workday) {
     console.log(`[CRON] CEO briefing skipped — ${status.reason} (${businessToday()})`);

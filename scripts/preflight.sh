@@ -1136,6 +1136,10 @@ pf_step "every lifecycle stage has a record, money is cents, and paid is derived
 pf_step "a confirmed order raises one invoice and one payment however often the webhook arrives" \
   node scripts/check-commercial-chain-db.js
 pf_step "a storefront enquiry arrives exactly once" node scripts/check-inquiry-external-ref-db.js
+pf_step "one enquiry reaches an approved quotation with no manual handoff, and nothing is sent" \
+  node scripts/check-inquiry-to-quotation-db.js
+pf_step "repeated proposals are superseded, never deleted, and can be restored" \
+  node scripts/check-supersede-duplicate-approvals-db.js
 pf_step "a quotation is released only if its live terms still match what was approved" node scripts/check-quote-release-recheck-db.js
 
 # ── THE COMMERCIAL DISCOVERY WORKER ─────────────────────────────────────────

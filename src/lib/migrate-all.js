@@ -726,6 +726,14 @@ const SCHEMA_STEPS = [
     run: (q) => require('./worker/leases').migrateWorkerTasks(q),
   },
   {
+    // Issue #56. The worker API has written grants and denials here since it shipped, and only the
+    // checkers ever created the table: production failed the insert every five seconds, silently,
+    // because record() never throws. Additive: one table, three indexes.
+    name: 'worker API audit',
+    required: true,
+    run: (q) => require('./worker/audit').migrateWorkerAudit(q),
+  },
+  {
     // The M7.6 pilot's four tables. Removable in one step by design (its own ROLLBACK), and inert:
     // it holds no credentials, no destinations and no recipients, so it cannot address anything.
     name: 'm76 pilot (goals, plans, steps, reports)',

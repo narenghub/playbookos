@@ -589,6 +589,16 @@ async function migrateSchemas() {
         notes TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_approval_queue_status ON approval_queue (status, created_at DESC);
+      -- One pending item per subject (approval-subject.js). Existing rows keep a NULL key, so they
+      -- cannot collide; scripts/supersede-duplicate-approvals.js gives the kept ones a key.
+      -- 'superseded' keeps a repeat on record without calling it rejected: nobody rejected it.
+      ALTER TABLE approval_queue ADD COLUMN IF NOT EXISTS subject_key TEXT;
+      ALTER TABLE approval_queue ADD COLUMN IF NOT EXISTS superseded_by TEXT;
+      ALTER TABLE approval_queue DROP CONSTRAINT IF EXISTS approval_queue_status_check;
+      ALTER TABLE approval_queue ADD CONSTRAINT approval_queue_status_check
+        CHECK (status IN ('pending','approved','rejected','superseded'));
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_approval_queue_one_pending
+        ON approval_queue (action_type, subject_key) WHERE status = 'pending' AND subject_key IS NOT NULL;
       CREATE TABLE IF NOT EXISTS daily_tasks (
         id TEXT PRIMARY KEY,
         user_id TEXT NOT NULL,
@@ -1078,6 +1088,13 @@ async function migrateSchemas() {
       );
       CREATE UNIQUE INDEX IF NOT EXISTS idx_pricing_name ON molecule_pricing (LOWER(molecule_name));
       ALTER TABLE molecule_pricing ADD COLUMN IF NOT EXISTS controlled_substance INTEGER DEFAULT 0;
+      -- Evidence for a quotation (agents/quote-evidence.js). NULL means not verified, and an
+      -- unverified row cannot be quoted. The seed rows are deliberately left NULL.
+      ALTER TABLE molecule_pricing ADD COLUMN IF NOT EXISTS documented_cost_usd REAL;
+      ALTER TABLE molecule_pricing ADD COLUMN IF NOT EXISTS documented_cost_qty_kg REAL;
+      ALTER TABLE molecule_pricing ADD COLUMN IF NOT EXISTS cost_basis TEXT;
+      ALTER TABLE molecule_pricing ADD COLUMN IF NOT EXISTS verified_by TEXT;
+      ALTER TABLE molecule_pricing ADD COLUMN IF NOT EXISTS verified_at TIMESTAMPTZ;
       CREATE TABLE IF NOT EXISTS inquiry_quotes (
         id TEXT PRIMARY KEY,
         inquiry_id TEXT,
