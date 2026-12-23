@@ -3325,7 +3325,7 @@ window.faCancel = function faCancel() { window._faState.confirm = null; window.c
 // exactly once by the server and is deliberately NOT persisted anywhere — not in localStorage, not
 // in the status route, nowhere. If it is lost before `workerctl enroll` runs, the correct recovery
 // is to mint another, which is why that is cheap and single-use.
-window._wkState = { busy: null, last: null, confirm: null, token: null, label: '', taskType: '', companyId: '', dataset: '' };
+window._wkState = { busy: null, last: null, confirm: null, token: null, label: '', taskType: '', companyId: '', dataset: '', objectiveId: '' };
 
 window.wkAsk = function wkAsk(kind) { window._wkState.confirm = kind; window.cwRender(); };
 window.wkCancel = function wkCancel() { window._wkState.confirm = null; window.cwRender(); };
@@ -3414,6 +3414,10 @@ window.wkAct = async function wkAct(kind) {
           + (st.companyId ? '?companyId=' + encodeURIComponent(st.companyId) : ''),
         { method: 'POST', body: JSON.stringify({
           task_type: st.taskType,
+          // The route resolves the company's single ACTIVE objective when none is named, and REFUSES
+          // when several are active rather than guessing which objective a piece of work belongs to.
+          // Abiozen has four, so the refusal was not an edge case — it was every assignment.
+          ...(st.objectiveId ? { objective_id: st.objectiveId } : {}),
           // retrieve.business_data is the only enqueueable type that needs an input the REQUESTER
           // chooses. Every other handler is a formatter whose payload the server gathers at claim
           // time. Sent only for that type, so no other task carries a field its handler would refuse.
@@ -3658,14 +3662,65 @@ window.wkRender = function wkRender() {
     dsSel += '</select>';
   }
 
+  // WHICH OBJECTIVE THE WORK IS ATTRIBUTED TO.
+  //
+  // enqueueTask refuses a company without an objective, and the route resolves the single ACTIVE
+  // one when none is named. With several active it REFUSES rather than guess — correctly: a
+  // retrieval of business records attributed to the wrong objective is a false audit trail, and
+  // guessing would invent the attribution the authorization exists to record.
+  //
+  // Abiozen has FOUR active objectives, so that refusal was not an edge case, it was every
+  // assignment. The control could express the company, the work and the dataset, and not the one
+  // field the route actually demanded. Fifth control of this shape missing behind a working route.
+  //
+  // The options need NO server change: /office/mandate already returns this company's objectives,
+  // and the company picker added earlier is what finally scopes that read.
+  // TWO STATE OBJECTS, AND THEY CAN DISAGREE.
+  //
+  // The page-level company picker writes window._cwState.companyId and is what scopes the reads,
+  // including the /office/mandate read these objectives come from. The assign row has its OWN
+  // company dropdown in _wkState. So the objectives on hand belong to the company the PAGE is
+  // scoped to, which is not necessarily the company the assign row has selected.
+  //
+  // Offering them anyway would let work for company A be attributed to company B's objective — a
+  // false audit trail, and the route would refuse it confusingly rather than clearly (agent_runs
+  // welds (objective_id, company_id) under MATCH FULL). So the list is offered ONLY when the two
+  // agree, or when the assign row needs no company because only one is active.
+  const cwCompany = (window._cwState && window._cwState.companyId) || null;
+  const companiesAgree = !needsCo || (st.companyId && st.companyId === cwCompany);
+  // From _cwState, NOT st: `st` here is _wkState, which has no mandate. Reading st.mandate would
+  // have been undefined, the selector would have rendered empty, and the symptom would have been
+  // "the objective dropdown is missing" with nothing in the console to say why.
+  const cwMandate = (window._cwState && window._cwState.mandate) || null;
+  const allObjectives = companiesAgree && cwMandate && Array.isArray(cwMandate.objectives)
+    ? cwMandate.objectives : [];
+  const activeObjectives = allObjectives.filter((o) => o && o.status === 'active');
+  // Shown whenever more than one is active — with exactly one the route resolves it itself, and a
+  // picker with a single option is a click that teaches the operator nothing.
+  const needsObj = st.taskType && activeObjectives.length > 1;
+  let objSel = '';
+  if (needsObj) {
+    objSel = '<select onchange="window.wkPick(\'objectiveId\',this.value)" '
+      + 'style="padding:6px 8px;border:1px solid var(--line);border-radius:6px;font-size:13px;'
+      + 'margin-right:8px;max-width:320px"><option value="">which objective\u2026</option>';
+    for (var o = 0; o < activeObjectives.length; o++) {
+      const ob = activeObjectives[o];
+      const label = String(ob.objective || ob.id).slice(0, 70);
+      objSel += '<option value="' + E(ob.id) + '"'
+        + (st.objectiveId === ob.id ? ' selected' : '') + '>' + E(label) + '</option>';
+    }
+    objSel += '</select>';
+  }
+
   const missingBits = [];
   if (needsCo && !st.companyId) missingBits.push('a company');
   if (!st.taskType) missingBits.push('the work to assign');
   if (needsDs && !st.dataset) missingBits.push('a dataset');
+  if (needsObj && !st.objectiveId) missingBits.push('an objective');
 
   h += '<div>' + coSel + '<select onchange="window.wkPick(\'taskType\',this.value)" '
     + 'style="padding:6px 8px;border:1px solid var(--line);border-radius:6px;font-size:13px;margin-right:8px">'
-    + opts + '</select>' + dsSel
+    + opts + '</select>' + dsSel + objSel
     + B('Assign to execution node', "window.wkAct('assign')",
       st.busy || missingBits.length > 0,
       missingBits.length ? ('choose ' + missingBits.join(' and ') + ' first') : '')
