@@ -6,7 +6,7 @@ const { EXPECTED_INTERVAL_MINUTES } = require('../workflow-health');
 
 const ctx = Object.freeze({ companyId: 'co-1' });
 const now = Date.parse('2026-12-23T18:00:00Z');
-const world = (health, n = 0) => async (sql) => ({ rows: /workflow_health/.test(sql) ? health : [{ n }] });
+const world = (health, n = 0) => async (sql) => ({ rows: /workflow_health/.test(sql) ? health : /FROM payments/.test(sql) ? [] : [{ n }] });
 
 test('every job named here is a job the scheduler knows', () => {
   for (const j of Object.values(AGENT_JOBS).flat()) assert.ok(EXPECTED_INTERVAL_MINUTES[j], j);

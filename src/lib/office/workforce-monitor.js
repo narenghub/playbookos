@@ -24,10 +24,11 @@ const AGENT_JOBS = Object.freeze({
   Operations: ['office-worker-cycle', 'cloud-claimer-2m', 'quarter-hourly-office-recovery', 'office-memory-reconcile'],
 });
 
-// A customer is somebody outside. Our own staff, reserved test domains and rows marked spam or test are
+// A customer is somebody outside. Our own staff, our suppliers, test domains and rows marked spam or test are
 // excluded here, once, so that no figure below can count one of our own trials as demand.
 const GENUINE = `i.status NOT IN ('spam','test_data') AND COALESCE(i.buyer_email,'') <> ''
-  AND i.buyer_email !~* '@(abiozen|adificetechnologies|adifice)[.]' AND i.buyer_email !~* '@(ex|example)[.]com$'`;
+  AND i.buyer_email !~* '@(abiozen|adificetechnologies|adifice)[.]' AND i.buyer_email !~* '@(ex|example)[.]com$'
+  AND NOT EXISTS (SELECT 1 FROM suppliers s WHERE LOWER(s.contact_email) = LOWER(i.buyer_email))`;
 
 const counted = (value) => ({ state: 'counted', value });
 
@@ -98,6 +99,15 @@ async function workforce(ctx, { query = require('../db').query, now = Date.now()
      AND i.status IN ('quote_sent','negotiating','accepted','payment_pending','payment_received','in_production','shipped','completed')`);
   const accepted = await n(`SELECT COUNT(*)::int n FROM inquiries i WHERE ${GENUINE} AND i.accepted_at IS NOT NULL`);
   out.response_hours_30_days = { to_prepared_reply: await hours('outbound_pending'), to_delivered_reply: await hours('outbound') };
+  // Through commercial-records, which owns this figure. Cash collected is not recognised revenue, and
+  // currencies are never added together.
+  const cash = await require('./commercial-records').collectedByCurrency(ctx, {}, { query }).then((rows) => {
+    const usd = rows.find((r) => r.currency === 'USD');
+    const other = rows.filter((r) => r.currency !== 'USD');
+    return { usd: counted(usd ? usd.collected_cents / 100 : 0),
+      other: other.length ? counted(other.map((r) => `${r.currency} ${r.collected_cents / 100}`).join(', '))
+        : { state: 'none', detail: 'no payment in another currency' } };
+  }, (e) => { const bad = { state: 'unreadable', detail: e.message }; return { usd: bad, other: bad }; });
   out.commercial = {
     genuine_inquiries_30_days: await n(`SELECT COUNT(*)::int n FROM inquiries i WHERE ${GENUINE} AND i.created_at::timestamptz > NOW() - INTERVAL '30 days'`),
     // Qualified: a named product and quantity, and the buyer's details given. Not the same as approved.
@@ -109,7 +119,8 @@ async function workforce(ctx, { query = require('../db').query, now = Date.now()
     quotations_accepted: accepted,
     conversion_pct: sent.value ? counted(Math.round(((accepted.value || 0) / sent.value) * 1000) / 10)
       : { state: 'none', detail: 'no quotation has been sent' },
-    cash_collected_usd: await n(`SELECT COALESCE(SUM(amount_cents),0)::numeric/100 n FROM payments WHERE company_id=$1`, [co]),
+    cash_collected_usd: cash.usd,
+    cash_collected_other_currencies: cash.other,
   };
   // Profit needs the documented cost of what was paid for. Without a paid order there is none to state,
   // and an estimate would be a second, invented answer.
