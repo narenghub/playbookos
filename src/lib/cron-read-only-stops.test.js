@@ -60,11 +60,11 @@ test('a cron NOT on the list is still consequential', async () => {
   }
 });
 
-test('the read-only set is exactly the two audited harvests', () => {
+test('the read-only set is exactly the audited jobs', () => {
   // Pinned by NAME, not by count. A set that grows unnoticed is the failure this guards against,
-  // and "two entries" would still pass if someone swapped one for a job that sends email.
+  // and a bare count would still pass if someone swapped one for a job that sends email.
   assert.deepEqual([...READ_ONLY_CRONS].sort(),
-    ['grants-gov-harvest-6h', 'sam-gov-harvest-3h']);
+    ['abiozen-commercial-manager-shift', 'grants-gov-harvest-6h', 'sam-gov-harvest-3h']);
 });
 
 test('no job that sends or spends may be on the list', () => {

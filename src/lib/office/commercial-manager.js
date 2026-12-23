@@ -174,12 +174,18 @@ function sessionIdFor(companyId, now) {
  * stop itself, and a caller writing `if (stopped && stopped.stopped)` reads "never stopped" and
  * silently disables the kill switch. That exact mistake was made once in this codebase and caught
  * before it shipped; it is worth a named function so it cannot be made again by accident.
+ *
+ * SCOPES ARE AN OBJECT KEYED BY TYPE, NOT A LIST OF ROWS. This passed an array of
+ * {scope_type, scope_key}; matchStop reads scopes[type], which on an array is undefined, so an agent
+ * or workflow stop never matched. It also asked as read-only, and read-only honours capability stops
+ * alone, so a global stop was ignored too. Found 2026-12-23. The default is now consequential: a stop
+ * that names this employee, or everything, ends the shift, and an unreadable kill state refuses it.
+ *
+ * The COMPANY scope is deliberately absent. A company hold is an instruction about acting on the
+ * outside world, and this employee structurally cannot (check-commercial-manager-isolation.js).
  */
-async function stopAffecting(deps, { consequential = false } = {}) {
-  return autonomy.checkStopped(
-    [{ scope_type: 'agent', scope_key: AGENT }, { scope_type: 'workflow', scope_key: WORKFLOW }],
-    { consequential, deps }
-  );
+async function stopAffecting(deps, { consequential = true } = {}) {
+  return autonomy.checkStopped({ agent: AGENT, workflow: WORKFLOW }, { consequential, deps });
 }
 
 /**

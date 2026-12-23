@@ -441,8 +441,17 @@ test('the kill-switch check is CONSEQUENTIAL — preparing commits a human to re
     assert.equal(c.consequential, true,
       'a soft-stop reading would keep filling a founder\'s approval queue during a halt');
   }
-  const keys = state.stopChecks[0].scopes.map((x) => `${x.scope_type}:${x.scope_key}`);
-  assert.deepEqual(keys, [`agent:${BR.AGENT}`, `workflow:${BR.WORKFLOW}`]);
+  // Judged by the REAL matcher. This asserted an array of rows, the shape matchStop cannot read, so it
+  // passed while an operator's stop on this agent or workflow matched nothing (2026-12-23).
+  const id = require.resolve('../../autonomy');
+  const stubbed = require.cache[id];
+  delete require.cache[id]; // this file stubs the module; the matcher under judgement must be the real one
+  const { matchStop } = require(id);
+  require.cache[id] = stubbed;
+  const { scopes } = state.stopChecks[0];
+  for (const [scope_type, scope_key] of [['agent', BR.AGENT], ['workflow', BR.WORKFLOW], ['global', '']]) {
+    assert.ok(matchStop([{ scope_type, scope_key, reason: 'stop' }], scopes, true), `${scope_type} stop must match`);
+  }
 });
 
 test('a campaign with no sender identity prepares nothing', async () => {

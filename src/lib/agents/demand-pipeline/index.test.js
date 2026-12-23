@@ -461,8 +461,17 @@ test('the stop check is made as CONSEQUENTIAL — this run spends money and writ
     assert.equal(c.consequential, true,
       'a read-mostly check would let a soft stop through, and the next step buys Apollo credits');
   }
-  const keys = state.stopChecks[0].scopes.map((s) => `${s.scope_type}:${s.scope_key}`);
-  assert.deepEqual(keys, [`agent:${DP.AGENT}`, `workflow:${DP.WORKFLOW}`]);
+  // Judged by the REAL matcher. This asserted an array of rows, the shape matchStop cannot read, so it
+  // passed while an operator's stop on this agent or workflow matched nothing (2026-12-23).
+  const id = require.resolve('../../autonomy');
+  const stubbed = require.cache[id];
+  delete require.cache[id]; // this file stubs the module; the matcher under judgement must be the real one
+  const { matchStop } = require(id);
+  require.cache[id] = stubbed;
+  const { scopes } = state.stopChecks[0];
+  for (const [scope_type, scope_key] of [['agent', DP.AGENT], ['workflow', DP.WORKFLOW], ['global', '']]) {
+    assert.ok(matchStop([{ scope_type, scope_key, reason: 'stop' }], scopes, true), `${scope_type} stop must match`);
+  }
 });
 
 // ── §4: A COMPLETED TASK MUST INITIATE THE NEXT ONE ──────────────────────────

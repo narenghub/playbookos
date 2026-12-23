@@ -243,6 +243,8 @@ pf_step "supersession is one transition and no wider" node scripts/check-office-
 # contains no transport, no model client and no fetch wrapper, so its consequential work CANNOT
 # terminate anywhere but a held approval. That is a property of the graph, and this walks it.
 pf_step "the Commercial Manager can reach no transport and no model client" node scripts/check-commercial-manager-isolation.js
+pf_step "the Commercial Manager works under a communication HOLD, sends nothing, and stops when told" \
+  node scripts/check-commercial-manager-under-hold-db.js
 # Every enforcement call states its cap, and the aggregate clamp cannot be defaulted away. Written
 # because `aggregateCeilingUsd(null)` returned 0 — Number(null) is 0 — so a null cap read as "spend
 # nothing" while looking like a ceiling.

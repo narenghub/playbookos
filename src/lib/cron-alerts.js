@@ -162,6 +162,14 @@ const READ_ONLY_CRONS = new Set([
   // Reads grants.gov and persists sync runs. Verified: no email path, no model call.
   // src/lib/connectors/grants-gov-job.js
   'grants-gov-harvest-6h',
+  // The ABIOZEN AI Commercial Manager's shift. It assesses opportunities, ranks waiting buyers and
+  // marks follow-ups due, writing only our own tables. Production, 2026-12-23: the company HOLD on
+  // external communication refused 8 of 8 shifts in 24 hours, although this employee cannot
+  // communicate. The claim is ENFORCED, not asserted: check-commercial-manager-isolation.js walks its
+  // transitive require graph and fails the build if a transport, model client or HTTP client becomes
+  // reachable. It stays stoppable three ways: a capability stop here, and an agent or workflow stop
+  // inside runShift (stopAffecting), which this set does not touch.
+  'abiozen-commercial-manager-shift',
 ]);
 
 function withAlerts(name, fn, deps = {}) {

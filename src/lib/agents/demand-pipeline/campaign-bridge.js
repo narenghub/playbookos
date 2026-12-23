@@ -122,10 +122,8 @@ function tableState(e) {
 }
 
 async function stopAffecting(deps) {
-  return autonomy.checkStopped(
-    [{ scope_type: 'agent', scope_key: AGENT }, { scope_type: 'workflow', scope_key: WORKFLOW }],
-    { consequential: true, deps }
-  );
+  // An OBJECT keyed by scope type. An array never matched an agent or workflow stop (2026-12-23).
+  return autonomy.checkStopped({ agent: AGENT, workflow: WORKFLOW }, { consequential: true, deps });
 }
 
 // Held drafts, with everything a human needs to judge one and everything the payload must freeze.
