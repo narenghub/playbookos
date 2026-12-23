@@ -384,22 +384,76 @@ async function outstandingInvoices(ctx, { limit = 50 } = {}, deps = {}) {
       ORDER BY i.due_at NULLS LAST
       LIMIT ${n}`,
     [ctx.companyId]);
-  return res.rows;
+  // Money normalised at the boundary, like every other amount leaving this module. Returning
+  // `res.rows` straight through is how `total_cents` reached the receivables dataset as a STRING
+  // while the collections dataset returned a Number for the same concept — found by the accessor
+  // contract harness within minutes of it existing, which is the whole argument for the harness.
+  // Each invoice keeps its own currency, so there is no total here to collapse across currencies.
+  return res.rows.map((r) => ({
+    ...r,
+    total_cents: centsToNumber(r.total_cents, 'total_cents'),
+    paid_cents: centsToNumber(r.paid_cents, 'paid_cents'),
+    outstanding_cents: centsToNumber(r.outstanding_cents, 'outstanding_cents'),
+  }));
 }
 
 /**
- * Revenue, from invoices actually paid.
+ * Integer cents, from the database to JavaScript, without a silent precision loss.
+ *
+ * `pg` has no type parser configured in this process, so a `::bigint` column arrives as a STRING.
+ * Before this helper existed, one accessor cast it with `Number()` and another returned the row
+ * untouched, so `collected_cents` was a number in one place and a string in another — the same
+ * field name, the same table, two types. Arithmetic on the string silently concatenates and a
+ * strict comparison silently fails, and neither shows up in a code read.
+ *
+ * So every money field leaves this module through here. It REFUSES a value past the safe integer
+ * range rather than rounding it, because a rounded amount of money is worse than a failed read: the
+ * read tells you it could not be done, the rounding tells you nothing at all.
+ */
+function centsToNumber(v, field) {
+  if (v === null || v === undefined) return 0;
+  const n = typeof v === 'number' ? v : Number(String(v));
+  if (!Number.isFinite(n)) throw new Error(`${field}: ${JSON.stringify(v)} is not a numeric amount`);
+  if (!Number.isSafeInteger(n)) {
+    throw new Error(
+      `${field}: ${String(v)} cents exceeds the exact integer range, so reporting it would lose `
+      + 'precision. Report this figure as unavailable rather than rounded.');
+  }
+  return n;
+}
+
+/**
+ * CASH COLLECTED — the sum of payments received. **This is not recognised revenue.**
+ *
+ * It was called `revenueRecognised` until 2026-12-23, and that name asserted an accounting concept
+ * the query does not compute. Recognised revenue follows a satisfied performance obligation, which
+ * depends on the business model: a one-off shipment, a subscription earned across a period and a
+ * milestone contract all recognise differently, and none of them recognise on the day the money
+ * arrives. Cash receipt is a different event from revenue, often in a different period.
+ *
+ * The internals always knew — the field is `collected_cents`, and both preflight checks print
+ * "COLLECTED cash". Only the exported name claimed otherwise, so the name changed and the figure
+ * did not.
  *
  * Deliberately NOT from `orders.amount`: that table is a metrics row with a REAL amount and a
- * boolean payment flag, and reporting revenue from it means reporting what was ordered rather than
- * what was collected. Those differ by exactly the amount nobody has paid yet, which is the number
- * this function exists to stop hiding.
+ * boolean payment flag, so reporting from it means reporting what was ordered rather than what was
+ * collected. Those differ by exactly the amount nobody has paid yet.
+ *
+ * ⚠️ `collected_cents` is a sum ACROSS currencies, kept because it is what a single-currency
+ * company reads and what the two commercial checks assert. It is only meaningful while one currency
+ * is in use, so this also reports which currencies are present and sets `cross_currency` when there
+ * is more than one. A caller that sees that flag must read `collectedByCurrency` instead and must
+ * not present the total. No conversion happens here: a rate needs a date and a published source,
+ * and inventing one to produce a single tidy figure is how a number stops meaning anything.
  */
-async function revenueRecognised(ctx, { since = null } = {}, deps = {}) {
+async function cashCollected(ctx, { since = null } = {}, deps = {}) {
   assertContext(ctx);
   const res = await q(deps)(
     `SELECT COUNT(DISTINCT p.invoice_id)::int AS invoices_paid,
             COALESCE(SUM(p.amount_cents), 0)::bigint AS collected_cents,
+            COUNT(DISTINCT p.currency)::int AS currency_count,
+            COALESCE(ARRAY_AGG(DISTINCT p.currency ORDER BY p.currency)
+                     FILTER (WHERE p.currency IS NOT NULL), '{}') AS currencies,
             MIN(p.received_at) AS first_payment_at,
             MAX(p.received_at) AS last_payment_at
        FROM payments p
@@ -409,9 +463,42 @@ async function revenueRecognised(ctx, { since = null } = {}, deps = {}) {
   const r = res.rows[0];
   return {
     invoices_paid: r.invoices_paid,
-    collected_cents: Number(r.collected_cents),
+    collected_cents: centsToNumber(r.collected_cents, 'collected_cents'),
+    currencies: r.currencies || [],
+    cross_currency: r.currency_count > 1,
     first_payment_at: r.first_payment_at,
     last_payment_at: r.last_payment_at,
+  };
+}
+
+/**
+ * RECOGNISED REVENUE — deliberately not computed.
+ *
+ * The data to compute it does not exist yet. `commercial_fulfillments` records `delivered_at`, but
+ * delivery does not establish recognition for every transaction: a subscription earns across its
+ * period regardless of any shipment, and a milestone contract recognises on acceptance. Deriving a
+ * figure from delivery alone would produce a number that looks like recognised revenue and is not
+ * one, which is worse than reporting none.
+ *
+ * So this returns the metric as UNAVAILABLE, with what is missing, and reports the cash figures
+ * that ARE supportable alongside it. It becomes a real calculation once recognition rules are
+ * established per business model — not before.
+ */
+async function revenueRecognised(ctx, opts = {}, deps = {}) {
+  assertContext(ctx);
+  const cash = await cashCollected(ctx, opts, deps);
+  return {
+    state: 'unavailable',
+    reason: 'No revenue recognition rules are established. Recognition depends on the performance '
+      + 'obligation per business model (one-off shipment, subscription earned across a period, '
+      + 'milestone contract), and none of those recognise on the date cash is received. Delivery '
+      + 'alone does not establish recognition for every transaction.',
+    requires: [
+      'a recognition rule per business model',
+      'the performance obligation recorded per invoice or line',
+      'the period a subscription invoice covers',
+    ],
+    cash_collected: cash,
   };
 }
 
@@ -454,7 +541,15 @@ async function collectedByCurrency(ctx, { limit = 20 } = {}, deps = {}) {
       LIMIT ${n}`,
     [ctx.companyId]
   );
-  return res.rows;
+  // Through the same helper as every other money field. Returning `res.rows` untouched was how this
+  // accessor came to hand back a STRING where `cashCollected` handed back a Number.
+  return res.rows.map((r) => ({
+    currency: r.currency,
+    invoices_paid: r.invoices_paid,
+    collected_cents: centsToNumber(r.collected_cents, `collected_cents[${r.currency}]`),
+    first_payment_at: r.first_payment_at,
+    last_payment_at: r.last_payment_at,
+  }));
 }
 
 async function listInvoices(ctx, { limit = 100 } = {}, deps = {}) {
@@ -516,7 +611,7 @@ module.exports = {
   migrateCommercialRecords,
   createInvoice, issueInvoice, recordPayment, settleInvoice,
   createFulfillment, markDelivered,
-  outstandingInvoices, revenueRecognised, collectedByCurrency,
+  outstandingInvoices, revenueRecognised, cashCollected, collectedByCurrency, centsToNumber,
   listInvoices, listPayments, listFulfillments, boundedLimit,
   INVOICE_STATUSES, PAYMENT_METHODS, FULFILLMENT_STATUSES, DDL,
 };
