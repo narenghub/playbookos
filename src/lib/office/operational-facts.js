@@ -626,9 +626,14 @@ const BUSINESS_DATASETS = Object.freeze({
     // ONE ROW. Cash COLLECTED, which is not the same as revenue recognised, not the same as
     // invoiced, and not the same as an opportunity. The mandate requires those kept apart, and this
     // dataset answers only the narrowest of them: money received.
-    fields: Object.freeze(['invoices_paid', 'collected_cents', 'first_payment_at',
+    // ONE ROW PER CURRENCY, never one total across all of them. `revenueRecognised` sums
+    // amount_cents with no GROUP BY while payments.currency exists — a figure that is right only
+    // while everything is USD and silently wrong after that, because nothing in its shape says a
+    // currency was collapsed. Founder requirement, 2026-12-23: do not aggregate currencies without
+    // an explicit conversion basis. There is no conversion here, so there is no aggregation.
+    fields: Object.freeze(['currency', 'invoices_paid', 'collected_cents', 'first_payment_at',
       'last_payment_at']),
-    accessor: 'revenueRecognised',
+    accessor: 'collectedByCurrency',
     accessorModule: './commercial-records',
   }),
 });

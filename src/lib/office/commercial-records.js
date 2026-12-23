@@ -427,6 +427,36 @@ async function revenueRecognised(ctx, { since = null } = {}, deps = {}) {
 // by 100 is where a float enters a money path.
 
 /** The company's invoices, newest first. */
+// Cash collected, SPLIT BY CURRENCY — one row per currency, never one total across all of them.
+//
+// `revenueRecognised` sums amount_cents with no GROUP BY, and `payments.currency` exists with a USD
+// default. That sum is correct only while every payment happens to be in one currency, and becomes
+// a meaningless number the moment it is not — silently, because nothing in the shape of the result
+// says a currency was collapsed. It has four callers including a live route, so its contract is
+// left alone and this is added beside it.
+//
+// There is no conversion here and there should not be: converting needs a rate, a rate needs a
+// date and a source, and inventing one to produce a single tidy figure is how a receivables number
+// stops meaning anything.
+async function collectedByCurrency(ctx, { limit = 20 } = {}, deps = {}) {
+  assertContext(ctx);
+  const n = Math.max(1, Math.min(100, Number(limit) || 20));
+  const res = await q(deps)(
+    `SELECT p.currency,
+            COUNT(DISTINCT p.invoice_id)::int AS invoices_paid,
+            COALESCE(SUM(p.amount_cents), 0)::bigint AS collected_cents,
+            MIN(p.received_at) AS first_payment_at,
+            MAX(p.received_at) AS last_payment_at
+       FROM payments p
+      WHERE p.company_id = $1
+      GROUP BY p.currency
+      ORDER BY 3 DESC
+      LIMIT ${n}`,
+    [ctx.companyId]
+  );
+  return res.rows;
+}
+
 async function listInvoices(ctx, { limit = 100 } = {}, deps = {}) {
   assertContext(ctx);
   const n = boundedLimit(limit);
@@ -486,7 +516,7 @@ module.exports = {
   migrateCommercialRecords,
   createInvoice, issueInvoice, recordPayment, settleInvoice,
   createFulfillment, markDelivered,
-  outstandingInvoices, revenueRecognised,
+  outstandingInvoices, revenueRecognised, collectedByCurrency,
   listInvoices, listPayments, listFulfillments, boundedLimit,
   INVOICE_STATUSES, PAYMENT_METHODS, FULFILLMENT_STATUSES, DDL,
 };
