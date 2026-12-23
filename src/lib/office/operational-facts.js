@@ -596,6 +596,41 @@ const BUSINESS_DATASETS = Object.freeze({
            ORDER BY cs.start_date DESC NULLS LAST
            LIMIT 100`,
   }),
+
+  // ── FINANCIAL VISIBILITY, 2026-12-23 ──────────────────────────────────────
+  //
+  // "Expose existing financial accessors before building replacement capabilities" — founder,
+  // 2026-12-23. These two build nothing: `commercial-records.js` already holds invoices, payments
+  // and fulfillments with company-scoped accessors, and nothing surfaced them. The revenue and
+  // receivables accounting the mandate asks for was implemented and unexposed, not missing.
+  //
+  // Money is held in CENTS as bigint throughout, and is passed through as cents. A dataset that
+  // quietly divided by 100 would be the one place a rounding error could enter a receivables
+  // figure, so the conversion belongs where the number is displayed, not where it is read.
+
+  'finance.receivables': Object.freeze({
+    ownerSlug: 'abiozen',
+    summary: 'outstanding invoices with amount paid, amount outstanding and days overdue',
+    // Customer NAME is carried: an invoice is addressed to a company, and a receivable that does
+    // not say who owes it cannot be chased. No contact details, no email, no phone.
+    fields: Object.freeze(['id', 'invoice_number', 'customer_name', 'currency', 'total_cents',
+      'paid_cents', 'outstanding_cents', 'due_at', 'status', 'days_overdue']),
+    accessor: 'outstandingInvoices',
+    accessorModule: './commercial-records',
+    accessorOpts: Object.freeze({ limit: 50 }),
+  }),
+
+  'finance.collected': Object.freeze({
+    ownerSlug: 'abiozen',
+    summary: 'cash actually collected — invoices paid and total received, with first and last dates',
+    // ONE ROW. Cash COLLECTED, which is not the same as revenue recognised, not the same as
+    // invoiced, and not the same as an opportunity. The mandate requires those kept apart, and this
+    // dataset answers only the narrowest of them: money received.
+    fields: Object.freeze(['invoices_paid', 'collected_cents', 'first_payment_at',
+      'last_payment_at']),
+    accessor: 'revenueRecognised',
+    accessorModule: './commercial-records',
+  }),
 });
 
 const BUSINESS_DATASET_KEYS = Object.freeze(Object.keys(BUSINESS_DATASETS));
@@ -623,9 +658,33 @@ async function gatherBusinessData({ companyId } = {}, { dataset = null, objectiv
   // A dataset is EITHER a fixed SELECT over tables it owns, OR a named accessor in scope.js for a
   // kernel table that may only be reached that way. Neither form takes a caller-supplied table,
   // column, filter or limit, so the allowlist still decides everything.
-  const r = spec.accessor
-    ? { rows: await require('./scope')[spec.accessor](ctx, deps) }
-    : await query(spec.sql);
+  // ── CALLING AN ACCESSOR ────────────────────────────────────────────────
+  //
+  // Three things here were wrong when this branch served only `costByModel`, and each would have
+  // failed on the first dataset that used a different accessor:
+  //
+  //   · MODULE. It hardcoded './scope'. The commercial accessors live in commercial-records.js, so
+  //     a spec names its module.
+  //   · SIGNATURE. It called (ctx, deps). The accessors in commercial-records.js are
+  //     (ctx, opts, deps), so `deps` was being read as the options and the real deps dropped —
+  //     silently, because every accessor defaults deps to {} and falls back to the module db.
+  //   · SHAPE. It assumed an array. `revenueRecognised` returns ONE OBJECT, a single aggregate, so
+  //     `rows` would have been an object where every consumer expects an array.
+  //
+  // A single-row aggregate is one row, so it is wrapped rather than rejected.
+  let r;
+  if (spec.accessor) {
+    const mod = require(spec.accessorModule || './scope');
+    const fn = mod[spec.accessor];
+    if (typeof fn !== 'function') {
+      throw new Error(`dataset ${dataset}: accessor '${spec.accessor}' is not exported by `
+        + `${spec.accessorModule || './scope'}`);
+    }
+    const got = await fn(ctx, spec.accessorOpts || {}, deps);
+    r = { rows: Array.isArray(got) ? got : (got == null ? [] : [got]) };
+  } else {
+    r = await query(spec.sql);
+  }
   const rows = (r.rows || []).map((row) => {
     const out = {};
     for (const f of spec.fields) out[f] = row[f] === undefined ? null : row[f];

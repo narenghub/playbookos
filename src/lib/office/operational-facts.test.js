@@ -489,8 +489,13 @@ test('an empty dataset refuses rather than retrieving nothing', async () => {
 // would have quietly stopped guarding the dataset it matters most for.
 function effectiveSql(spec) {
   if (spec.sql) return spec.sql;
-  const fn = require('./scope')[spec.accessor];
-  assert.equal(typeof fn, 'function', `accessor '${spec.accessor}' is not exported by scope.js`);
+  // Honour accessorModule for the same reason the runner has to: accessors live in more than one
+  // module, and a helper that hardcodes './scope' reports a real accessor as missing — which is
+  // exactly what it did when the finance datasets arrived.
+  const where = spec.accessorModule || './scope';
+  const fn = require(where)[spec.accessor];
+  assert.equal(typeof fn, 'function',
+    `accessor '${spec.accessor}' is not exported by ${where}`);
   return fn.toString();
 }
 
