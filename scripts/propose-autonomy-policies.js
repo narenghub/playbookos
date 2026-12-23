@@ -60,8 +60,10 @@ const MIGRATE = has('--migrate');
 const ENACT = has('--enact');
 const ACTOR = val('--actor', null);
 const SLUG = val('--company', 'abiozen');
+const OBJECTIVE = val('--objective', process.env.BUYER_EMAIL_OBJECTIVE_ID || null);
 
-const DATA = path.join(__dirname, '..', 'data', 'autonomy-policies-initial.json');
+// --file NAME reads another file in data/ (for example supervised-replies-policy.json).
+const DATA = path.join(__dirname, '..', 'data', path.basename(val('--file', 'autonomy-policies-initial.json')));
 
 const say = (m) => console.log(m);
 let problems = 0;
@@ -74,6 +76,8 @@ function sendingWithoutRecipients(p) {
   const kinds = p.terms.actionKinds || [];
   if (!kinds.includes('email.send') && !kinds.includes('whatsapp.send')) return false;
   const dom = (p.terms.bounds || {}).recipient_domains;
+  // Who may be written to is also stated by 'confirmed_correspondent': only somebody who wrote to us.
+  if ((p.terms.bounds || {}).recipient_rule === 'confirmed_correspondent') return false;
   return !Array.isArray(dom) || dom.length === 0;
 }
 
@@ -147,7 +151,7 @@ async function main() {
       say('            different times — reconciling them is his decision.');
     }
 
-    const incomplete = POLICY.missingCommercialLimits({ ...p.terms, expires_at: p.terms.expiresAt || p.terms.expires_at });
+    const incomplete = policyApi.missingCommercialLimits({ ...p.terms, expires_at: p.terms.expiresAt || p.terms.expires_at });
     if (incomplete.length) {
       say(`HOLD      ${p.id} (${p.letter}. ${p.title})`);
       say(`            missing mandatory limits: ${incomplete.join(', ')}`);
@@ -187,6 +191,7 @@ async function main() {
     return;
   }
 
+  if (!OBJECTIVE) { refuse('--objective <id> is required (or BUYER_EMAIL_OBJECTIVE_ID): the proposal must belong to an objective'); return; }
   const created = await LEDGER_RUNS.createRun({
     trigger: 'manual',
     triggerDetail: 'founder directive 2026-12-09 §5 — first autonomous operating policies',
@@ -194,6 +199,9 @@ async function main() {
     agent: 'autonomy-policy',
     product: 'office',
     companyId: co.id,
+    // A run names its company AND its objective or neither (fk_agent_runs_objective_company). Without this
+    // the insert is refused and no policy could be proposed at all.
+    objectiveId: OBJECTIVE,
     intentKey,
     attempt: 1,
   });

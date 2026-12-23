@@ -1,0 +1,304 @@
+#!/usr/bin/env node
+// ── SUPERVISED AUTOMATIC REPLIES: WHAT LEAVES, WHAT NEVER DOES, AND WHO IS TOLD ─────────
+//
+//   node scripts/check-supervised-communications-db.js;  echo $?
+//
+// Founder, 23 Dec 2026: "Verify the communication controls, notifications, audit trails and human
+// takeover functionality before relaxing the existing sending restrictions."
+//
+// Real migrations, real Postgres, the real scheduler wrapper, kill switch, policy engine, executor,
+// email gate and mailer. Only the network is scripted: Gmail, the email provider and the model. Buyers
+// are SYNTHETIC. Exit 0 = passed. Exit 3 = could not execute (no Postgres binaries), NOT a pass.
+
+'use strict';
+
+const { pgBinCandidates, INITDB_FLAGS, EXIT_NOT_EXECUTED } = require('./lib/pg-cluster');
+const { execFileSync } = require('child_process');
+const fs = require('fs');
+
+const PGPORT = 55480;
+let fail = 0;
+const ok = (m) => console.log(`  ok    ${m}`);
+const bad = (m) => { console.log(`  FAIL  ${m}`); fail += 1; };
+
+let temp = null;
+function startCluster() {
+  const dir = pgBinCandidates()[0];
+  if (!dir) return null;
+  const base = fs.mkdtempSync('/var/tmp/prpa-supervised-');
+  const asPostgres = process.getuid && process.getuid() === 0;
+  const env = { ...process.env, PATH: `${dir}:${process.env.PATH}` };
+  const run = (cmd) => execFileSync('sh', ['-c', asPostgres ? `su postgres -c ${JSON.stringify(cmd)}` : cmd],
+    { env, encoding: 'utf8', stdio: 'pipe' });
+  try {
+    if (asPostgres) execFileSync('chown', ['-R', 'postgres', base]);
+    run(`PATH=${dir}:$PATH initdb -D ${base}/data ${INITDB_FLAGS}`);
+    run(`PATH=${dir}:$PATH pg_ctl -D ${base}/data -l ${base}/pg.log -o '-k ${base} -p ${PGPORT} -c listen_addresses=' start -w`);
+  } catch (e) { console.error(`  (cluster start failed: ${e.message})`); return null; }
+  temp = { base, dir, asPostgres };
+  return base;
+}
+function stopCluster() {
+  if (!temp) return;
+  const env = { ...process.env, PATH: `${temp.dir}:${process.env.PATH}` };
+  try {
+    execFileSync('sh', ['-c', temp.asPostgres
+      ? `su postgres -c "PATH=${temp.dir}:\\$PATH pg_ctl -D ${temp.base}/data -m immediate stop"`
+      : `PATH=${temp.dir}:$PATH pg_ctl -D ${temp.base}/data -m immediate stop`], { env, stdio: 'pipe' });
+  } catch { /* going away anyway */ }
+  try { fs.rmSync(temp.base, { recursive: true, force: true }); } catch { /* temp dir */ }
+}
+
+
+const b64 = (s) => Buffer.from(s, 'utf8').toString('base64url');
+const PASS = 'mx.google.com; dkim=pass header.i=@x; spf=pass; dmarc=pass (p=NONE) header.from=x';
+const mail = (id, from, subject, body, extra = {}) => ({ id, threadId: `t-${id}`, labelIds: ['UNREAD'], snippet: '', internalDate: String(Date.now()),
+  payload: { mimeType: 'text/plain', headers: Object.entries({ From: from, Subject: subject, 'Authentication-Results': PASS, ...extra }).map(([name, value]) => ({ name, value })), body: { data: b64(body) } } });
+
+async function main() {
+  const base = startCluster();
+  if (!base) { console.log('  --    no Postgres binaries here; this check did NOT execute'); process.exit(EXIT_NOT_EXECUTED); }
+  const url = `postgresql://postgres@localhost/postgres?host=${base}&port=${PGPORT}&sslmode=disable`;
+  Object.assign(process.env, { DATABASE_URL: url, MIGRATION_DATABASE_URL: url, NODE_ENV: 'test', ADMIN_EMAIL: 'founder@abiozen.com',
+    ADMIN_PASSWORD: `REPLACE_ME-disposable-${Math.random().toString(36).slice(2)}`, JWT_SECRET: 'REPLACE_ME-check-only',
+    BUYER_EMAIL_OBJECTIVE_ID: 'obj-check', RESEND_API_KEY: 'REPLACE_ME-not-a-key' });
+  for (const k of ['ANTHROPIC_API_KEY', 'TWILIO_ACCOUNT_SID', 'CRON_MODE', 'ALERT_EMAIL']) delete process.env[k];
+
+  // ── the scripted outside world ──
+  const inbox = []; const sentFolder = []; const out = []; const elsewhere = []; let providerDown = false; let reply = {};
+  global.fetch = async (u, o = {}) => {
+    const s = String(u); const json = (x, status = 200) => ({ ok: status < 300, status, json: async () => x, text: async () => JSON.stringify(x), headers: { get: () => null } });
+    if (/gmail\.googleapis\.com/.test(s)) {
+      const query = decodeURIComponent((s.match(/[?&]q=([^&]+)/) || [])[1] || '');
+      if (/\/messages\?/.test(s) && /in:sent to:/.test(query)) return json({ messages: sentFolder.filter((m) => query.includes(m.to)).map((m) => ({ id: m.id })) });
+      if (/\/messages\?/.test(s) && /in:sent/.test(query)) return json({ messages: sentFolder.map((m) => ({ id: m.id, threadId: m.threadId })) });
+      if (/\/messages\?/.test(s)) return json({ messages: inbox.map((m) => ({ id: m.id, threadId: m.threadId })) });
+      if (/\/modify$/.test(s)) return json({});
+      const id = (s.match(/\/messages\/([^/?]+)\?/) || [])[1];
+      return json([...inbox, ...sentFolder].find((m) => m.id === id));
+    }
+    if (/api\.resend\.com\/emails/.test(s)) {
+      if (providerDown) return json({ message: 'down' }, 500);
+      const m = JSON.parse(o.body); out.push({ to: [].concat(m.to).join(','), subject: m.subject, html: m.html }); return json({ id: `re_${out.length}` });
+    }
+    elsewhere.push(`${o.method || 'GET'} ${s}`); throw new Error('network refused in this check');
+  };
+  const stub = (p, exports) => { const f = require.resolve(p); require.cache[f] = { id: f, filename: f, loaded: true, exports }; };
+  stub('../src/lib/google-auth', { getGoogleAccessToken: async () => ({ access_token: 'check' }), SCOPES: {} });
+  let modelCalls = 0;
+  stub('../src/lib/llm-spend', { ...require('../src/lib/llm-spend'), meteredCall: async ({ prompt }) => {
+    modelCalls += 1;
+    if (/^Extract structured fields/.test(prompt)) {
+      const from = (prompt.match(/From header: .*?<?([^\s<>]+@[^\s<>]+)>?/) || [])[1];
+      const form = (prompt.match(/Email: (\S+@\S+)/) || [])[1]; const name = (prompt.match(/Name: (.+)/) || [])[1];
+      return { text: JSON.stringify({ is_inquiry: true, sender_role: 'buyer', buyer_name: name || 'Alex Buyer', buyer_email: form || from, buyer_company: 'Check Lab',
+        molecule_name: 'Checkamine', quantity: 5, quantity_unit: 'g', message: 'please quote' }) };
+    }
+    return { text: JSON.stringify(reply) };
+  } });
+
+  const { Client } = require('pg'); const client = new Client({ connectionString: url }); await client.connect();
+  const q = (sql, params) => client.query(sql, params); const rows = async (sql, params) => (await q(sql, params)).rows;
+  const res = await require('../src/lib/migrate-all').runAll(q, { seeds: false, log: () => {} });
+  if (!(res && res.ok)) { bad(`migration chain failed: ${JSON.stringify((res && res.failed) || res)}`); stopCluster(); process.exit(1); }
+  const check = (c, good, wrong) => (c ? ok(good) : bad(`${good} :: ${typeof wrong === 'string' ? wrong : JSON.stringify(wrong)}`.slice(0, 700)));
+
+  const IA = require('../src/lib/agents/inquiry-agent'); const C = require('../src/lib/office/conversation-control');
+  const TPL = require('../src/lib/agents/message-templates'); const scope = require('../src/lib/office/scope');
+  const POLICY = require('../src/lib/office/autonomy-policy'); const EXEC = require('../src/lib/office/execute');
+  const HOLD = require('./convert-communication-hold'); const autonomy = require('../src/lib/autonomy');
+  const { withAlerts } = require('../src/lib/cron-alerts');
+  const co = (await rows(`SELECT id FROM companies WHERE slug='abiozen'`))[0].id; const ctx = Object.freeze({ companyId: co });
+  const founder = (await rows(`SELECT id, email FROM users WHERE role IN ('admin','super_admin') LIMIT 1`))[0];
+  const person = (id, email, role) => q(`INSERT INTO users (id, name, email, role, password_hash, is_active) VALUES ($1,$1,$2,$3,'x',1)`, [id, email, role]);
+  await person('sales-person', 'sales.person@abiozen.com', 'business_dev'); await person('developer', 'dev@abiozen.com', 'dev_team');
+  await q(`INSERT INTO objectives (id, company_id, objective, priority, autonomy_tier, approval_policy, status, created_by)
+           VALUES ('obj-check', $1, 'Answer buyers', 'P1', 'supervised', 'all_consequential', 'active', 'check')`, [co]);
+  await require('../src/lib/office/financial-ownership').assignAgentToCompany(ctx, { agentName: 'inquiry-agent', assignedBy: 'check' }, { query: q });
+  for (const [t, k] of [...HOLD.LIFT, ['capability', 'whatsapp.send']]) await autonomy.stop({ scope_type: t, scope_key: k, reason: 'External communication on HOLD', actor: 'founder' });
+
+  let n = 0; const id = () => `m${n += 1}`;
+  const poll = async () => { let r = null; await withAlerts('hourly-45-inquiry-poll', async () => { r = await IA.pollSalesEmailbox(); })(); inbox.length = 0; return r; };
+  const arrives = async (...m) => { inbox.push(mail(id(), ...m)); return poll(); };
+  const inq = async (e) => (await rows('SELECT * FROM inquiries WHERE buyer_email=$1 ORDER BY created_at DESC LIMIT 1', [e]))[0];
+  const to = (e) => out.filter((m) => m.to === e);
+  const letters = async (e) => { const i = await inq(e); return (await scope.approvalsForReview(ctx, { statuses: ['pending', 'approved', 'rejected'] }, { query: q })).filter((a) => a.action_payload.inquiry_id === i.id); };
+  const events = async (e, kind) => rows(`SELECT * FROM communication_events WHERE inquiry_id=$1 AND ($2::text IS NULL OR kind=$2) ORDER BY at`, [(await inq(e)).id, kind || null]);
+
+  // 1. FULL HOLD. Work happens, the operator hears about it, and the buyer gets nothing.
+  let p = await arrives('A <a@lab-a.example>', 'Quote request', 'Please quote Checkamine 5 g');
+  check(p && !p.errors.length && (await inq('a@lab-a.example')), 'HOLD: an enquiry is read and recorded', p);
+  check(to('a@lab-a.example').length === 0 && (await letters('a@lab-a.example'))[0].status === 'pending', 'HOLD: the letter waits and nothing reached the buyer');
+  const e1 = await events('a@lab-a.example', 'enquiry');
+  check(e1.length === 1 && e1[0].notify_status === 'told_operator' && to('founder@abiozen.com').length >= 1, 'HOLD: the operator is told in real time, because ordinary staff mail is held too', e1);
+
+  // 2. ACTIVATION, in the founder's order: stops converted, policy proposed, approved and enacted, objective released.
+  const plan = await HOLD.plan();
+  check(plan.lift.length === 3 && plan.add.length > 10 && !plan.add.includes('hourly-45-inquiry-poll') && plan.stay.includes('capability:whatsapp.send'), 'the conversion lists what it lifts, what it stops by name and what stays', plan);
+  await HOLD.apply('wrong', 'founder').then(() => bad('a wrong digest was accepted'), () => ok('a digest that does not match is refused'));
+  await HOLD.apply(plan.digest, 'founder');
+  const now = (await autonomy.listStops()).map((s) => `${s.scope_type}:${s.scope_key}`);
+  check(plan.add.every((x) => now.includes(`workflow:${x}`)) && !now.includes('company:abiozen') && now.includes('capability:whatsapp.send'), 'every other Abiozen job is still stopped, now by its own name', now);
+
+  await arrives('B <b@lab-b.example>', 'Quote request', 'Please quote Checkamine 5 g');
+  check(to('b@lab-b.example').length === 0 && (await letters('b@lab-b.example'))[0].status === 'pending', 'with the hold lifted and NO policy, a letter still waits for a person');
+  check(to('sales.person@abiozen.com').some((m) => /New enquiry/.test(m.subject)), 'the responsible employee is now told directly by email');
+
+  const doc = require('../data/supervised-replies-policy.json').policies[0];
+  check(JSON.stringify(doc.terms.bounds.templates) === JSON.stringify(TPL.allRefs()), 'the policy file names exactly the templates in the code');
+  // The founder's own tool, run exactly as it would be run in production.
+  const { spawnSync } = require('child_process');
+  const tool = spawnSync(process.execPath, [`${__dirname}/propose-autonomy-policies.js`, '--file', 'supervised-replies-policy.json', '--apply'], { env: process.env, encoding: 'utf8' });
+  check(tool.status === 0 && /PROPOSED/.test(tool.stdout), 'the proposal tool proposes the policy and its approval', tool.stdout + tool.stderr);
+  const rctx = ctx; const AP = `ap-enact-${doc.id}`;
+  const early = await POLICY.enactPolicy(rctx, { policyId: doc.id, approvalId: AP, actorUserId: founder.id }, { query: q });
+  check(!early.enacted, 'the policy cannot be enacted before the founder approves it', early);
+  await scope.decideApproval(rctx, { id: AP, decision: 'approved', resolvedBy: founder.id, resolution: 'approved wording and limits' }, { query: q });
+  const byStaff = await POLICY.enactPolicy(rctx, { policyId: doc.id, approvalId: AP, actorUserId: 'sales-person' }, { query: q });
+  check(!byStaff.enacted, 'an employee cannot enact it', byStaff);
+  const on = await POLICY.enactPolicy(rctx, { policyId: doc.id, approvalId: AP, actorUserId: founder.id }, { query: q });
+  check(on.enacted, 'the founder can', on);
+
+  await arrives('C <c@lab-c.example>', 'Quote request', 'Please quote Checkamine 5 g');
+  check(to('c@lab-c.example').length === 0 && (await events('c@lab-c.example', 'held')).length === 1, 'the policy alone sends nothing while the objective needs a manual release; a person is told', await events('c@lab-c.example'));
+  await scope.setObjectiveReleaseMode({ companyId: co, id: 'obj-check', releaseMode: 'on_approval', actor: founder.id }, { query: q });
+
+  // 3. WHAT GOES AUTOMATICALLY.
+  await arrives('D <d@lab-d.example>', 'Quote request', 'Please quote Checkamine 5 g');
+  const d1 = to('d@lab-d.example'); const de = await events('d@lab-d.example', 'sent');
+  check(d1.length === 1 && /checking? sourcing and documentation|check sourcing and documentation/.test(d1[0].html), 'an authenticated enquiry gets the approved first reply', d1);
+  check(de.length === 1 && de[0].automatic && de[0].approval_id && de[0].notify_status === 'told_responsible' && de[0].responsible === 'sales.person@abiozen.com', 'it is recorded as automatic, with its approval, and the employee is told', de);
+  check(/GMP|in stock|\$|price is|days/.test(d1[0].html.replace(/<style[\s\S]*?<\/style>/g, '')) === false, 'it states no price, stock, GMP or lead time');
+  reply = { intent: 'still_qualifying', missing: ['end_user', 'timeline', 'send_money'], buyer_asked_something: false, reply_body: 'MODEL WORDS THAT MUST NOT BE SENT' };
+  await arrives('D <d@lab-d.example>', 'Re: Your enquiry', 'We are Check Lab, research use, delivery to the USA.');
+  check(to('d@lab-d.example').length === 2 && /end user/i.test(to('d@lab-d.example')[1].html) && !/MODEL WORDS|send_money/.test(to('d@lab-d.example')[1].html), 'missing details are asked for in approved words, and nothing the model wrote is in the letter');
+
+  // 4. WHAT NEVER GOES AUTOMATICALLY.
+  reply = { ...reply, buyer_asked_something: true, reply_body: 'Yes, we can certainly help you with that question about our terms.' };
+  await arrives('D <d@lab-d.example>', 'Re: Your enquiry', 'What is your price?');
+  check(to('d@lab-d.example').length === 2 && (await letters('d@lab-d.example')).some((a) => a.status === 'pending'), 'a question is answered only after a person approves the words');
+  await arrives('Abiozen <noreply@abiozen.com>', 'New Bulk RFQ', 'Name: Pat Form\nEmail: victim@elsewhere.example\nInquiry Type: rfq\nCheckamine 5 g');
+  check(to('victim@elsewhere.example').length === 0 && (await letters('victim@elsewhere.example'))[0].status === 'pending', 'an address typed into a web form gets nothing until a person approves');
+  await arrives('E <e@lab-e.example>', 'Quote request', 'Please quote Checkamine', { 'Authentication-Results': 'mx.google.com; dkim=none; spf=fail; dmarc=fail' });
+  check(to('e@lab-e.example').length === 0, 'a sender Gmail could not authenticate gets nothing automatically');
+  await arrives('F <f@lab-f.example>', 'Out of office: Quote request', 'I am away', { 'Auto-Submitted': 'auto-replied' });
+  const before = to('d@lab-d.example').length; const mc = modelCalls;
+  await arrives('D <d@lab-d.example>', 'Automatic reply: Your enquiry', 'I am away until Monday', { 'Auto-Submitted': 'auto-replied' });
+  check(to('d@lab-d.example').length === before && modelCalls === mc && (await events('d@lab-d.example', 'auto_reply')).length === 1, 'an out-of-office message is recorded and never answered');
+  const quoteCtx = { actionKind: 'buyer_email', agent: 'inquiry-agent', policy: { ...(await POLICY.listPolicies(rctx, { status: 'active' }, { query: q }))[0] } };
+  const letter = (await letters('d@lab-d.example')).find((a) => a.action_payload.template).action_payload;
+  const W = (payload) => POLICY.withinBounds({ ...quoteCtx, payload });
+  check(W(letter).within && W({ ...letter, commercial: { ...letter.commercial, total: 100 } }).reason === 'commercial_terms_need_a_person', 'a price in the letter puts it outside every policy', W(letter));
+  check(!W({ ...letter, body_text: `${letter.body_text} Pay here.` }).within && !W({ ...letter, html: letter.html.replace('mailto:sales@abiozen.com', 'https://pay.example') }).within && !W({ ...letter, cc: 'x@y.example' }).within, 'one added word, a changed link or a copy puts it outside the policy');
+
+  // 5. MONEY AND ACCESS.
+  await arrives('G <g@lab-g.example>', 'Quote request', 'Please quote Checkamine 5 g');
+  const g0 = to('g@lab-g.example').length; const founders = to('founder@abiozen.com').length; const mcg = modelCalls;
+  await arrives('G <g@lab-g.example>', 'Re: Your enquiry', 'Accepted. Please note our updated bank details for the refund: IBAN GB00 0000.');
+  const g = await inq('g@lab-g.example');
+  check(to('g@lab-g.example').length === g0 && modelCalls === mcg && g.handling === 'person' && !g.accepted_at, 'a message with bank details is not answered, not read by the model and not treated as an acceptance', g);
+  const alarm = await events('g@lab-g.example', 'payment_instruction');
+  check(alarm.length === 1 && to('founder@abiozen.com').length > founders && to('sales.person@abiozen.com').some((m) => /PAYMENT INSTRUCTION/.test(m.subject)), 'the employee AND the operator are warned at once', alarm);
+  await arrives('G <g@lab-g.example>', 'Re: Your enquiry', 'Any news?');
+  check(to('g@lab-g.example').length === g0 && (await events('g@lab-g.example', 'received')).length === 2, 'afterwards messages are recorded and announced, and the agent stays silent');
+  const bad1 = await IA.sendAndLog(await inq('d@lab-d.example'), { subject: 'Payment', body: 'Please wire to account number 123456 as agreed with our team.' });
+  const bad2 = await IA.sendAndLog(await inq('d@lab-d.example'), { subject: 'Payment', body: 'Please pay at https://pay.example/abc as agreed with our team.' });
+  check(bad1.reason === 'bank_details' && bad2.reason === 'unapproved_link', 'an agent cannot even prepare a letter with bank details or a foreign link', { bad1, bad2 });
+
+  // 6. PEOPLE TAKE OVER.
+  await arrives('H <h@lab-h.example>', 'Quote request', 'Please quote Checkamine 5 g');
+  const h = await inq('h@lab-h.example');
+  await C.setHandling(h.id, { action: 'take_over', by: 'sales.person@abiozen.com', userId: 'sales-person' });
+  reply = { ...reply, missing: ['timeline'], buyer_asked_something: false };
+  await arrives('H <h@lab-h.example>', 'Re: Your enquiry', 'Here are our details.');
+  check(to('h@lab-h.example').length === 1 && (await inq('h@lab-h.example')).assigned_to_user_id === 'sales-person', 'after a takeover the agent writes nothing and the conversation has an owner');
+  await C.setHandling(h.id, { action: 'return_to_agent', by: 'sales.person@abiozen.com', reason: 'nothing special' });
+  await arrives('H <h@lab-h.example>', 'Re: Your enquiry', 'And the use is research.');
+  check(to('h@lab-h.example').length === 2, 'returned to the agent, it continues');
+  // The race: approved by the policy a moment ago, taken over before it leaves.
+  await scope.setObjectiveReleaseMode({ companyId: co, id: 'obj-check', releaseMode: 'explicit', actor: founder.id }, { query: q });
+  await arrives('J <j@lab-j.example>', 'Quote request', 'Please quote Checkamine 5 g');
+  const j = await inq('j@lab-j.example'); const jl = (await letters('j@lab-j.example'))[0];
+  await scope.setObjectiveReleaseMode({ companyId: co, id: 'obj-check', releaseMode: 'on_approval', actor: founder.id }, { query: q });
+  await C.setHandling(j.id, { action: 'take_over', by: 'sales.person@abiozen.com' });
+  const raced = await EXEC.executeApprovedBuyerEmail(jl.id, { releasedBy: 'check', requireExplicitRelease: false });
+  check(jl.status === 'approved' && raced.refusal === 'handled_by_a_person' && to('j@lab-j.example').length === 0, 'a letter already approved by the policy is refused once a person has taken over', raced);
+  // A person's own letter goes while they hold it, and not once the conversation is stopped.
+  const mine = await IA.prepareReviewedReply(j.id, { body: 'Thank you for writing. I am looking into this for you today.', preparedBy: 'sales.person@abiozen.com' });
+  await scope.decideApproval(ctx, { id: mine.approvalId, decision: 'approved', resolvedBy: founder.id, resolution: 'ok' }, { query: q });
+  const second = await IA.prepareReviewedReply(j.id, { body: 'A second letter that will be approved and then stopped in time.', preparedBy: 'sales.person@abiozen.com' });
+  await scope.decideApproval(ctx, { id: second.approvalId, decision: 'approved', resolvedBy: founder.id, resolution: 'ok' }, { query: q });
+  const personal = await EXEC.executeApprovedBuyerEmail(mine.approvalId, { releasedBy: founder.email });
+  check(personal.sent === true && to('j@lab-j.example').length === 1, 'a letter a person wrote and the founder approved goes out while they handle it', personal);
+  await C.setHandling(j.id, { action: 'stop', by: 'sales.person@abiozen.com', reason: 'wrong contact' });
+  const stopped = await EXEC.executeApprovedBuyerEmail(second.approvalId, { releasedBy: founder.email });
+  check(stopped.refusal === 'conversation_stopped' && to('j@lab-j.example').length === 1, 'a stopped conversation refuses even a letter the founder approved', stopped);
+  // A colleague answers from Gmail.
+  await arrives('K <k@lab-k.example>', 'Quote request', 'Please quote Checkamine 5 g');
+  sentFolder.push({ ...mail('s1', 'sales@abiozen.com', 'Re: Quote request', 'Hello K, I will call you tomorrow.', { To: 'k@lab-k.example' }), to: 'k@lab-k.example' });
+  await arrives('K <k@lab-k.example>', 'Re: Your enquiry', 'Thanks.');
+  check(to('k@lab-k.example').length === 1 && (await events('k@lab-k.example', 'sent_by_person')).length === 1 && (await inq('k@lab-k.example')).handling === 'person', 'a reply a colleague sent from Gmail is recorded, and the agent steps back');
+  sentFolder.length = 0;
+  await arrives('D <d@lab-d.example>', 'Re: Your enquiry', 'Please unsubscribe us, thank you.');
+  check((await inq('d@lab-d.example')).handling === 'stopped', 'a contact who asks us to stop is stopped');
+
+  // 7. LIMITS, PAUSE AND STOP.
+  await arrives('L <l@lab-l.example>', 'Quote request', 'Please quote Checkamine 5 g');
+  for (const what of ['One.', 'Two.', 'Three.', 'Four.']) await arrives('L <l@lab-l.example>', 'Re: Your enquiry', what);
+  check(to('l@lab-l.example').length === C.MAX_AUTOMATIC_PER_DAY, `no more than ${C.MAX_AUTOMATIC_PER_DAY} automatic messages a day in one conversation`, to('l@lab-l.example').length);
+  await POLICY.pausePolicy(rctx, { policyId: doc.id, actorUserId: founder.id, reason: 'pause for the check' }, { query: q });
+  await arrives('M <m@lab-m.example>', 'Quote request', 'Please quote Checkamine 5 g');
+  check(to('m@lab-m.example').length === 0, 'a paused policy sends nothing');
+  await POLICY.resumePolicy(rctx, { policyId: doc.id, actorUserId: founder.id, reason: 'resume for the check' }, { query: q });
+  await autonomy.stop({ scope_type: 'agent', scope_key: 'autonomy-policy', reason: 'emergency stop in the check', actor: 'founder' });
+  await arrives('N <n@lab-n.example>', 'Quote request', 'Please quote Checkamine 5 g');
+  check(to('n@lab-n.example').length === 0 && (await inq('n@lab-n.example')), 'the emergency stop ends automatic sending and enquiries are still recorded');
+  await autonomy.resume({ scope_type: 'agent', scope_key: 'autonomy-policy', reason: 'end of the emergency stop', actor: 'founder' });
+
+  // 8. THE RECORD.
+  await q(`UPDATE communication_events SET excerpt='changed'`).then(() => bad('a recorded message was changed'), () => ok('a recorded communication cannot be changed'));
+  await q('DELETE FROM communication_events').then(() => bad('the record was deleted'), () => ok('nor deleted'));
+  providerDown = true;
+  await arrives('O <o@lab-o.example>', 'Quote request', 'Please quote Checkamine 5 g');
+  const f = await events('o@lab-o.example', 'enquiry');
+  check(f.length === 1 && f[0].notify_status === 'failed', 'an announcement that fails is marked as failed, not as done', f);
+  providerDown = false;
+  await q(`ALTER TABLE communication_events DISABLE TRIGGER trg_communication_events_append_only`); await q(`UPDATE communication_events SET at=at-INTERVAL '5 minutes' WHERE notify_status='failed'`); await q(`ALTER TABLE communication_events ENABLE TRIGGER trg_communication_events_append_only`);
+  const again = await C.retryAnnouncements();
+  check(again.tried >= 1 && again.announced === again.tried && (await events('o@lab-o.example', 'enquiry'))[0].notify_status !== 'failed', 'and is sent on the next pass', again);
+  const quiet = (await rows(`SELECT kind, counterparty FROM communication_events WHERE notify_status IN ('pending','failed')`));
+  check(quiet.length === 0, 'every recorded communication reached somebody', quiet);
+  const buyers = out.filter((m) => !/@abiozen\.com$/.test(m.to)).length;
+  const recorded = (await rows(`SELECT COUNT(*)::int n FROM communication_events WHERE kind='sent'`))[0].n;
+  check(buyers === recorded, `every message that left is in the record (${recorded})`, { buyers, recorded });
+
+  // 9. WHO MAY PRESS THE BUTTONS.
+  const express = require('express'); const app = express(); app.use(express.json()); app.use('/api', require('../src/api/routes').router || require('../src/api/routes'));
+  const server = await new Promise((r) => { const s = app.listen(0, () => r(s)); });
+  const http = require('http'); const jwt = require('jsonwebtoken');
+  const press = (user, body) => new Promise((resolve, reject) => {
+    const r = http.request({ port: server.address().port, path: `/api/inquiry/${h.id}/handling`, method: 'POST', headers: { 'Content-Type': 'application/json', ...(user ? { Authorization: `Bearer ${jwt.sign(user, process.env.JWT_SECRET)}` } : {}) } },
+      (x) => { let t = ''; x.on('data', (c) => { t += c; }); x.on('end', () => resolve({ status: x.statusCode, body: t })); });
+    r.on('error', reject); r.end(JSON.stringify(body)); });
+  const u = async (id2) => { const r = (await rows('SELECT id, email, role FROM users WHERE id=$1', [id2]))[0]; return { id: r.id, email: r.email, role: r.role }; };
+  const s1 = await press(await u('sales-person'), { action: 'take_over' }); const s2 = await press(await u('developer'), { action: 'stop', reason: 'no' }); const s3 = await press(null, { action: 'stop', reason: 'no' });
+  check(s1.status === 200 && s2.status === 403 && s3.status === 401 && (await inq('h@lab-h.example')).handling === 'person', 'a sales employee can take over; a developer and a stranger cannot', { s1, s2, s3 });
+  server.close();
+
+  // 10. BACK TO THE FULL HOLD IN ONE STEP.
+  await HOLD.restore('founder');
+  const z = out.length;
+  await arrives('P <p@lab-p.example>', 'Quote request', 'Please quote Checkamine 5 g');
+  check(to('p@lab-p.example').length === 0 && out.slice(z).every((m) => m.to.includes('founder@abiozen.com')), 'one command restores the full hold: only operator alerts leave', out.slice(z).map((m) => m.to));
+  const left = (await autonomy.listStops()).filter((s) => s.reason === HOLD.MARK);
+  check(left.length === 0, 'and no narrow stop is left behind');
+  check(elsewhere.length === 0, 'nothing tried to reach any other service', elsewhere);
+
+  await client.end();
+  try { await require('../src/lib/db').pool.end(); } catch { /* best effort */ }
+  stopCluster();
+  console.log(fail ? `\n${fail} FAILED` : '\nPASS');
+  process.exit(fail ? 1 : 0);
+}
+
+main().catch((e) => { console.error(e); stopCluster(); process.exit(1); });

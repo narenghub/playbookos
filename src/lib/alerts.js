@@ -63,6 +63,19 @@ const ALERT_TYPES = Object.freeze({
       <p style="margin:0 0 8px 0"><strong>Reason:</strong> ${esc(f.reason)}</p>`,
     max: 50,
   },
+  // One customer or supplier communication (founder directive 2026-12-23). The words of the message are
+  // escaped fields in a fixed frame, and the subject carries only our own label and a reference.
+  communication: {
+    subject: (f) => `Abiozen: ${f.label || 'communication'} (${String(f.reference || '').slice(0, 8)})`,
+    render: (f, esc) => `
+      <p style="margin:0 0 8px 0"><strong>${esc(f.label)}</strong></p>
+      <p style="margin:0 0 6px 0">Contact: ${esc(f.who)}</p>
+      <p style="margin:0 0 6px 0">Subject: ${esc(f.subject)}</p>
+      <p style="margin:0 0 6px 0">Handled by: ${esc(f.actor)} &middot; Sent automatically: ${esc(f.automatic)}</p>
+      <pre style="background:#f4f4f4;padding:10px;font-size:12px;white-space:pre-wrap;margin:8px 0">${esc(f.excerpt)}</pre>
+      <p style="margin:8px 0 0 0;font-size:12px;color:#666">To take over or stop this conversation, open PlayNexa, Inquiry Agent, reference ${esc(f.reference)}.</p>`,
+    max: 300,
+  },
 });
 
 // Fields are escaped, always, with no opt-out. A template cannot accidentally interpolate raw HTML

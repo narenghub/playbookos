@@ -1,0 +1,47 @@
+{
+  "_about": "Founder directive 2026-12-23: supervised automatic replies. PROPOSED ONLY; inert until the founder approves and enacts it on the Operating Policies page. If one word of a template changes, its reference changes and this policy stops covering it.",
+  "policies": [
+    {
+      "id": "abz-I-supervised-replies",
+      "letter": "I",
+      "title": "Supervised automatic replies: approved wordings, to people who wrote to us",
+      "terms": {
+        "actionKinds": [
+          "email.send"
+        ],
+        "agents": [
+          "inquiry-agent"
+        ],
+        "bounds": {
+          "templates": [
+            "first_reply@5df194d94c9d5f34",
+            "missing_details@13c8772be72cc918",
+            "details_received@e3bd34f56fcee1e7",
+            "handover@1831003d8631e7de",
+            "follow_up_1@9bcacba81ce7680a",
+            "follow_up_2@5ae589b6c812fe15",
+            "follow_up_3@47005abed0b335e8"
+          ],
+          "recipient_rule": "confirmed_correspondent",
+          "require_fields": [
+            "inquiry_id",
+            "subject",
+            "body_text",
+            "signed_by_email"
+          ],
+          "max_per_day": 20,
+          "max_total": 300,
+          "max_ai_spend_usd_per_day": 20
+        },
+        "expiresAt": "2027-01-31T00:00:00Z"
+      },
+      "reason": "Approved templates only, to a customer whose own authenticated email started or answered the conversation. No price, quotation, document, availability, purchase or payment content. A person can take over or stop any conversation.",
+      "_limits": {
+        "per_day": "20 messages a day in total",
+        "total": "300 messages, then it needs renewing",
+        "per_conversation": "3 a day and 8 in all (office/conversation-control.js)",
+        "expiry": "31 January 2027"
+      }
+    }
+  ]
+}

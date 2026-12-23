@@ -209,7 +209,8 @@ function missingCommercialLimits(policy) {
   if (!stated(b.max_ai_spend_usd_per_day)) missing.push('bounds.max_ai_spend_usd_per_day');
 
   if (kinds.some((k) => EXTERNAL_COMMUNICATION_CAPABILITIES.includes(k))
-      && !(Array.isArray(b.recipient_domains) && b.recipient_domains.length > 0)) {
+      && !(Array.isArray(b.recipient_domains) && b.recipient_domains.length > 0)
+      && !RECIPIENT_RULES.includes(b.recipient_rule)) {
     missing.push('bounds.recipient_domains');
   }
   return missing;
@@ -367,7 +368,26 @@ const BUSINESS_ACTION_BOUNDS = Object.freeze([
   'max_business_actions_per_day', 'business_action_unit', 'business_action_key_field',
 ]);
 
+// Two bounds for letters to customers (founder directive 2026-12-23).
+//   templates       the approved wordings, as id@digest (agents/message-templates.js). When declared,
+//                   only a letter that IS one of them, byte for byte, is within the policy.
+//   recipient_rule  'confirmed_correspondent': the recipient is the address on the referenced enquiry
+//                   AND that address has itself written to us. It states WHO may be written to, as
+//                   recipient_domains does, for enquiries whose domain nobody can list in advance.
+const RECIPIENT_RULES = Object.freeze(['confirmed_correspondent']);
+async function recipientRuleHolds(payload, bounds, deps) {
+  if (!bounds || bounds.recipient_rule === undefined) return { ok: true };
+  const p = payload || {};
+  const row = p.inquiry_id ? (await q(deps)(`SELECT buyer_email, email_confirmed_at FROM inquiries WHERE id=$1`, [p.inquiry_id])).rows[0] : null;
+  if (!row) return { ok: false, reason: 'recipient_rule_no_enquiry' };
+  if (!row.email_confirmed_at) return { ok: false, reason: 'recipient_rule_address_not_confirmed' };
+  const same = (x) => String(x || '').trim().toLowerCase();
+  if (!same(p.to) || same(p.to) !== same(row.buyer_email)) return { ok: false, reason: 'recipient_rule_other_address' };
+  return { ok: true };
+}
+
 const ENFORCED_BOUNDS = Object.freeze([
+  'templates', 'recipient_rule',
   'max_amount_usd', 'recipient_domains', 'require_fields', 'max_per_day', 'max_total',
   'max_ai_spend_usd_per_day', ...BUSINESS_ACTION_BOUNDS,
 ]);
@@ -664,6 +684,22 @@ function withinBounds({ actionKind, payload, policy, agent = null, now = Date.no
   const unknown = Object.keys(bounds).filter((k) => !KNOWN_BOUNDS.includes(k));
   if (unknown.length) {
     return { within: false, reason: `policy_declares_unknown_bound:${unknown.sort().join(',')}` };
+  }
+
+  // ── PRICES, QUOTATIONS AND TERMS ARE A PERSON'S DECISION, WHATEVER A POLICY SAYS ──
+  if (payload.commercial && typeof payload.commercial === 'object'
+      && Object.values(payload.commercial).some((v) => v !== null && v !== undefined && v !== '')) {
+    return { within: false, reason: 'commercial_terms_need_a_person' };
+  }
+  if (bounds.templates !== undefined) {
+    if (!Array.isArray(bounds.templates) || !bounds.templates.length || bounds.templates.some((t) => !/^[a-z0-9_]+@[0-9a-f]{16}$/.test(t))) {
+      return { within: false, reason: 'templates_malformed' };
+    }
+    const t = require('../agents/message-templates').verify(payload, bounds.templates);
+    if (!t.ok) return { within: false, reason: t.reason };
+  }
+  if (bounds.recipient_rule !== undefined && !RECIPIENT_RULES.includes(bounds.recipient_rule)) {
+    return { within: false, reason: 'recipient_rule_malformed' };
   }
 
   // ── require_fields ────────────────────────────────────────────────────────
@@ -1309,7 +1345,11 @@ async function considerForAutoApproval(ctx, { approvalId, agent = null }, deps =
       rejections.push(`${p.id}:missing_mandatory_limits:${incomplete.join('+')}`);
       continue;
     }
-    const v = withinBounds({ actionKind, payload: row.action_payload, policy: p, agent, now });
+    let v = withinBounds({ actionKind, payload: row.action_payload, policy: p, agent, now });
+    if (v.within) {
+      const rr = await recipientRuleHolds(row.action_payload, p.bounds, deps).catch((e) => ({ ok: false, reason: `recipient_rule_unreadable:${e.message}` }));
+      if (!rr.ok) v = { within: false, reason: rr.reason };
+    }
     if (v.within) covering.push(p); else rejections.push(`${p.id}:${v.reason}`);
   }
   if (!covering.length) {

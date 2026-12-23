@@ -965,11 +965,14 @@ cron.schedule('0 9 * * *', withAlerts('daily-9cst-inquiry-agent', async () => {
   console.log(`[CRON] Inquiry Agent done — ${r.active_inquiries} active, ${r.follow_ups_sent} follow-ups, ${r.closed} closed`);
 }), CST);
 
-// Hourly :45 — placeholder for inbound-reply polling (manual/webhook driven for now).
-cron.schedule('45 * * * *', withAlerts('hourly-45-inquiry-poll', async () => {
+// Every 5 minutes (was hourly at :45; the name stays because stops, health records and history use it).
+// A responsible person has to hear about a customer's message while it still matters.
+cron.schedule('0-59/5 * * * *', withAlerts('hourly-45-inquiry-poll', async () => {
   // Poll sales@abiozen.com for new inquiry emails: open new inquiries (auto-send
   // the AI first response) and route buyer replies into their open threads.
   const r = await pollSalesEmailbox();
+  const told = await require('./src/lib/office/conversation-control').retryAnnouncements();
+  if (told.tried) console.log(`[CRON] communication announcements retried: ${told.announced}/${told.tried}`);
   console.log(`[CRON] Sales mailbox poll — ${r.new_inquiries} new, ${r.replies_routed} replies, ${r.skipped} skipped${r.warning ? ' · ' + r.warning : ''}`);
 }), CST);
 

@@ -14119,6 +14119,21 @@ const IQ_STATUS = { new:['New','#166534'], in_conversation:['In Conversation','#
 function iqStatusBadge(st){ const [l,c]=IQ_STATUS[st]||[st,'#718096']; return `<span style="display:inline-block;background:${c};color:#fff;font-size:10px;font-weight:700;padding:2px 8px;border-radius:10px">${l}</span>`; }
 function iqRowColor(st){ return st==='human_requested'?'#991B1B':st==='quote_sent'?'#B45309':'#166534'; }
 function iqTab(t){ window._iqTab=t; pages['inquiry-agent'](); }
+const IQ_HANDLING = { agent:['The agent is handling this','#0D7377'], person:['A colleague is handling this','#7C3AED'], stopped:['Stopped: nothing is sent to this contact','#991B1B'] };
+function iqHandling(d){ const i=d.inquiry||{}; const [l,c]=IQ_HANDLING[i.handling]||IQ_HANDLING.agent; const id=i.id;
+  const b=(a,t,col)=>`<button onclick="iqHandle('${id}','${a}')" style="background:${col};color:#fff;border:none;padding:5px 12px;border-radius:4px;font-size:12px;cursor:pointer">${t}</button>`;
+  const ev=(d.events||[]).slice(0,12).map(e=>`<div style="font-size:11px;color:#4a5568;padding:2px 0">${iqEsc(new Date(e.at).toLocaleString())} &middot; <strong>${iqEsc(e.kind.replace(/_/g,' '))}</strong>${e.automatic?' (automatic)':''} &middot; ${iqEsc(e.actor)} &middot; ${e.notify_status==='failed'?'<span style="color:#dc2626">nobody could be told</span>':'announced'+(e.responsible?' to '+iqEsc(e.responsible):'')}</div>`).join('');
+  return `<div style="border-left:4px solid ${c};background:#f8fafc;padding:8px 10px;border-radius:6px;margin-bottom:8px">
+    <div style="font-size:13px;font-weight:700;color:${c}">${l}${i.handling_by&&i.handling!=='agent'?' &middot; '+iqEsc(i.handling_by):''}</div>
+    ${i.handling_reason&&i.handling!=='agent'?`<div style="font-size:12px;color:#4a5568">${iqEsc(i.handling_reason)}</div>`:''}
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">${i.handling!=='person'?b('take_over','Take over','#7C3AED'):''}${i.handling!=='stopped'?b('stop','Stop','#991B1B'):''}${i.handling!=='agent'?b('return_to_agent','Return to the agent','#0D7377'):''}<span id="iq-hm-${id}" style="font-size:11px"></span></div>
+    ${ev?`<div style="margin-top:6px">${ev}</div>`:''}</div>`; }
+window.iqHandle = async function iqHandle(id, action){ let reason='';
+  if(action!=='take_over'){ reason=window.prompt(action==='stop'?'Why should nothing more be sent to this contact?':'What should the agent know before it continues?')||''; if(!reason.trim()) return; }
+  const m=document.getElementById('iq-hm-'+id);
+  try{ const r=await API('/inquiry/'+encodeURIComponent(id)+'/handling',{method:'POST',body:JSON.stringify({action,reason})}); if(r&&r.error) throw new Error(r.error);
+    const box=document.getElementById('iq-i-'+id); if(box){ box.dataset.open='0'; iqExpand(id); } }
+  catch(e){ if(m){m.style.color='#dc2626';m.textContent='NOT changed: '+e.message;} } };
 async function iqRun(){ const m=document.getElementById('iq-run-msg'),b=document.getElementById('iq-run-btn'); if(b){b.disabled=true;b.textContent='Running…';} try{ const r=await API('/inquiry/run',{method:'POST',body:JSON.stringify({})}); if(m){m.style.color=r&&r.error?'#dc2626':'#166534';m.textContent=(r&&(r.error||r.message))||'Started';} }catch(e){ if(m){m.style.color='#dc2626';m.textContent=e.message;} } if(b){b.disabled=false;b.textContent='Run Follow-ups';} }
 async function iqExpand(id){
   const box=document.getElementById('iq-i-'+id); if(!box) return;
@@ -14130,13 +14145,14 @@ async function iqExpand(id){
     <div style="font-size:12px;color:#1a202c;white-space:pre-wrap;margin-top:3px">${iqEsc(String(m.body_text||'').slice(0,1200))}</div></div>`).join('')||'<div style="font-size:12px;color:#a0aec0">No messages yet.</div>';
   const quotes=(d.quotes||[]).map(q=>`<div style="font-size:12px;color:#166534;padding:2px 0">💰 ${iqMoney(q.total_price_usd)} · ${q.quantity_kg}kg @ ${iqMoney(q.unit_price_usd)}/kg · ${q.status} · valid to ${iqEsc(q.valid_until_date)}</div>`).join('');
   box.innerHTML=`<div style="background:#fff;border:1px solid #e2e8f0;border-radius:6px;padding:10px;margin-top:8px">
+    ${iqHandling(d)}
     <div style="font-size:10px;text-transform:uppercase;color:#a0aec0;letter-spacing:.5px;margin-bottom:4px">Conversation</div>${thread}
     ${quotes?'<div style="margin-top:6px">'+quotes+'</div>':''}
     <div style="margin-top:10px"><textarea id="iq-reply-${id}" rows="2" placeholder="Paste buyer's reply → AI responds" style="width:100%;padding:6px;border:1px solid var(--border);border-radius:4px;font-size:12px;box-sizing:border-box;font-family:inherit"></textarea>
       <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap">
         <button onclick="iqReply('${id}')" class="btn-primary" style="padding:4px 12px;font-size:11px">Add Reply → AI responds</button>
         <button onclick="iqQuote('${id}')" style="background:#B45309;color:#fff;border:none;padding:4px 12px;border-radius:4px;font-size:11px;cursor:pointer">Send Quote</button>
-        <button onclick="iqEscalate('${id}')" style="background:#991B1B;color:#fff;border:none;padding:4px 12px;border-radius:4px;font-size:11px;cursor:pointer">Escalate to Human</button>
+        <button onclick="iqEscalate('${id}')" style="background:#991B1B;color:#fff;border:none;padding:4px 12px;border-radius:4px;font-size:11px;cursor:pointer">Hand over and tell the buyer</button>
         <span id="iq-msg-${id}" style="font-size:11px;color:var(--text-muted)"></span>
       </div></div>
     <div style="margin-top:10px;border-top:1px dashed #e2e8f0;padding-top:8px">
@@ -14149,7 +14165,7 @@ async function iqExpand(id){
 async function iqReply(id){ const t=document.getElementById('iq-reply-'+id),m=document.getElementById('iq-msg-'+id); if(!t.value.trim()){if(m)m.textContent='Paste the reply first';return;} if(m)m.textContent='AI analyzing + responding…'; try{ const r=await API('/inquiry/'+id+'/reply',{method:'POST',body:JSON.stringify({email_text:t.value})}); if(r&&r.error){if(m){m.style.color='#dc2626';m.textContent=r.error;}return;} pages['inquiry-agent'](); }catch(e){ if(m){m.style.color='#dc2626';m.textContent=e.message;} } }
 window.iqPrepare = async function iqPrepare(id){ const m=document.getElementById('iq-rm-'+id); const b=(document.getElementById('iq-rb-'+id)||{}).value||''; const sj=(document.getElementById('iq-rs-'+id)||{}).value||''; if(b.trim().length<40){ if(m){m.style.color='#dc2626';m.textContent='Write the full reply first (at least 40 characters).';} return; } if(m){m.style.color='';m.textContent='Preparing…';} try{ const r=await API('/inquiry/'+encodeURIComponent(id)+'/prepare-reply',{method:'POST',body:JSON.stringify({subject:sj,body:b})}); if(r&&r.error){ if(m){m.style.color='#dc2626';m.textContent=r.error;} return; } if(m){m.style.color='#166534';m.textContent=(r.already_pending?'Already waiting for a decision: ':'Prepared, not sent. Decide it on Approvals: ')+r.approval_id;} }catch(e){ if(m){m.style.color='#dc2626';m.textContent=e.message;} } };
 async function iqQuote(id){ const m=document.getElementById('iq-msg-'+id); if(m)m.textContent='Generating quote…'; try{ const r=await API('/inquiry/'+id+'/quote',{method:'POST',body:JSON.stringify({})}); if(r&&r.error){if(m){m.style.color='#dc2626';m.textContent=r.error;}return;} pages['inquiry-agent'](); }catch(e){ if(m){m.style.color='#dc2626';m.textContent=e.message;} } }
-async function iqEscalate(id){ if(!confirm('Escalate this inquiry to a human?'))return; try{ const r=await API('/inquiry/'+id+'/escalate',{method:'POST',body:JSON.stringify({reason:'manually escalated from dashboard'})}); if(r&&r.error){alert(r.error);return;} pages['inquiry-agent'](); }catch(e){ alert(e.message); } }
+async function iqEscalate(id){ if(!confirm('This hands the conversation to a colleague AND prepares a message telling the buyer. To take over quietly, use Take over.'))return; try{ const r=await API('/inquiry/'+id+'/escalate',{method:'POST',body:JSON.stringify({reason:'manually escalated from dashboard'})}); if(r&&r.error){alert(r.error);return;} pages['inquiry-agent'](); }catch(e){ alert(e.message); } }
 async function iqSavePrice(id){ const g=k=>document.getElementById('iq-p-'+k+'-'+id); const body={price_per_kg_usd:g('price').value,lead_time_days:g('lead').value}; try{ const r=await API('/inquiry/pricing/'+id,{method:'PUT',body:JSON.stringify(body)}); if(r&&r.error){alert(r.error);return;} const m=document.getElementById('iq-p-msg-'+id); if(m){m.style.color='#166534';m.textContent='saved';} }catch(e){ alert(e.message); } }
 
 if(typeof pages !== 'undefined') {

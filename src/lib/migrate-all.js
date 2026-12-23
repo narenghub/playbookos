@@ -768,6 +768,14 @@ const SCHEMA_STEPS = [
   },
 
   {
+    // Supervised communication (founder directive 2026-12-23). ADDITIVE: six nullable or defaulted
+    // columns on inquiries, one new append-only table. No existing row changes meaning.
+    name: 'supervised communication: handling and event record',
+    required: true,
+    run: (q) => require('./office/conversation-control').migrate(q),
+  },
+
+  {
     // LAST on purpose, and it stays last through every merge. This creates the table boot reads to
     // decide whether a build may run, and the row recording a release is written only after every
     // step above has succeeded. Creating it last keeps the sequence honest: the evidence cannot

@@ -957,6 +957,17 @@ async function executeApprovedBuyerEmail(approvalId, {
     return { ...report, ok: false, refusal: 'killswitch_unreadable', detail: e.message, claimWritten: false, sent: false };
   }
 
+  // ── WHO IS HANDLING THIS CONVERSATION RIGHT NOW? ─────────────────────────
+  //
+  // Read last, immediately before the claim: an employee who took over or stopped the conversation a
+  // second ago must win over a letter approved an hour ago. A stopped conversation refuses every
+  // letter; one a person is handling refuses only letters a standing policy approved.
+  const CONVERSATION = (deps && deps.conversation) || require('./conversation-control');
+  const say = await CONVERSATION.sendDecision({ inquiryId: payload.inquiry_id || null, resolvedBy: row.resolved_by }, deps);
+  if (!say.ok) {
+    return { ...report, ok: false, refusal: say.reason, detail: say.detail || null, claimWritten: false, sent: false };
+  }
+
   // A QUOTATION IS RE-CHECKED AGAINST LIVE DATA BEFORE THE CLAIM. Price row, quantity, CAS
   // identity, product type, lead time and validity are recomputed exactly as generateQuote computes
   // them; releaseBuyerEmail compares every field with the approved terms and refuses on any
@@ -1130,9 +1141,30 @@ function escapeHtml(s) {
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
+// ── EVERY LETTER THAT LEAVES IS RECORDED AND ANNOUNCED, WHICHEVER EXECUTOR SENT IT ──
+//
+// Founder, 23 Dec 2026. Wrapped here because these four are the only functions that transmit an
+// approved letter. A refusal before the claim sent nothing and is not a communication.
+const recorded = (perform) => async (approvalId, opts = {}, deps = {}) => {
+  const r = await perform(approvalId, opts, deps);
+  const kind = r && (r.sent === true ? 'sent' : r.sent === null ? 'send_unknown'
+    : r.refusal === 'send_failed_definitively' ? 'send_failed' : null);
+  if (!kind) return r;
+  try {
+    const C = (deps && deps.conversation) || require('./conversation-control');
+    const row = await scope.bootstrapApprovalForExecution(approvalId, deps);
+    const p = (row && row.action_payload) || {};
+    await C.record({ inquiryId: p.inquiry_id || null, direction: 'out', kind, counterparty: p.to || r.destination || null,
+      subject: p.subject || null, excerpt: kind === 'sent' ? (p.body_text || p.body || null) : r.detail, approvalId,
+      automatic: C.byPolicy(row && row.resolved_by), actor: (opts && opts.releasedBy) || 'unknown',
+      sourceRef: `${kind}:${approvalId}` }, deps);
+  } catch (e) { console.error(`[communication] ${approvalId} (${kind}) was NOT recorded: ${e.message}`); }
+  return r;
+};
+
 module.exports = {
-  executeApprovedAction, WORKFLOW, AGENT, ACTION_KIND,
-  executeApprovedProspectOutreach, PROSPECT_WORKFLOW, PROSPECT_AGENT, PROSPECT_ACTION_KIND,
-  executeApprovedSupplierEmail, SUPPLIER_EMAIL_KIND,
-  executeApprovedBuyerEmail, BUYER_EMAIL_KIND,
+  executeApprovedAction: recorded(executeApprovedAction), WORKFLOW, AGENT, ACTION_KIND,
+  executeApprovedProspectOutreach: recorded(executeApprovedProspectOutreach), PROSPECT_WORKFLOW, PROSPECT_AGENT, PROSPECT_ACTION_KIND,
+  executeApprovedSupplierEmail: recorded(executeApprovedSupplierEmail), SUPPLIER_EMAIL_KIND,
+  executeApprovedBuyerEmail: recorded(executeApprovedBuyerEmail), BUYER_EMAIL_KIND,
 };

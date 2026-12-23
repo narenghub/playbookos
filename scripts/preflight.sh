@@ -1142,6 +1142,8 @@ pf_step "repeated proposals are superseded, never deleted, and can be restored" 
   node scripts/check-supersede-duplicate-approvals-db.js
 pf_step "named records are corrected only if unchanged, with the old values logged, and can be undone" \
   node scripts/check-correct-commercial-records-db.js
+pf_step "automatic replies stay inside approved words and limits, and a person can take over or stop them" \
+  node scripts/check-supervised-communications-db.js
 pf_step "a quotation is released only if its live terms still match what was approved" node scripts/check-quote-release-recheck-db.js
 
 # ── THE COMMERCIAL DISCOVERY WORKER ─────────────────────────────────────────

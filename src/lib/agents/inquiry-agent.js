@@ -10,6 +10,8 @@ const { sendEmail, sendEmailOrReport, sendEmailDetailed } = require('../mailer')
 // The approval boundary for everything this agent says to a buyer. sendAndLog prepares; only
 // sendApprovedBuyerEmail can transmit, and only against a released, digest-matched payload.
 const APPROVAL = require('./buyer-email-approval');
+const TEMPLATE = require('./message-templates');
+const CONVERSATION = require('../office/conversation-control');
 // Identity and price confidence, settled before an approval can exist. An approver reading an
 // email cannot see that its price came from another substance.
 const QUOTE_IDENTITY = require('./quote-identity');
@@ -503,6 +505,47 @@ async function buildBuyerEmail(inquiry, { subject, body, cc, specsTable = '', pr
     subject, body, html };
 }
 
+// Has somebody already answered this contact by hand from the sales mailbox? PlayNexa's own letters do
+// not pass through that Sent folder, so anything found there was written by a person. Unknown is a no.
+async function answeredByHand(email, since) {
+  const tok = await getGoogleAccessToken();
+  if (tok.error) throw new Error(tok.error);
+  const after = since ? `after:${Math.floor(new Date(since).getTime() / 1000)}` : 'newer_than:14d';
+  const res = await fetch(`https://gmail.googleapis.com/gmail/v1/users/${encodeURIComponent(GMAIL_USER())}/messages?q=${encodeURIComponent(`in:sent to:${email} ${after}`)}&maxResults=1`,
+    { headers: { Authorization: 'Bearer ' + tok.access_token } });
+  if (!res.ok) throw new Error(`Gmail ${res.status}`);
+  return ((await res.json()).messages || []).length > 0;
+}
+
+// The one place an agent's letter goes without a person reading it first. It adds no new way out: it
+// calls the same executor a person's Release button calls, which re-reads every stop, the policy, the
+// conversation's owner and the digest, and refuses unless the founder set the objective to on_approval.
+async function releaseUnderPolicy(inquiry, prep, deps = {}) {
+  const hold = async (reason, detail = null) => {
+    await CONVERSATION.record({ inquiryId: inquiry.id, direction: 'control', kind: 'held', counterparty: inquiry.buyer_email,
+      excerpt: `An automatic message was not sent: ${reason}${detail ? ` (${detail})` : ''}. Open the conversation in PlayNexa to answer it.`,
+      approvalId: prep.approvalId, actor: AGENT, sourceRef: `held:${prep.approvalId}` }, deps);
+    return { ok: false, reason };
+  };
+  try {
+    const st = await CONVERSATION.stateOf(inquiry.id, deps);
+    if (await (deps.answeredByHand || answeredByHand)(inquiry.buyer_email, st && st.handling_at)) {
+      await CONVERSATION.setHandling(inquiry.id, { action: 'take_over', by: 'sales mailbox', reason: 'a colleague already replied by hand' }, deps);
+      return hold('a colleague already replied by hand');
+    }
+  } catch (e) { return hold('the sales mailbox could not be checked', e.message); }
+  const r = await (deps.executeBuyerEmail || require('../office/execute').executeApprovedBuyerEmail)(prep.approvalId,
+    { releasedBy: `agent under policy ${prep.policy.policyId}`, requireExplicitRelease: false }, deps);
+  return r.ok ? { ok: true } : hold(r.refusal, r.detail);
+}
+
+const templateFields = (inq, extra = {}) => ({ name: inq.buyer_name, product: moleculeLabel(inq.molecule_name) || null, ...extra });
+/** One approved wording, prepared like any other letter. */
+async function sendTemplate(inq, id, extra = {}, opts = {}) {
+  const t = TEMPLATE.render(id, templateFields(inq, extra));
+  return sendAndLog(inq, { subject: t.subject, body: t.body, template: t.template, controlled: false, productTypeLabel: NEUTRAL_PRODUCT_LABEL, ...opts });
+}
+
 // ── THIS IS THE ONE PLACE THIS AGENT REACHES SOMEBODY OUTSIDE THE COMPANY ────
 //
 // Eleven call sites funnel through here, which is why the boundary belongs here and not at each of
@@ -519,8 +562,22 @@ async function buildBuyerEmail(inquiry, { subject, body, cc, specsTable = '', pr
 // existing caller that treats the result as "did the buyer get this" now gets the correct answer.
 // A truthy return here would have made each of those eleven call sites silently claim a send —
 // which is the exact defect this workstream exists to remove, re-created by its own fix.
-async function sendAndLog(inquiry, { subject, body, cc, specsTable = '', productTypeLabel, controlled, ctaLabel, ctaUrl, commercial = {}, reason = null, ctx: suppliedCtx = null } = {}, deps = {}) {
-  const built = await buildBuyerEmail(inquiry, { subject, body, cc, specsTable, productTypeLabel, controlled, ctaLabel, ctaUrl });
+async function sendAndLog(inquiry, { subject, body, cc, specsTable = '', productTypeLabel, controlled, ctaLabel, ctaUrl, commercial = {}, reason = null, ctx: suppliedCtx = null, template = null, origin = 'agent' } = {}, deps = {}) {
+  // ── A PERSON HAS THIS CONVERSATION, SO THE AGENT WRITES NOTHING ─────────
+  if (origin === 'agent') {
+    const st = await CONVERSATION.stateOf(inquiry.id, deps).catch((e) => ({ handling: 'unreadable', handling_by: e.message }));
+    if (st && st.handling !== 'agent') {
+      return { ok: false, prepared: false, reason: `conversation_${st.handling}`, detail: st.handling_by || null };
+    }
+    const wrong = CONVERSATION.outboundViolation(body, { ctaUrl, allowUrl: cardPaymentLinksEnabled() ? ctaUrl : null });
+    if (wrong) {
+      console.error(`[buyer-email] inquiry ${inquiry.id}: discarded, agent letter contained ${wrong}`);
+      await CONVERSATION.record({ inquiryId: inquiry.id, direction: 'control', kind: 'held', counterparty: inquiry.buyer_email,
+        subject, excerpt: `The agent's draft was discarded because it contained: ${wrong}`, actor: AGENT }, deps);
+      return { ok: false, prepared: false, reason: wrong };
+    }
+  }
+  const built = await buildBuyerEmail(template ? { ...inquiry, molecule_name: template.fields.product } : inquiry, { subject, body, cc, specsTable, productTypeLabel, controlled, ctaLabel, ctaUrl });
 
   // ── NO LETTER ASSERTS A STATUS NOBODY HAS VERIFIED ──────────────────────
   //
@@ -553,7 +610,7 @@ async function sendAndLog(inquiry, { subject, body, cc, specsTable = '', product
   const prep = await APPROVAL.prepareBuyerEmail(ctx, {
     inquiry, to: built.to, cc: built.cc, from: built.from, replyTo: built.replyTo,
     subject: built.subject, body: built.body, html: built.html,
-    commercial, displayName: REP_NAME, signatory,
+    commercial, displayName: REP_NAME, signatory, template,
     reason: reason || `buyer email to ${inquiry.buyer_email} for inquiry ${inquiry.id}`,
   }, deps);
 
@@ -568,6 +625,23 @@ async function sendAndLog(inquiry, { subject, body, cc, specsTable = '', product
   await logMessage(inquiry.id, { direction: 'outbound_pending', sender_name: REP_NAME,
     sender_email: 'sales@abiozen.com', subject: built.subject, body_text: built.body,
     body_html: built.html }).catch((e) => console.error(`[buyer-email] draft not logged: ${e.message}`));
+
+  // ── A STANDING POLICY MAY ALREADY HAVE APPROVED IT ───────────────────────
+  //
+  // Only an approved template to a confirmed correspondent can be (autonomy-policy.js). Everything else
+  // is still 'pending' here, and a person is told that it waits.
+  if (prep.policy && prep.policy.autoApproved) {
+    const sent = await releaseUnderPolicy(inquiry, prep, deps);
+    if (sent.ok) {
+      // `ok` stays false on this function for ever, by rule: every caller reads `sent`.
+      return { ok: false, prepared: true, sent: true, automatic: true, approvalId: prep.approvalId, transportDigest: prep.transportDigest };
+    }
+    return { ok: false, prepared: true, approvalId: prep.approvalId, transportDigest: prep.transportDigest, held: sent.reason };
+  }
+  if (!prep.alreadyPending) {
+    await CONVERSATION.record({ inquiryId: inquiry.id, direction: 'control', kind: 'prepared', counterparty: built.to, subject: built.subject,
+      excerpt: built.body, approvalId: prep.approvalId, actor: origin === 'agent' ? AGENT : origin, sourceRef: `prepared:${prep.approvalId}` }, deps);
+  }
 
   return { ok: false, prepared: true, approvalId: prep.approvalId,
     transportDigest: prep.transportDigest, alreadyPending: !!prep.alreadyPending };
@@ -778,7 +852,15 @@ async function followUpInquiry(id, data, { priority } = {}) {
   const qty = Number(data.quantity) || null;
   const unit = data.quantity_unit === 'kg' ? 'kg' : 'g';
   // Immediate first response (satisfies the "within 5 minutes" SLA).
-  await sendFirstResponse(id).catch(e => console.error('[inquiry] first response failed:', e.message));
+  await CONVERSATION.record({ inquiryId: id, direction: 'in', kind: 'enquiry', counterparty: data.buyer_email,
+    subject: `${molecule || 'Product not stated'}${qty ? `, ${qty} ${unit}` : ''}`, excerpt: data.message || null,
+    actor: data.buyer_email || 'unknown', sourceRef: `enquiry:${id}` });
+  const alarm = CONVERSATION.inboundAlarm(`${data.message || ''}\n${data.full_text || ''}`);
+  if (alarm) {
+    await CONVERSATION.record({ inquiryId: id, direction: 'control', kind: alarm.kind, counterparty: data.buyer_email,
+      excerpt: `Matched "${alarm.matched}". Nothing was answered or acted on.`, actor: AGENT });
+    await CONVERSATION.setHandling(id, { action: alarm.handling === 'stopped' ? 'stop' : 'take_over', by: AGENT, reason: alarm.kind });
+  } else await sendFirstResponse(id).catch(e => console.error('[inquiry] first response failed:', e.message));
 
   // WhatsApp Naresh.
   const naresh = await getNaresh();
@@ -797,6 +879,7 @@ async function followUpInquiry(id, data, { priority } = {}) {
 async function receiveInquiry(data) {
   const rec = await recordInquiry(data);
   if (rec.duplicate || rec.spam) return rec.id;
+  if (data.sender_confirmed) await confirmSender(rec.id, data.buyer_email);
   return followUpInquiry(rec.id, data, rec);
 }
 
@@ -825,7 +908,7 @@ async function prepareReviewedReply(inquiryId, { subject, body, preparedBy } = {
   const pricing = await findPricing(inq.molecule_name, inq.cas_number);
   const isResearch = productType(pricing, inq.molecule_name) === 'research_chemical';
   const prep = await sendAndLog(inq, {
-    subject: subj, body: text, productTypeLabel: labelFor(pricing, isResearch),
+    subject: subj, body: text, productTypeLabel: labelFor(pricing, isResearch), origin: preparedBy || 'a colleague',
     reason: `reviewed reply prepared by ${preparedBy || 'unknown'} for inquiry ${inq.id} (${inq.buyer_email})`,
   });
   if (!prep || !prep.prepared) {
@@ -838,59 +921,15 @@ async function sendFirstResponse(inquiryId) {
   const inq = (await query('SELECT * FROM inquiries WHERE id=$1', [inquiryId])).rows[0];
   if (!inq) return { error: 'inquiry not found' };
   if (inq.status === 'spam') return { skipped: 'spam' };
-  const pricing = await findPricing(inq.molecule_name, inq.cas_number);
-  const type = productType(pricing, inq.molecule_name);
-  const isResearch = type === 'research_chemical';
   // ── THE FIRST REPLY QUALIFIES; IT DOES NOT SELL ─────────────────────────────
   //
-  // This prompt used to tell the model to "confirm availability and the grade we supply (GMP grade,
-  // with COA + GMP documentation)", to quote a "starting at" price and a lead time, and to offer a
-  // 1-5 g sample — for EVERY enquiry, including molecules nobody had sourced, because productType()
-  // falls back to 'gmp_api'. On 2026-12-12 that produced a draft to a generic manufacturer claiming
-  // GMP availability, documentation, a 30-day lead time and a free sample, none of it true.
-  //
-  // A first reply now asks the questions that make a quotation possible and states nothing that
-  // would have to be true. Facts enter the conversation later, through generateQuote, from a
-  // pricing row a person entered — and that quotation is itself held for approval.
-  const askBlock = isResearch
-    ? `organisation name, address and website; their role and research application; required purity and documentation (COA, NMR, HPLC); quantity and pack size; delivery country; timeline`
-    : type === 'unclassified'
-    ? `organisation name, address and website; the application (research, development or manufacturing); required purity or specification, and any pharmacopoeial grade; documentation needed (for example COA and SDS); quantity and whether this is a one-off or recurring; delivery country; timeline`
-    : `the company's legal name, address and website, and the end user and manufacturing site if different; intended use (research / development / commercial manufacturing); required specification and pharmacopoeial grade (USP / EP / other); documentation needed (COA, DMF or CEP access, other); quantity and whether this is a one-off or recurring; delivery country and any import-licence requirement; timeline`;
-  const prompt = `Write a professional first-response email for a chemical/API enquiry received by Abiozen LLC.
-
-Buyer: ${inq.buyer_name || 'there'} at ${inq.buyer_company || 'your organization'}
-Molecule: ${moleculeLabel(inq.molecule_name) || 'NOT STATED — the buyer never named a product; ask which molecule and quantity they need, and do not invent one'} (CAS: ${inq.cas_number || 'to confirm'})
-Quantity requested: ${inq.quantity_requested ? inq.quantity_requested + inq.quantity_unit : 'to confirm'}
-VERIFIED FACTS: none. Availability, stock, grade, GMP status, documentation, price, lead time and samples are ALL unconfirmed at this stage.
-
-Write an email that:
-1. Thanks them for the enquiry and restates what they asked for (molecule, quantity, stated use).
-2. Says that Abiozen supplies registered businesses and research institutions, and that before confirming sourcing or quoting we need a few details.
-3. Asks for, as a short numbered list: ${askBlock}.
-4. Says that once we have these we will check sourcing and documentation and send a formal quotation, and that we do not confirm availability, grade or lead time before then.
-5. Does NOT state or imply availability, stock, GMP status, certification, documentation, price, lead time or samples. No "available", no "GMP-grade", no "we supply", no sample offer.
-6. ${isResearch ? 'Tone: efficient and technical, for an academic/R&D reader.' : 'Tone: formal and professional, for a pharma procurement or regulatory reader.'} Under 180 words.
-${VOICE}
-Return ONLY the email body as plain text.`;
-  const { text, error } = await callClaude(prompt, { maxTokens: 900 });
-  if (!text) return { error: error || 'no body' };
-  const subject = inquirySubject(inq);
-  await sendAndLog(inq, { subject, body: text, productTypeLabel: labelFor(pricing, isResearch) });
+  // On 2026-12-12 a model-written first reply claimed GMP availability, a 30-day lead time and a free
+  // sample, none of it true. It then only asked questions, but a person still had to read every one.
+  // It is now an approved wording: it asks for what a quotation needs and states nothing about supply.
+  const r = await sendTemplate(inq, 'first_reply');
   await query(`UPDATE inquiries SET status='in_conversation', updated_at=NOW() WHERE id=$1 AND status='new'`, [inquiryId]);
-  return { sent: true };
+  return { sent: r.sent === true, prepared: !!r.prepared, reason: r.reason || r.held || null };
 }
-
-// The exact KYB / compliance ask (Stage 3), sent verbatim so the wording is
-// consistent and compliant.
-const KYB_BLOCK = `Before I prepare your formal quotation, I need a few quick details for our compliance team:
-
-- Your company's registered name and website
-- Country of operation
-- Intended use (compounding / research / manufacturing)
-- Any relevant licenses or registrations
-
-This is standard procedure for all new clients and usually takes just a few minutes to clear.`;
 
 async function logReply(inquiryId, action, extra = '') {
   await logAgentActivity({ agent_name: AGENT, action_type: 'inquiry_reply_handled', user_id: null,
@@ -923,7 +962,7 @@ function escalationReason(inq, text, msgCount) {
 }
 
 // ── Function 3 — process an inbound reply (full stage machine) ─────────────────
-async function processInboundReply(inquiryId, emailText, { dryRun = false, messageId } = {}) {
+async function processInboundReply(inquiryId, emailText, { dryRun = false, messageId, autoReply = false } = {}) {
   const inq = (await query('SELECT * FROM inquiries WHERE id=$1', [inquiryId])).rows[0];
   if (!inq) return { error: 'inquiry not found' };
   // Once an inquiry is spam, later messages on the thread never get a reply either.
@@ -938,6 +977,31 @@ async function processInboundReply(inquiryId, emailText, { dryRun = false, messa
   if (!dryRun) await logMessage(inquiryId, { direction: 'inbound', sender_name: inq.buyer_name, sender_email: inq.buyer_email, subject: `Re: ${moleculeLabel(inq.molecule_name) || 'API inquiry'}`, body_text: emailText });
 
   const text = String(emailText || '');
+  if (!dryRun) {
+    // ── RECORDED AND ANNOUNCED BEFORE ANYTHING IS DECIDED ABOUT IT ─────────
+    const alarm = autoReply ? null : CONVERSATION.inboundAlarm(text);
+    await CONVERSATION.record({ inquiryId, direction: 'in', kind: autoReply ? 'auto_reply' : 'received', counterparty: inq.buyer_email,
+      subject: (text.match(/^Subject: (.*)$/m) || [])[1] || null, excerpt: CONVERSATION.newWords(text).replace(/^Subject: .*\n+/, ''),
+      actor: inq.buyer_email || 'unknown', sourceRef: messageId ? `mail:${messageId}` : null });
+    // An out-of-office message is not an answer, and answering it can start a loop between two machines.
+    if (autoReply) return { intent: 'auto_reply', action: 'recorded' };
+    // ── A MESSAGE CANNOT INSTRUCT US ABOUT MONEY OR ACCESS ─────────────────
+    //
+    // Checked before the acceptance step and before any model reads it. The agent does nothing except
+    // hand the conversation to a person and say why.
+    if (alarm) {
+      await CONVERSATION.record({ inquiryId, direction: 'control', kind: alarm.kind, counterparty: inq.buyer_email,
+        excerpt: `Matched "${alarm.matched}". Nothing was answered or acted on.`, actor: AGENT });
+      await CONVERSATION.setHandling(inquiryId, { action: alarm.handling === 'stopped' ? 'stop' : 'take_over', by: AGENT, reason: alarm.kind });
+      await logReply(inquiryId, alarm.kind);
+      return { intent: 'needs_human', action: alarm.kind, handling: alarm.handling };
+    }
+    const st = await CONVERSATION.stateOf(inquiryId);
+    if (st && st.handling !== 'agent') {
+      await logReply(inquiryId, `recorded_for_${st.handling}`);
+      return { intent: 'needs_human', action: 'recorded', handling: st.handling };
+    }
+  }
   const inbound = (await query(`SELECT COUNT(*) FILTER (WHERE direction='inbound')::int c FROM inquiry_messages WHERE inquiry_id=$1`, [inquiryId])).rows[0].c;
   const quoted = ['quote_sent', 'negotiating'].includes(inq.status);
 
@@ -953,7 +1017,7 @@ async function processInboundReply(inquiryId, emailText, { dryRun = false, messa
   const escReason = escalationReason(inq, text, inbound);
   if (escReason) {
     if (dryRun) return { intent: 'needs_human', reason: escReason };
-    await escalateToHuman(inquiryId, escReason);
+    await escalateToHuman(inquiryId, escReason, { tellBuyer: !/export-controlled/.test(escReason) });
     await logReply(inquiryId, 'escalated', escReason);
     return { intent: 'needs_human', action: 'escalated', reason: escReason };
   }
@@ -1011,7 +1075,7 @@ Choose "intent":
 ${VOICE}
 
 Return ONLY JSON:
-{"intent":"needs_kyb|kyb_provided|ready_for_quote|still_qualifying|needs_human","reason":"one line","kyb":{"company":"","website":"","country":"","intended_use":"","licenses":""},"reply_body":"the email body to send next, in the Voice above — for still_qualifying/ready_for_quote only; answer using ONLY facts stated above, never invent prices/docs"}`,
+{"intent":"needs_kyb|kyb_provided|ready_for_quote|still_qualifying|needs_human","reason":"one line","kyb":{"company":"","website":"","country":"","intended_use":"","licenses":""},"missing":["only from: organisation, website, end_user, intended_use, specification, grade, documents, quantity, delivery_country, timeline"],"buyer_asked_something":true,"reply_body":"the email body to send next, in the Voice above — for still_qualifying/ready_for_quote only; answer using ONLY facts stated above, never invent prices/docs"}`,
     { maxTokens: 1400, json: true });
   const intent = data?.intent || 'still_qualifying';
   const replyBody = data?.reply_body || 'Thank you for your reply — let me pull the details together and come right back to you.';
@@ -1022,7 +1086,7 @@ Return ONLY JSON:
     await escalateToHuman(inquiryId, data?.reason || 'buyer requested a human');
     action = 'escalated';
   } else if (intent === 'needs_kyb') {
-    await sendKYBRequest(inq, ptl);
+    await sendTemplate(inq, 'missing_details', { details: ['organisation', 'website', 'intended_use', 'delivery_country'] });
     await query(`UPDATE inquiries SET status='kyb_pending', updated_at=NOW() WHERE id=$1`, [inquiryId]);
     action = 'kyb_requested';
   } else if (intent === 'kyb_provided' || intent === 'ready_for_quote') {
@@ -1042,13 +1106,18 @@ Return ONLY JSON:
     // buyer always gets one — and only one — reply.
     const q = await generateQuote(inquiryId);
     if (q && q.error) {
-      await sendAndLog(inq, { subject: inquirySubject(inq), body: replyBody, productTypeLabel: ptl });
+      if (data && data.buyer_asked_something === false) await sendTemplate(inq, 'details_received');
+      else await sendAndLog(inq, { subject: inquirySubject(inq), body: replyBody, productTypeLabel: ptl });
       action = 'replied_no_pricing';
     } else {
       action = 'quoted';
     }
   } else {
-    await sendAndLog(inq, { subject: inquirySubject(inq), body: replyBody, productTypeLabel: ptl });
+    // Asking for a missing detail is a template. Answering a question is a person's decision, so any
+    // reply the model wrote waits for approval.
+    const missing = (Array.isArray(data?.missing) ? data.missing : []).filter((k) => Object.prototype.hasOwnProperty.call(TEMPLATE.DETAILS, k));
+    if (data && data.buyer_asked_something === false && missing.length) await sendTemplate(inq, 'missing_details', { details: missing });
+    else await sendAndLog(inq, { subject: inquirySubject(inq), body: replyBody, productTypeLabel: ptl });
     await query(`UPDATE inquiries SET status='in_conversation', updated_at=NOW() WHERE id=$1 AND status IN ('new','in_conversation')`, [inquiryId]);
   }
   await logReply(inquiryId, action);
@@ -1056,11 +1125,6 @@ Return ONLY JSON:
 }
 
 // Stage 3 — send the KYB / compliance request (verbatim block, company voice).
-async function sendKYBRequest(inq, productTypeLabel) {
-  const body = `Hi ${inq.buyer_name || 'there'},\n\nThank you — I have what I need on your ${moleculePhrase(inq.molecule_name)} requirement, and I'd love to get your formal quotation over quickly.\n\n${KYB_BLOCK}\n\nAs soon as these clear, I'll send your quotation with pricing, documentation, and lead time.\n\nWarm regards,\n${REP_NAME}`;
-  await sendAndLog(inq, { subject: inquirySubject(inq), body, productTypeLabel });
-}
-
 // Stage 5 — negotiation. First push → a time-boxed counter-offer; second → human.
 async function handleNegotiation(inquiryId, text) {
   const inq = (await query('SELECT * FROM inquiries WHERE id=$1', [inquiryId])).rows[0];
@@ -1482,10 +1546,12 @@ ${signatory}`;
 }
 
 // ── Function 5 — escalate to a human ──────────────────────────────────────────
-async function escalateToHuman(inquiryId, reason = 'buyer requested a human') {
+async function escalateToHuman(inquiryId, reason = 'buyer requested a human', { tellBuyer = true } = {}) {
   const inq = (await query('SELECT * FROM inquiries WHERE id=$1', [inquiryId])).rows[0];
   if (!inq) return { error: 'inquiry not found' };
   if (inq.status === 'spam') return { skipped: 'spam' };
+  // Told first, while the conversation is still the agent's: once a person has it, the agent writes nothing.
+  if (tellBuyer) await sendTemplate(inq, 'handover');
   await query(`UPDATE inquiries SET status='human_requested', updated_at=NOW() WHERE id=$1`, [inquiryId]);
   const value = inq.order_value_usd || 0;
   const naresh = await getNaresh();
@@ -1507,9 +1573,9 @@ async function escalateToHuman(inquiryId, reason = 'buyer requested a human') {
       <h3 style="color:#1B3A6B">Conversation</h3>${thread}
       <p style="margin-top:12px"><a href="${BASE_URL()}/#inquiry-agent" style="background:#0D7377;color:#fff;padding:10px 20px;border-radius:6px;text-decoration:none">Open Inquiry Agent →</a></p></div>` }, 'inquiry-agent: Escalated GMP inquiry — inq.buyer_company || i').catch(() => {});
 
-  // Reassure the buyer.
-  await sendAndLog(inq, { subject: inquirySubject(inq, { suffix: false }),
-    body: `Thank you for your message. I'm looping in one of our senior specialists who will personally follow up on your ${moleculePhrase(inq.molecule_name)} requirement within 24 hours.\n\nWe appreciate your interest in working with Abiozen.\n\nWarm regards,\n${REP_NAME}\n${REP_TITLE}, Abiozen LLC` });
+  // The letter used to promise a specialist "within 24 hours". Nobody was told to keep that promise, and
+  // on 19 Aug 2026 nobody did. The handover now says only what is true, and the conversation has an owner.
+  await CONVERSATION.setHandling(inquiryId, { action: 'take_over', by: AGENT, reason });
   await logAgentActivity({ agent_name: AGENT, action_type: 'inquiry_escalated', user_id: null, reasoning: `Escalated inquiry ${inquiryId}: ${reason}.`, source_kpi: 'kpi-sg-sales', output_summary: `inquiry=${inquiryId}` }).catch(() => {});
   return { escalated: true };
 }
@@ -1521,8 +1587,6 @@ async function handleFollowUp(inquiry) {
   if (!['in_conversation', 'kyb_pending', 'quote_sent', 'negotiating'].includes(inquiry.status)) return null;
   const days = Math.floor((Date.now() - new Date(inquiry.last_email_at).getTime()) / 86400000);
   const fu = inquiry.followups_sent || 0;
-  const name = inquiry.buyer_name || 'there';
-  const mol = moleculeLabel(inquiry.molecule_name);
   // After the 3rd nudge (day ~14) → close as inactive.
   if (fu >= 3) {
     if (days >= 5) { await query(`UPDATE inquiries SET status='closed', updated_at=NOW() WHERE id=$1`, [inquiry.id]); return { inquiry: inquiry.id, action: 'closed_inactive' }; }
@@ -1531,19 +1595,9 @@ async function handleFollowUp(inquiry) {
   // Cumulative gaps 3 → +4 (day 7) → +7 (day 14).
   const gap = fu === 0 ? 3 : fu === 1 ? 4 : 7;
   if (days < gap) return null;
-  let body;
-  if (fu === 0) {
-    body = mol
-      ? `Hi ${name}, just checking in on your inquiry for ${mol}. If you still need it, reply with any detail you had not yet sent and we will continue with your quotation.`
-      : `Hi ${name}, just checking in on your API inquiry. If you can tell me the molecule and quantity you need, I'll come back with pricing and lead time.`;
-  } else if (fu === 1) {
-    // This told every buyer that "we recently helped a similar company" with 99.5% purity and
-    // 14-day delivery. No such customer existed. A follow-up states nothing that must be true.
-    body = `Hi ${name}, following up on your ${moleculePhrase(inquiry.molecule_name)} enquiry. Is this still a requirement, and has anything changed in the quantity or the date you need it?`;
-  } else {
-    body = `Hi ${name}, this will be my last follow-up. If you're still sourcing ${mol || 'APIs'} in the future, we're always here. Our catalog: abiozen.com`;
-  }
-  await sendAndLog(inquiry, { subject: inquirySubject(inquiry), body: `${body}\n\nWarm regards,\n${REP_NAME}` });
+  // Not a word unless it is prepared: counting a follow-up nobody could send closed Angstrom on 17 Dec.
+  const r = await sendTemplate(inquiry, ['follow_up_1', 'follow_up_2', 'follow_up_3'][fu]);
+  if (!r.prepared) return { inquiry: inquiry.id, action: 'follow_up_not_prepared', reason: r.reason };
   await query(`UPDATE inquiries SET followups_sent=$2, updated_at=NOW() WHERE id=$1`, [inquiry.id, fu + 1]);
   return { inquiry: inquiry.id, action: 'follow_up_' + ['gentle', 'value', 'final'][fu] };
 }
@@ -1557,7 +1611,7 @@ async function runInquiryAgent({ dryRun = false } = {}) {
       if (!dryRun) {
         const r = await handleFollowUp(inq);
         if (r?.action === 'closed_inactive') out.closed++;
-        else if (r?.action?.startsWith('follow_up')) out.follow_ups_sent++;
+        else if (/^follow_up_(gentle|value|final)$/.test(r?.action || '')) out.follow_ups_sent++;
       }
     } catch (e) { out.errors.push(`${inq.id}: ${e.message}`); }
   }
@@ -1618,6 +1672,59 @@ function gmailHeader(payload, name) {
   const h = (payload?.headers || []).find(x => x.name.toLowerCase() === name.toLowerCase());
   return h ? h.value : '';
 }
+// Did Gmail itself vouch that this message came from the domain it names? Only the first
+// Authentication-Results header counts: it is the one our own mail server added.
+function senderAuthenticated(payload) {
+  const h = gmailHeader(payload, 'Authentication-Results');
+  return /^\s*mx\.google\.com;/i.test(h) && /\bdmarc=pass\b/i.test(h);
+}
+function isAutoReply(payload, subject) {
+  const a = gmailHeader(payload, 'Auto-Submitted');
+  return (!!a && !/^no$/i.test(a.trim())) || !!gmailHeader(payload, 'X-Autoreply')
+    || /^(?:bulk|auto_reply|junk)$/i.test(gmailHeader(payload, 'Precedence').trim())
+    || /^(?:automatic reply|auto(?:matic)?[- ]?response|out of (?:the )?office|ooo\b)/i.test(String(subject || '').trim());
+}
+/** This address has written to us itself, so a routine reply may be sent to it. */
+async function confirmSender(inquiryId, fromEmail) {
+  await query(`UPDATE inquiries SET email_confirmed_at=COALESCE(email_confirmed_at, NOW()) WHERE id=$1 AND LOWER(buyer_email)=LOWER($2)`, [inquiryId, fromEmail || '']);
+}
+
+// ── WHAT COLLEAGUES SENT BY HAND ─────────────────────────────────────────────
+//
+// A letter written in Gmail never passed through PlayNexa, so the record of a conversation had holes and
+// the agent could answer somebody a colleague had just answered. Each is recorded once, and the
+// colleague now has that conversation.
+async function recordSentByHand(accessToken, user) {
+  const get = async (path) => {
+    const r = await fetch(`https://gmail.googleapis.com/gmail/v1/users/${user}/${path}`, { headers: { Authorization: 'Bearer ' + accessToken } });
+    if (!r.ok) throw new Error(`Gmail ${r.status}`);
+    return r.json();
+  };
+  let n = 0;
+  for (const ref of ((await get(`messages?q=${encodeURIComponent('in:sent newer_than:2d')}&maxResults=40`)).messages || [])) {
+    if ((await query(`SELECT 1 FROM communication_events WHERE kind='sent_by_person' AND source_ref=$1`, [`mail:${ref.id}`])).rows.length) continue;
+    const m = await get(`messages/${ref.id}?format=full`);
+    const to = (gmailHeader(m.payload, 'To').match(/[^\s<>,;"]+@[^\s<>,;"]+/g) || []).map((x) => x.toLowerCase()).filter((x) => !/@abiozen\.com$/.test(x));
+    const inquiryId = to.length ? await matchReplyInquiry(to, ref.threadId) : null;
+    const supplier = !inquiryId && to.length
+      ? (await query(`SELECT 1 FROM suppliers WHERE LOWER(contact_email) = ANY($1) LIMIT 1`, [to])).rows[0] : null;
+    if (!inquiryId && !supplier) continue;
+    const subject = gmailHeader(m.payload, 'Subject'); const body = extractGmailBody(m.payload) || m.snippet || '';
+    const ev = await CONVERSATION.record({ inquiryId, direction: 'out', kind: 'sent_by_person', counterparty: to.join(', '), subject,
+      excerpt: CONVERSATION.newWords(body), actor: 'a colleague, from the sales mailbox', sourceRef: `mail:${ref.id}` });
+    if (!ev) continue;
+    n += 1;
+    if (!inquiryId) continue;
+    await logMessage(inquiryId, { direction: 'outbound', sender_name: 'A colleague (sales mailbox)', sender_email: SALES_MAILBOX(), subject, body_text: CONVERSATION.newWords(body) });
+    const st = await CONVERSATION.stateOf(inquiryId);
+    const sentAt = new Date(Number(m.internalDate) || Date.now());
+    if (st && st.handling === 'agent' && !(st.handling_at && new Date(st.handling_at) > sentAt)) {
+      await CONVERSATION.setHandling(inquiryId, { action: 'take_over', by: 'sales mailbox', reason: 'a colleague replied by hand' });
+    }
+  }
+  return n;
+}
+
 function extractGmailBody(payload) {
   const walk = p => {
     if (!p) return '';
@@ -1685,6 +1792,10 @@ async function pollSalesEmailbox({ dryRun = false, maxMessages = 40 } = {}) {
     list = await res.json();
   } catch (e) { out.errors.push('list: ' + e.message); await pollLog(out, dryRun); return out; }
 
+  if (!dryRun) {
+    // First, so that the agent never answers somebody a colleague has just answered.
+    try { out.sent_by_hand = await recordSentByHand(tok.access_token, user); } catch (e) { out.errors.push('sent mail: ' + e.message); }
+  }
   const msgRefs = list.messages || [];
   out.listed = msgRefs.length;
   const sample = (subject, from, decision) => { if (out.samples.length < 12) out.samples.push({ subject: (subject || '(no subject)').slice(0, 60), from: from || '?', decision }); };
@@ -1708,6 +1819,8 @@ async function pollSalesEmailbox({ dryRun = false, maxMessages = 40 } = {}) {
       const from = parseFromHeader(gmailHeader(msg.payload, 'From'));
       const replyTo = parseFromHeader(gmailHeader(msg.payload, 'Reply-To'));
       const body = extractGmailBody(msg.payload) || msg.snippet || '';
+      const auto = isAutoReply(msg.payload, subject);
+      const authentic = senderAuthenticated(msg.payload);
 
       // REPLY DETECTION — runs BEFORE the subject filter, because a known buyer
       // replying is always relevant whatever the subject line reads. Matches on the
@@ -1721,7 +1834,8 @@ async function pollSalesEmailbox({ dryRun = false, maxMessages = 40 } = {}) {
       const replyInquiryId = await matchReplyInquiry(candidateEmails, threadId);
       if (replyInquiryId) {
         if (dryRun) { out.replies_routed++; sample(subject, candidateEmails[0] || from.email, 'reply(dry)'); continue; }
-        await processInboundReply(replyInquiryId, `Subject: ${subject}\n\n${body}`, { messageId: gmailId });
+        if (authentic) await confirmSender(replyInquiryId, from.email);
+        await processInboundReply(replyInquiryId, `Subject: ${subject}\n\n${body}`, { messageId: gmailId, autoReply: auto });
         await query(`UPDATE processed_emails SET inquiry_id=$1 WHERE id=$2`, [replyInquiryId, gmailId]).catch(() => {});
         out.replies_routed++; sample(subject, candidateEmails[0] || from.email, 'reply');
         await markGmailRead(user, gmailId, tok.access_token, dryRun);
@@ -1774,6 +1888,11 @@ Set "is_inquiry": false ONLY if this is clearly NOT a buyer inquiry (newsletter,
               cas: data.cas_number || null, gmail_thread_id: threadId, summary: data.message || null,
               task: `Read the supplier's reply from ${from.email}${data.molecule_name ? ` about ${data.molecule_name}` : ''} and record its terms.` } });
         }
+        if (!dryRun) {
+          const danger = CONVERSATION.inboundAlarm(`${subject}\n${body}`);
+          await CONVERSATION.record({ direction: 'in', kind: 'supplier_message', counterparty: from.email, subject, excerpt: CONVERSATION.newWords(body), actor: from.email, sourceRef: `mail:${gmailId}` });
+          if (danger && danger.urgent) await CONVERSATION.record({ direction: 'control', kind: danger.kind, counterparty: from.email, subject, excerpt: `Matched "${danger.matched}" in a supplier's message. Nothing was acted on.`, actor: AGENT, sourceRef: `alarm:${gmailId}` });
+        }
         out.supplier_replies += 1; sample(subject, from.email, 'supplier');
         continue;
       }
@@ -1788,7 +1907,8 @@ Set "is_inquiry": false ONLY if this is clearly NOT a buyer inquiry (newsletter,
         [buyerEmail])).rows[0];
       if (openByBuyer) {
         if (dryRun) { out.replies_routed++; sample(subject, buyerEmail, 'reply(dry)'); continue; }
-        await processInboundReply(openByBuyer.id, `Subject: ${subject}\n\n${body}`, { messageId: gmailId });
+        if (authentic) await confirmSender(openByBuyer.id, from.email);
+        await processInboundReply(openByBuyer.id, `Subject: ${subject}\n\n${body}`, { messageId: gmailId, autoReply: auto });
         await query(`UPDATE processed_emails SET inquiry_id=$1 WHERE id=$2`, [openByBuyer.id, gmailId]).catch(() => {});
         out.replies_routed++; sample(subject, buyerEmail, 'reply');
         await markGmailRead(user, gmailId, tok.access_token, dryRun);
@@ -1814,6 +1934,8 @@ Set "is_inquiry": false ONLY if this is clearly NOT a buyer inquiry (newsletter,
         intended_use: data.intended_use || null,
         country: data.country || null,
         message: data.message || body.slice(0, 500),
+        full_text: body,
+        sender_confirmed: !isRelay && authentic && buyerEmail === String(from.email || '').toLowerCase(),
         source: 'email',
       });
       await query(`UPDATE processed_emails SET inquiry_id=$1 WHERE id=$2`, [inquiryId, gmailId]).catch(() => {});
@@ -2339,6 +2461,7 @@ module.exports = {
   authoritativeCas, renderEmail, buildSpecsTable, productTypeLabelFor, recordDocumentedCost,
   // S2: the approval boundary. sendAndLog PREPARES and returns { ok:false, prepared:true };
   // releaseQuote and sendApprovedBuyerEmail are the only functions here that can reach a buyer.
+  sendTemplate, senderAuthenticated, isAutoReply, recordSentByHand,
   sendAndLog, buildBuyerEmail, sendApprovedBuyerEmail, releaseQuote, prepareReviewedReply,
   recordDeliveredBuyerEmail, buyerEmailContext, accountableSignatory,
   quoteTerms, currentQuoteCommercial, cardPaymentLinksEnabled,
