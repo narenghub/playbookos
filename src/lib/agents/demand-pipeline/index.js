@@ -89,10 +89,8 @@ function costOf(usage) {
 async function stopAffecting(deps, { consequential = true } = {}) {
   // consequential defaults TRUE here, unlike the read-mostly employee: every path in
   // this module either spends money or writes a real person into the CRM.
-  return autonomy.checkStopped(
-    [{ scope_type: 'agent', scope_key: AGENT }, { scope_type: 'workflow', scope_key: WORKFLOW }],
-    { consequential, deps }
-  );
+  // An OBJECT keyed by scope type. An array never matched an agent or workflow stop (2026-12-23).
+  return autonomy.checkStopped({ agent: AGENT, workflow: WORKFLOW }, { consequential, deps });
 }
 
 // Discovered studies that are worth contact research and have had none.
