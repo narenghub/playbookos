@@ -186,7 +186,7 @@ async function main() {
     if (bal && bal.balanceCents === 0) ok('nothing outstanding on a fully paid order');
     else bad(`balance after full payment reads ${JSON.stringify(bal)}`);
 
-    const rev = await require('../src/lib/office/commercial-records').revenueRecognised(ctx, {}, deps);
+    const rev = await require('../src/lib/office/commercial-records').cashCollected(ctx, {}, deps);
     if (rev.collected_cents === 2500000) ok(`revenue now reports COLLECTED cash: ${rev.collected_cents} cents`);
     else bad(`revenue reads ${JSON.stringify(rev)}`);
   }
