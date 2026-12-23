@@ -126,7 +126,8 @@ async function main() {
   let polled = null;
   const poll = async () => { polled = null; await withAlerts('hourly-45-inquiry-poll', async () => { polled = await IA.pollSalesEmailbox(); })(); return polled; };
   const inq = async (e = 'one@first-lab.example') => (await rows('SELECT * FROM inquiries WHERE buyer_email=$1', [e]));
-  const approvals = async (id) => rows(`SELECT * FROM office_approvals WHERE action_payload->>'inquiry_id'=$1 ORDER BY created_at`, [id]);
+  const approvals = async (id) => (await scope.approvalsForReview(ctx, { statuses: ['pending', 'approved', 'rejected'] }, { query: q }))
+    .filter((a) => a.action_payload.inquiry_id === id);
   const check = (c, good, wrong) => (c ? ok(good) : bad(`${good} :: ${typeof wrong === 'string' ? wrong : JSON.stringify(wrong)}`.slice(0, 600)));
 
   // 1. Two storefront alerts arrive in the same minute. The scheduled job reads them under the HOLD.

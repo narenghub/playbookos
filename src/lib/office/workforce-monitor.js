@@ -85,10 +85,15 @@ async function workforce(ctx, { query = require('../db').query, now = Date.now()
         FROM inquiries i JOIN inquiry_messages m ON m.inquiry_id = i.id AND m.direction = '${dir}'
        WHERE ${GENUINE} AND i.created_at::timestamptz > NOW() - INTERVAL '30 days'
        GROUP BY i.id, i.created_at) t`);
-  const quotes = (status) => n(`SELECT COUNT(DISTINCT a.action_payload->>'inquiry_id')::int n FROM office_approvals a
-      JOIN inquiries i ON i.id = a.action_payload->>'inquiry_id'
-     WHERE a.company_id=$1 AND a.action_kind='buyer_email' AND a.action_payload->'commercial'->>'quote_ref' IS NOT NULL
-       AND ${GENUINE} AND ${status}`, [co]);
+  // Quotations come from the approval kernel through its accessor, then match against genuine buyers.
+  let held; let external;
+  try {
+    held = await require('./scope').approvalsForReview(ctx, { statuses: ['pending', 'approved', 'rejected', 'expired', 'superseded'] }, { query });
+    external = new Set((await query(`SELECT i.id FROM inquiries i WHERE ${GENUINE} AND i.quote_ref IS NOT NULL`)).rows.map((r) => r.id));
+  } catch (e) { held = e; }
+  const quotes = (test) => (held instanceof Error ? { state: 'unreadable', detail: held.message }
+    : counted(new Set(held.filter((a) => a.action_kind === 'buyer_email' && ((a.action_payload || {}).commercial || {}).quote_ref
+      && external.has(a.action_payload.inquiry_id) && test(a)).map((a) => a.action_payload.inquiry_id)).size));
   const sent = await n(`SELECT COUNT(*)::int n FROM inquiries i WHERE ${GENUINE} AND i.quote_ref IS NOT NULL
      AND i.status IN ('quote_sent','negotiating','accepted','payment_pending','payment_received','in_production','shipped','completed')`);
   const accepted = await n(`SELECT COUNT(*)::int n FROM inquiries i WHERE ${GENUINE} AND i.accepted_at IS NOT NULL`);
@@ -98,8 +103,8 @@ async function workforce(ctx, { query = require('../db').query, now = Date.now()
     // Qualified: a named product and quantity, and the buyer's details given. Not the same as approved.
     qualified_leads: await n(`SELECT COUNT(*)::int n FROM inquiries i WHERE ${GENUINE} AND i.molecule_name IS NOT NULL
        AND i.quantity_requested > 0 AND i.kyb_status IN ('provided','passed') AND i.status <> 'closed'`),
-    quotations_prepared: await quotes('TRUE'),
-    quotations_awaiting_decision: await quotes(`a.status='pending'`),
+    quotations_prepared: quotes(() => true),
+    quotations_awaiting_decision: quotes((a) => a.status === 'pending'),
     quotations_sent: sent,
     quotations_accepted: accepted,
     conversion_pct: sent.value ? counted(Math.round(((accepted.value || 0) / sent.value) * 1000) / 10)
@@ -114,7 +119,7 @@ async function workforce(ctx, { query = require('../db').query, now = Date.now()
   out.waiting = {
     supplier_replies_to_read: await n(`SELECT COUNT(*)::int n FROM approval_queue WHERE status='pending' AND action_type='supplier_reply_received'`),
     sourcing_for_buyers: await n(`SELECT COUNT(*)::int n FROM approval_queue WHERE status='pending' AND action_type='source_for_inquiry'`),
-    founder_approvals: await n(`SELECT COUNT(*)::int n FROM office_approvals WHERE company_id=$1 AND status='pending'`, [co]),
+    founder_approvals: held instanceof Error ? { state: 'unreadable', detail: held.message } : counted(held.filter((a) => a.status === 'pending').length),
     other_proposals: await n(`SELECT COUNT(*)::int n FROM approval_queue WHERE status='pending' AND action_type NOT IN ('source_for_inquiry','supplier_reply_received')`),
   };
   return out;
