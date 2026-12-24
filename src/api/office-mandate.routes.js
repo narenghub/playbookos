@@ -2256,7 +2256,14 @@ router.get('/office/commercial/finance', authMiddleware, adminOnly, async (req, 
     }
   };
 
-  await read('revenue', () => REC.revenueRecognised(ctx, {}, { query }));
+  // CASH COLLECTED and RECOGNISED REVENUE are reported as the two different things they are.
+  // This key was `revenue` and called `revenueRecognised`, which sums payments — so the route
+  // presented cash receipts under the name of an accounting concept nobody had defined. The figure
+  // was right; the label was not. `recognised_revenue` now reports itself as unavailable, with what
+  // establishing it would take, rather than resolving to a number that looks recognised and isn't.
+  await read('cash_collected', () => REC.cashCollected(ctx, {}, { query }));
+  await read('cash_collected_by_currency', () => REC.collectedByCurrency(ctx, {}, { query }));
+  await read('recognised_revenue', () => REC.revenueRecognised(ctx, {}, { query }));
   await read('outstanding', () => REC.outstandingInvoices(ctx, { limit: 100 }, { query }));
   // Through the accessors, not inline SQL. A query written here and re-copied into a checker is two
   // copies, and the checker then proves nothing about the one that serves this route.
@@ -2266,9 +2273,16 @@ router.get('/office/commercial/finance', authMiddleware, adminOnly, async (req, 
 
   // Stated rather than implied: a founder reading a revenue figure should be told what it counts.
   out.basis = {
-    revenue: 'Money COLLECTED — the sum of recorded payments against paid invoices. It is not the '
-      + 'sum of orders entered, and not orders.payment_confirmed, which is a boolean with no '
-      + 'amount, date, method or reference behind it.',
+    cash_collected: 'Money COLLECTED — the sum of recorded payments against paid invoices. It is '
+      + 'NOT recognised revenue, not the sum of orders entered, and not orders.payment_confirmed, '
+      + 'which is a boolean with no amount, date, method or reference behind it.',
+    recognised_revenue: 'Reported as UNAVAILABLE, deliberately. Recognition follows a satisfied '
+      + 'performance obligation, which differs by business model, and no transaction recognises on '
+      + 'the date its cash arrives. Delivery alone does not establish it either, so no figure is '
+      + 'derived rather than presenting one that looks recognised and is not.',
+    currency: 'Reported per currency. No conversion is applied anywhere: a rate needs a date and a '
+      + 'published source, and the combined total is withdrawn when more than one currency is '
+      + 'present rather than shown with a footnote.',
     paid_status: 'Derived from the sum of an invoice\'s payments, never written by hand. An '
       + 'invoice reads paid only when its payments reach its total.',
     amounts: 'Integer cents, as stored.',

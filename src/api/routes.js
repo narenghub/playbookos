@@ -2504,11 +2504,24 @@ router.put('/inquiry/pricing/:id', authMiddleware, adminOnly, async (req, res) =
     for (const f of ['price_per_kg_usd', 'min_quantity_g', 'lead_time_days', 'sample_price_usd', 'purity', 'regulatory_status', 'notes']) if (b[f] !== undefined) push(f, b[f]);
     for (const f of ['gmp_certified', 'dmf_available', 'coa_available', 'sds_available', 'sample_available', 'active']) if (b[f] !== undefined) push(f, b[f] ? 1 : 0);
     if (!sets.length) return res.status(400).json({ error: 'nothing to update' });
+    // Changing a price withdraws its verification: the person verified the old figure.
+    if (b.price_per_kg_usd !== undefined) sets.push('verified_by=NULL', 'verified_at=NULL');
     sets.push('updated_at=NOW()'); params.push(req.params.id);
     const r = await query(`UPDATE molecule_pricing SET ${sets.join(', ')} WHERE id=$${params.length}`, params);
     if (!r.rowCount) return res.status(404).json({ error: 'not found' });
     res.json({ success: true });
   } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// PROCUREMENT → QUOTATION. A named person records the documented cost for THIS enquiry, and the
+// waiting quotation is prepared at once, with nobody carrying it across. Prepares; never sends.
+router.post('/inquiry/:id/documented-cost', authMiddleware, adminOnly, async (req, res) => {
+  try {
+    const { recordDocumentedCost } = require('../lib/agents/inquiry-agent');
+    const r = await recordDocumentedCost(req.params.id, req.body || {}, { by: req.user && (req.user.email || req.user.id) });
+    if (r.status) return res.status(r.status).json({ error: r.error });
+    return res.status(r.quotation.prepared ? 202 : 200).json({ success: true, sent: false, ...r });
+  } catch (e) { return res.status(500).json({ error: e.message }); }
 });
 
 router.get('/inquiry', authMiddleware, requireAnyTier('sales', 'revenue'), async (req, res) => {
@@ -2610,7 +2623,7 @@ router.put('/inquiry/:id', authMiddleware, requireAnyTier('sales', 'revenue'), a
   try {
     const b = req.body || {}, sets = [], params = [];
     const push = (c, v) => { params.push(v); sets.push(`${c}=$${params.length}`); };
-    if (b.status !== undefined && ['new', 'in_conversation', 'kyb_pending', 'kyb_passed', 'quote_sent', 'negotiating', 'accepted', 'payment_pending', 'payment_received', 'in_production', 'shipped', 'completed', 'order_placed', 'human_requested', 'closed'].includes(b.status)) push('status', b.status);
+    if (b.status !== undefined && ['new', 'in_conversation', 'kyb_pending', 'kyb_provided', 'kyb_passed', 'quote_sent', 'negotiating', 'accepted', 'payment_pending', 'payment_received', 'in_production', 'shipped', 'completed', 'order_placed', 'human_requested', 'closed'].includes(b.status)) push('status', b.status);
     if (b.assigned_to_user_id !== undefined) push('assigned_to_user_id', b.assigned_to_user_id || null);
     if (b.order_value_usd !== undefined) push('order_value_usd', Number(b.order_value_usd) || 0);
     if (b.notes !== undefined) push('intended_use', String(b.notes).slice(0, 500)); // notes stored on intended_use if no dedicated col

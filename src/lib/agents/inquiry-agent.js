@@ -13,8 +13,10 @@ const APPROVAL = require('./buyer-email-approval');
 // Identity and price confidence, settled before an approval can exist. An approver reading an
 // email cannot see that its price came from another substance.
 const QUOTE_IDENTITY = require('./quote-identity');
+const QUOTE_EVIDENCE = require('./quote-evidence');
+const { unverifiedClaim } = require('./inquiry-triage');
 const { sendWhatsApp } = require('../whatsapp');
-const { logAgentActivity, parseClaudeJSON, extractClaudeText } = require('../agent-core');
+const { logAgentActivity, parseClaudeJSON, extractClaudeText, enqueueApproval } = require('../agent-core');
 const { getGoogleAccessToken: getGoogleToken, SCOPES } = require('../google-auth');
 const { classifyInquirySpam } = require('./inquiry-spam');
 // The repository's own CAS checksum validator. Used here to decide whether a registry number may
@@ -450,7 +452,7 @@ async function accountableSignatory() {
 // THAT IS THE INTENDED DEPLOYED STATE. Shipping this code does not start anything: it makes
 // autonomous buyer email unsendable until a human both creates the objective and approves each
 // message. Deploying it while the external-email HOLD stands changes nothing about what leaves.
-async function buyerEmailContext(deps = {}) {
+async function buyerEmailContext(deps = {}, subject = '') {
   const objectiveId = process.env.BUYER_EMAIL_OBJECTIVE_ID;
   if (!objectiveId) {
     return { ok: false, reason: 'no_objective_configured',
@@ -470,7 +472,9 @@ async function buyerEmailContext(deps = {}) {
       // Per FIRING, not per day. The default objective key is a day slot, which would give this
       // agent one run every 24 hours and refuse every later cycle — and a refused context here
       // means a buyer never hears back, which is a failure dressed as safety.
-      intentKey: cronIntentKey('inquiry-buyer-email', new Date()),
+      // And per LETTER: the minute slot alone was shared by every buyer, so of two enquiries read in
+      // the same minute the second was refused as a duplicate and that buyer got no reply at all.
+      intentKey: `${cronIntentKey('inquiry-buyer-email', new Date())}${subject ? `:${subject}` : ''}`,
     }, deps);
     if (begun.duplicate || !begun.runId) {
       return { ok: false, reason: 'run_not_created',
@@ -518,6 +522,16 @@ async function buildBuyerEmail(inquiry, { subject, body, cc, specsTable = '', pr
 async function sendAndLog(inquiry, { subject, body, cc, specsTable = '', productTypeLabel, controlled, ctaLabel, ctaUrl, commercial = {}, reason = null, ctx: suppliedCtx = null } = {}, deps = {}) {
   const built = await buildBuyerEmail(inquiry, { subject, body, cc, specsTable, productTypeLabel, controlled, ctaLabel, ctaUrl });
 
+  // ── NO LETTER ASSERTS A STATUS NOBODY HAS VERIFIED ──────────────────────
+  //
+  // The same check the mailbox drafts use, at the one place every buyer letter passes. On 23 Dec
+  // 2026 a pending letter still claimed "GMP grade... ISO 9001 & ISO 27001 certifications".
+  const claim = unverifiedClaim(built.body);
+  if (claim) {
+    console.error(`[buyer-email] inquiry ${inquiry.id}: discarded, unverified claim: ${claim}`);
+    return { ok: false, prepared: false, reason: 'unverified_claim', detail: claim };
+  }
+
   const signatory = await accountableSignatory();
   if (!signatory) {
     console.error(`[buyer-email] inquiry ${inquiry.id}: no active accountable signatory could be `
@@ -527,7 +541,8 @@ async function sendAndLog(inquiry, { subject, body, cc, specsTable = '', product
 
   let ctx = suppliedCtx;
   if (!ctx) {
-    const c = await buyerEmailContext(deps);
+    const letter = crypto.createHash('sha256').update(`${built.subject}\n${built.body}`).digest('hex').slice(0, 12);
+    const c = await buyerEmailContext(deps, `${inquiry.id}:${letter}`);
     if (!c.ok) {
       console.warn(`[buyer-email] inquiry ${inquiry.id}: ${c.reason} — ${c.detail}. Nothing prepared, nothing sent.`);
       return { ok: false, prepared: false, reason: c.reason, detail: c.detail };
@@ -572,7 +587,7 @@ async function sendApprovedBuyerEmail({ approvalId, releasedBy, currentCommercia
 
   let ctx = suppliedCtx;
   if (!ctx) {
-    const c = await buyerEmailContext(deps);
+    const c = await buyerEmailContext(deps, `release:${approvalId}`);
     if (!c.ok) return { ok: false, reason: c.reason, detail: c.detail };
     ctx = c.ctx;
   }
@@ -970,12 +985,10 @@ async function processInboundReply(inquiryId, emailText, { dryRun = false, messa
   const pricing = await findPricing(inq.molecule_name, inq.cas_number);
   const isResearch = productType(pricing, inq.molecule_name) === 'research_chemical';
   const ptl = labelFor(pricing, isResearch);
-  const kybDone = inq.kyb_status === 'passed';
+  const kybDone = ['passed', 'provided'].includes(inq.kyb_status);
   const supplyLine = isResearch
-    ? `We supply this as a RESEARCH CHEMICAL (research-use-only, non-GMP)${pricing ? `, ${pricing.purity || '98%+'} purity, COA + SDS, price starting ~$${pricing.price_per_kg_usd}/kg, lead ${pricing.lead_time_days}d` : ', COA + SDS available'}. Do NOT reference GMP/DMF/CEP for this product.`
-    : (pricing
-      ? `VERIFIED FACTS (staff-entered pricing): ${pricing.gmp_certified ? 'GMP grade' : 'grade to be confirmed — do not say GMP'}, price starting ~$${pricing.price_per_kg_usd}/kg, lead ${pricing.lead_time_days}d, DMF ${pricing.dmf_available ? 'available' : 'on request'}.`
-      : 'VERIFIED FACTS: none. Sourcing, grade, GMP status, documentation, price and lead time are NOT confirmed — do not state any of them; say they will be confirmed with the formal quotation.');
+    ? 'This is a RESEARCH CHEMICAL (research use only). VERIFIED FACTS: none. Do not state purity, stock, documents, price or lead time; say they will be confirmed with the formal quotation.'
+    : 'VERIFIED FACTS: none. Sourcing, grade, GMP status, documentation, price and lead time are NOT confirmed — do not state any of them; say they will be confirmed with the formal quotation.';
   const { data } = await callClaude(
     `You are ${REP_NAME}, ${REP_TITLE} at Abiozen, handling an email inquiry for ${moleculeLabel(inq.molecule_name) || 'an unnamed API (the buyer never said which molecule)'} with a ${isResearch ? 'research/academic' : 'pharma procurement'} buyer. Decide the next step from the thread and their latest reply.
 
@@ -1015,7 +1028,10 @@ Return ONLY JSON:
   } else if (intent === 'kyb_provided' || intent === 'ready_for_quote') {
     const k = data?.kyb || {};
     await query(
-      `UPDATE inquiries SET kyb_status='passed', status='kyb_passed', updated_at=NOW(),
+      // 'provided', not 'passed'. A model reading the buyer's own words cannot approve the buyer
+      // (founder, 21 Dec 2026: AI buyer approvals are suggestions until a person reviews them).
+      `UPDATE inquiries SET kyb_status=CASE WHEN kyb_status='passed' THEN 'passed' ELSE 'provided' END,
+         status='kyb_provided', updated_at=NOW(),
          buyer_company=COALESCE(NULLIF($2,''), buyer_company),
          country=COALESCE(NULLIF($3,''), country),
          intended_use=COALESCE(NULLIF($4,''), intended_use)
@@ -1059,6 +1075,12 @@ async function handleNegotiation(inquiryId, text) {
   const qtyStr = inq.quantity_requested ? `${inq.quantity_requested}${inq.quantity_unit}` : 'your quantity';
   const newUnit = quote ? Math.round(quote.unit_price_usd * (1 - discountPct / 100)) : null;
   const newTotal = quote ? Math.round(quote.total_price_usd * (1 - discountPct / 100)) : null;
+  // An automatic discount may not break the margin floor, and without documented cost nobody knows.
+  const evidence = QUOTE_EVIDENCE.assessQuoteEvidence({ pricing, qtyKg: quote && quote.quantity_kg, total: newTotal });
+  if (!evidence.ok) {
+    await escalateToHuman(inquiryId, `buyer asked for a lower price; no automatic offer: ${evidence.detail}`);
+    return { action: 'escalated' };
+  }
   const body = `Hi ${inq.buyer_name || 'there'},\n\nI understand — let me see what I can do. For your quantity of ${qtyStr}, I can offer a ${discountPct}% discount${newUnit ? ` (bringing it to $${newUnit.toLocaleString()}/kg, roughly $${newTotal.toLocaleString()} all-in)` : ''} if you can confirm the order within 7 days. Does that work for you?\n\nI'd genuinely like to make this happen — just say the word and I'll lock it in.\n\nWarm regards,\n${REP_NAME}`;
   await sendAndLog(inq, { subject: inquirySubject(inq), body, productTypeLabel: ptl });
   if (newTotal) await query(`UPDATE inquiries SET order_value_usd=$2 WHERE id=$1`, [inquiryId, newTotal + 0]).catch(() => {});
@@ -1189,6 +1211,9 @@ async function currentQuoteCommercial(frozen = {}, inquiryId, { now = new Date()
   const identity = QUOTE_IDENTITY.assessQuoteIdentity({ inquiry: inq, pricing });
   if (!identity.ok) return { ok: false, reason: `identity_${identity.reason}`, detail: identity.detail };
   const t = quoteTerms(inq, pricing);
+  // Asked again at release: a cost can be withdrawn, or rise, after the decision.
+  const evidence = QUOTE_EVIDENCE.assessQuoteEvidence({ pricing, qtyKg: t.qtyKg, total: t.total });
+  if (!evidence.ok) return { ok: false, reason: evidence.reason, detail: evidence.detail };
   const isResearch = productType(pricing, inq.molecule_name) === 'research_chemical';
   return { ok: true, commercial: {
     product_name: inq.molecule_name || null,
@@ -1202,6 +1227,89 @@ async function currentQuoteCommercial(frozen = {}, inquiryId, { now = new Date()
     quote_ref: frozen.quote_ref ?? null,
     incoterms: null,
   } };
+}
+
+// ── INQUIRY → PROCUREMENT, WITHOUT ANYBODY CARRYING IT ───────────────────────
+//
+// A quotation that cannot be priced is work for procurement, not a dead end. One pending item per
+// enquiry, however many times the quotation is retried.
+async function blockForSourcing(inq, { reason, detail }) {
+  console.warn(`[quote] inquiry ${inq.id} BLOCKED (${reason}): ${detail}`);
+  await query(`UPDATE inquiries SET status='quote_blocked', updated_at=NOW() WHERE id=$1`, [inq.id]).catch(() => {});
+  let task = null;
+  try {
+    task = await enqueueApproval({
+      agent_name: AGENT, action_type: 'source_for_inquiry', priority: 'HIGH',
+      subject_key: `inquiry:${inq.id}`,
+      action_payload: { inquiry_id: inq.id, molecule: inq.molecule_name, cas: inq.cas_number,
+        quantity: inq.quantity_requested, unit: inq.quantity_unit, buyer_company: inq.buyer_company,
+        blocked_reason: reason,
+        task: `Get a documented total cost for ${inq.molecule_name || 'the requested product'}, `
+          + `${inq.quantity_requested || '?'} ${inq.quantity_unit || ''}, for a waiting buyer. ${detail}.` },
+    });
+  } catch (e) { console.error(`[quote] inquiry ${inq.id}: sourcing request not recorded: ${e.message}`); }
+  return { error: detail, blocked_reason: reason, prepared: false, sent: false, sourcing_request_id: task };
+}
+
+/**
+ * Record what a named person documented for this enquiry's product and quantity, then carry on with
+ * the quotation. The cost is the total for that quantity: goods, freight, duty, handling, fees.
+ */
+async function recordDocumentedCost(inquiryId, body = {}, { by } = {}) {
+  const bad = (status, error) => ({ status, error });
+  if (!by) return bad(401, 'no authenticated user');
+  const inq = (await query('SELECT * FROM inquiries WHERE id=$1', [inquiryId])).rows[0];
+  if (!inq) return bad(404, 'inquiry not found');
+  const name = moleculeLabel(inq.molecule_name);
+  if (!name) return bad(409, 'the enquiry names no product');
+  const qty = Number(inq.quantity_requested);
+  if (!(qty > 0)) return bad(409, 'the enquiry states no quantity, so a cost cannot be recorded for it');
+  const cost = Number(body.documented_cost_usd);
+  const price = Number(body.price_per_kg_usd);
+  const lead = Number(body.lead_time_days);
+  const basis = String(body.cost_basis || '').trim();
+  if (!(cost > 0) || !(price > 0) || !(lead > 0)) return bad(400, 'documented_cost_usd, price_per_kg_usd and lead_time_days must be positive');
+  if (basis.length < 10) return bad(400, 'cost_basis must name the supplier quotation and the freight quotation');
+  const qtyKg = inq.quantity_unit === 'kg' ? qty : qty / 1000;
+  const row = (await query(
+    `INSERT INTO molecule_pricing (id, molecule_name, cas_number, price_per_kg_usd, lead_time_days, gmp_certified,
+       dmf_available, coa_available, sds_available, sample_available, active, documented_cost_usd,
+       documented_cost_qty_kg, cost_basis, verified_by, verified_at, created_at, updated_at)
+     VALUES ($1,$2,$3,$4,$5,0,0,0,0,0,1,$6,$7,$8,$9,NOW(),NOW(),NOW())
+     ON CONFLICT (LOWER(molecule_name)) DO UPDATE SET price_per_kg_usd=EXCLUDED.price_per_kg_usd,
+       lead_time_days=EXCLUDED.lead_time_days, documented_cost_usd=EXCLUDED.documented_cost_usd,
+       documented_cost_qty_kg=EXCLUDED.documented_cost_qty_kg, cost_basis=EXCLUDED.cost_basis,
+       verified_by=EXCLUDED.verified_by, verified_at=NOW(), active=1, updated_at=NOW()
+     RETURNING id`,
+    [crypto.randomUUID(), name, authoritativeCas(inq.cas_number), price, Math.round(lead), cost, qtyKg, basis.slice(0, 500), by])).rows[0];
+  await logAgentActivity({ agent_name: AGENT, action_type: 'documented_cost_recorded', user_id: null,
+    reasoning: `${by} recorded $${cost} for ${qtyKg} kg of ${name}: ${basis}`.slice(0, 500),
+    source_kpi: 'kpi-sg-sales', output_summary: `inquiry=${inquiryId} pricing=${row.id}` }).catch(() => {});
+  const quotation = await generateQuote(inquiryId);
+  if (quotation.prepared) {
+    await query(`UPDATE approval_queue SET status='approved', reviewed_by=$2, reviewed_at=NOW(),
+        notes='cost recorded; quotation prepared for approval'
+      WHERE status='pending' AND action_type='source_for_inquiry' AND subject_key=$1`, [`inquiry:${inquiryId}`, by]);
+  }
+  return { pricing_id: row.id, quotation };
+}
+
+// The enquiry and its quotation, on one commercial thread. Correlation only: a failure here is
+// logged and never loses the quotation.
+async function linkQuotation(inquiryId, quoteId) {
+  try {
+    const co = await require('../office/financial-ownership').resolveCompanyForAgent(AGENT, { query });
+    if (!co || !co.companyId) return;
+    const ctx = Object.freeze({ companyId: co.companyId });
+    const L = require('../office/commercial-lifecycle');
+    const at = await L.threadFor(ctx, { recordTable: 'inquiries', recordId: inquiryId }, { query });
+    const threadId = at ? at.threadId : `inquiry-${inquiryId}`;
+    for (const [stage, recordTable, recordId] of [
+      ['customer_response', 'inquiries', inquiryId], ['quotation', 'inquiry_quotes', quoteId]]) {
+      const r = await L.linkRecord(ctx, { threadId, stage, recordTable, recordId, linkedBy: AGENT }, { query });
+      if (!r.linked) console.warn(`[quote] ${stage} not linked: ${r.reason}`);
+    }
+  } catch (e) { console.warn(`[quote] thread not recorded for ${inquiryId}: ${e.message}`); }
 }
 
 async function generateQuote(inquiryId) {
@@ -1222,13 +1330,12 @@ async function generateQuote(inquiryId) {
   const identity = QUOTE_IDENTITY.assessQuoteIdentity({ inquiry: inq, pricing });
   if (!identity.ok) {
     console.warn(`[quote] inquiry ${inquiryId} BLOCKED (${identity.reason}): ${identity.detail}`);
-    await query(`UPDATE inquiries SET status='quote_blocked', updated_at=NOW() WHERE id=$1`,
-      [inquiryId]).catch(() => {});
-    return { error: identity.detail, blocked_reason: identity.reason,
-      identity_unresolved: true, prepared: false, sent: false };
+    return { ...(await blockForSourcing(inq, identity)), identity_unresolved: true };
   }
 
   const { qtyKg, mult, tier, needsApproval, unitPrice, total } = quoteTerms(inq, pricing);
+  const evidence = QUOTE_EVIDENCE.assessQuoteEvidence({ pricing, qtyKg, total });
+  if (!evidence.ok) return blockForSourcing(inq, evidence);
   const validUntil = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
 
   // The quote is a commercial record whose cas_number feeds the customer-visible document, so a
@@ -1252,8 +1359,11 @@ async function generateQuote(inquiryId) {
   const isResearch = productType(pricing, inq.molecule_name) === 'research_chemical';
   const controlled = !!pricing.controlled_substance;
   const ref = inq.quote_ref || quoteRef(inquiryId);
-  const gradeLabel = isResearch ? `research grade, ${pricing.purity || '98%+'}` : 'GMP grade';
-  const docsLine = isResearch ? 'COA + SDS' : `COA + GMP cert (DMF/CEP ${pricing.dmf_available ? 'available' : 'on request'})`;
+  // The GMP, DMF and purity columns are seed defaults, not documents. A quotation states what the
+  // batch documents will establish, never that they already have.
+  const gradeLabel = isResearch ? 'Research use only' : 'As stated on the batch certificate of analysis';
+  const docsLine = 'Batch certificate of analysis and SDS, supplied for the lot shipped';
+  const purityLabel = 'As stated on the batch certificate of analysis';
   const discountNote = mult < 1 ? `A ${Math.round((1 - mult) * 100)}% quantity discount is already reflected in the unit price at your volume.` : (tier === 'sample' ? 'This reflects our small-quantity / evaluation rate.' : 'Volume discounts apply on larger quantities.');
   // The signature on the most consequential document this agent produces. It read 'Sarah Chen,
   // Business Development Manager' — an invented employee signing a priced commercial offer. The
@@ -1263,10 +1373,10 @@ async function generateQuote(inquiryId) {
 
 Quote reference: ${ref}
 Buyer: ${inq.buyer_name || 'there'} at ${inq.buyer_company || 'your organization'}
-Molecule: ${inq.molecule_name} (CAS ${quoteCas || 'to confirm'}), ${gradeLabel}
+Molecule: ${inq.molecule_name} (CAS ${quoteCas || 'to confirm'})
 Quantity ${qtyKg} kg · Unit price $${unitPrice.toLocaleString()}/kg · Total $${total.toLocaleString()} (shipping TBD by destination) · Lead time ${pricing.lead_time_days} days · Valid until ${validUntil} (30 days)
 Pricing note: ${discountNote}
-${isResearch ? 'RESEARCH CHEMICAL (research-use-only) — do NOT reference GMP, DMF, CEP or ICH.' : 'GMP API — referencing GMP documentation and DMF/CEP is appropriate.'}
+${isResearch ? 'RESEARCH CHEMICAL (research-use-only).' : ''} Do NOT reference GMP, DMF, CEP, ICH, certification, purity or stock.
 
 Write a concise, confident cover note (130-170 words) that: greets the buyer by name; presents quote ${ref} and points to the specification table below; notes the quantity discount reflected in the price; states the quote is valid 30 days (until ${validUntil}); states payment terms (50% advance, 50% before shipment) and that shipping is quoted separately by destination; includes this exact payment line: "Secure online payment link will be provided upon acceptance." (do NOT include any bank, account, routing, or SWIFT numbers); and gives a clear, simple ACCEPTANCE INSTRUCTION: to accept this quotation and proceed, simply reply to this email with the single word "ACCEPTED".
 ${VOICE}
@@ -1277,7 +1387,7 @@ ${signatory}`;
   const body = text || `Dear ${inq.buyer_name || 'Buyer'},\n\nPlease find quotation ${ref} for ${inq.molecule_name} (${qtyKg} kg) in the specification table below — valid 30 days (until ${validUntil}). ${discountNote} Payment terms: 50% advance, 50% before shipment; shipping is quoted separately by destination. Secure online payment link will be provided upon acceptance.\n\nTo accept this quotation and proceed, simply reply with the word "ACCEPTED".\n\n${signatory}`;
   const specsTable = buildSpecsTable({
     molecule: inq.molecule_name, cas: quoteCas, grade: gradeLabel,
-    purity: pricing.purity || '98%+', quantity: `${qtyKg} kg`, unitPrice,
+    purity: purityLabel, quantity: `${qtyKg} kg`, unitPrice,
     leadTime: pricing.lead_time_days, docs: docsLine, total,
   });
   const subject = `Quotation ${ref} — ${inq.molecule_name} (${qtyKg}kg) | Abiozen LLC`;
@@ -1322,7 +1432,15 @@ ${signatory}`;
       // corroborate" is information a decision deserves.
       + (identity.confidence.length
         ? `\n\nNot established: ${identity.confidence.join('; ')}.`
-        : '') });
+        : '')
+      + `\n\nMargin ${(evidence.margin * 100).toFixed(1)}% on a documented cost of `
+      + `$${evidence.cost.toLocaleString()} (${evidence.basis}; verified by ${evidence.verifiedBy}). `
+      + 'Shipping to the buyer is quoted separately.'
+      + (inq.kyb_status === 'passed' ? ''
+        : `\n\nThe buyer's details were given by the buyer and nobody has checked them: `
+          + `${inq.buyer_company || 'no company'}; ${inq.country || 'no country'}; `
+          + `${inq.intended_use || 'no intended use'}. Approving this quotation accepts them.`) });
+  await linkQuotation(inquiryId, quoteId);
 
   // ── STATUS FOLLOWS WHAT HAPPENED, NOT WHAT WAS ATTEMPTED ─────────────────
   //
@@ -1416,13 +1534,12 @@ async function handleFollowUp(inquiry) {
   let body;
   if (fu === 0) {
     body = mol
-      ? `Hi ${name}, just checking in on your inquiry for ${mol}. We have stock available this month — happy to answer any questions.`
+      ? `Hi ${name}, just checking in on your inquiry for ${mol}. If you still need it, reply with any detail you had not yet sent and we will continue with your quotation.`
       : `Hi ${name}, just checking in on your API inquiry. If you can tell me the molecule and quantity you need, I'll come back with pricing and lead time.`;
   } else if (fu === 1) {
-    const demand = await findDemand(inquiry.molecule_name, inquiry.cas_number);
-    const area = demand?.therapeutic_area ? `${demand.therapeutic_area} ` : '';
-    const peer = ({ compounding_pharmacy: 'a compounding pharmacy', research_lab: 'a research lab', generic_manufacturer: 'a generic manufacturer', university: 'a university group' })[inquiry.buyer_type] || 'a similar company';
-    body = `Hi ${name}, wanted to share that we recently helped ${peer} source ${area}APIs with 99.5% purity and 14-day delivery. Would love to do the same for ${inquiry.buyer_company || 'you'}.`;
+    // This told every buyer that "we recently helped a similar company" with 99.5% purity and
+    // 14-day delivery. No such customer existed. A follow-up states nothing that must be true.
+    body = `Hi ${name}, following up on your ${moleculePhrase(inquiry.molecule_name)} enquiry. Is this still a requirement, and has anything changed in the quantity or the date you need it?`;
   } else {
     body = `Hi ${name}, this will be my last follow-up. If you're still sourcing ${mol || 'APIs'} in the future, we're always here. Our catalog: abiozen.com`;
   }
@@ -1449,7 +1566,7 @@ async function runInquiryAgent({ dryRun = false } = {}) {
       -- a human is the most active thing in this pipeline. Omitted, they vanished from the daily
       -- summary the CEO reads, which would have under-reported the pipeline by exactly the deals
       -- S2 holds back.
-      COUNT(*) FILTER (WHERE status IN ('new','in_conversation','kyb_pending','kyb_passed','quote_sent','negotiating','human_requested','quote_awaiting_approval','quote_blocked'))::int active,
+      COUNT(*) FILTER (WHERE status IN ('new','in_conversation','kyb_pending','kyb_provided','kyb_passed','quote_sent','negotiating','human_requested','quote_awaiting_approval','quote_blocked'))::int active,
       COUNT(*) FILTER (WHERE status = 'quote_awaiting_approval')::int awaiting_approval,
       COUNT(*) FILTER (WHERE status = 'quote_blocked')::int quote_blocked,
       COUNT(*) FILTER (WHERE status='human_requested')::int escalations,
@@ -1522,7 +1639,7 @@ function parseFromHeader(v) {
 // Find the open inquiry an inbound email is a reply to: first by Gmail thread (a
 // prior processed message in the same thread already mapped to an inquiry), then
 // by From/Reply-To address matching an open inquiry's buyer_email.
-const OPEN_STATUSES = "('new','in_conversation','kyb_pending','kyb_passed','quote_sent','negotiating','accepted','payment_link_sent','payment_pending','payment_received','in_production','shipped','human_requested')";
+const OPEN_STATUSES = "('new','in_conversation','kyb_pending','kyb_provided','kyb_passed','quote_blocked','quote_awaiting_approval','quote_sent','negotiating','accepted','payment_link_sent','payment_pending','payment_received','in_production','shipped','human_requested')";
 async function matchReplyInquiry(candidateEmails, threadId) {
   if (threadId) {
     const t = (await query(
@@ -1544,7 +1661,7 @@ async function pollSalesEmailbox({ dryRun = false, maxMessages = 40 } = {}) {
   const out = {
     listed: 0, checked: 0, new_inquiries: 0, replies_routed: 0, spam_blocked: 0,
     skipped_seen: 0, skipped_subject: 0, skipped_internal: 0, skipped_no_sender: 0,
-    skipped_not_inquiry: 0, skipped_no_buyer: 0, skipped: 0, samples: [], errors: [],
+    skipped_not_inquiry: 0, skipped_no_buyer: 0, skipped: 0, supplier_replies: 0, samples: [], errors: [],
   };
   const tok = await getGoogleAccessToken();
   if (tok.error) {
@@ -1595,7 +1712,12 @@ async function pollSalesEmailbox({ dryRun = false, maxMessages = 40 } = {}) {
       // REPLY DETECTION — runs BEFORE the subject filter, because a known buyer
       // replying is always relevant whatever the subject line reads. Matches on the
       // Gmail thread, then the From / Reply-To address vs an open inquiry.
-      const candidateEmails = [from.email, replyTo.email].filter(e => e && !/@abiozen\.com$/i.test(e));
+      // OUR OWN ALERT IS NOT THE BUYER REPLYING. Since 23 Dec 2026 storefront alerts carry the
+      // customer in Reply-To so that staff can answer them; only the From address of a message can
+      // show that the buyer wrote it.
+      const ownAlert = /@abiozen\.com$/i.test(from.email || '');
+      const candidateEmails = (ownAlert ? [] : [from.email, replyTo.email])
+        .filter(e => e && !/@abiozen\.com$/i.test(e));
       const replyInquiryId = await matchReplyInquiry(candidateEmails, threadId);
       if (replyInquiryId) {
         if (dryRun) { out.replies_routed++; sample(subject, candidateEmails[0] || from.email, 'reply(dry)'); continue; }
@@ -1636,10 +1758,25 @@ Body:
 This may be a RELAYED contact-form/website email — if the From is a system address (noreply@, contact@, an abiozen.com address) or the body contains "Inquiry Type:", "Name:", "Email:" lines, the REAL buyer's name and email are IN THE BODY; extract those. Never use an @abiozen.com address as the buyer.
 
 Return ONLY JSON:
-{"is_inquiry": true, "buyer_name": "buyer's name or null", "buyer_email": "the buyer's own email (from the body for relays, else the From address); never an @abiozen.com address", "buyer_company": "company or null", "molecule_name": "the molecule/chemical/API they want, or null", "cas_number": "if stated else null", "quantity": number or null, "quantity_unit": "g|kg", "intended_use": "research|compounding|manufacturing|null", "country": "if stated else null", "message": "one-line summary of the request"}
+{"is_inquiry": true, "sender_role": "buyer|supplier|other", "buyer_name": "buyer's name or null", "buyer_email": "the buyer's own email (from the body for relays, else the From address); never an @abiozen.com address", "buyer_company": "company or null", "molecule_name": "the molecule/chemical/API they want, or null", "cas_number": "if stated else null", "quantity": number or null, "quantity_unit": "g|kg", "intended_use": "research|compounding|manufacturing|null", "country": "if stated else null", "message": "one-line summary of the request"}
+"sender_role" is "supplier" when the sender offers, quotes or can make the product FOR Abiozen, or is answering Abiozen's own request for a quotation, even if the subject says "enquiry". It is "buyer" only when they want to obtain it FROM Abiozen.
 Set "is_inquiry": false ONLY if this is clearly NOT a buyer inquiry (newsletter, auto-reply, spam, internal notice).`,
         { maxTokens: 700, json: true });
 
+      // A SUPPLIER IS NOT A BUYER. On 19 Dec 2026 our cinitapride supplier's answer was filed as a 25 kg
+      // customer enquiry, and two letters were queued thanking them for their order interest. It goes
+      // to procurement instead, once per mail thread.
+      if (data && data.sender_role === 'supplier' && !isRelay) {
+        if (!dryRun) {
+          await enqueueApproval({ agent_name: AGENT, action_type: 'supplier_reply_received', priority: 'HIGH',
+            subject_key: `mail:${threadId || gmailId}`,
+            action_payload: { from: from.email, company: data.buyer_company || null, molecule: data.molecule_name || null,
+              cas: data.cas_number || null, gmail_thread_id: threadId, summary: data.message || null,
+              task: `Read the supplier's reply from ${from.email}${data.molecule_name ? ` about ${data.molecule_name}` : ''} and record its terms.` } });
+        }
+        out.supplier_replies += 1; sample(subject, from.email, 'supplier');
+        continue;
+      }
       if (!data || data.is_inquiry === false) { out.skipped_not_inquiry++; sample(subject, from.email, 'skip:not-inquiry'); continue; }
 
       let buyerEmail = (data.buyer_email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(data.buyer_email).trim())) ? String(data.buyer_email).trim().toLowerCase() : null;
@@ -2148,7 +2285,7 @@ async function handleStripeEvent(event) {
 // and the buyer still knows nothing. blocked is weighted at ZERO — it cannot progress until a
 // person acts on it, and putting forecast on stuck work is how a pipeline stops being a forecast.
 const PIPELINE_COLS = {
-  qualifying: ['new', 'in_conversation', 'kyb_pending', 'kyb_passed'],
+  qualifying: ['new', 'in_conversation', 'kyb_pending', 'kyb_provided', 'kyb_passed'],
   awaiting_approval: ['quote_awaiting_approval'],
   blocked: ['quote_blocked'],
   quoted: ['quote_sent', 'negotiating'],
@@ -2199,7 +2336,7 @@ module.exports = {
   // Exported for the malformed-CAS safety proof, so the check exercises the SHIPPED render
   // boundaries rather than a copy of them. A test that reimplements what it tests proves nothing:
   // on 30 Oct a test of the territory grant passed by grepping the source for its own query text.
-  authoritativeCas, renderEmail, buildSpecsTable, productTypeLabelFor,
+  authoritativeCas, renderEmail, buildSpecsTable, productTypeLabelFor, recordDocumentedCost,
   // S2: the approval boundary. sendAndLog PREPARES and returns { ok:false, prepared:true };
   // releaseQuote and sendApprovedBuyerEmail are the only functions here that can reach a buyer.
   sendAndLog, buildBuyerEmail, sendApprovedBuyerEmail, releaseQuote, prepareReviewedReply,

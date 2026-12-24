@@ -97,6 +97,21 @@ router.post('/office/commercial-manager/run', authMiddleware, adminOnly, async (
   }
 });
 
+// ── THE WORKFORCE MONITOR ───────────────────────────────────────────────────
+// Agents, tasks, response times, quotations, conversion, cash and profit. Reads only.
+router.get('/office/workforce', authMiddleware, adminOnly, async (req, res) => {
+  const co = await resolveForManager(res);
+  if (!co) return;
+  try {
+    const M = require('../lib/office/workforce-monitor');
+    const w = await M.workforce(Object.freeze({ companyId: co.companyId }), { query });
+    if (String(req.query.format || '').toLowerCase() === 'text') return res.type('text/plain').send(M.render(w));
+    return res.json(w);
+  } catch (e) {
+    return res.status(500).json({ ok: false, error: e.message, code: 'workforce_failed' });
+  }
+});
+
 // ── THE BRIEFING ────────────────────────────────────────────────────────────
 router.get('/office/briefing', authMiddleware, adminOnly, async (req, res) => {
   const co = await resolveForManager(res);

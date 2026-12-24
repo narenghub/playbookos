@@ -3,6 +3,7 @@
 // high-impact actions are routed to approval_queue instead of auto-running.
 const crypto = require('crypto');
 const { query } = require('./db');
+const { subjectKey } = require('./approval-subject');
 
 // Today's date as YYYY-MM-DD in America/Chicago (the business timezone), so "today"
 // is stable for the team regardless of the server's UTC offset. en-CA → YYYY-MM-DD.
@@ -59,22 +60,31 @@ function isHighImpact({ action_type = '', action_payload = {} } = {}) {
   return false;
 }
 
-// Push an action onto the approval_queue (status 'pending'). Returns the row id.
+// Push an action onto the approval_queue (status 'pending'). Returns the row id. A subject already
+// waiting for a decision is not queued twice: the waiting row's id is returned.
 async function enqueueApproval({
   agent_name,
   action_type,
   action_payload = {},
   requested_for_user_id = null,
   priority = 'MEDIUM',
+  subject_key = undefined,
 }) {
   const id = crypto.randomUUID();
-  await query(
+  const key = subject_key !== undefined ? subject_key : subjectKey(action_type, action_payload);
+  const r = await query(
     `INSERT INTO approval_queue
-       (id, agent_name, action_type, action_payload, requested_for_user_id, status, priority, created_at)
-     VALUES ($1,$2,$3,$4,$5,'pending',$6,NOW())`,
-    [id, agent_name, action_type, JSON.stringify(action_payload), requested_for_user_id, priority]
+       (id, agent_name, action_type, action_payload, requested_for_user_id, status, priority, subject_key, created_at)
+     VALUES ($1,$2,$3,$4,$5,'pending',$6,$7,NOW())
+     ON CONFLICT (action_type, subject_key) WHERE status = 'pending' AND subject_key IS NOT NULL DO NOTHING
+     RETURNING id`,
+    [id, agent_name, action_type, JSON.stringify(action_payload), requested_for_user_id, priority, key]
   );
-  return id;
+  if (r.rows.length || !key) return id;
+  const waiting = (await query(
+    `SELECT id FROM approval_queue WHERE status='pending' AND action_type=$1 AND subject_key=$2`,
+    [action_type, key])).rows[0];
+  return waiting ? waiting.id : id;
 }
 
 // Create a daily_tasks row for a user. Returns the row id.

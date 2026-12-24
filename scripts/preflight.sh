@@ -243,6 +243,8 @@ pf_step "supersession is one transition and no wider" node scripts/check-office-
 # contains no transport, no model client and no fetch wrapper, so its consequential work CANNOT
 # terminate anywhere but a held approval. That is a property of the graph, and this walks it.
 pf_step "the Commercial Manager can reach no transport and no model client" node scripts/check-commercial-manager-isolation.js
+pf_step "the Commercial Manager works under a communication HOLD, sends nothing, and stops when told" \
+  node scripts/check-commercial-manager-under-hold-db.js
 # Every enforcement call states its cap, and the aggregate clamp cannot be defaulted away. Written
 # because `aggregateCeilingUsd(null)` returned 0 — Number(null) is 0 — so a null cap read as "spend
 # nothing" while looking like a ceiling.
@@ -1134,6 +1136,12 @@ pf_step "every lifecycle stage has a record, money is cents, and paid is derived
 pf_step "a confirmed order raises one invoice and one payment however often the webhook arrives" \
   node scripts/check-commercial-chain-db.js
 pf_step "a storefront enquiry arrives exactly once" node scripts/check-inquiry-external-ref-db.js
+pf_step "one enquiry reaches an approved quotation with no manual handoff, and nothing is sent" \
+  node scripts/check-inquiry-to-quotation-db.js
+pf_step "repeated proposals are superseded, never deleted, and can be restored" \
+  node scripts/check-supersede-duplicate-approvals-db.js
+pf_step "named records are corrected only if unchanged, with the old values logged, and can be undone" \
+  node scripts/check-correct-commercial-records-db.js
 pf_step "a quotation is released only if its live terms still match what was approved" node scripts/check-quote-release-recheck-db.js
 
 # ── THE COMMERCIAL DISCOVERY WORKER ─────────────────────────────────────────

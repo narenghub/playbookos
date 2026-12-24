@@ -260,7 +260,7 @@ async function main() {
 
   // ── 7. COLLECTIONS AND REVENUE READ FROM MONEY, NOT FROM ORDERS ──────────
   {
-    const rev = await REC.revenueRecognised(ctx, {}, deps);
+    const rev = await REC.cashCollected(ctx, {}, deps);
     if (rev.collected_cents === 450000 && rev.invoices_paid === 1) {
       ok(`revenue is what was COLLECTED: ${rev.collected_cents} cents across ${rev.invoices_paid} invoice(s)`);
     } else bad(`revenue reads ${JSON.stringify(rev)}`);

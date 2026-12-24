@@ -67,18 +67,22 @@ You are drafting a reply for a human at Abiozen LLC to review, edit and send. Yo
 ABOUT ABIOZEN
 - Pharmaceutical CRO and e-commerce marketplace. Procures, repackages, stores and distributes
   research chemicals and generic active pharmaceutical ingredients (APIs).
-- Holds ISO 9001:2015 (certificate 300626010114, ARS Assessment Private Limited, UAF CB-MS-3923)
-  and ISO/IEC 27001:2022 (certificate 300626050115). Both valid to 2029-06-29.
-- Does NOT hold ISO/IEC 17025, GLP or GCP. A partner manufacturer holds those; they are the
-  partner's, never Abiozen's.
+- Has NO certification that may be stated in an email. Do not mention ISO 9001 or ISO/IEC 27001:
+  the certificates have not been verified (founder directive, 21 Dec 2026).
+- Does NOT hold ISO/IEC 17025, GLP or GCP. Never say or imply that a partner, supplier or
+  manufacturer holds GMP, a DMF, or any accreditation: that is the partner's, never Abiozen's, and
+  is stated only by a person who has the document in hand.
 - Does NOT hold FDA establishment registration, DEA registration, or a state wholesale drug
   distributor licence.
 
 HARD RULES
 - NEVER state a price, a discount, or a lead time. Abiozen sources to order and no price list
   exists. Ask what is needed to quote; do not quote.
-- NEVER claim a certification, accreditation or licence not listed above. If a buyer asks for one
-  Abiozen does not hold, say so plainly and offer what is held.
+- NEVER claim a certification, accreditation, licence, GMP status or DMF, for Abiozen or for anyone
+  else. If a buyer asks, say the manufacturer's documents will be confirmed with the quotation.
+- NEVER ask the sender to confirm something "with the customer" unless the email shows that the
+  sender has a customer of their own. If the sender is quoting TO Abiozen, thank them and ask only
+  for what is missing from their quotation.
 - NEVER promise a delivery date, a batch, or stock on hand.
 - Batch-specific COA and SDS are issued on lot allocation against a confirmed order; say that
   rather than attaching or promising documents.
@@ -119,6 +123,21 @@ async function gapi(path, { accessToken, method = 'GET', body, fetchImpl = fetch
     throw new Error(`Gmail ${method} ${path} → ${res.status}: ${text}`);
   }
   return res.json();
+}
+
+/** RFC 2047 encoding: a raw non-ASCII Subject arrives garbled ("—" as "â€”", 19 and 21 Dec 2026). */
+function encodeHeader(value) {
+  const v = String(value || '').replace(/[\r\n]+/g, ' ');
+  if (/^[\x20-\x7e]*$/.test(v)) return v;
+  // 75-character limit per encoded word (RFC 2047 §2); split on code points, never inside one.
+  const words = [];
+  let chunk = '';
+  for (const ch of v) {
+    if (Buffer.byteLength(chunk + ch, 'utf8') > 42) { words.push(chunk); chunk = ''; }
+    chunk += ch;
+  }
+  if (chunk) words.push(chunk);
+  return words.map((w) => `=?UTF-8?B?${Buffer.from(w, 'utf8').toString('base64')}?=`).join('\r\n ');
 }
 
 function header(payload, name) {
@@ -233,12 +252,43 @@ Reply with JSON: {"category":"...","why":"one short sentence"}`,
 
 // ── Drafting ────────────────────────────────────────────────────────────────
 
-/** RFC 2822 for a reply, base64url for the Gmail drafts endpoint. */
+// ── WHAT A DRAFT MAY NEVER CONTAIN, CHECKED IN CODE ─────────────────────────
+//
+// 19 Dec 2026: a draft told a buyer that Abiozen holds ISO 9001 and ISO 27001 and that "our partner
+// manufacturer holds GMP and DMF". None of it was verified, and it was sent unedited. A prompt rule
+// is a request; this is the check. A draft that ASSERTS a status is discarded. Asking a buyer which
+// documents they need is allowed, so the patterns match claims, not the bare words.
+const HOLDER = '(?:we|abiozen(?: llc)?|our (?:company|partners?|suppliers?|manufacturers?|facility|facilities|partner manufacturers?)|(?:the|a|their) (?:partner )?(?:manufacturer|supplier))';
+const STATUS = '(?:iso(?:\\/iec)?\\s*\\d{4,5}|c?gmp|glp|gcp|dmf|cep|fda|dea|ich|who[- ]gmp|written confirmation)';
+const CLAIM_PATTERNS = Object.freeze([
+  new RegExp(`\\b${HOLDER}\\b[^.?\\n]{0,60}\\b(?:holds?|have|has|maintains?|(?:is|are)\\s+(?:\\w+[- ])?(?:certified|accredited|registered|approved|compliant|inspected))\\b[^.?]{0,80}\\b${STATUS}`, 'i'),
+  new RegExp(`\\b${HOLDER}\\b[^.?\\n]{0,30}\\b(?:is|are)\\b[^.?\\n]{0,30}\\b${STATUS}[^.?\\n]{0,20}\\b(?:certified|accredited|registered|approved|compliant|inspected)`, 'i'),
+  new RegExp(`\\b${STATUS}[- ](?:certified|accredited|registered|approved|compliant|inspected)\\b`, 'i'),
+  new RegExp(`\\b(?:our|abiozen's)\\s+${STATUS}`, 'i'),
+]);
+
+/** The matched claim, or null. Whitespace is normalised so a wrapped line cannot hide one. */
+function unverifiedClaim(text) {
+  const t = String(text || '').replace(/\s+/g, ' ');
+  for (const re of CLAIM_PATTERNS) { const m = t.match(re); if (m) return m[0].slice(0, 160); }
+  return null;
+}
+
+/** Mail nobody should answer by reply: our own staff and domains, and no-reply senders. */
+function noDraftSender(from) {
+  const m = String(from || '').toLowerCase().match(/([a-z0-9._%+-]+)@([a-z0-9.-]+)/);
+  if (!m) return null;
+  if (/^(abiozen|adificetechnologies)\.com$/.test(m[2])) return 'internal sender';
+  if (/^(no-?reply|do-?not-?reply|mailer-daemon|postmaster)$/.test(m[1])) return 'no-reply sender';
+  return null;
+}
+
+/** RFC 2822 for a reply, base64url for the Gmail drafts endpoint. `to` is optional: see run(). */
 function buildRawReply({ to, subject, inReplyTo, references, bodyTextOut }) {
   const subj = /^re:/i.test(subject || '') ? subject : `Re: ${subject || '(no subject)'}`;
   const lines = [
-    `To: ${to}`,
-    `Subject: ${subj}`,
+    ...(to ? [`To: ${to}`] : []),
+    `Subject: ${encodeHeader(subj)}`,
     ...(inReplyTo ? [`In-Reply-To: ${inReplyTo}`, `References: ${references || inReplyTo}`] : []),
     'Content-Type: text/plain; charset="UTF-8"',
     '',
@@ -250,6 +300,8 @@ function buildRawReply({ to, subject, inReplyTo, references, bodyTextOut }) {
 
 async function draftReply(msg, category, { model = MODEL, claude = callClaude } = {}) {
   if (category === 'spam') return { skip: true, reason: 'spam — no reply drafted' };
+  const barred = noDraftSender(msg.from);
+  if (barred) return { skip: true, reason: `${barred} — no reply drafted` };
   const r = await claude({
     workflow: 'draft',
     model,
@@ -266,6 +318,13 @@ ${String(msg.body || '').slice(0, 6000)}`,
   if (!r || r.error) return { skip: true, reason: `draft failed: ${(r && r.error) || 'no response'}` };
   const text = (r.text || '').trim();
   if (!text) return { skip: true, reason: 'model returned nothing' };
+  // The prompt asks for a one-line "no reply is needed" note; that note is not a draft. One was sent
+  // on 21 Dec 2026.
+  if (/\bno (?:reply|response) (?:is |was )?(?:needed|required|necessary)\b/i.test(text)) {
+    return { skip: true, reason: 'model judged that no reply is needed' };
+  }
+  const claim = unverifiedClaim(text);
+  if (claim) return { skip: true, reason: `unverified claim in draft, discarded: "${claim}"` };
   return { text };
 }
 
@@ -404,8 +463,10 @@ async function runLocked({ maxMessages, maxDrafts = Infinity, q, dryRun, fetchIm
           body: {
             message: {
               threadId: msg.threadId,
+              // NO RECIPIENT, DELIBERATELY. Gmail refuses to send a message with an empty To, so a
+              // draft cannot leave on one click: a person must open it, read it and address it.
+              // On 19 and 21 Dec 2026 drafts from this job were sent exactly as written.
               raw: buildRawReply({
-                to: msg.from,
                 subject: msg.subject,
                 inReplyTo: msg.messageId,
                 references: msg.references,
@@ -437,5 +498,5 @@ async function runLocked({ maxMessages, maxDrafts = Infinity, q, dryRun, fetchIm
 module.exports = {
   DEFAULT_QUERY, isOwnMessage,
   run, classify, heuristicCategory, draftReply, ensureLabels, buildRawReply,
-  bodyText, header, CATEGORIES, labelFor, SALES_MAILBOX, DRAFTING_RULES,
+  bodyText, header, encodeHeader, unverifiedClaim, noDraftSender, CATEGORIES, labelFor, SALES_MAILBOX, DRAFTING_RULES,
 };

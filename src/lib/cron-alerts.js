@@ -162,7 +162,48 @@ const READ_ONLY_CRONS = new Set([
   // Reads grants.gov and persists sync runs. Verified: no email path, no model call.
   // src/lib/connectors/grants-gov-job.js
   'grants-gov-harvest-6h',
+  // The ABIOZEN AI Commercial Manager's shift. It assesses opportunities, ranks waiting buyers and
+  // marks follow-ups due, writing only our own tables. Production, 2026-12-23: the company HOLD on
+  // external communication refused 8 of 8 shifts in 24 hours, although this employee cannot
+  // communicate. The claim is ENFORCED, not asserted: check-commercial-manager-isolation.js walks its
+  // transitive require graph and fails the build if a transport, model client or HTTP client becomes
+  // reachable. It stays stoppable three ways: a capability stop here, and an agent or workflow stop
+  // inside runShift (stopAffecting), which this set does not touch.
+  'abiozen-commercial-manager-shift',
 ]);
+
+// ── JOBS THAT READ AND PREPARE, AND MAY RUN UNDER A COMPANY HOLD ON SENDING ──
+//
+// Founder, 23 Dec 2026: the external communication hold "applies to sending communications, not
+// authorized internal reading, research, classification, ranking, monitoring or preparation."
+//
+// These are NOT read-only: they call a model, write our records, label mail or queue letters for
+// approval. So they are asked as consequential, and a stop on everything, on their agent or on their
+// workflow still ends them. The ONE thing they may run through is a COMPANY stop, and only while
+// email.send AND whatsapp.send are themselves stopped, so whatever a job tries, nothing leaves. If
+// either sending stop is lifted while the company hold stands, these jobs stop with everything else.
+const PREPARATION_CRONS = new Set([
+  'inquiry-triage-15m',          // labels mail and saves drafts with no recipient; cannot send
+  'hourly-45-inquiry-poll',      // reads sales@, records enquiries, queues letters for approval
+  'hourly-17-sales-replies',     // reads campaign replies, saves follow-up drafts
+  'commercial-discovery-daily',  // reads public pages (check-discovery-isolation.js)
+  'daily-2cst-research-intel',   // reads a public registry; daily cost cap applies
+]);
+const SENDING = Object.freeze(['email.send', 'whatsapp.send']);
+
+/** The stop that ends this job, or null. Only a company stop may be passed, and only as above. */
+async function stopForPreparation(scopes, checkStopped, deps) {
+  const { company, ...rest } = scopes;
+  const other = await checkStopped(rest, { consequential: true, deps });
+  if (other) return other;
+  const held = await checkStopped({ company }, { consequential: true, deps });
+  if (!held || held.unknown || held.scope_type !== 'company') return held;
+  for (const capability of SENDING) {
+    const s = await checkStopped({ capability }, { consequential: true, deps });
+    if (!s || s.unknown || s.scope_type !== 'capability') return held;
+  }
+  return null;
+}
 
 function withAlerts(name, fn, deps = {}) {
   // ── FORWARD THE ARGUMENTS. ───────────────────────────────────────────────
@@ -238,7 +279,9 @@ function withAlerts(name, fn, deps = {}) {
       // earned by auditing the job: it must neither transmit externally nor spend. Both entries
       // below were verified to contain zero email paths and zero model calls.
       const consequential = !READ_ONLY_CRONS.has(name);
-      const blocked = await checkStopped(scopesForCron(name), { consequential, deps });
+      const blocked = PREPARATION_CRONS.has(name)
+        ? await stopForPreparation(scopesForCron(name), checkStopped, deps)
+        : await checkStopped(scopesForCron(name), { consequential, deps });
       if (blocked) {
         console.warn(`[STOPPED_BY_POLICY] ${name}: ${blocked.scope_type}`
           + `${blocked.scope_key ? `:${blocked.scope_key}` : ''} — ${blocked.reason}`);
@@ -420,5 +463,5 @@ module.exports = {
   cronMode, schedulerBlock, CRON_MODES, DISCOVERY_JOBS,
   // Exported so a test can assert WHICH jobs claim read-only status, rather than that some job
   // somewhere does. A set that grows unnoticed is the failure mode this guards against.
-  READ_ONLY_CRONS,
+  READ_ONLY_CRONS, PREPARATION_CRONS,
 };

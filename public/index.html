@@ -3058,12 +3058,41 @@ window.cwRender = function cwRender() {
             : 'unreadable: ' + (o.error || '')) + '</div>'
         : null;
     };
-    const rev = f.revenue || {};
+    // CASH COLLECTED, under its own name. This read `f.revenue` until 2026-12-23, against a route
+    // key of the same name, while the accessor behind it summed payments — so the page was wired to
+    // an accounting concept nobody had defined. The label already said "Collected"; the key did not.
+    const rev = f.cash_collected || {};
     const revBad = absent(rev);
+    const byCur = Array.isArray(f.cash_collected_by_currency) ? f.cash_collected_by_currency : [];
     let h = '<div style="font-size:13px;margin-bottom:10px">'
-      + '<b>Collected: ' + (revBad ? '—' : E(money(rev.collected_cents)))
+      + '<b>Cash collected: ' + (revBad ? '—' : E(money(rev.collected_cents)))
       + '</b>' + (revBad ? '' : ' across ' + E(String(rev.invoices_paid || 0)) + ' paid invoice(s)')
       + '</div>' + (revBad || '');
+
+    // A single total across currencies is meaningless, so when there is more than one the total is
+    // withdrawn rather than shown with a footnote. No conversion: a rate needs a date and a source.
+    if (!revBad && rev.cross_currency) {
+      h += '<div style="font-size:12px;color:var(--warn,#b45309);margin:-4px 0 10px">'
+        + 'Payments are recorded in ' + E((rev.currencies || []).join(', '))
+        + '. The combined total above is not meaningful across currencies — read the per-currency '
+        + 'figures below.</div>';
+    }
+    if (!revBad && byCur.length) {
+      h += '<div style="font-size:12px;margin:-4px 0 10px">'
+        + byCur.map(function (c) {
+            return '<div><b>' + E(String(c.currency || '—')) + '</b> ' + E(money(c.collected_cents))
+              + ' · ' + E(String(c.invoices_paid || 0)) + ' invoice(s)</div>';
+          }).join('') + '</div>';
+    }
+
+    // Recognised revenue is reported as unavailable, not computed. Cash receipt is a different
+    // event from revenue, and delivery alone does not establish recognition for every transaction.
+    const recog = f.recognised_revenue;
+    if (recog && recog.state === 'unavailable') {
+      h += '<div style="font-size:12px;color:var(--gray);margin:0 0 10px;padding:8px;'
+        + 'border-left:2px solid var(--line)">'
+        + '<b>Recognised revenue: unavailable.</b> ' + E(recog.reason || '') + '</div>';
+    }
 
     const out = f.outstanding;
     const outBad = absent(out);
@@ -14086,7 +14115,7 @@ if(typeof pages !== 'undefined') {
 function iqEsc(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
 function iqMoney(n){ return n==null||n===''?'—':'$'+Math.round(Number(n)).toLocaleString(); }
 window._iqTab = window._iqTab || 'inquiries';
-const IQ_STATUS = { new:['New','#166534'], in_conversation:['In Conversation','#0D7377'], kyb_pending:['KYB Pending','#7C3AED'], kyb_passed:['KYB Passed','#6D28D9'], quote_sent:['Quote Sent','#B45309'], negotiating:['Negotiating','#D97706'], accepted:['Accepted','#6B2D8B'], payment_link_sent:['Payment Link Sent','#0D7377'], payment_pending:['Payment Pending','#0D7377'], payment_received:['Payment Received','#0F766E'], in_production:['In Production','#1B3A6B'], shipped:['Shipped','#1D9E75'], completed:['Completed','#166534'], order_placed:['Order Placed','#1B3A6B'], human_requested:['Human Requested','#991B1B'], closed:['Closed','#718096'] };
+const IQ_STATUS = { new:['New','#166534'], in_conversation:['In Conversation','#0D7377'], kyb_pending:['KYB Pending','#7C3AED'], kyb_provided:['Details to review','#6D28D9'], kyb_passed:['KYB Passed','#6D28D9'], quote_sent:['Quote Sent','#B45309'], negotiating:['Negotiating','#D97706'], accepted:['Accepted','#6B2D8B'], payment_link_sent:['Payment Link Sent','#0D7377'], payment_pending:['Payment Pending','#0D7377'], payment_received:['Payment Received','#0F766E'], in_production:['In Production','#1B3A6B'], shipped:['Shipped','#1D9E75'], completed:['Completed','#166534'], order_placed:['Order Placed','#1B3A6B'], human_requested:['Human Requested','#991B1B'], closed:['Closed','#718096'] };
 function iqStatusBadge(st){ const [l,c]=IQ_STATUS[st]||[st,'#718096']; return `<span style="display:inline-block;background:${c};color:#fff;font-size:10px;font-weight:700;padding:2px 8px;border-radius:10px">${l}</span>`; }
 function iqRowColor(st){ return st==='human_requested'?'#991B1B':st==='quote_sent'?'#B45309':'#166534'; }
 function iqTab(t){ window._iqTab=t; pages['inquiry-agent'](); }

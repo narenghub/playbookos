@@ -1203,6 +1203,7 @@ cron.schedule('30 1 * * *', withAlerts('daily-130cst-dev-seo-ist-briefing', asyn
 // Skips weekends and US federal holidays (isWorkday, evaluated in CST). The cron
 // still fires daily; the guard inside decides whether to send.
 cron.schedule('0 7 * * *', withAlerts('daily-7cst-ceo-briefing', async () => {
+  await require('./src/lib/office/workforce-monitor').reportDaily({ query }); // in-app feed; no email
   const status = workdayStatus();
   if (!status.workday) {
     console.log(`[CRON] CEO briefing skipped — ${status.reason} (${businessToday()})`);
@@ -1846,7 +1847,12 @@ cron.schedule('13 1,4,7,10,13,16,19,22 * * *', withAlerts('abiozen-commercial-ma
       firedAt,
     },
     async () => {
-      const co = await CM.resolveSoleCompanyForAgent({ query });
+      // The explicit agent-to-company mapping first; the sole-company rule only when unmapped. This
+      // called the sole-company rule directly, so activating a second company (the synthetic
+      // acceptance tenant, 2026-12-19) ended every shift with ambiguous_company, and mapping the
+      // agent, which is what that refusal tells the operator to do, would not have helped.
+      const co = await require('./src/lib/office/financial-ownership')
+        .resolveCompanyForAgent(CM.AGENT, { query });
       if (co.refusal) {
         // A refusal, not a throw: no active company is a configuration gap and two is genuinely
         // ambiguous, and neither is the employee malfunctioning. withAlerts would page somebody for

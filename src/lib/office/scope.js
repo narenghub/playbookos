@@ -512,7 +512,9 @@ async function spendToday(ctx, deps = {}) {
 // could not be measured is counted in `unknown_calls`, never summed as zero. A cost-per-record
 // figure built by dividing a total that silently omits unmeasured calls is wrong in the direction
 // that makes a price look safe.
-async function costByModel(ctx, deps = {}) {
+// Signature is (ctx, opts, deps) to match every other accessor a dataset may name; this one
+// takes no options, and saying so beats having two calling conventions.
+async function costByModel(ctx, _opts = {}, deps = {}) {
   assertContext(ctx);
   const res = await q(deps)(
     `SELECT model,

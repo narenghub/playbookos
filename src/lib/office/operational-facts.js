@@ -596,6 +596,46 @@ const BUSINESS_DATASETS = Object.freeze({
            ORDER BY cs.start_date DESC NULLS LAST
            LIMIT 100`,
   }),
+
+  // ── FINANCIAL VISIBILITY, 2026-12-23 ──────────────────────────────────────
+  //
+  // "Expose existing financial accessors before building replacement capabilities" — founder,
+  // 2026-12-23. These two build nothing: `commercial-records.js` already holds invoices, payments
+  // and fulfillments with company-scoped accessors, and nothing surfaced them. The revenue and
+  // receivables accounting the mandate asks for was implemented and unexposed, not missing.
+  //
+  // Money is held in CENTS as bigint throughout, and is passed through as cents. A dataset that
+  // quietly divided by 100 would be the one place a rounding error could enter a receivables
+  // figure, so the conversion belongs where the number is displayed, not where it is read.
+
+  'finance.receivables': Object.freeze({
+    ownerSlug: 'abiozen',
+    summary: 'outstanding invoices with amount paid, amount outstanding and days overdue',
+    // Customer NAME is carried: an invoice is addressed to a company, and a receivable that does
+    // not say who owes it cannot be chased. No contact details, no email, no phone.
+    fields: Object.freeze(['id', 'invoice_number', 'customer_name', 'currency', 'total_cents',
+      'paid_cents', 'outstanding_cents', 'due_at', 'status', 'days_overdue']),
+    accessor: 'outstandingInvoices',
+    accessorModule: './commercial-records',
+    accessorOpts: Object.freeze({ limit: 50 }),
+  }),
+
+  'finance.collected': Object.freeze({
+    ownerSlug: 'abiozen',
+    summary: 'cash actually collected — invoices paid and total received, with first and last dates',
+    // ONE ROW. Cash COLLECTED, which is not the same as revenue recognised, not the same as
+    // invoiced, and not the same as an opportunity. The mandate requires those kept apart, and this
+    // dataset answers only the narrowest of them: money received.
+    // ONE ROW PER CURRENCY, never one total across all of them. `revenueRecognised` sums
+    // amount_cents with no GROUP BY while payments.currency exists — a figure that is right only
+    // while everything is USD and silently wrong after that, because nothing in its shape says a
+    // currency was collapsed. Founder requirement, 2026-12-23: do not aggregate currencies without
+    // an explicit conversion basis. There is no conversion here, so there is no aggregation.
+    fields: Object.freeze(['currency', 'invoices_paid', 'collected_cents', 'first_payment_at',
+      'last_payment_at']),
+    accessor: 'collectedByCurrency',
+    accessorModule: './commercial-records',
+  }),
 });
 
 const BUSINESS_DATASET_KEYS = Object.freeze(Object.keys(BUSINESS_DATASETS));
@@ -623,9 +663,33 @@ async function gatherBusinessData({ companyId } = {}, { dataset = null, objectiv
   // A dataset is EITHER a fixed SELECT over tables it owns, OR a named accessor in scope.js for a
   // kernel table that may only be reached that way. Neither form takes a caller-supplied table,
   // column, filter or limit, so the allowlist still decides everything.
-  const r = spec.accessor
-    ? { rows: await require('./scope')[spec.accessor](ctx, deps) }
-    : await query(spec.sql);
+  // ── CALLING AN ACCESSOR ────────────────────────────────────────────────
+  //
+  // Three things here were wrong when this branch served only `costByModel`, and each would have
+  // failed on the first dataset that used a different accessor:
+  //
+  //   · MODULE. It hardcoded './scope'. The commercial accessors live in commercial-records.js, so
+  //     a spec names its module.
+  //   · SIGNATURE. It called (ctx, deps). The accessors in commercial-records.js are
+  //     (ctx, opts, deps), so `deps` was being read as the options and the real deps dropped —
+  //     silently, because every accessor defaults deps to {} and falls back to the module db.
+  //   · SHAPE. It assumed an array. `revenueRecognised` returns ONE OBJECT, a single aggregate, so
+  //     `rows` would have been an object where every consumer expects an array.
+  //
+  // A single-row aggregate is one row, so it is wrapped rather than rejected.
+  let r;
+  if (spec.accessor) {
+    const mod = require(spec.accessorModule || './scope');
+    const fn = mod[spec.accessor];
+    if (typeof fn !== 'function') {
+      throw new Error(`dataset ${dataset}: accessor '${spec.accessor}' is not exported by `
+        + `${spec.accessorModule || './scope'}`);
+    }
+    const got = await fn(ctx, spec.accessorOpts || {}, deps);
+    r = { rows: Array.isArray(got) ? got : (got == null ? [] : [got]) };
+  } else {
+    r = await query(spec.sql);
+  }
   const rows = (r.rows || []).map((row) => {
     const out = {};
     for (const f of spec.fields) out[f] = row[f] === undefined ? null : row[f];
@@ -673,7 +737,21 @@ const PAYLOAD_BUILDERS = Object.freeze({
     },
   },
   'retrieve.business_data': {
-    build: async (args, opts, deps) => gatherBusinessData(args, opts, deps),
+    // THE AUTONOMOUS CYCLE COULD NEVER RUN THIS TYPE. `worker-cycle.js` builds with
+    // `{ asOf, objectiveId }` and nothing else, so `gatherBusinessData` refused for want of a
+    // dataset and every cycle recorded `payload_build_failed`. The datasets were deployed and
+    // reachable only by a human choosing one in the dashboard — which is manual operation, not an
+    // autonomous office.
+    //
+    // The dataset now comes from CYCLE_RETRIEVAL_DATASET, following the same governance pattern as
+    // the SAM harvest: an environment flag the founder sets, and WITHOUT IT NOTHING CHANGES —
+    // `gatherBusinessData` still refuses, exactly as it does today. Setting it to an allowlisted
+    // key turns on recurring objective-level retrieval; unsetting it turns it off. An explicit
+    // dataset in `opts` (the dashboard path) always wins, so manual assignment is unaffected.
+    build: async (args, opts, deps) => gatherBusinessData(args, {
+      ...opts,
+      dataset: (opts && opts.dataset) || process.env.CYCLE_RETRIEVAL_DATASET || null,
+    }, deps),
     appliesTo: async ({ companyId }, deps) => {
       const query = deps.query || require('../db').query;
       const slug = BUSINESS_DATASETS[BUSINESS_DATASET_KEYS[0]].ownerSlug;

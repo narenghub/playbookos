@@ -223,7 +223,7 @@ const INTERNAL = [
   // so filing its trigger under one product would narrow who is understood to be answerable. The
   // briefing aggregates the whole company's commercial position and belongs to no single product
   // by construction.
-  'POST /api/office/commercial-manager/run', 'GET /api/office/briefing',
+  'POST /api/office/commercial-manager/run', 'GET /api/office/briefing', 'GET /api/office/workforce',
   // The founder's operating mandate: objectives, campaign policies, communication identities,
   // volume and duration. Internal — it authorizes the workforce, it is not a product surface.
   'POST /api/office/mandate/objectives', 'POST /api/office/mandate/objectives/:id/activate',

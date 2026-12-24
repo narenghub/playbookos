@@ -90,6 +90,11 @@ async function main() {
 
     const FUTURE = '2099-01-01';
     const frozenSeed = { valid_until: FUTURE, quote_ref: 'QT-CHECK-1' };
+    const unverified = await AGENT.currentQuoteCommercial(frozenSeed, 'inq-q1');
+    if (!unverified.ok && unverified.reason === 'price_not_verified') ok('a price nobody verified cannot be released');
+    else bad(`unverified price: ${JSON.stringify(unverified)}`);
+    await q(`UPDATE molecule_pricing SET documented_cost_usd=700, documented_cost_qty_kg=0.5,
+               cost_basis='supplier quotation 1, freight quotation 2', verified_by='a.person', verified_at=NOW() WHERE id='mp-1'`);
     const first = await AGENT.currentQuoteCommercial(frozenSeed, 'inq-q1');
     if (!first.ok) { bad(`recomputation failed on a valid quotation: ${JSON.stringify(first)}`); return; }
     const frozen = first.commercial;
@@ -128,10 +133,21 @@ async function main() {
 
     await q(`UPDATE inquiries SET quantity_requested = 2, quantity_unit = 'kg' WHERE id='inq-q1'`);
     const qty = await AGENT.currentQuoteCommercial(frozen, 'inq-q1');
-    const d4 = commercialDiff(frozen, qty.commercial).map((x) => x.field).sort();
-    if (d4.includes('quantity') && d4.includes('total')) ok(`a changed quantity is detected (${d4.join(', ')})`);
+    // The documented cost covers 0.5 kg, so 2 kg is refused before its terms are even compared.
+    if (!qty.ok && qty.reason === 'cost_is_for_another_quantity') ok('a changed quantity is refused: its cost was never documented');
+    else bad(`quantity: ${JSON.stringify(qty)}`);
+    await q(`UPDATE molecule_pricing SET documented_cost_qty_kg=2, documented_cost_usd=2000 WHERE id='mp-1'`);
+    const qty2 = await AGENT.currentQuoteCommercial(frozen, 'inq-q1');
+    const d4 = commercialDiff(frozen, qty2.commercial).map((x) => x.field).sort();
+    if (d4.includes('quantity') && d4.includes('total')) ok(`and with a cost for it, the change is still detected (${d4.join(', ')})`);
     else bad(`quantity diff: ${JSON.stringify(d4)}`);
+    await q(`UPDATE molecule_pricing SET documented_cost_qty_kg=0.5, documented_cost_usd=950 WHERE id='mp-1'`);
     await q(`UPDATE inquiries SET quantity_requested = 500, quantity_unit = 'g' WHERE id='inq-q1'`);
+
+    const thin = await AGENT.currentQuoteCommercial(frozen, 'inq-q1');
+    if (!thin.ok && thin.reason === 'margin_below_minimum') ok('a cost that rose until the margin fell under 15% stops the release');
+    else bad(`thin margin: ${JSON.stringify(thin)}`);
+    await q(`UPDATE molecule_pricing SET documented_cost_usd=700 WHERE id='mp-1'`);
 
     const expired = await AGENT.currentQuoteCommercial({ ...frozen, valid_until: '2020-01-01' }, 'inq-q1');
     if (!expired.ok && expired.reason === 'quotation_expired') ok('an expired quotation is refused');
