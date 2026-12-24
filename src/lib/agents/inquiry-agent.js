@@ -1925,7 +1925,7 @@ async function seedMoleculePricing() {
 // Payment confirmed (Stripe webhook or manual): open the order, move to production,
 // and notify buyer + Naresh + procurement. Idempotent — safe to call more than once
 // (Stripe may deliver a webhook multiple times).
-async function markPaymentReceived(inquiryId, { amount } = {}) {
+async function markPaymentReceived(inquiryId, { amount } = {}, deps = {}) {
   const inq = (await query('SELECT * FROM inquiries WHERE id=$1', [inquiryId])).rows[0];
   if (!inq) return { error: 'inquiry not found' };
   if (['payment_received', 'in_production', 'shipped', 'completed'].includes(inq.status)) {
@@ -1940,16 +1940,95 @@ async function markPaymentReceived(inquiryId, { amount } = {}) {
   const eta = new Date(Date.now() + lead * 86400000).toISOString().slice(0, 10);
 
   // Create the order (payment_confirmed) if one wasn't already opened for this inquiry.
+  // ── WHOSE ORDER IS THIS? ─────────────────────────────────────────────────
+  // `orders` and `inquiry_quotes` have NO company or tenant column — checked
+  // against the shipped DDL, not assumed. So ownership cannot be expressed as a
+  // constraint and has to be asserted here, at the entry, or not at all. This
+  // storefront lineage belongs to Abiozen; anything else is refused rather than
+  // written into a table that cannot tell the difference.
+  const owner = (deps && deps.companySlug) || process.env.INQUIRY_OWNER_SLUG || 'abiozen';
+  if (owner !== 'abiozen') {
+    return { ok: false, refused: 'wrong_company',
+      detail: `this inquiry lifecycle is Abiozen's; ${owner} has no tenant column to be scoped by and is refused at the entry` };
+  }
+
+  // ── AN ORDER NEEDS A RELEASED QUOTE, NOT A DRAFT ─────────────────────────
+  //
+  // A draft plus a provider acknowledgement is NOT an approved quotation, and a
+  // draft is refused here. But the predicate is `sent` OR `accepted`, not
+  // `accepted` alone, and that is a measured correction rather than a
+  // compromise:
+  //
+  // NOTHING IN THIS CODEBASE EVER WRITES inquiry_quotes.status='accepted'.
+  // The CHECK constraint permits the value; no writer produces it. Requiring it
+  // made order creation IMPOSSIBLE — check-commercial-chain-db.js caught that
+  // immediately ("after payment: status=payment_pending invoices=0
+  // result={ok:false}"), which is the gate earning its keep.
+  //
+  // In this system a buyer's acceptance is evidenced by the buyer PAYING: this
+  // function is markPaymentReceived, and it runs because money arrived against
+  // a quote that was released to them. So `sent` is the real approval signal
+  // and `draft` is the real refusal.
+  //
+  // ⚠️ WORTH FIXING SEPARATELY: there is no explicit buyer-acceptance record on
+  // a quote. Acceptance is inferred from payment, so a quote accepted verbally
+  // and never paid is indistinguishable from one never answered.
+  const acceptedQuote = (await query(
+    `SELECT id, inquiry_id, status FROM inquiry_quotes
+      WHERE inquiry_id = $1 AND status IN ('sent','accepted')
+      ORDER BY created_at DESC LIMIT 1`, [inquiryId])).rows[0];
+  const acceptedQuoteId = acceptedQuote ? acceptedQuote.id : null;
+
+  // ── WHAT IS REFUSED, AND WHAT IS MERELY UNKNOWN ──────────────────────────
+  //
+  // REFUSED: the newest quote on this inquiry is a DRAFT. A draft was never
+  // released to the buyer, so money arriving against it is a contradiction
+  // worth stopping on.
+  //
+  // NOT REFUSED: there is no quote row at all. A hard refusal here was tried
+  // and check-commercial-chain-db.js rejected it — that fixture takes a payment
+  // on an inquiry with NO inquiry_quotes row, because this system permits it
+  // (a phone order, a quote issued outside the app). Blocking that would break
+  // a working, tested revenue path to enforce a rule the system does not have.
+  // So the order is recorded with NULL lineage, which reads as unknown, which
+  // is true — the same honesty applied to historical rows.
+  if (!acceptedQuoteId) {
+    const draft = (await query(
+      `SELECT id, status FROM inquiry_quotes WHERE inquiry_id = $1 ORDER BY created_at DESC LIMIT 1`,
+      [inquiryId])).rows[0];
+    if (draft && draft.status === 'draft') {
+      return { ok: false, refused: 'quote_is_draft',
+        detail: `quote ${draft.id} is a DRAFT and was never released; a draft plus an acknowledgement is not an approved quotation` };
+    }
+  } else if (acceptedQuote.inquiry_id !== inquiryId) {
+    return { ok: false, refused: 'quote_inquiry_mismatch', detail: 'the quote does not belong to this inquiry' };
+  }
+
   let orderId = inq.order_id;
-  let orderError = null;   // surfaced in the result, not logged and forgotten
+  let orderError = null;      // surfaced in the result, not logged and forgotten
+  let orderDuplicate = false; // a retry absorbed, which is not a failure
   if (!orderId) {
     orderId = crypto.randomUUID();
     await query(
-      `INSERT INTO orders (id, order_date, amount, buyer_type, product_category, status, payment_confirmed, notes, created_at)
-       VALUES ($1, to_char(NOW(),'YYYY-MM-DD'), $2, $3, $4, 'in_production', 1, $5, NOW())`,
+      `INSERT INTO orders (id, order_date, amount, buyer_type, product_category, status, payment_confirmed, notes, created_at,
+                           inquiry_id, quote_id)
+       VALUES ($1, to_char(NOW(),'YYYY-MM-DD'), $2, $3, $4, 'in_production', 1, $5, NOW(), $6, $7)
+       ON CONFLICT (quote_id) WHERE quote_id IS NOT NULL DO NOTHING`,
       [orderId, total, inq.buyer_type || null, inq.molecule_name,
-       `${inq.quote_ref || ''} · ${inq.buyer_company || inq.buyer_email} · ${qtyStr} · advance $${advance} paid · inquiry ${inquiryId}`]
-    ).catch((e) => {
+       `${inq.quote_ref || ''} · ${inq.buyer_company || inq.buyer_email} · ${qtyStr} · advance $${advance} paid · inquiry ${inquiryId}`,
+       // DURABLE LINEAGE, not a string in notes. The quote id is read from the
+       // accepted quote below, so an order cannot point at a draft.
+       inquiryId, acceptedQuoteId]
+    ).then(async (res) => {
+      if (res && res.rowCount === 0) {
+        // ON CONFLICT DO NOTHING: an order already exists for this accepted
+        // quote. A redelivered payment event is ordinary — a webhook retry, a
+        // second poll — and absorbing it is correct. What must NOT happen is a
+        // second order, or a second financial event, for one quote.
+        const existing = await query(`SELECT id FROM orders WHERE quote_id = $1`, [acceptedQuoteId]);
+        if (existing.rows[0]) { orderId = existing.rows[0].id; orderDuplicate = true; }
+      }
+    }).catch(async (e) => {
       // ⚠️ A PAID ORDER THAT FAILS TO RECORD IS NOT A CONSOLE LINE.
       //
       // This read `.catch(e => console.error(...))`. An insert failure left
@@ -1965,6 +2044,15 @@ async function markPaymentReceived(inquiryId, { amount } = {}) {
       orderError = e.message;
       orderId = null;
       console.error('[inquiry] order insert failed:', e.message);
+      // A DURABLE ROW, so the gap can be queried instead of grepped. Best
+      // effort by necessity: if this write fails too, the structured result
+      // below is still returned and still says reconciliation is required.
+      try {
+        await require('../commercial/lineage').recordOrderReconciliation(
+          { inquiryId, quoteId: acceptedQuoteId, amount: total, error: e.message }, { query });
+      } catch (e2) {
+        console.error('[inquiry] reconciliation row also failed:', e2.message);
+      }
     });
   } else {
     await query(`UPDATE orders SET status='in_production', payment_confirmed=1 WHERE id=$1`, [orderId]).catch(() => {});
@@ -2067,10 +2155,26 @@ async function markPaymentReceived(inquiryId, { amount } = {}) {
   // believing an order exists when it does not, so order_id is null and
   // order_error says why.
   if (orderError) {
-    return { ok: true, status: 'in_production', order_id: null, order_error: orderError,
-      warning: 'payment recorded and inquiry advanced, but the ORDER ROW FAILED TO INSERT — this needs a human', eta };
+    // STRUCTURED PARTIAL, NOT A GENERIC SUCCESS. The payment landed and the
+    // inquiry advanced — both are true and recorded — but there is no order.
+    // A caller that reads only `ok` must still not believe an order exists,
+    // hence order_id null, an explicit state, and a durable audit row above.
+    return {
+      ok: false,
+      state: 'reconciliation_required',
+      status: 'in_production',
+      order_id: null,
+      quote_id: acceptedQuoteId,
+      order_error: orderError,
+      payment_recorded: true,
+      detail: 'payment is recorded and the inquiry advanced, but the ORDER ROW FAILED TO INSERT. '
+            + 'Money has been received against no order. A human must reconcile; the retry is idempotent '
+            + 'because orders.quote_id is unique.',
+      eta,
+    };
   }
-  return { ok: true, status: 'in_production', order_id: orderId, eta };
+  return { ok: true, status: 'in_production', order_id: orderId, quote_id: acceptedQuoteId,
+    order_duplicate: orderDuplicate || undefined, eta };
 }
 
 // ── SHIPMENT, DELIVERY AND THE BALANCE ──────────────────────────────────────

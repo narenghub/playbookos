@@ -1,14 +1,15 @@
 'use strict';
 /*
- * lineage-local.js — quotation → order lineage, and provider acceptance that is
+ * lineage.js — quotation → order lineage, and provider acceptance that is
  * not delivery.
  *
- * ⚠️ DELIBERATELY NOT WIRED INTO migrate-all.js.
+ * ⚠️ THIS IS NOW IN migrate-all.js, ON THIS BRANCH ONLY.
  *
- * Anything in that chain lands on PRODUCTION at the next deploy, with no review
- * step — the pre-deploy command runs the migrator. This module is applied only
- * by scripts/check-commercial-lineage-db.js against a disposable database, so a
- * deploy cannot carry it. Wiring it in is a separate, owner-approved act.
+ * Anything in that chain lands on PRODUCTION at the next deploy, because the
+ * pre-deploy command runs the migrator. Nothing on this branch is pushed, so
+ * nothing reaches production — but the moment this branch is, this migration
+ * goes with it. That is the point of the release candidate, and it is why the
+ * owner approves the commit and the migration together, not separately.
  *
  * ── WHY THESE COLUMNS AND NOT OTHERS ────────────────────────────────────────
  *
@@ -84,9 +85,27 @@ const LOCAL_MIGRATION = `
     ON quote_dispatches (provider, provider_message_id)
     WHERE provider_message_id IS NOT NULL;
   CREATE INDEX IF NOT EXISTS idx_dispatch_quote ON quote_dispatches (quote_id);
+
+  -- MONEY RECEIVED AGAINST NO ORDER. Written when a payment lands and the order
+  -- insert fails, so the gap is a ROW somebody can query rather than a log line
+  -- nobody reads. One per (inquiry, quote): a retry updates the attempt count
+  -- instead of filing a second ticket for the same gap.
+  CREATE TABLE IF NOT EXISTS order_reconciliations (
+    id           TEXT PRIMARY KEY,
+    inquiry_id   TEXT NOT NULL,
+    quote_id     TEXT REFERENCES inquiry_quotes(id),
+    amount       REAL,
+    error        TEXT NOT NULL,
+    attempts     INTEGER NOT NULL DEFAULT 1,
+    first_seen   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_seen    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    resolved_at  TIMESTAMPTZ,
+    resolved_by  TEXT
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS uq_order_recon ON order_reconciliations (inquiry_id, quote_id);
 `;
 
-async function migrateLineageLocal(query) {
+async function migrateLineage(query) {
   await query(LOCAL_MIGRATION);
   return { ok: true };
 }
@@ -186,4 +205,24 @@ async function quoteEvidence(quoteId, deps = {}) {
   };
 }
 
-module.exports = { LOCAL_MIGRATION, migrateLineageLocal, recordOrderForQuote, recordDispatch, quoteEvidence };
+/**
+ * File the gap. Idempotent: the same failure recurring bumps attempts and
+ * last_seen rather than filing a second ticket for one problem.
+ */
+async function recordOrderReconciliation(spec, deps = {}) {
+  const q = deps.query;
+  const { inquiryId, quoteId, amount, error } = spec;
+  if (!inquiryId) throw new Error('a reconciliation with no inquiry cannot be found again');
+  const r = await q(
+    `INSERT INTO order_reconciliations (id, inquiry_id, quote_id, amount, error)
+     VALUES ($1,$2,$3,$4,$5)
+     ON CONFLICT (inquiry_id, quote_id)
+       DO UPDATE SET attempts = order_reconciliations.attempts + 1,
+                     last_seen = NOW(),
+                     error = EXCLUDED.error
+     RETURNING id, attempts`,
+    ['recon_' + require('node:crypto').randomBytes(8).toString('hex'), inquiryId, quoteId || null, amount ?? null, String(error)]);
+  return r.rows[0];
+}
+
+module.exports = { LINEAGE_MIGRATION: LOCAL_MIGRATION, migrateLineage, recordOrderReconciliation, recordOrderForQuote, recordDispatch, quoteEvidence };

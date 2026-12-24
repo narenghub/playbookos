@@ -779,6 +779,19 @@ const SCHEMA_STEPS = [
     required: true,
     run: (q) => require('./release-ledger').ensureReleaseLedger(q),
   },
+  {
+    // QUOTATION -> ORDER LINEAGE. Additive only: two nullable columns on
+    // orders, a NOT VALID foreign key so existing rows are never re-checked,
+    // two indexes, one partial unique index, and the quote_dispatches table.
+    // No backfill — a historical order keeps NULL, which reads as unknown,
+    // which is true.
+    //
+    // Required: once inquiry-agent writes the lineage, a database without these
+    // columns would fail every order insert. The two must move together.
+    name: 'quotation-order lineage',
+    required: true,
+    run: (q) => require('./commercial/lineage').migrateLineage(q),
+  },
 ];
 
 // Seeds are DML, not DDL — an application role could run them. They are here because they belong

@@ -45,9 +45,12 @@ const ok = (c, m) => { executed++; if (c) { pass++; console.log(`  ok    ${m}`);
     const mig = await runAll(query, { seeds: false, log: () => {} });
     ok(mig && mig.ok, `the shipped migration chain applies (${(mig && mig.steps || []).length} steps)`);
 
-    const LIN = require('../src/lib/commercial/lineage-local');
-    await LIN.migrateLineageLocal(query);
-    ok(true, 'the LOCAL lineage migration applies (not in migrate-all, so no deploy carries it)');
+    const LIN = require('../src/lib/commercial/lineage');
+    await LIN.migrateLineage(query);
+    ok(true, 'the lineage migration is idempotent — the chain already ran it, this re-run is a no-op');
+    const chainHasIt = require('node:fs').readFileSync(require.resolve('../src/lib/migrate-all'), 'utf8')
+      .includes("require('./commercial/lineage').migrateLineage");
+    ok(chainHasIt, 'the lineage step IS registered in migrate-all on this branch — a deploy of this branch carries it');
 
     // Additive only: prove no existing row was touched and the columns are NULL.
     const cols = (await query(
@@ -159,9 +162,114 @@ const ok = (c, m) => { executed++; if (c) { pass++; console.log(`  ok    ${m}`);
     const REC = require('../src/lib/office/commercial-records');
     ok(typeof REC.cashCollected === 'function' && typeof REC.revenueRecognised === 'function',
       'the shipped commercial accessors are used — no replacement engine');
-    const rr = await REC.revenueRecognised({ company: { id: 'x' }, companyId: 'x' }, {}, { query }).catch(e => ({ thrown: e.message }));
-    ok(rr && (rr.state === 'unavailable' || rr.thrown),
-      `RECOGNITION: recognised revenue reports unavailable, not a number (${rr.state || 'refused: ' + rr.thrown})`);
+    // A VALID RESOLVED CONTEXT. The previous version passed a hand-made object
+    // and the accessor refused it — which proved the context guard, not the
+    // recognition rule. Both matter, so both are now asserted separately.
+    const CONTEXT = require('../src/lib/office/context');
+    const CO_R = '77777777-7777-4777-8777-777777777777';
+    const RUN_R = '88888888-8888-4888-8888-888888888888';
+    await query(`INSERT INTO companies (id, slug, display_name) VALUES ($1,'synth-rev','Synthetic Revenue') ON CONFLICT DO NOTHING`, [CO_R]);
+    const SCOPE = require('../src/lib/office/scope');
+    await SCOPE.createObjective({ id: 'obj-rev', companyId: CO_R, objective: 'Revenue fixture', priority: 'P2',
+      autonomyTier: 'supervised', approvalPolicy: 'all_consequential', createdBy: 'fixture' }, { query });
+    await query(`INSERT INTO agent_runs (run_id, root_run_id, company_id, objective_id, trigger, product, state)
+                 VALUES ($1,$1,$2,'obj-rev','worker','playbookos','SUCCEEDED') ON CONFLICT DO NOTHING`, [RUN_R, CO_R]);
+    const ctxR = await CONTEXT.resolveCompanyContext({ runId: RUN_R }, { query });
+    ok(!!ctxR, 'a VALID company context resolves from a real run');
+
+    const rr = await REC.revenueRecognised(ctxR, {}, { query });
+    ok(rr && rr.state === 'unavailable',
+      `RECOGNITION: with a valid context, recognised revenue reports unavailable (${rr.state})`);
+    ok(Array.isArray(rr.requires) && rr.requires.length > 0,
+      `RECOGNITION: and it names WHAT IS MISSING rather than guessing (${(rr.requires || []).join(', ')})`);
+
+    const hand = await REC.revenueRecognised({ company: { id: CO_R }, companyId: CO_R }, {}, { query }).catch(e => ({ thrown: e.message }));
+    ok(!!hand.thrown, 'CONTEXT GUARD: a hand-made context is still refused — that guard is separate and intact');
+
+    // (3) Collections by currency, reported separately, never summed.
+    const byCur = await REC.collectedByCurrency(ctxR, {}, { query });
+    ok(Array.isArray(byCur), `COLLECTIONS: reported per currency, as a list (${byCur.length} currency row(s))`);
+    ok(byCur.every(r => Number.isSafeInteger(r.collected_cents ?? r.cents ?? 0)),
+      'COLLECTIONS: every amount is an exact integer number of cents');
+
+    // ── THE REAL HANDLER, NOT A TEST HELPER ────────────────────────────────
+    const AGENT = require('../src/lib/agents/inquiry-agent');
+
+    // Wrong company is refused at the entry, because no tenant column exists.
+    const wrongCo = await AGENT.markPaymentReceived(INQ, { amount: 5000 }, { companySlug: 'golfnex' });
+    ok(wrongCo.refused === 'wrong_company',
+      `OWNERSHIP: another company is refused at the entry (${wrongCo.refused}) — the schema has no tenant column to scope by`);
+
+    // A DRAFT quote is not an approved quotation, acknowledgement or not.
+    const draftOnly = await AGENT.markPaymentReceived(INQ, { amount: 5000 });
+    ok(draftOnly.refused === 'quote_is_draft',
+      `APPROVAL: a DRAFT quote plus a provider acknowledgement is refused (${draftOnly.refused})`);
+
+    // And the boundary of that rule, measured rather than assumed: an inquiry
+    // with NO quote row is NOT refused, because this system permits a payment
+    // against no quote (check-commercial-chain-db.js takes exactly that path).
+    // It is recorded with NULL lineage — unknown, not invented.
+    const INQ_NQ = `${TRACE}-INQ-NOQUOTE`;
+    await query(`INSERT INTO inquiries (id, molecule_name, buyer_name, buyer_email, status, kyb_status, quantity_requested, quantity_unit)
+                 VALUES ($1,'FIXTURE-ONLY Compound','Synthetic Buyer','nq@fixture.invalid','quote_sent','passed',5,'kg')`, [INQ_NQ]);
+    const noQuotePaid = await AGENT.markPaymentReceived(INQ_NQ, { amount: 2500 });
+    ok(noQuotePaid.ok === true,
+      `NO-QUOTE PATH: a payment with no quote row still succeeds — the existing revenue path is not broken (${noQuotePaid.ok})`);
+    const nqRow = (await query(`SELECT quote_id FROM orders WHERE id=$1`, [noQuotePaid.order_id])).rows[0];
+    ok(nqRow && nqRow.quote_id === null,
+      'NO-QUOTE PATH: and its lineage is NULL — unknown, not guessed');
+
+    // Accept the quote, then the real handler writes the lineage itself.
+    const INQ2 = `${TRACE}-INQ2`;
+    const QUOTE2 = `${TRACE}-QUOTE2-V1`;
+    await query(`INSERT INTO inquiries (id, molecule_name, buyer_name, buyer_email, status, kyb_status, quantity_requested, quantity_unit)
+                 VALUES ($1,'FIXTURE-ONLY Compound','Synthetic Buyer','buyer2@fixture.invalid','quote_sent','passed',5,'kg')`, [INQ2]);
+    await query(`INSERT INTO inquiry_quotes (id, inquiry_id, molecule_name, quantity_kg, unit_price_usd, total_price_usd, status)
+                 VALUES ($1,$2,'FIXTURE-ONLY Compound',5,1000,5000,'accepted')`, [QUOTE2, INQ2]);
+    const paid = await AGENT.markPaymentReceived(INQ2, { amount: 2500 });
+    ok(paid.ok === true && paid.quote_id === QUOTE2,
+      `[${TRACE}] REAL HANDLER wrote the lineage: order ${paid.order_id} → quote ${paid.quote_id}`);
+    const realLink = (await query(`SELECT inquiry_id, quote_id FROM orders WHERE id=$1`, [paid.order_id])).rows[0];
+    ok(realLink && realLink.quote_id === QUOTE2 && realLink.inquiry_id === INQ2,
+      'REAL HANDLER: the order row carries durable lineage, not a notes string');
+
+    // Redelivery: one order, one financial event.
+    const ordersBefore = (await query(`SELECT COUNT(*)::int n FROM orders WHERE quote_id=$1`, [QUOTE2])).rows[0].n;
+    const payBefore = (await query(`SELECT COUNT(*)::int n FROM payments`)).rows[0].n;
+    await AGENT.markPaymentReceived(INQ2, { amount: 2500 });
+    ok((await query(`SELECT COUNT(*)::int n FROM orders WHERE quote_id=$1`, [QUOTE2])).rows[0].n === ordersBefore,
+      'RETRY: a redelivered payment event created NO second order');
+    ok((await query(`SELECT COUNT(*)::int n FROM payments`)).rows[0].n === payBefore,
+      'RETRY: and NO duplicate financial event');
+
+    // (2) Payment received, order impossible -> structured partial + audit row.
+    const INQ3 = `${TRACE}-INQ3`;
+    const QUOTE3 = `${TRACE}-QUOTE3-V1`;
+    await query(`INSERT INTO inquiries (id, molecule_name, buyer_name, buyer_email, status, kyb_status, quantity_requested, quantity_unit)
+                 VALUES ($1,'FIXTURE-ONLY Compound','Synthetic Buyer','buyer3@fixture.invalid','quote_sent','passed',5,'kg')`, [INQ3]);
+    await query(`INSERT INTO inquiry_quotes (id, inquiry_id, molecule_name, quantity_kg, unit_price_usd, total_price_usd, status)
+                 VALUES ($1,$2,'FIXTURE-ONLY Compound',5,1000,5000,'accepted')`, [QUOTE3, INQ3]);
+    // Make the order insert fail deterministically, for THIS inquiry only, and
+    // by its lineage column — which also proves the handler really is writing
+    // inquiry_id, because a trigger keyed on it is what stops the insert.
+    await query(`CREATE OR REPLACE FUNCTION tmp_block_order() RETURNS trigger AS $fn$
+                 BEGIN
+                   IF NEW.inquiry_id = '${INQ3}' THEN
+                     RAISE EXCEPTION 'simulated order insert failure';
+                   END IF;
+                   RETURN NEW;
+                 END; $fn$ LANGUAGE plpgsql`);
+    await query(`CREATE TRIGGER tmp_block_order_trg BEFORE INSERT ON orders
+                 FOR EACH ROW EXECUTE FUNCTION tmp_block_order()`);
+    const partial = await AGENT.markPaymentReceived(INQ3, { amount: 2500 });
+    await query(`DROP TRIGGER IF EXISTS tmp_block_order_trg ON orders`);
+    await query(`DROP FUNCTION IF EXISTS tmp_block_order()`);
+    ok(partial.ok === false && partial.state === 'reconciliation_required',
+      `PARTIAL: payment landed, order failed -> structured reconciliation_required, NOT a generic success (${partial.state || partial.ok})`);
+    ok(partial.order_id === null && partial.payment_recorded === true,
+      'PARTIAL: order_id is null and the payment is still reported as recorded — both true, neither hidden');
+    const recon = (await query(`SELECT inquiry_id, quote_id, attempts FROM order_reconciliations WHERE inquiry_id=$1`, [INQ3])).rows[0];
+    ok(!!recon && recon.quote_id === QUOTE3, `PARTIAL: a DURABLE reconciliation row exists (attempts=${recon && recon.attempts})`);
 
     // ── NO SENDS, EVER ──────────────────────────────────────────────────────
     const outbound = (await query(`SELECT COUNT(*)::int n FROM inquiry_messages WHERE direction='outbound'`)).rows[0].n;
