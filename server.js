@@ -949,6 +949,14 @@ cron.schedule('0 18 * * *', withAlerts('daily-18utc-goal-divergence', async () =
 // time that matches that team's morning.
 const CST = { timezone: 'America/Chicago' };
 
+// Hourly at :27. Drafts supplier requests, compares replies and lists overdue ones, for people to approve.
+// It cannot send, so it is one of the PREPARATION_CRONS. The Tuesday job below does send, and stays held.
+cron.schedule('27 * * * *', withAlerts('procurement-preparation-hourly', async () => {
+  const r = await require('./src/lib/office/procurement-preparation').runPreparation();
+  console.log(`[CRON] procurement preparation: ${r.refusal ? `did not run, ${r.refusal}` : `${r.prepared} prepared, ${r.replaced} replaced, ${r.unchanged} unchanged, ${r.settled} settled`}${r.stopped ? `, STOPPED ${r.stopped}` : ''}`);
+  if (r.failed.length) throw new Error(`procurement preparation: ${r.failed.length} item(s) failed, first: ${r.failed[0]}`);
+}), CST);
+
 // Tuesday 9am CST — Procurement Agent v2: send RFQ emails for molecules approved
 // Monday. Runs after the Monday approval window so Palash's approvals are captured.
 cron.schedule('0 9 * * 2', withAlerts('weekly-tue-9cst-procurement-rfqs', async () => {
@@ -972,6 +980,8 @@ cron.schedule('0-59/5 * * * *', withAlerts('hourly-45-inquiry-poll', async () =>
   // the AI first response) and route buyer replies into their open threads.
   const r = await pollSalesEmailbox();
   const told = await require('./src/lib/office/conversation-control').retryAnnouncements();
+  const waited = await require('./src/lib/agents/inquiry-agent').retryWaitingReplies();
+  if (waited.waiting) console.log(`[CRON] replies waiting for a staff alert: ${waited.waiting}, sent ${waited.sent}, closed ${waited.closed}`);
   if (told.tried) console.log(`[CRON] communication announcements retried: ${told.announced}/${told.tried}`);
   console.log(`[CRON] Sales mailbox poll — ${r.new_inquiries} new, ${r.replies_routed} replies, ${r.skipped} skipped${r.warning ? ' · ' + r.warning : ''}`);
 }), CST);

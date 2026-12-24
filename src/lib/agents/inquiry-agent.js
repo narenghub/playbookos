@@ -522,6 +522,13 @@ async function answeredByHand(email, since) {
 // conversation's owner and the digest, and refuses unless the founder set the objective to on_approval.
 async function releaseUnderPolicy(inquiry, prep, deps = {}) {
   const hold = async (reason, detail = null) => {
+    if (CONVERSATION.RETRYABLE.includes(reason)) {
+      // Not sent and not given up: retryWaitingReplies() tries the same letter again, with every check.
+      await CONVERSATION.record({ inquiryId: inquiry.id, direction: 'control', kind: 'waiting_alert', counterparty: inquiry.buyer_email,
+        excerpt: `Not sent, because no employee could be told first: ${detail || reason}. It is tried again for ${WAIT_HOURS} hours.`,
+        approvalId: prep.approvalId, actor: AGENT, sourceRef: `waiting:${prep.approvalId}` }, deps);
+      return { ok: false, reason, waiting: true };
+    }
     await CONVERSATION.record({ inquiryId: inquiry.id, direction: 'control', kind: 'held', counterparty: inquiry.buyer_email,
       excerpt: `An automatic message was not sent: ${reason}${detail ? ` (${detail})` : ''}. Open the conversation in PlayNexa to answer it.`,
       approvalId: prep.approvalId, actor: AGENT, sourceRef: `held:${prep.approvalId}` }, deps);
@@ -537,6 +544,28 @@ async function releaseUnderPolicy(inquiry, prep, deps = {}) {
   const r = await (deps.executeBuyerEmail || require('../office/execute').executeApprovedBuyerEmail)(prep.approvalId,
     { releasedBy: `agent under policy ${prep.policy.policyId}`, requireExplicitRelease: false }, deps);
   return r.ok ? { ok: true } : hold(r.refusal, r.detail);
+}
+
+const WAIT_HOURS = 24;
+/** Automatic letters that waited because nobody could be told. Same letter, same executor, every check again. */
+async function retryWaitingReplies({ limit = 20 } = {}, deps = {}) {
+  const rows = (await query(`SELECT w.approval_id, w.inquiry_id, w.at < NOW() - INTERVAL '${WAIT_HOURS} hours' AS expired, i.buyer_email
+      FROM communication_events w JOIN inquiries i ON i.id = w.inquiry_id
+      WHERE w.kind='waiting_alert' AND NOT EXISTS (SELECT 1 FROM communication_events d WHERE d.approval_id = w.approval_id
+        AND d.kind IN ('sent','send_unknown','send_failed','held')) ORDER BY w.at LIMIT $1`, [limit])).rows;
+  const out = { waiting: rows.length, sent: 0, closed: 0 };
+  for (const w of rows) {
+    if (w.expired) {
+      await CONVERSATION.record({ inquiryId: w.inquiry_id, direction: 'control', kind: 'held', counterparty: w.buyer_email,
+        excerpt: `Not sent: no employee could be told within ${WAIT_HOURS} hours. Open the conversation in PlayNexa to answer it.`,
+        approvalId: w.approval_id, actor: AGENT, sourceRef: `held:${w.approval_id}` }, deps);
+      out.closed += 1; continue;
+    }
+    const r = await releaseUnderPolicy({ id: w.inquiry_id, buyer_email: w.buyer_email },
+      { approvalId: w.approval_id, policy: { policyId: 'after waiting for a staff alert' } }, deps);
+    if (r.ok) out.sent += 1; else if (!r.waiting) out.closed += 1;
+  }
+  return out;
 }
 
 const templateFields = (inq, extra = {}) => ({ name: inq.buyer_name, product: moleculeLabel(inq.molecule_name) || null, ...extra });
@@ -717,11 +746,14 @@ async function releaseQuote({ approvalId, releasedBy, currentCommercial = null, 
 // Record a delivered buyer email against its inquiry. Separate from the send so the caller that
 // knows WHICH inquiry does the bookkeeping — the frozen payload carries the id, but the counters
 // belong to the workflow that owns the conversation, not to the transport.
-async function recordDeliveredBuyerEmail(inquiryId, { subject, body, html }) {
+async function recordDeliveredBuyerEmail(inquiryId, { subject, body, html, templateId = null }) {
   if (!inquiryId) return;
   await logMessage(inquiryId, { direction: 'outbound', sender_name: REP_NAME,
     sender_email: 'sales@abiozen.com', subject, body_text: body, body_html: html });
   await query(`UPDATE inquiries SET total_emails_sent=COALESCE(total_emails_sent,0)+1, last_email_at=NOW(), updated_at=NOW() WHERE id=$1`, [inquiryId]);
+  // The one place a follow-up is counted: here, because the provider has accepted it.
+  const n = Number((/^follow_up_([123])$/.exec(templateId || '') || [])[1]);
+  if (n) await query('UPDATE inquiries SET followups_sent=GREATEST(COALESCE(followups_sent,0),$2) WHERE id=$1', [inquiryId, n]);
 }
 
 // ── STOREFRONT DELIVERY IS EXACTLY-ONCE (founder directive 2026-12-14 §2) ────
@@ -767,6 +799,31 @@ function externalRefConflicts(existing, data) {
   return diffs;
 }
 
+// ── ONE WEBSITE ENQUIRY ARRIVES TWICE, BY DESIGN ─────────────────────────────
+//
+// The storefront delivers it here AND emails an alert to sales@, which the mailbox poll reads. Whichever
+// comes second is the same enquiry, not a second customer and not the buyer replying. While the hold is on
+// the direct delivery is refused and retried, so the alert usually comes first.
+//
+// Same buyer, same product, no different quantity, within 30 days. The storefront's reference is moved onto
+// the row that already exists, so its later retries are recognised by the reference as before.
+async function sameEnquiry(data, externalRef) {
+  if (!data.buyer_email || !(externalRef || data.own_alert)) return null;
+  const norm = (v) => String(v || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+  const rows = (await query(`SELECT * FROM inquiries WHERE LOWER(buyer_email)=LOWER($1) AND created_at::timestamptz > NOW() - INTERVAL '30 days'
+      AND ${externalRef ? 'from_own_alert AND external_ref IS NULL' : '(external_ref IS NOT NULL OR from_own_alert)'} ORDER BY created_at DESC`, [data.buyer_email])).rows;
+  const grams = (q, u) => (Number(q) > 0 ? Number(q) * (u === 'kg' ? 1000 : 1) : null);
+  const qty = grams(data.quantity, data.quantity_unit);
+  const hit = rows.find((r) => (norm(r.molecule_name) === norm(data.molecule_name)
+      || (data.cas_number && norm(r.cas_number) === norm(data.cas_number)))
+    && (qty === null || r.quantity_requested == null || grams(r.quantity_requested, r.quantity_unit) === qty));
+  if (hit && externalRef) {
+    await query('UPDATE inquiries SET external_ref=$2, source=$3, updated_at=NOW() WHERE id=$1 AND external_ref IS NULL',
+      [hit.id, externalRef, inquirySource(data.source)]);
+  }
+  return hit || null;
+}
+
 // ── Function 1 — receive an inquiry ───────────────────────────────────────────
 //
 // Split in two so the storefront route can RECORD synchronously (and so know, before it
@@ -787,6 +844,8 @@ async function recordInquiry(data) {
       'SELECT * FROM inquiries WHERE source=$1 AND external_ref=$2', [source, externalRef])).rows[0];
     if (seen) return { id: seen.id, duplicate: true, conflict: externalRefConflicts(seen, data), spam: seen.status === 'spam' };
   }
+  const copy = await sameEnquiry(data, externalRef);
+  if (copy) return { id: copy.id, duplicate: true, conflict: [], spam: copy.status === 'spam', copy: true };
   const pricing = await findPricing(molecule, data.cas_number);
   const buyerType = data.buyer_type || classifyBuyer(data.buyer_company, data.buyer_email);
   const qty = Number(data.quantity) || null;
@@ -843,6 +902,7 @@ async function recordInquiry(data) {
       source_kpi: 'kpi-sg-sales', output_summary: `inquiry=${id} status=spam reasons=${verdict.reasons.join('|')}`.slice(0, 300) }).catch(() => {});
     console.log(`[inquiry] spam blocked ${data.buyer_email} — ${verdict.reasons.join(', ')}`);
   }
+  if (data.own_alert) await query('UPDATE inquiries SET from_own_alert=TRUE WHERE id=$1', [id]);
   return { id, duplicate: false, conflict: [], spam: !!verdict.spam, priority };
 }
 
@@ -983,6 +1043,8 @@ async function processInboundReply(inquiryId, emailText, { dryRun = false, messa
     await CONVERSATION.record({ inquiryId, direction: 'in', kind: autoReply ? 'auto_reply' : 'received', counterparty: inq.buyer_email,
       subject: (text.match(/^Subject: (.*)$/m) || [])[1] || null, excerpt: CONVERSATION.newWords(text).replace(/^Subject: .*\n+/, ''),
       actor: inq.buyer_email || 'unknown', sourceRef: messageId ? `mail:${messageId}` : null });
+    // They wrote, so a follow-up that was waiting is no longer owed.
+    if (!autoReply) await query('UPDATE inquiries SET followup_prepared=COALESCE(followups_sent,0) WHERE id=$1', [inquiryId]);
     // An out-of-office message is not an answer, and answering it can start a loop between two machines.
     if (autoReply) return { intent: 'auto_reply', action: 'recorded' };
     // ── A MESSAGE CANNOT INSTRUCT US ABOUT MONEY OR ACCESS ─────────────────
@@ -1595,11 +1657,13 @@ async function handleFollowUp(inquiry) {
   // Cumulative gaps 3 → +4 (day 7) → +7 (day 14).
   const gap = fu === 0 ? 3 : fu === 1 ? 4 : 7;
   if (days < gap) return null;
-  // Not a word unless it is prepared: counting a follow-up nobody could send closed Angstrom on 17 Dec.
+  // One is already waiting for a person or for a staff alert. It is neither counted nor written again:
+  // counting follow-ups nobody received closed Angstrom on 17 Dec.
+  if ((inquiry.followup_prepared || 0) > fu) return { inquiry: inquiry.id, action: 'follow_up_waiting' };
   const r = await sendTemplate(inquiry, ['follow_up_1', 'follow_up_2', 'follow_up_3'][fu]);
   if (!r.prepared) return { inquiry: inquiry.id, action: 'follow_up_not_prepared', reason: r.reason };
-  await query(`UPDATE inquiries SET followups_sent=$2, updated_at=NOW() WHERE id=$1`, [inquiry.id, fu + 1]);
-  return { inquiry: inquiry.id, action: 'follow_up_' + ['gentle', 'value', 'final'][fu] };
+  await query(`UPDATE inquiries SET followup_prepared=$2, updated_at=NOW() WHERE id=$1`, [inquiry.id, fu + 1]);
+  return { inquiry: inquiry.id, action: r.sent ? 'follow_up_' + ['gentle', 'value', 'final'][fu] : 'follow_up_prepared' };
 }
 
 // ── Function 7 — daily orchestration ──────────────────────────────────────────
@@ -1902,7 +1966,8 @@ Set "is_inquiry": false ONLY if this is clearly NOT a buyer inquiry (newsletter,
       if (!buyerEmail && !isRelay) buyerEmail = from.email;
       if (!buyerEmail || /@abiozen\.com$/i.test(buyerEmail)) { out.skipped_no_buyer++; sample(subject, from.email, 'skip:no-buyer-email'); continue; }
 
-      const openByBuyer = (await query(
+      // Our own storefront alert is a copy of an enquiry, never the buyer replying to one.
+      const openByBuyer = ownAlert && isRelay ? null : (await query(
         `SELECT id FROM inquiries WHERE LOWER(buyer_email)=LOWER($1) AND status IN ('new','in_conversation','quote_sent','human_requested') ORDER BY created_at DESC LIMIT 1`,
         [buyerEmail])).rows[0];
       if (openByBuyer) {
@@ -1936,6 +2001,7 @@ Set "is_inquiry": false ONLY if this is clearly NOT a buyer inquiry (newsletter,
         message: data.message || body.slice(0, 500),
         full_text: body,
         sender_confirmed: !isRelay && authentic && buyerEmail === String(from.email || '').toLowerCase(),
+        own_alert: ownAlert && isRelay,
         source: 'email',
       });
       await query(`UPDATE processed_emails SET inquiry_id=$1 WHERE id=$2`, [inquiryId, gmailId]).catch(() => {});
@@ -2449,7 +2515,7 @@ async function getPipeline() {
 }
 
 module.exports = {
-  receiveInquiry, recordInquiry, followUpInquiry, EXTERNAL_REF_DDL, externalRefConflicts, sendFirstResponse, processInboundReply, generateQuote, escalateToHuman,
+  retryWaitingReplies, receiveInquiry, recordInquiry, followUpInquiry, EXTERNAL_REF_DDL, externalRefConflicts, sendFirstResponse, processInboundReply, generateQuote, escalateToHuman,
   handleFollowUp, runInquiryAgent, seedMoleculePricing, findPricing, classifyBuyer,
   pollSalesEmailbox, findStock, findDemand, handleAcceptance, markPaymentReceived, getPipeline,
   markShipped, markDelivered, recordBalancePayment,

@@ -576,6 +576,7 @@ const CRON_SCOPES = {
   'daily-18utc-milestone-triggers':          { company: 'abiozen', agent: null },
   'daily-18utc-performance-scoring':         { company: null,      agent: null },
   'daily-18utc-goal-divergence':             { company: 'abiozen', agent: null },
+  'procurement-preparation-hourly':          { company: 'abiozen', agent: 'procurement-agent' },
   'weekly-tue-9cst-procurement-rfqs':        { company: 'abiozen', agent: 'procurement-agent' },
   'daily-9cst-inquiry-agent':                { company: 'abiozen', agent: 'inquiry-agent' },
   'hourly-45-inquiry-poll':                  { company: 'abiozen', agent: 'inquiry-agent' },

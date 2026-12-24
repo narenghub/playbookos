@@ -963,9 +963,24 @@ async function executeApprovedBuyerEmail(approvalId, {
   // second ago must win over a letter approved an hour ago. A stopped conversation refuses every
   // letter; one a person is handling refuses only letters a standing policy approved.
   const CONVERSATION = (deps && deps.conversation) || require('./conversation-control');
-  const say = await CONVERSATION.sendDecision({ inquiryId: payload.inquiry_id || null, resolvedBy: row.resolved_by }, deps);
+  const ask = () => CONVERSATION.sendDecision({ inquiryId: payload.inquiry_id || null, resolvedBy: row.resolved_by,
+    preparedAt: payload.frozen_at || null }, deps);
+  let say = await ask();
   if (!say.ok) {
     return { ...report, ok: false, refusal: say.reason, detail: say.detail || null, claimWritten: false, sent: false };
+  }
+  // ── NOBODY TOLD, NOTHING SENT ────────────────────────────────────────────
+  //
+  // Only for letters a standing policy approved; a person's own release is that person knowing. Before the
+  // claim, so a failed alert spends nothing and the same letter can be tried again. The state is read once
+  // more afterwards, because an employee may have taken over while the alert was on its way.
+  if (say.automatic) {
+    const told = await CONVERSATION.alertBeforeSending({ inquiryId: payload.inquiry_id, approvalId, to: payload.to,
+      subject: payload.subject, body: payload.body_text, actor: row.resolved_by }, deps);
+    if (!told.ok) return { ...report, ok: false, refusal: told.reason, detail: told.detail || null, claimWritten: false, sent: false };
+    report.staffTold = told.told;
+    say = await ask();
+    if (!say.ok) return { ...report, ok: false, refusal: say.reason, detail: say.detail || null, claimWritten: false, sent: false };
   }
 
   // A QUOTATION IS RE-CHECKED AGAINST LIVE DATA BEFORE THE CLAIM. Price row, quantity, CAS
@@ -1083,7 +1098,7 @@ async function executeApprovedBuyerEmail(approvalId, {
     try {
       const record = (deps && deps.recordDeliveredBuyerEmail)
         || require('../agents/inquiry-agent').recordDeliveredBuyerEmail;
-      await record(rel.inquiryId, { subject: m.subject, body: m.body, html: m.html });
+      await record(rel.inquiryId, { subject: m.subject, body: m.body, html: m.html, templateId: payload.template && payload.template.id });
     } catch (e) {
       // The provider accepted it; failing to write the thread must not turn a send into a "failure"
       // that someone would retry. It is reported so the thread can be corrected by hand.
@@ -1157,7 +1172,7 @@ const recorded = (perform) => async (approvalId, opts = {}, deps = {}) => {
     await C.record({ inquiryId: p.inquiry_id || null, direction: 'out', kind, counterparty: p.to || r.destination || null,
       subject: p.subject || null, excerpt: kind === 'sent' ? (p.body_text || p.body || null) : r.detail, approvalId,
       automatic: C.byPolicy(row && row.resolved_by), actor: (opts && opts.releasedBy) || 'unknown',
-      sourceRef: `${kind}:${approvalId}` }, deps);
+      sourceRef: `${kind}:${approvalId}`, alreadyTold: kind === 'sent' ? r.staffTold || null : null }, deps);
   } catch (e) { console.error(`[communication] ${approvalId} (${kind}) was NOT recorded: ${e.message}`); }
   return r;
 };

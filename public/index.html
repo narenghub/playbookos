@@ -14134,6 +14134,15 @@ window.iqHandle = async function iqHandle(id, action){ let reason='';
   try{ const r=await API('/inquiry/'+encodeURIComponent(id)+'/handling',{method:'POST',body:JSON.stringify({action,reason})}); if(r&&r.error) throw new Error(r.error);
     const box=document.getElementById('iq-i-'+id); if(box){ box.dataset.open='0'; iqExpand(id); } }
   catch(e){ if(m){m.style.color='#dc2626';m.textContent='NOT changed: '+e.message;} } };
+function iqAlertsCard(r){ if(!r) return ''; const ok=r.working; const b=(a,t)=>`<button onclick="iqMyAlerts('${a}')" class="btn-outline" style="padding:4px 10px;font-size:12px">${t}</button>`;
+  return `<div class="card" id="iq-alerts" style="border-left:4px solid ${ok?'#166534':'#B45309'}">
+    <div style="font-size:13px;font-weight:700;color:${ok?'#166534':'#B45309'}">${ok?'Your customer alerts work':'Your customer alerts are not confirmed'}</div>
+    <div style="font-size:12px;color:#4a5568;margin:4px 0">${ok?'Confirmed '+iqEsc(new Date(r.confirmed_at).toLocaleDateString())+' for '+iqEsc(r.email)+'. Confirm again within 30 days.':'Automatic replies are sent only while at least one employee has confirmed that alerts reach them.'}</div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">${b('test','Send me a test')}<input id="iq-al-code" inputmode="numeric" aria-label="Number from the test email" placeholder="Number from the email" style="width:160px;padding:4px 6px;border:1px solid var(--border);border-radius:4px;font-size:12px">${b('confirm','I received it')}${ok?b('away','I am away'):''}<span id="iq-al-msg" style="font-size:12px"></span></div></div>`; }
+window.iqMyAlerts = async function iqMyAlerts(action){ const m=document.getElementById('iq-al-msg'), i=document.getElementById('iq-al-code');
+  try{ const r=await API('/inquiry/my-alerts',{method:'POST',body:JSON.stringify({action,code:i?i.value:null})}); if(r&&r.error) throw new Error(r.error);
+    if(action==='test'){ if(m){m.style.color='#166534';m.textContent='Sent. Enter the number from the email.';} } else { const box=document.getElementById('iq-alerts'); if(box) box.outerHTML=iqAlertsCard(r.route); } }
+  catch(e){ if(m){m.style.color='#dc2626';m.textContent=e.message;} } };
 async function iqRun(){ const m=document.getElementById('iq-run-msg'),b=document.getElementById('iq-run-btn'); if(b){b.disabled=true;b.textContent='Running…';} try{ const r=await API('/inquiry/run',{method:'POST',body:JSON.stringify({})}); if(m){m.style.color=r&&r.error?'#dc2626':'#166534';m.textContent=(r&&(r.error||r.message))||'Started';} }catch(e){ if(m){m.style.color='#dc2626';m.textContent=e.message;} } if(b){b.disabled=false;b.textContent='Run Follow-ups';} }
 async function iqExpand(id){
   const box=document.getElementById('iq-i-'+id); if(!box) return;
@@ -14258,7 +14267,8 @@ if(typeof pages !== 'undefined') {
       </div></div></div>`;
       body=summary+board;
     }
-    c.innerHTML = head + tabBar + body;
+    const mine = await API('/inquiry/my-alerts').catch(()=>null);
+    c.innerHTML = head + iqAlertsCard(mine && mine.route) + tabBar + body;
   };
 }
 

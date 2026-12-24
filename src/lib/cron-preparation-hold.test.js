@@ -22,7 +22,7 @@ async function runs(name, stops, { unknown = false } = {}) {
 
 test('the audited preparation jobs, by name', () => {
   assert.deepEqual([...PREPARATION_CRONS].sort(), ['commercial-discovery-daily', 'daily-2cst-research-intel',
-    'hourly-17-sales-replies', 'hourly-45-inquiry-poll', 'inquiry-triage-15m']);
+    'hourly-17-sales-replies', 'hourly-45-inquiry-poll', 'inquiry-triage-15m', 'procurement-preparation-hourly']);
   for (const n of PREPARATION_CRONS) assert.ok(!READ_ONLY_CRONS.has(n));
 });
 
@@ -47,6 +47,7 @@ test('a stop on the agent, on everything, or an unreadable kill state still ends
   assert.equal(await runs('inquiry-triage-15m', [HOLD, EMAIL, WA, agent]), false);
   assert.equal(await runs('hourly-45-inquiry-poll', [HOLD, EMAIL, WA, agent]), false);
   assert.equal(await runs('hourly-17-sales-replies', [HOLD, EMAIL, WA, agent]), true, 'another agent keeps working');
+  assert.equal(await runs('procurement-preparation-hourly', [HOLD, EMAIL, WA, { scope_type: 'agent', scope_key: 'procurement-agent', reason: 'x' }]), false);
   for (const n of PREPARATION_CRONS) {
     assert.equal(await runs(n, [{ scope_type: 'global', scope_key: '', reason: 'halt' }, HOLD, EMAIL, WA]), false, n);
     assert.equal(await runs(n, [], { unknown: true }), false, n);

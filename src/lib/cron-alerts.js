@@ -188,6 +188,7 @@ const PREPARATION_CRONS = new Set([
   'hourly-17-sales-replies',     // reads campaign replies, saves follow-up drafts
   'commercial-discovery-daily',  // reads public pages (check-discovery-isolation.js)
   'daily-2cst-research-intel',   // reads a public registry; daily cost cap applies
+  'procurement-preparation-hourly', // reads and ranks; reaches no person, model or site (check-procurement-preparation-isolation.js)
 ]);
 const SENDING = Object.freeze(['email.send', 'whatsapp.send']);
 
