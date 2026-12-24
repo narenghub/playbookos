@@ -227,6 +227,44 @@ async function main() {
   check(rs.stopped && (await place()) === pStop && rs.settled === 0, 'a stop moves no place and settles nothing', rs);
   await autonomy.resume({ scope_type: 'agent', scope_key: 'procurement-agent', reason: 'end of the emergency stop', actor: 'founder' });
 
+  // 6c. MORE THAN TEN THOUSAND. There is no list to outgrow, and nothing is closed for being far down it.
+  await q(`UPDATE inquiries SET status='closed'`); for (let k = 0; k < 4; k += 1) await cron();
+  const N = 10120; const key = (k) => `big-${String(k).padStart(5, '0')}`;
+  await q(`INSERT INTO inquiries (id, molecule_name, buyer_email, quantity_requested, quantity_unit, status, created_at, updated_at)
+    SELECT 'big-' || LPAD(k::text, 5, '0'), 'Checkamine', 'b' || k || '@big.example', 5, 'g', 'new', NOW(), NOW() FROM generate_series(0, ${N - 1}) k`);
+  await q(`INSERT INTO approval_queue (id, agent_name, action_type, action_payload, status, subject_key, created_at)
+    SELECT 'src-' || id, 'inquiry-agent', 'source_for_inquiry', '{}', 'pending', 'inquiry:' || id, NOW() FROM inquiries WHERE id LIKE 'big-%'`);
+  // Every one already has a waiting item, except the last 120. A short or unordered list would close some of these.
+  await q(`INSERT INTO approval_queue (id, agent_name, action_type, action_payload, status, subject_key, created_at)
+    SELECT 'old-' || id, 'procurement-agent', 'supplier_rfq_draft', '{}', 'pending', 'inquiry:' || id, NOW() - INTERVAL '1 day' FROM inquiries WHERE id LIKE 'big-%' AND id < $1`, [key(10000)]);
+  await q(`UPDATE procurement_preparation_state SET last_subject=$1 WHERE kind='supplier_rfq_draft'`, [`inquiry:${key(9999)}`]);
+  const bigs = async () => (await rows(`SELECT subject_key FROM approval_queue WHERE status='pending' AND action_type='supplier_rfq_draft' AND subject_key LIKE 'inquiry:big-%'`)).map((x) => x.subject_key);
+  const b1 = await cron(); check(b1.prepared === 50 && b1.settled === 0 && b1.visited.supplier_rfq_draft === `50 of ${N}` && !b1.failed.length, 'items beyond ten thousand are prepared, in order, and nothing is closed', b1);
+  await cron(); const b3 = await cron(); const have3 = await bigs();
+  check(have3.length === N && new Set(have3).size === N && b3.replaced === 30, 'three runs reach the last one and go round to the first', { n: have3.length, b3 });
+  let closed = 0; for (let k = 0; k < 11; k += 1) closed += (await cron()).settled;
+  check(closed === 0 && (await bigs()).length === N, 'eleven more runs look at every waiting item and close none of them', closed);
+  await q(`UPDATE inquiries SET status='closed' WHERE id = ANY($1)`, [[key(3), key(5001), key(10119)]]); closed = 0; for (let k = 0; k < 11; k += 1) closed += (await cron()).settled;
+  const rest = new Set(await bigs()); check(closed === 3 && rest.size === N - 3 && !rest.has(`inquiry:${key(10119)}`) && !rest.has(`inquiry:${key(3)}`), 'three closed enquiries far apart are the only three closed', closed);
+  // Three runs at the same moment, again and again: every item in turn, none skipped, none twice.
+  await q(`UPDATE approval_queue SET status='superseded' WHERE action_type='supplier_rfq_draft' AND status='pending'`); await q(`UPDATE procurement_preparation_state SET last_subject=''`);
+  let turns = 0; const yields = []; while ((await bigs()).length < 400 && turns < 12) { turns += 1; const three = await Promise.all([1, 2, 3].map(() => PP.runPreparation({}))); three.forEach((x) => yields.push(...x.yielded)); }
+  const got = (await bigs()).sort(); const want = Array.from({ length: N }, (_, k) => k).filter((k) => ![3, 5001, 10119].includes(k)).slice(0, got.length).map((k) => `inquiry:${key(k)}`);
+  check(got.length >= 400 && JSON.stringify(got) === JSON.stringify(want) && yields.length > 0, 'simultaneous runs share one place: no gap, no repeat, and the one that loses it stops', { n: got.length, turns, yields: yields.length });
+  // The same for requests to suppliers, where whether one is overdue is decided one by one.
+  await q(`INSERT INTO communication_events (id, at, direction, kind, counterparty, subject, actor, thread_ref)
+    SELECT gen_random_uuid(), NOW() - INTERVAL '9 days', 'out', 'sent_by_person', 'sales@two.example', 'Product ' || k, 'check', 'zz-' || LPAD(k::text, 5, '0') FROM generate_series(0, 10049) k`);
+  await q(`INSERT INTO communication_events (id, at, direction, kind, counterparty, subject, actor, thread_ref)
+    SELECT gen_random_uuid(), NOW() - INTERVAL '2 days', 'in', 'supplier_message', 'sales@two.example', 'Re', 'check', 'zz-' || LPAD(k::text, 5, '0') FROM generate_series(10000, 10049, 2) k`);
+  await q(`UPDATE inquiries SET status='closed'`); await q(`UPDATE procurement_preparation_state SET last_subject='thread:zz-09999' WHERE kind='supplier_reply_overdue'`);
+  const zz = async () => (await pending('supplier_reply_overdue')).map((x) => x.subject_key).filter((x) => /^thread:zz-/.test(x)); await cron();
+  const o1 = await zz(); check([...Array(50).keys()].every((k) => o1.includes(`thread:zz-${10000 + k}`) === (k % 2 === 1)), 'request 10,001 and later: the unanswered ones are listed, the answered ones are not', o1.length);
+  await event('supplier_message', 'in', 'sales@two.example', '1 day', 'Re', 'zz-10001'); await cron(); const o2 = await zz();
+  check(!o2.includes('thread:zz-10001') && o2.includes('thread:zz-10003') && o1.filter((x) => !o2.includes(x)).length === 1, 'an answer to one of ten thousand closes that one', o1.filter((x) => !o2.includes(x)));
+  // A question that cannot be answered closes nothing.
+  const blind = (sql, p5) => (/kind='supplier_message' AND thread_ref/.test(sql) ? Promise.reject(new Error('read failed')) : pool(sql, p5)); const o3 = await PP.runPreparation({}, { query: blind });
+  check(o3.failed.some((x) => /settling/.test(x)) && (await zz()).filter((x) => o2.includes(x)).length === o2.length, 'when the check itself fails, the items stay', o3.failed.slice(-1));
+
   // 7. THE RECORD, AND NOTHING ELSE.
   const log = await rows(`SELECT action_type, COUNT(*)::int n FROM agent_activity_log WHERE agent_name='procurement-agent' GROUP BY 1`);
   const n = Object.fromEntries(log.map((x) => [x.action_type, x.n]));

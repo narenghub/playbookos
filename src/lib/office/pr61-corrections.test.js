@@ -2,7 +2,6 @@
 const { test } = require('node:test'); const assert = require('node:assert');
 const { statedQuantity, inKg } = require('../quantity-unit');
 const R = require('./enquiry-reference');
-const { nextBatch } = require('./procurement-preparation');
 
 test('a unit is stated or it is unknown, and mg is converted', () => {
   for (const u of [null, undefined, '', ' ', 'lb', 'x', 'g/kg', 'units', 0, {}]) assert.equal(statedQuantity(5, u).unit, null, String(u));
@@ -23,13 +22,4 @@ test('the reference is valid only as the storefront signed it', () => {
 test('the value the storefront tests also assert (abiozen/orders/tests_enquiry_alert_reference_dec23.py)', () => {
   assert.equal(R.build({ ref: 'abiozen:rfq:rfq_1', buyer: 'buyer@lab.example.org', secret: 'shared-test-value' }),
     'v1 ref=abiozen:rfq:rfq_1 buyer=YnV5ZXJAbGFiLmV4YW1wbGUub3Jn sig=06169e80cdfe6cbcbf5347cf573adf9361358e29befc872b2973ef2b07f79c07');
-});
-test('rotation reaches everything, whatever is added or removed', () => {
-  const mk = (n) => Array.from({ length: n }, (_, i) => ({ subject: `s${String(i).padStart(4, '0')}` }));
-  for (const n of [0, 1, 49, 50, 51, 130]) {
-    let at = ''; const seen = new Set();
-    for (let i = 0; i < Math.ceil(n / 50); i += 1) { const b = nextBatch(mk(n), at); assert.ok(b.length <= 50); b.forEach((x) => seen.add(x.subject)); at = b[b.length - 1].subject; }
-    assert.equal(seen.size, n);
-  }
-  assert.equal(nextBatch(mk(3), 's0001-gone')[0].subject, 's0002', 'a removed place continues at the next one');
 });
