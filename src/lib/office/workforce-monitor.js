@@ -18,7 +18,7 @@ const { assertContext } = require('./context');
 const AGENT_JOBS = Object.freeze({
   Sales: ['abiozen-commercial-manager-shift', 'hourly-17-sales-replies', 'abiozen-demand-pipeline'],
   Inquiry: ['inquiry-triage-15m', 'hourly-45-inquiry-poll'],
-  Procurement: ['weekly-tue-9cst-procurement-rfqs', 'weekly-thu-9cst-procurement-followup'],
+  Procurement: ['procurement-preparation-hourly', 'weekly-tue-9cst-procurement-rfqs', 'weekly-thu-9cst-procurement-followup'],
   Compliance: ['weekly-mon-7cst-data-accuracy'],
   Finance: ['hourly-send-reconciliation'],
   Operations: ['office-worker-cycle', 'cloud-claimer-2m', 'quarter-hourly-office-recovery', 'office-memory-reconcile'],

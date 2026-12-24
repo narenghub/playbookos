@@ -60,6 +60,7 @@ const EXPECTED_INTERVAL_MINUTES = Object.freeze({
   'quarter-hourly-office-recovery': 15,           // 7,22,37,52 * * * *
   'hourly-17-sales-replies': 60,                  // 17 * * * *
   'hourly-25-cphi-reply-sync': 60,                // 25 * * * *
+  'procurement-preparation-hourly': 60,           // 27 * * * *
   'hourly-45-inquiry-poll': 60,                   // 0-59/5 * * * *; a missed five minutes is not yet a fault
   'hourly-send-reconciliation': 60,               // 41 * * * *
   // The autonomous worker cycle, '20 * * * *', and its reconciliation, '50 * * * *'. Hourly is the
