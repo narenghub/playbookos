@@ -1941,6 +1941,7 @@ async function markPaymentReceived(inquiryId, { amount } = {}) {
 
   // Create the order (payment_confirmed) if one wasn't already opened for this inquiry.
   let orderId = inq.order_id;
+  let orderError = null;   // surfaced in the result, not logged and forgotten
   if (!orderId) {
     orderId = crypto.randomUUID();
     await query(
@@ -1948,7 +1949,23 @@ async function markPaymentReceived(inquiryId, { amount } = {}) {
        VALUES ($1, to_char(NOW(),'YYYY-MM-DD'), $2, $3, $4, 'in_production', 1, $5, NOW())`,
       [orderId, total, inq.buyer_type || null, inq.molecule_name,
        `${inq.quote_ref || ''} · ${inq.buyer_company || inq.buyer_email} · ${qtyStr} · advance $${advance} paid · inquiry ${inquiryId}`]
-    ).catch(e => console.error('[inquiry] order insert failed:', e.message));
+    ).catch((e) => {
+      // ⚠️ A PAID ORDER THAT FAILS TO RECORD IS NOT A CONSOLE LINE.
+      //
+      // This read `.catch(e => console.error(...))`. An insert failure left
+      // orderId set, the caller carried on as though an order existed, and the
+      // only trace was a log nobody reads. The buyer has paid an advance by
+      // this point — a missing orders row is money received against nothing
+      // recorded, and the next step would write that phantom id onto the
+      // inquiry.
+      //
+      // The id is now cleared and the failure travels in the result, so
+      // nothing downstream can act on an order that does not exist. The
+      // UPDATE below writes order_id = NULL, which is the truth.
+      orderError = e.message;
+      orderId = null;
+      console.error('[inquiry] order insert failed:', e.message);
+    });
   } else {
     await query(`UPDATE orders SET status='in_production', payment_confirmed=1 WHERE id=$1`, [orderId]).catch(() => {});
   }
@@ -2044,6 +2061,15 @@ async function markPaymentReceived(inquiryId, { amount } = {}) {
       <p><a href="${BASE_URL()}/#inquiry-agent" style="background:#0D7377;color:#fff;padding:10px 20px;border-radius:6px;text-decoration:none">Open Inquiry Agent →</a></p></div>` }, 'inquiry-agent: START PRODUCTION — inq.molecule_name qtyStr').catch(() => {});
 
   await logAgentActivity({ agent_name: AGENT, action_type: 'payment_received', reasoning: `Payment received for ${inquiryId} (${inq.quote_ref}) — order ${orderId} in production.`, source_kpi: 'kpi-sg-sales', output_summary: `inquiry=${inquiryId} order=${orderId} status=in_production amount=${amount || advance}` }).catch(() => {});
+  // The order failure travels with the result. `ok` stays true because the
+  // PAYMENT genuinely landed and the inquiry genuinely advanced — reporting the
+  // whole step as failed would be its own lie. What must not happen is a caller
+  // believing an order exists when it does not, so order_id is null and
+  // order_error says why.
+  if (orderError) {
+    return { ok: true, status: 'in_production', order_id: null, order_error: orderError,
+      warning: 'payment recorded and inquiry advanced, but the ORDER ROW FAILED TO INSERT — this needs a human', eta };
+  }
   return { ok: true, status: 'in_production', order_id: orderId, eta };
 }
 
