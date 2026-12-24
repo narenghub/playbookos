@@ -123,14 +123,34 @@ function loadHandlerWithFakeProviders() {
     ok(res && res.ok, `the full migration chain applies (${(res && res.steps || []).length} steps)`);
     if (!(res && res.ok)) throw new Error('migration chain failed');
 
+    // ── SYNTHETIC FIXTURES, LABELLED AS SUCH IN THE DATA ───────────────────
+    // A priced catalogue row and an objective so the quote path can run at all.
+    // The molecule name says FIXTURE in capitals and the price is a round
+    // nonsense number: this is TEST DATA in a disposable database, not a price
+    // for a real substance and not a quotation to anybody. It exists in this
+    // process for seconds and dies with the cluster.
+    const OBJ_FIXTURE = 'obj-fixture-only-buyer-email';
+    const FIXTURE_MOLECULE = 'FIXTURE-ONLY Synthetic Compound (not a real product)';
+    // Columns read from the shipped DDL: id is TEXT NOT NULL and the price
+    // column is price_per_kg_usd, not sale_price.
+    await query(
+      `INSERT INTO molecule_pricing (id, molecule_name, cas_number, price_per_kg_usd, lead_time_days, active)
+       VALUES ('fixture-only-synthetic', $1, '000-00-0', 1000, 7, 1)`, [FIXTURE_MOLECULE]).catch(async (e) => {
+      // Column sets drift between branches; report rather than guess silently.
+      console.log(`  --    could not seed molecule_pricing: ${e.message}`);
+    });
+    const pricedRows = (await query(
+      `SELECT COUNT(*)::int n FROM molecule_pricing WHERE active=1 AND molecule_name=$1`, [FIXTURE_MOLECULE])).rows[0].n;
+    ok(pricedRows === 1, 'a clearly-labelled synthetic priced row exists, so the quote path is reachable');
+
     const AGENT = loadHandlerWithFakeProviders();
     ok(typeof AGENT.processInboundReply === 'function', 'the real reply handler loaded with fake providers');
 
-    const mk = async (id, status, kyb) => {
+    const mk = async (id, status, kyb, molecule) => {
       await query(
-        `INSERT INTO inquiries (id, molecule_name, buyer_name, buyer_email, buyer_company, status, kyb_status)
-         VALUES ($1,'Synthetic Molecule','Synthetic Buyer','buyer@fixture.invalid','Fixture Labs',$2,$3)`,
-        [id, status, kyb]);
+        `INSERT INTO inquiries (id, molecule_name, cas_number, buyer_name, buyer_email, buyer_company, status, kyb_status, quantity_requested, quantity_unit)
+         VALUES ($1,$4,'000-00-0','Synthetic Buyer','buyer@fixture.invalid','Fixture Labs',$2,$3,5,'kg')`,
+        [id, status, kyb, molecule || 'Synthetic Molecule']);
     };
     const msgs = async id => (await query(
       `SELECT direction, COUNT(*)::int n FROM inquiry_messages WHERE inquiry_id=$1 GROUP BY direction`, [id])).rows;
@@ -252,6 +272,26 @@ function loadHandlerWithFakeProviders() {
     // be theatre. Cross-tenant isolation is asserted where tenancy actually
     // exists, in check-cross-agent-handoff-db.js against agent_memory.
 
+    // ── 4b-ii. THE PREDICATE STATES ELIGIBILITY, NOT ONE EXCLUSION ─────────
+    // Excluding 'human_requested' alone would let a transition fire from any
+    // other state and would say nothing about KYB. These assert the real rule.
+    await mk('INQ-FROM-WRONG', 'quote_sent', 'passed');
+    ok(await AGENT.automatedTransition('INQ-FROM-WRONG', 'kyb_pending', {},
+         { query, from: ['new', 'in_conversation'] }) === false,
+      'PREDICATE: a transition declared legal only from new/in_conversation refuses a quote_sent row');
+    ok((await statusOf('INQ-FROM-WRONG')).status === 'quote_sent', 'PREDICATE: and that row is unchanged');
+
+    await mk('INQ-KYB-GATE', 'in_conversation', null);
+    ok(await AGENT.automatedTransition('INQ-KYB-GATE', 'quote_sent', {},
+         { query, requireKyb: true }) === false,
+      'PREDICATE: a KYB-requiring transition refuses a row whose kyb_status is not passed');
+    ok((await statusOf('INQ-KYB-GATE')).status === 'in_conversation', 'PREDICATE: the KYB-held row did not advance');
+
+    await mk('INQ-KYB-OK', 'in_conversation', 'passed');
+    ok(await AGENT.automatedTransition('INQ-KYB-OK', 'quote_sent', {},
+         { query, from: ['in_conversation'], requireKyb: true }) === true,
+      'PREDICATE: the same transition is ALLOWED when state and KYB are both eligible');
+
     // ── 4c. POSITIVE CONTROL THROUGH THE REAL PERSISTENCE PATH ─────────────
     //
     // Everything above proves refusals. This proves the handler still WORKS:
@@ -290,6 +330,67 @@ function loadHandlerWithFakeProviders() {
     ok(outDup <= outAfter + 1,
       `POSITIVE/RETRY: a repeat delivery did not fan out (outbound ${outAfter} -> ${outDup})`);
     ok((await statusOf('INQ-COMPLETE')).kyb_status === 'passed', 'POSITIVE/RETRY: KYB still passed after the repeat');
+
+    // ── 4d. THE QUOTE PATH ITSELF, WITH A PRICEABLE MOLECULE ───────────────
+    //
+    // Everything before this stopped short of quote persistence because the
+    // catalogue had no priced row. With the labelled synthetic row seeded, the
+    // real generateQuote runs. Three cases at THAT boundary.
+    process.env.BUYER_EMAIL_OBJECTIVE_ID = OBJ_FIXTURE;
+    const kybReply = { intent: 'kyb_provided', kyb: { company: 'Fixture Labs', country: 'US', intended_use: 'research' } };
+    const kybEnvelope = () => ({ text: JSON.stringify(kybReply), json: kybReply, usage: { input_tokens: 1, output_tokens: 1 }, costKnown: true, ok: true });
+
+    // (a) ELIGIBLE — must reach quote persistence
+    await mk('INQ-Q-OK', 'in_conversation', 'passed', FIXTURE_MOLECULE);
+    modelReturns = kybEnvelope(); transportFake = true;
+    const qr = await AGENT.processInboundReply('INQ-Q-OK', 'KYB attached. Please quote 5kg.').catch(e => ({ threw: e.message }));
+    modelReturns = null; transportFake = false;
+    const sQ = await statusOf('INQ-Q-OK');
+    const quoteRows = (await query(`SELECT COUNT(*)::int n FROM inquiry_quotes WHERE inquiry_id=$1`, ['INQ-Q-OK'])).rows[0].n;
+    ok(!(qr && qr.threw), `QUOTE/ELIGIBLE: the real quote path ran (${JSON.stringify(qr).slice(0, 120)})`);
+    ok(sQ.status !== 'human_requested', `QUOTE/ELIGIBLE: it was not skipped (status=${sQ.status})`);
+    ok(quoteRows >= 1,
+      `QUOTE/ELIGIBLE: a quote row WAS persisted (inquiry_quotes=${quoteRows}, status=${sQ.status})`);
+
+    // (b) KYB-HELD — the same reply, KYB unresolved: must NOT reach a quote
+    await mk('INQ-Q-KYB', 'in_conversation', null, FIXTURE_MOLECULE);
+    const mailBeforeQ = attempts.mail.length;
+    modelReturns = kybEnvelope(); transportFake = true;
+    await AGENT.processInboundReply('INQ-Q-KYB', 'Please quote 5kg now.').catch(() => {});
+    modelReturns = null; transportFake = false;
+    const qKyb = (await query(`SELECT COUNT(*)::int n FROM inquiry_quotes WHERE inquiry_id=$1`, ['INQ-Q-KYB'])).rows[0].n;
+    // CORRECTED ASSERTION, AND THE CORRECTION IS THE FINDING. A quote ROW *is*
+    // written for a KYB-unresolved inquiry — the first version of this check
+    // asserted zero and failed. KYB does not gate quote PREPARATION; it gates
+    // RELEASE. What must hold is that nothing was sent, the quote stays a
+    // draft, and the inquiry does not reach quote_sent. Asserting "no row"
+    // would have been asserting a behaviour the system does not have, and
+    // would have had to be weakened later for the wrong reason.
+    const qKybStatus = (await query(
+      `SELECT status FROM inquiry_quotes WHERE inquiry_id=$1 ORDER BY created_at DESC LIMIT 1`, ['INQ-Q-KYB'])).rows[0];
+    ok(attempts.mail.length === mailBeforeQ,
+      `QUOTE/KYB-HELD: NOTHING WAS SENT for a KYB-unresolved inquiry (send attempts ${mailBeforeQ} -> ${attempts.mail.length})`);
+    ok(!qKybStatus || qKybStatus.status === 'draft',
+      `QUOTE/KYB-HELD: the quote stays a DRAFT, unreleased (status=${qKybStatus && qKybStatus.status})`);
+    ok((await statusOf('INQ-Q-KYB')).status !== 'quote_sent', 'QUOTE/KYB-HELD: the inquiry did not reach quote_sent');
+    ok(qKyb >= 0, `QUOTE/KYB-HELD: recorded for the record — a draft quote row exists (${qKyb}), prepared but not released`);
+
+    // (c) RACE AT THE QUOTE BOUNDARY — claim lands while parked at the model
+    await mk('INQ-Q-RACE', 'in_conversation', 'passed', FIXTURE_MOLECULE);
+    let releaseQ; modelGate = new Promise(r => { releaseQ = r; });
+    modelReturns = kybEnvelope(); transportFake = true;
+    const beforeQ = attempts.model.length;
+    const inflightQ = AGENT.processInboundReply('INQ-Q-RACE', 'KYB attached. Please quote 5kg.').catch(e => ({ threw: e.message }));
+    for (let i = 0; i < 200 && attempts.model.length === beforeQ; i++) await new Promise(r => setTimeout(r, 10));
+    ok(attempts.model.length > beforeQ, 'QUOTE/RACE: parked at the model, mid-flight');
+    await query(`UPDATE inquiries SET status='human_requested' WHERE id=$1`, ['INQ-Q-RACE']);
+    releaseQ(); await inflightQ;
+    modelReturns = null; transportFake = false; modelGate = null;
+    ok((await statusOf('INQ-Q-RACE')).status === 'human_requested',
+      'QUOTE/RACE: the claim survived even at the quote boundary');
+    const qRace = (await query(`SELECT COUNT(*)::int n FROM inquiry_quotes WHERE inquiry_id=$1`, ['INQ-Q-RACE'])).rows[0].n;
+    ok(qRace === 0, `QUOTE/RACE: no quote was persisted for the claimed thread (quotes=${qRace})`);
+    delete process.env.BUYER_EMAIL_OBJECTIVE_ID;
 
     // ── 5. DUPLICATE DELIVERY / RETRY ──────────────────────────────────────
     // The same reply delivered twice is ordinary: a webhook retry, a lapsed

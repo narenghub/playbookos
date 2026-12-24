@@ -622,6 +622,22 @@ async function releaseQuote({ approvalId, releasedBy, currentCommercial = null, 
   }
 
   await query(`UPDATE inquiries SET status='quote_sent', updated_at=NOW() WHERE id=$1`, [r.inquiryId]);
+  // THE QUOTE RECORD FOLLOWS WHAT HAPPENED TOO.
+  //
+  // inquiry_quotes was INSERTed with status='sent' before sendAndLog had even
+  // run, and nothing anywhere updated it afterwards — grep found zero
+  // `UPDATE inquiry_quotes`. So since capability:email.send was stopped on
+  // 2026-12-17, every quote recorded has claimed 'sent' while nothing left the
+  // building. A colleague reading the quote list would see offers that were
+  // never issued, and a buyer who never received one would be believed to have.
+  //
+  // The comment a few hundred lines down already states this rule for
+  // inquiries.status — "status follows what happened, not what was attempted".
+  // The quote row simply never adopted it. It is now written as 'draft' at
+  // insert and moves to 'sent' HERE, in the one place a release actually
+  // happens, after the provider has accepted the message.
+  await query(
+    `UPDATE inquiry_quotes SET status='sent' WHERE inquiry_id=$1 AND status='draft'`, [r.inquiryId]);
   return { ...r, status: 'quote_sent' };
 }
 
@@ -932,16 +948,30 @@ function escalationReason(inq, text, msgCount) {
 // Blocking those would stop people working on their own threads.
 async function automatedTransition(inquiryId, nextStatus, extra = {}, deps = {}) {
   const q = deps.query || query;
+  const { from = null, requireKyb = false } = deps;
   const sets = ['status = $2', 'updated_at = NOW()'];
   const params = [inquiryId, nextStatus];
   for (const [col, val] of Object.entries(extra)) {
     params.push(val);
     sets.push(`${col} = COALESCE(NULLIF($${params.length}, ''), ${col})`);
   }
+
+  // The predicate states the ELIGIBILITY, not merely one excluded status.
+  // Excluding 'human_requested' alone would let an automated transition fire
+  // from any other state, including states the branch never anticipated, and
+  // would say nothing about KYB.
+  const where = ["id = $1", "status <> 'human_requested'"];
+  if (from && from.length) {                 // the states this transition is legal FROM
+    params.push(from);
+    where.push(`status = ANY($${params.length})`);
+  }
+  if (requireKyb) {                          // a commercial step needs KYB settled
+    where.push(`kyb_status = 'passed'`);
+  }
+
   const r = await q(
     `UPDATE inquiries SET ${sets.join(', ')}
-      WHERE id = $1
-        AND status <> 'human_requested'
+      WHERE ${where.join('\n        AND ')}
       RETURNING status`, params);
   return r.rowCount > 0;
 }
@@ -1337,7 +1367,7 @@ async function generateQuote(inquiryId) {
   await query(
     `INSERT INTO inquiry_quotes (id, inquiry_id, molecule_name, cas_number, quantity_kg, unit_price_usd,
        total_price_usd, lead_time_days, valid_until_date, gmp_docs_included, status, created_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,1,'sent',NOW())`,
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,1,'draft',NOW())`,
     [quoteId, inquiryId, inq.molecule_name, quoteCas, qtyKg, unitPrice, total, pricing.lead_time_days, validUntil]);
 
   const isResearch = productType(pricing, inq.molecule_name) === 'research_chemical';
