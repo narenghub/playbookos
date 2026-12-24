@@ -1,0 +1,212 @@
+#!/usr/bin/env node
+/*
+ * check-supervised-inquiry-db.js — the supervised single-inquiry path, against
+ * a real database, with every refusal exercised.
+ *
+ * Real Postgres, real stop rows, real concurrent calls. No provider: the stop
+ * checks and the path itself are the subject, and nothing here can send.
+ *
+ * Exit: 0 all passed · 1 a failure · 3 nothing executed.
+ */
+'use strict';
+
+const DISPOSABLE = require('./lib/pg-disposable');
+
+let pass = 0, fail = 0, executed = 0;
+const ok = (c, m) => { executed++; if (c) { pass++; console.log(`  ok    ${m}`); } else { fail++; console.log(`  FAIL  ${m}`); } };
+
+const CO = '11111111-1111-4111-8111-111111111111';
+const CO_OTHER = '22222222-2222-4222-8222-222222222222';
+const OBJ = 'obj-supervised';
+const OBJ_OTHER = 'obj-supervised-other';
+
+(async () => {
+  let cluster;
+  try { cluster = await DISPOSABLE.create({ label: 'supervised-inquiry' }); }
+  catch (e) {
+    console.log(`  --    no disposable Postgres: ${e.message}`);
+    console.log('  --    NOT EXECUTED — this is not a pass.');
+    process.exit(3);
+  }
+
+  process.env.DATABASE_URL = cluster.url;
+  process.env.MIGRATION_DATABASE_URL = cluster.url;
+  process.env.ADMIN_EMAIL = 'fixture-admin@fixture.invalid';
+  process.env.ADMIN_PASSWORD = require('node:crypto').randomBytes(24).toString('hex');
+  process.env.JWT_SECRET = process.env.JWT_SECRET || require('node:crypto').randomBytes(32).toString('hex');
+
+  const { Pool } = require('pg');
+  const pool = new Pool({ connectionString: cluster.url });
+  const query = (sql, params) => pool.query(sql, params);
+
+  try {
+    const { runAll } = require('../src/lib/migrate-all');
+    const mig = await runAll(query, { seeds: false, log: () => {} });
+    ok(mig && mig.ok, `the full migration chain applies (${(mig && mig.steps || []).length} steps)`);
+
+    const SUP = require('../src/lib/office/supervised-inquiry');
+    const AUTONOMY = require('../src/lib/autonomy');
+    await SUP.migrateSupervisedGrants(query);
+    ok(true, 'the grant table migrates');
+
+    const mkInq = async (id, status, kyb) => query(
+      `INSERT INTO inquiries (id, molecule_name, buyer_name, buyer_email, status, kyb_status)
+       VALUES ($1,'FIXTURE-ONLY Compound','Synthetic Buyer','buyer@fixture.invalid',$2,$3)`, [id, status, kyb]);
+
+    // Stop rows: the company hold and both capability stops, as production has.
+    const setStops = async rows => {
+      await query(`DELETE FROM autonomy_stops`);
+      for (const r of rows) {
+        await query(
+          `INSERT INTO autonomy_stops (scope_type, scope_key, reason, set_by) VALUES ($1,$2,$3,'fixture')`,
+          [r[0], r[1], r[2]]);
+      }
+    };
+    const HOLDS = [
+      ['company', 'abiozen', 'hold'],
+      ['capability', 'email.send', 'no mail'],
+      ['capability', 'whatsapp.send', 'no whatsapp'],
+    ];
+    await setStops(HOLDS);
+    const stopCount = (await query(`SELECT COUNT(*)::int n FROM autonomy_stops`)).rows[0].n;
+    ok(stopCount === 3, `the production-shaped holds are in place (${stopCount} stop rows)`);
+
+    const deps = { query, checkStopped: AUTONOMY.checkStopped };
+    const payload = { molecule: 'FIXTURE-ONLY Compound', quantity_kg: 5, note: 'approved for draft only' };
+
+    // ── CAPABILITY STOPS REFUSE, GRANT OR NO GRANT ─────────────────────────
+    await mkInq('SUP-1', 'in_conversation', 'passed');
+    const g1 = await SUP.grantSupervisedAccess(
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-1', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+    const capRefused = await SUP.runSupervised(
+      { ...g1, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-1', action: 'prepare_draft', payload }, deps);
+    ok(capRefused.refused === 'capability_stop',
+      `CAPABILITY: a live email.send stop refuses the path even WITH a valid grant (${JSON.stringify(capRefused).slice(0, 110)})`);
+    const unconsumed = (await query(`SELECT consumed_at FROM inquiry_supervised_grants WHERE id=$1`, [g1.id])).rows[0];
+    ok(unconsumed.consumed_at === null, 'CAPABILITY: the grant was NOT consumed by a refused run');
+
+    // From here the capability stops are lifted IN THE FIXTURE ONLY, so the
+    // grant mechanics themselves can be exercised. Production keeps them.
+    await setStops([['company', 'abiozen', 'hold']]);
+
+    // ── GLOBAL STOP: NEVER OVERRIDDEN ──────────────────────────────────────
+    await setStops([['global', '*', 'everything stops'], ['company', 'abiozen', 'hold']]);
+    const globalRefused = await SUP.runSupervised(
+      { ...g1, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-1', action: 'prepare_draft', payload }, deps);
+    ok(globalRefused.refused === 'global_stop',
+      `GLOBAL: a global stop refuses the path (${globalRefused.refused}) — note matchStop ALLOWS read-only past global, so this path refuses it itself`);
+    await setStops([['company', 'abiozen', 'hold']]);
+
+    // ── THE COMPANY HOLD DOES NOT BLOCK READ/PREPARE, BY EXISTING DESIGN ───
+    const under = await SUP.runSupervised(
+      { ...g1, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-1', action: 'prepare_draft', payload }, deps);
+    ok(under.ok === true, `COMPANY HOLD: read/prepare proceeds under the hold (${under.action})`);
+    ok(under.draft && under.draft.state === 'draft' && under.draft.released === false && under.sent === false,
+      'the result is a DRAFT, not released, not sent');
+    ok((await query(`SELECT COUNT(*)::int n FROM inquiry_quotes WHERE inquiry_id=$1`, ['SUP-1'])).rows[0].n === 0,
+      'no quote row was created — preparing is not quoting');
+    ok((await query(`SELECT status FROM inquiries WHERE id=$1`, ['SUP-1'])).rows[0].status === 'in_conversation',
+      'the inquiry status was not advanced');
+
+    // ── ONE USE ────────────────────────────────────────────────────────────
+    const second = await SUP.runSupervised(
+      { ...g1, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-1', action: 'prepare_draft', payload }, deps);
+    ok(second.refused === 'grant_not_claimable', 'ONE-USE: the same grant cannot be used twice');
+
+    // ── CONCURRENCY: TWO CALLERS, ONE GRANT ────────────────────────────────
+    await mkInq('SUP-RACE', 'in_conversation', 'passed');
+    const gRace = await SUP.grantSupervisedAccess(
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-RACE', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+    const both = await Promise.all([0, 1].map(() => SUP.runSupervised(
+      { ...gRace, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-RACE', action: 'prepare_draft', payload }, deps)));
+    const winners = both.filter(r => r.ok).length;
+    ok(winners === 1, `CONCURRENCY: exactly ONE of two simultaneous callers won (${winners}) — the claim is atomic at the database`);
+    ok(both.filter(r => r.refused === 'grant_not_claimable').length === 1, 'CONCURRENCY: the loser was refused, not silently served');
+
+    // ── WRONG EVERYTHING ───────────────────────────────────────────────────
+    await mkInq('SUP-2', 'in_conversation', 'passed');
+    const g2 = await SUP.grantSupervisedAccess(
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-2', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+
+    ok((await SUP.runSupervised({ ...g2, companyId: CO_OTHER, objectiveId: OBJ, inquiryId: 'SUP-2', action: 'prepare_draft', payload }, deps)).refused === 'grant_not_claimable',
+      'CROSS-TENANT: another company cannot claim this grant');
+    ok((await SUP.runSupervised({ ...g2, companyId: CO, objectiveId: OBJ_OTHER, inquiryId: 'SUP-2', action: 'prepare_draft', payload }, deps)).refused === 'grant_not_claimable',
+      'OBJECTIVE: a different objective cannot claim it');
+    ok((await SUP.runSupervised({ ...g2, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-1', action: 'prepare_draft', payload }, deps)).refused === 'grant_not_claimable',
+      'CROSS-INQUIRY: a grant for one inquiry does not release another');
+    ok((await SUP.runSupervised({ ...g2, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-2', action: 'read_inquiry', payload }, deps)).refused === 'grant_not_claimable',
+      'ACTION: a prepare grant cannot be claimed as a read, and neither can send');
+    ok((await SUP.runSupervised({ ...g2, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-2', action: 'prepare_draft', payload: { ...payload, quantity_kg: 500 } }, deps)).refused === 'grant_not_claimable',
+      'PAYLOAD: an altered payload no longer matches the approved hash');
+    ok((await SUP.runSupervised({ ...g2, nonce: 'wrong-nonce', companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-2', action: 'prepare_draft', payload }, deps)).refused === 'grant_not_claimable',
+      'NONCE: holding the grant id without the nonce is not enough');
+    ok((await query(`SELECT consumed_at FROM inquiry_supervised_grants WHERE id=$1`, [g2.id])).rows[0].consumed_at === null,
+      'none of those refusals consumed the grant');
+
+    // ── NO SUCH ACTION ─────────────────────────────────────────────────────
+    let badAction = false;
+    try { await SUP.grantSupervisedAccess({ companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-2', action: 'send_quote', payload, grantedBy: 'x' }, deps); }
+    catch { badAction = true; }
+    ok(badAction, 'a grant for send_quote cannot even be created — this path prepares, it does not send');
+
+    // ── REVOKED ────────────────────────────────────────────────────────────
+    await mkInq('SUP-3', 'in_conversation', 'passed');
+    const g3 = await SUP.grantSupervisedAccess(
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-3', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+    ok(await SUP.revokeSupervisedAccess({ id: g3.id, revokedBy: 'naren@fixture.invalid' }, deps) === true, 'a grant can be revoked');
+    ok((await SUP.runSupervised({ ...g3, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-3', action: 'prepare_draft', payload }, deps)).refused === 'grant_not_claimable',
+      'REVOKED: a revoked grant cannot be claimed');
+
+    // ── EXPIRED ────────────────────────────────────────────────────────────
+    await mkInq('SUP-4', 'in_conversation', 'passed');
+    const g4 = await SUP.grantSupervisedAccess(
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-4', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid', ttlMinutes: 30 }, deps);
+    await query(`UPDATE inquiry_supervised_grants SET expires_at = NOW() - interval '1 minute' WHERE id=$1`, [g4.id]);
+    ok((await SUP.runSupervised({ ...g4, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-4', action: 'prepare_draft', payload }, deps)).refused === 'grant_not_claimable',
+      'EXPIRED: an expired grant cannot be claimed');
+
+    // ── HUMAN OWNERSHIP STILL WINS ─────────────────────────────────────────
+    await mkInq('SUP-5', 'human_requested', 'passed');
+    const g5 = await SUP.grantSupervisedAccess(
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-5', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+    const owned = await SUP.runSupervised({ ...g5, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-5', action: 'prepare_draft', payload }, deps);
+    ok(owned.refused === 'human_owned', 'OWNERSHIP: a claimed thread refuses even with a valid grant');
+
+    // ── KYB UNRESOLVED: PREPARES, BUT SAYS SO ──────────────────────────────
+    await mkInq('SUP-6', 'in_conversation', null);
+    const g6 = await SUP.grantSupervisedAccess(
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-6', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+    const kyb = await SUP.runSupervised({ ...g6, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-6', action: 'prepare_draft', payload }, deps);
+    ok(kyb.ok === true && kyb.draft.kyb_settled === false, 'KYB: a KYB-unresolved inquiry still prepares a draft');
+    ok(/not releasable/i.test(kyb.draft.note), 'KYB: and the draft says it is not releasable until KYB is settled');
+    ok(kyb.sent === false, 'KYB: nothing is marked sent');
+
+    // ── MISSING INQUIRY ────────────────────────────────────────────────────
+    const g7 = await SUP.grantSupervisedAccess(
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-NONE', action: 'read_inquiry', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+    ok((await SUP.runSupervised({ ...g7, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-NONE', action: 'read_inquiry', payload }, deps)).refused === 'inquiry_missing',
+      'a grant for an inquiry that does not exist refuses, and says which');
+
+    // ── STOP ROWS UNTOUCHED, NOTHING SENT ──────────────────────────────────
+    const finalStops = (await query(`SELECT scope_type, scope_key FROM autonomy_stops ORDER BY scope_type`)).rows;
+    ok(finalStops.length === 1 && finalStops[0].scope_type === 'company',
+      `the path wrote NO stop rows of its own (${finalStops.map(s => s.scope_type + ':' + s.scope_key).join(', ')})`);
+    const outbound = (await query(`SELECT COUNT(*)::int n FROM inquiry_messages WHERE direction='outbound'`)).rows[0].n;
+    ok(outbound === 0, `ZERO outbound rows across every case (${outbound})`);
+    const quotes = (await query(`SELECT COUNT(*)::int n FROM inquiry_quotes`)).rows[0].n;
+    ok(quotes === 0, `ZERO quote rows across every case (${quotes})`);
+  } catch (e) {
+    fail++;
+    console.log(`  FAIL  the path threw rather than refusing cleanly: ${e.message}`);
+    if (process.env.DEBUG) console.error(e);
+  } finally {
+    await pool.end().catch(() => {});
+    cluster.destroy();
+  }
+
+  console.log(`\n  ${executed} assertion(s): ${pass} passed · ${fail} failed`);
+  console.log('  --    LOCAL evidence. Not deployed, not authorized, no pilot executed.');
+  if (fail) process.exit(1);
+  if (!executed) process.exit(3);
+  process.exit(0);
+})();
