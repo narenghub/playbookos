@@ -922,6 +922,26 @@ async function processInboundReply(inquiryId, emailText, { dryRun = false, messa
 
   if (!dryRun) await logMessage(inquiryId, { direction: 'inbound', sender_name: inq.buyer_name, sender_email: inq.buyer_email, subject: `Re: ${moleculeLabel(inq.molecule_name) || 'API inquiry'}`, body_text: emailText });
 
+  // ── A HUMAN HAS TAKEN THIS ONE. THE AUTOMATION DOES NOT TAKE IT BACK. ────
+  //
+  // escalateToHuman() sets status='human_requested' precisely because a person
+  // is now handling the thread. But matchReplyInquiry() includes that status in
+  // its candidate list (it must — the buyer's reply has to reach the human), so
+  // without this guard the reply falls straight through to the Claude-driven
+  // qualify -> KYB -> quote path below: a new draft is composed, model budget is
+  // spent, and the automation resumes a conversation a colleague had claimed.
+  //
+  // The inbound message is logged ABOVE this line, deliberately. Refusing to
+  // automate must never mean losing the buyer's words — the human needs to see
+  // the reply, they just do not need a machine answering it for them.
+  //
+  // This is a refusal to ACT, not a refusal to record, so it sits beside the
+  // spam guard rather than in REVIEWED_REFUSED_STATUSES, which governs quote
+  // preparation.
+  if (inq.status === 'human_requested') {
+    return { skipped: 'human_requested', reason: 'a colleague owns this thread; the reply is logged, not answered' };
+  }
+
   const text = String(emailText || '');
   const inbound = (await query(`SELECT COUNT(*) FILTER (WHERE direction='inbound')::int c FROM inquiry_messages WHERE inquiry_id=$1`, [inquiryId])).rows[0].c;
   const quoted = ['quote_sent', 'negotiating'].includes(inq.status);
