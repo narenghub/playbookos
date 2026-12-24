@@ -258,6 +258,24 @@ const OBJ_OTHER = 'obj-supervised-other';
       { id: 'x', nonce: 'y', companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-FAIL', action: 'send_quote', payload }, deps);
     ok(badAct.refused === 'action_not_permitted', `ACTION: send_quote is refused at the door (${badAct.refused})`);
 
+    // ── ⚠️ ALL CURRENT PRODUCTION HOLDS, TOGETHER ──────────────────────────
+    // This is the question that decides whether the pilot is usable at all.
+    // Production holds company:abiozen plus capability:email.send and
+    // capability:whatsapp.send. Set all three and run the path.
+    await mkInq('SUP-PROD', 'in_conversation', 'passed');
+    const gProd = await SUP.grantSupervisedAccess(
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-PROD', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+    await setStops(HOLDS);
+    const prodShaped = await SUP.runSupervised(
+      { ...gProd, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-PROD', action: 'prepare_draft', payload }, deps);
+    ok(prodShaped.ok !== true,
+      `PRODUCTION-SHAPED HOLDS: the supervised path REFUSES under the holds production has today (${prodShaped.refused}${prodShaped.capability ? ':' + prodShaped.capability : ''})`);
+    ok(prodShaped.refused === 'capability_stop' && prodShaped.capability === 'email.send',
+      'PRODUCTION-SHAPED HOLDS: the refusal is capability:email.send — so a live pilot CANNOT run while that stop stands');
+    ok((await query(`SELECT consumed_at FROM inquiry_supervised_grants WHERE id=$1`, [gProd.id])).rows[0].consumed_at === null,
+      'PRODUCTION-SHAPED HOLDS: fail-closed, and the approval is left intact for later');
+    await setStops([['company', 'abiozen', 'hold']]);
+
     // ── STOP ROWS UNTOUCHED, NOTHING SENT ──────────────────────────────────
     const finalStops = (await query(`SELECT scope_type, scope_key FROM autonomy_stops ORDER BY scope_type`)).rows;
     ok(finalStops.length === 1 && finalStops[0].scope_type === 'company',
