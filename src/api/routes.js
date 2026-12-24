@@ -2524,6 +2524,11 @@ router.post('/inquiry/:id/documented-cost', authMiddleware, adminOnly, async (re
   } catch (e) { return res.status(500).json({ error: e.message }); }
 });
 
+router.get('/inquiry/communications', authMiddleware, requireAnyTier('sales', 'revenue'), async (req, res) => {
+  try { res.json({ events: await require('../lib/office/conversation-control').listEvents({ limit: parseInt(req.query.limit, 10) || 100 }) }); }
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 router.get('/inquiry', authMiddleware, requireAnyTier('sales', 'revenue'), async (req, res) => {
   try {
     const where = [], params = [];
@@ -2541,8 +2546,21 @@ router.get('/inquiry/:id', authMiddleware, requireAnyTier('sales', 'revenue'), a
     if (!inq) return res.status(404).json({ error: 'inquiry not found' });
     const messages = (await query('SELECT * FROM inquiry_messages WHERE inquiry_id=$1 ORDER BY created_at', [req.params.id])).rows;
     const quotes = (await query('SELECT * FROM inquiry_quotes WHERE inquiry_id=$1 ORDER BY created_at DESC', [req.params.id])).rows;
-    res.json({ inquiry: inq, messages, quotes });
+    const C = require('../lib/office/conversation-control');
+    const st = await C.stateOf(req.params.id);
+    res.json({ inquiry: { ...inq, handling: st && st.handling }, messages, quotes, events: await C.listEvents({ inquiryId: req.params.id }) });
   } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// TAKE OVER, STOP, OR RETURN TO THE AGENT (founder directive 2026-12-23). Immediate: the sender reads
+// this state immediately before every letter leaves. Any employee who may write to customers may do it.
+router.post('/inquiry/:id/handling', authMiddleware, requireAnyTier('sales', 'revenue'), async (req, res) => {
+  try {
+    const r = await require('../lib/office/conversation-control').setHandling(req.params.id, {
+      action: req.body?.action, reason: req.body?.reason, by: (req.user && (req.user.email || req.user.id)) || null, userId: req.user && req.user.id });
+    if (!r.ok) return res.status(r.status).json({ error: r.error });
+    return res.json(r);
+  } catch (e) { return res.status(500).json({ error: e.message }); }
 });
 
 // Manually add a buyer's inbound reply → triggers the AI response.

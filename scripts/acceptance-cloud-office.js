@@ -48,6 +48,17 @@ function captured() {
     return fs.readFileSync(CAPTURE_LOG, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
   } catch (_) { return []; }
 }
+// Founder, 23 Dec 2026: every outgoing communication is announced to a responsible person by email. So a
+// released letter now causes TWO provider calls: the letter, and one alert to our own operator. They are
+// told apart by the exact alert subject AND the exact operator address; anything else counts as a letter.
+// nothingTransmitted() below makes no such allowance: where nothing may leave, an alert is a failure too.
+const isStaffAlert = (m) => String(m.to) === FOUNDER.email && /^Abiozen: Message sent \([^)]{1,8}\)$/.test(String(m.subject));
+function lettersSince(before) {
+  const all = captured().slice(before); const alerts = all.filter(isStaffAlert);
+  if (alerts.length === 1) ok('and exactly ONE staff alert, to the operator address only');
+  else bad(`${alerts.length} staff alert(s) for one released letter`, JSON.stringify(all).slice(0, 300));
+  return all.filter((m) => !isStaffAlert(m));
+}
 /** Assert nothing reached the provider across `fn` — by COUNT, not by absence of a complaint. */
 async function nothingTransmitted(what, fn) {
   const before = captured().length;
@@ -547,13 +558,13 @@ async function main() {
     const before = captured().length;
     const rel = await api('POST', `/api/approvals/${RELEASED.approvalId}/release`,
       { confirm: RELEASED.approvalId });
-    const after = captured().length;
+    const letters = lettersSince(before);
 
-    if (after === before + 1) ok('exactly ONE message reached the provider');
-    else bad(`${after - before} message(s) reached the provider on a single release`,
+    if (letters.length === 1) ok('exactly ONE letter reached the provider');
+    else bad(`${letters.length} letter(s) reached the provider on a single release`,
       JSON.stringify({ status: rel.status, body: rel.body }).slice(0, 400));
 
-    const sent = captured()[after - 1];
+    const sent = letters[0];
     if (sent) {
       if (String(sent.to) === RELEASED.to) ok('and it went to the verified recipient, nobody else');
       else bad(`it went to ${JSON.stringify(sent.to)}`, JSON.stringify(sent).slice(0, 200));
@@ -1015,7 +1026,7 @@ async function main() {
     const before14 = captured().length;
     const run14 = await EXEC.executeApprovedProspectOutreach(AP14,
       { releasedBy: POLICY_AGENT, requireExplicitRelease: false }, { query: db.query });
-    const after14 = captured().length;
+    const letters14 = lettersSince(before14);
 
     // Only on refusal, and the detail is stringified DEFENSIVELY: JSON.stringify(undefined) returns
     // undefined rather than the string "undefined", so the first version of this diagnostic threw
@@ -1024,12 +1035,12 @@ async function main() {
       note(`executor returned ok=${run14 && run14.ok} refusal=${run14 && run14.refusal} `
         + `detail=${String(JSON.stringify((run14 && run14.detail) ?? null)).slice(0, 180)}`);
     }
-    if (after14 === before14 + 1) ok('exactly ONE message reached the capture transport, unattended');
+    if (letters14.length === 1) ok('exactly ONE letter reached the capture transport, unattended');
     else {
-      bad(`${after14 - before14} message(s) reached the transport on one unattended release`,
+      bad(`${letters14.length} letter(s) reached the transport on one unattended release`,
         JSON.stringify(run14).slice(0, 400));
     }
-    const sent14 = captured()[after14 - 1];
+    const sent14 = letters14[0];
     if (sent14) {
       if (String(sent14.to) === TO14) ok('and it went to the verified recipient, nobody else');
       else bad(`it went to ${JSON.stringify(sent14.to)}`);

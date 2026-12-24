@@ -120,7 +120,7 @@ function commercialDiff(frozen = {}, current = {}) {
  */
 function freezeBuyerEmail({
   inquiry, to, cc = null, from, replyTo, subject, body, html,
-  commercial = {}, displayName = null, signatory,
+  commercial = {}, displayName = null, signatory, template = null,
 }) {
   if (!inquiry || !inquiry.id) throw new Error('freezeBuyerEmail requires the inquiry');
   if (!to) throw new Error('freezeBuyerEmail requires a recipient');
@@ -156,6 +156,9 @@ function freezeBuyerEmail({
     commercial: canonicalCommercial(commercial),
     commercial_digest: commercialDigest(commercial),
 
+    // Which approved wording this is, when it is one. Checked against the bytes, never believed.
+    ...(template ? { template } : {}),
+
     // The name in the signature block, which is a persona, kept SEPARATE from the human the
     // company is answerable through. Conflating them is how a letter goes out over a name that
     // cannot be held to it.
@@ -180,7 +183,7 @@ function freezeBuyerEmail({
  */
 async function prepareBuyerEmail(ctx, {
   inquiry, to, cc, from, replyTo, subject, body, html, commercial, displayName, signatory,
-  reason, ownerUserId = null, approvalId = null,
+  reason, ownerUserId = null, approvalId = null, template = null,
 }, deps = {}) {
   if (!ctx || !ctx.runId) {
     return { prepared: false, reason: 'no_governed_context',
@@ -190,7 +193,7 @@ async function prepareBuyerEmail(ctx, {
   let frozen;
   try {
     frozen = freezeBuyerEmail({ inquiry, to, cc, from, replyTo, subject, body, html,
-      commercial, displayName, signatory });
+      commercial, displayName, signatory, template });
   } catch (e) {
     return { prepared: false, reason: 'payload_incomplete', detail: e.message };
   }
@@ -210,7 +213,7 @@ async function prepareBuyerEmail(ctx, {
       reason: reason || `external email to ${frozen.payload.to} regarding inquiry ${inquiry.id}`,
       ownerUserId,
     }, deps);
-    return { prepared: true, approvalId: row.approvalId, status: row.status,
+    return { prepared: true, approvalId: row.approvalId, status: row.status, policy: row.policy || null,
       transportDigest: frozen.transportDigest, commercialDigest: frozen.payload.commercial_digest };
   } catch (e) {
     // A duplicate id means this exact letter is already waiting on a human. That is the desired

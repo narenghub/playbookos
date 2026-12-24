@@ -122,6 +122,10 @@ const REQUIRED_TABLES = Object.freeze([
 // Scoped to src/lib/office — the office kernel and commercial schema. Repo-wide the same scan finds
 // 191 tables; enumerating those belongs with whoever owns them.
 const NOT_REQUIRED_TABLES = Object.freeze([
+  // communication_events: the record of what customers and staff said. Without it the application still
+  // serves and enquiries are still stored, and no buyer letter can leave: sendDecision() counts in this
+  // table and refuses when it cannot be read. The absence errs towards silence, so boot need not refuse.
+  'communication_events',
   // The office kernel beyond companies/objectives. SEVERAL OF THESE ARE ARGUABLY REQUIRED —
   // office_cost_ledger carries the spend ceiling and office_approvals the approval gate, and a
   // database without either runs an agent whose expenditure cannot be recorded. They are excluded
