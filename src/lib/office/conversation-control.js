@@ -61,15 +61,29 @@ const DDL = [
    )`,
   // Prepared is not sent: a follow-up counts in followups_sent only once the provider accepted it.
   `ALTER TABLE inquiries ADD COLUMN IF NOT EXISTS followup_prepared INT NOT NULL DEFAULT 0`,
+  // Which company's storefront or mailbox received this enquiry. Rows from before this column stay NULL, and
+  // NULL means unknown: no automatic message may leave for them.
+  `ALTER TABLE inquiries ADD COLUMN IF NOT EXISTS company_id TEXT REFERENCES companies(id)`,
+  // The mail thread, so that an answer is matched to the letter it answers and not to its sender.
+  `ALTER TABLE communication_events ADD COLUMN IF NOT EXISTS thread_ref TEXT`,
+  `CREATE INDEX IF NOT EXISTS idx_communication_events_thread ON communication_events (thread_ref) WHERE thread_ref IS NOT NULL`,
+  // The address the test number was sent to. Only that address can be confirmed by it.
+  `ALTER TABLE communication_alert_routes ADD COLUMN IF NOT EXISTS code_email TEXT`,
+  // Where procurement preparation stopped, so that the next run continues instead of starting again.
+  `CREATE TABLE IF NOT EXISTS procurement_preparation_state (
+     kind         TEXT PRIMARY KEY,
+     last_subject TEXT NOT NULL,
+     updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+   )`,
   // This enquiry was read from our own storefront alert, so the storefront will also deliver it itself.
   `ALTER TABLE inquiries ADD COLUMN IF NOT EXISTS from_own_alert BOOLEAN NOT NULL DEFAULT FALSE`,
   `CREATE OR REPLACE FUNCTION communication_events_append_only() RETURNS trigger AS $fn$
    BEGIN
      IF TG_OP = 'DELETE' THEN RAISE EXCEPTION 'communication_events is append-only'; END IF;
      IF (NEW.id, NEW.at, NEW.inquiry_id, NEW.direction, NEW.kind, NEW.counterparty, NEW.subject, NEW.excerpt,
-         NEW.approval_id, NEW.automatic, NEW.actor, NEW.source_ref) IS DISTINCT FROM
+         NEW.approval_id, NEW.automatic, NEW.actor, NEW.source_ref, NEW.thread_ref) IS DISTINCT FROM
         (OLD.id, OLD.at, OLD.inquiry_id, OLD.direction, OLD.kind, OLD.counterparty, OLD.subject, OLD.excerpt,
-         OLD.approval_id, OLD.automatic, OLD.actor, OLD.source_ref) THEN
+         OLD.approval_id, OLD.automatic, OLD.actor, OLD.source_ref, OLD.thread_ref) THEN
        RAISE EXCEPTION 'a recorded communication cannot be changed';
      END IF;
      RETURN NEW;
@@ -192,19 +206,30 @@ const LABEL = Object.freeze({
   return_to_agent: 'Returned to the agent', payment_instruction: 'PAYMENT INSTRUCTION RECEIVED: do not act on it',
   credential_request: 'SOMEONE ASKED FOR A PASSWORD OR CODE: do not answer', opt_out: 'Contact asked us to stop writing',
   asked_for_person: 'Contact asked for a person', auto_reply: 'Automatic reply received', supplier_message: 'Supplier message received',
+  supplier_unverified: 'Supplier message received, sender not verified', supplier_auto_reply: 'Automatic reply from a supplier',
 });
 const URGENT = new Set(['payment_instruction', 'credential_request', 'send_failed', 'send_unknown']);
+
+// ── WHO WORKS FOR WHICH COMPANY ──────────────────────────────────────────────
+//
+// The existing grant decides: a user_products row for the company's own product, given by a person in Team
+// Management. A role is not a grant, so not even a super_admin is told about a company they were not given.
+// An unknown or inactive company matches nobody, and there is no fallback to another one.
+const WORKS_FOR = (company) => `EXISTS (SELECT 1 FROM user_products up JOIN companies uc ON uc.slug = up.product AND uc.status='active'
+        WHERE up.user_id = u.id AND uc.id = ${company})`;
 
 async function responsibleFor(inquiryId, kind, deps = {}) {
   const q = lazy(deps);
   if (inquiryId) {
     const a = (await q(`SELECT u.email, u.name FROM inquiries i JOIN users u ON u.id=i.assigned_to_user_id
-        WHERE i.id=$1 AND u.is_active=1 AND u.email IS NOT NULL`, [inquiryId])).rows[0];
+        WHERE i.id=$1 AND u.is_active=1 AND u.email IS NOT NULL AND ${WORKS_FOR('i.company_id')}`, [inquiryId])).rows[0];
     if (a) return a;
   }
-  const roles = kind === 'supplier_message' ? ['procurement_director', 'procurement_team'] : ['sales_director', 'account_manager', 'business_dev'];
-  const r = (await q(`SELECT email, name FROM users WHERE is_active=1 AND email IS NOT NULL AND role = ANY($1)
-      ORDER BY array_position($1::text[], role), created_at LIMIT 1`, [roles])).rows[0];
+  const roles = /^supplier_/.test(kind) ? ['procurement_director', 'procurement_team'] : ['sales_director', 'account_manager', 'business_dev'];
+  // An enquiry is announced inside its own company. Without an enquiry this is Abiozen's sales mailbox.
+  const r = (await q(`SELECT u.email, u.name FROM users u WHERE u.is_active=1 AND u.email IS NOT NULL AND u.role = ANY($1)
+      AND ${WORKS_FOR(inquiryId ? '(SELECT company_id FROM inquiries WHERE id=$2)' : '(SELECT id FROM companies WHERE slug=$2)')}
+      ORDER BY array_position($1::text[], u.role), u.created_at LIMIT 1`, [roles, inquiryId || 'abiozen'])).rows[0];
   return r || null;
 }
 
@@ -216,7 +241,7 @@ async function responsibleFor(inquiryId, kind, deps = {}) {
 const ROUTE_VALID_DAYS = 30; const CODE_VALID_HOURS = 48; const CODE_TRIES = 5; const ALERT_FRESH_MINUTES = 30;
 const HANDLES = 'revenue.inquiry.handling';
 const RETRYABLE = Object.freeze(['no_confirmed_employee', 'staff_alert_failed']);
-const codeHash = (userId, code) => crypto.createHash('sha256').update(`${userId}:${code}`).digest('hex');
+const codeHash = (userId, email, code) => crypto.createHash('sha256').update(`${userId}:${email}:${code}`).digest('hex');
 
 async function mayHandle(user, deps = {}) {
   const resolve = deps.resolvePermission || require('../permissions/resolve').resolve;
@@ -224,12 +249,13 @@ async function mayHandle(user, deps = {}) {
   return !!(r && r.allowed);
 }
 
-/** The employee who will be told: the assigned one first, otherwise by role. Null when nobody qualifies. */
+/** The employee who will be told, within the enquiry's own company: the assigned one first, otherwise by role. */
 async function automaticResponsible(inquiryId, deps = {}) {
   const rows = (await lazy(deps)(`SELECT u.id, u.email, u.name, u.role FROM communication_alert_routes r
       JOIN users u ON u.id = r.user_id AND u.is_active = 1 AND LOWER(u.email) = r.confirmed_email
+      JOIN inquiries i ON i.id = $1 AND ${WORKS_FOR('i.company_id')}
       WHERE r.confirmed_at > NOW() - INTERVAL '${ROUTE_VALID_DAYS} days' AND r.away_since IS NULL
-      ORDER BY (u.id = (SELECT assigned_to_user_id FROM inquiries WHERE id = $1)) DESC NULLS LAST,
+      ORDER BY (u.id = i.assigned_to_user_id) DESC NULLS LAST,
         COALESCE(array_position(ARRAY['business_dev','account_manager','sales_team','sales_director','admin','super_admin'], u.role), 99),
         u.id`, [inquiryId])).rows;
   for (const u of rows) if (await mayHandle(u, deps)) return u;
@@ -255,26 +281,31 @@ async function setAlertRoute(user, { action, code = null }, deps = {}) {
     return { ok: true, route: await alertRoute(u.id, deps) };
   }
   if (action === 'test') {
-    const fresh = String(crypto.randomInt(100000, 1000000));
+    const fresh = String(crypto.randomInt(100000, 1000000)); const address = u.email.toLowerCase();
     const mailer = deps.mailer || require('../mailer');
     const r = await mailer.sendEmailDetailed({ to: u.email, subject: 'PlayNexa: test of your customer alerts',
       html: `<p>This is a test. If you can read it, open PlayNexa, Inquiry Agent, and enter this number: <strong>${fresh}</strong></p>`
         + '<p>From then on you will be told by email about customer messages. Automatic replies are sent only while somebody can be told.</p>',
       workflow: 'communication-notice', agent: 'conversation-control' }).catch((e) => ({ ok: false, error: e.message }));
     if (!r || !r.ok) return bad(502, `the test could not be sent: ${(r && r.error) || 'unknown'}`);
-    await q(`INSERT INTO communication_alert_routes (user_id, code_hash, code_sent_at, code_attempts) VALUES ($1,$2,NOW(),0)
-        ON CONFLICT (user_id) DO UPDATE SET code_hash=EXCLUDED.code_hash, code_sent_at=NOW(), code_attempts=0`, [u.id, codeHash(u.id, fresh)]);
+    await q(`INSERT INTO communication_alert_routes (user_id, code_hash, code_email, code_sent_at, code_attempts) VALUES ($1,$2,$3,NOW(),0)
+        ON CONFLICT (user_id) DO UPDATE SET code_hash=EXCLUDED.code_hash, code_email=EXCLUDED.code_email, code_sent_at=NOW(), code_attempts=0`,
+    [u.id, codeHash(u.id, address, fresh), address]);
     return { ok: true, route: await alertRoute(u.id, deps) };
   }
   if (action === 'confirm') {
     // Counted before it is compared, so guessing in parallel gains nothing.
     const row = (await q(`UPDATE communication_alert_routes SET code_attempts=code_attempts+1
         WHERE user_id=$1 AND code_hash IS NOT NULL AND code_attempts < ${CODE_TRIES}
-          AND code_sent_at > NOW() - INTERVAL '${CODE_VALID_HOURS} hours' RETURNING code_hash`, [u.id])).rows[0];
+          AND code_sent_at > NOW() - INTERVAL '${CODE_VALID_HOURS} hours' RETURNING code_hash, code_email`, [u.id])).rows[0];
     if (!row) return bad(409, 'ask for a new test first');
-    if (row.code_hash !== codeHash(u.id, String(code || '').trim())) return bad(400, 'that number is not the one in the email');
-    await q(`UPDATE communication_alert_routes SET confirmed_at=NOW(), confirmed_email=$2, away_since=NULL, code_hash=NULL WHERE user_id=$1`,
-      [u.id, u.email.toLowerCase()]);
+    if (row.code_hash !== codeHash(u.id, row.code_email, String(code || '').trim())) return bad(400, 'that number is not the one in the email');
+    // What is confirmed is the address the number was sent to, and only while it is still this person's
+    // address and this is still the latest number. All three are decided in the one statement.
+    const done = (await q(`UPDATE communication_alert_routes r SET confirmed_at=NOW(), confirmed_email=r.code_email, away_since=NULL, code_hash=NULL
+        FROM users u WHERE u.id=$1 AND r.user_id=u.id AND u.is_active=1 AND LOWER(u.email)=r.code_email AND r.code_hash=$2 RETURNING r.user_id`,
+    [u.id, row.code_hash])).rows.length;
+    if (!done) return bad(409, 'your address changed after the test was sent; ask for a new test');
     return { ok: true, route: await alertRoute(u.id, deps) };
   }
   return bad(400, 'action must be test, confirm or away');
@@ -288,7 +319,7 @@ async function alertBeforeSending({ inquiryId, approvalId, to, subject, body, ac
   try {
     const q = lazy(deps);
     const person = await automaticResponsible(inquiryId, deps);
-    if (!person) return { ok: false, reason: 'no_confirmed_employee', detail: 'no authorized employee has a confirmed, current alert route' };
+    if (!person) return { ok: false, reason: 'no_confirmed_employee', detail: 'no authorized employee of the company that owns this enquiry has a confirmed, current alert route' };
     const ref = `sending:${approvalId}`;
     const find = async () => (await q(`SELECT *, (notified_at > NOW() - INTERVAL '${ALERT_FRESH_MINUTES} minutes') AS fresh
         FROM communication_events WHERE kind='sending' AND source_ref=$1`, [ref])).rows[0];
@@ -333,21 +364,21 @@ async function announce(ev, deps = {}, only = null) {
   return status;
 }
 
-async function insertEvent({ inquiryId, direction, kind, counterparty, subject, excerpt, approvalId, automatic, actor, sourceRef }, deps = {}) {
+async function insertEvent({ inquiryId, direction, kind, counterparty, subject, excerpt, approvalId, automatic, actor, sourceRef, threadRef = null }, deps = {}) {
   const cut = (v, n) => (v == null ? null : String(v).replace(/\s+/g, ' ').trim().slice(0, n) || null);
   return (await lazy(deps)(`INSERT INTO communication_events
-      (id, inquiry_id, direction, kind, counterparty, subject, excerpt, approval_id, automatic, actor, source_ref)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING RETURNING *`,
+      (id, inquiry_id, direction, kind, counterparty, subject, excerpt, approval_id, automatic, actor, source_ref, thread_ref)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT DO NOTHING RETURNING *`,
   [crypto.randomUUID(), inquiryId, direction, kind, cut(counterparty, 200), cut(subject, 200), cut(excerpt, 500),
-    approvalId, !!automatic, String(actor || 'unknown'), sourceRef])).rows[0] || null;
+    approvalId, !!automatic, String(actor || 'unknown'), sourceRef, threadRef])).rows[0] || null;
 }
 
 /** Record one communication and announce it. Never throws: the caller is in the middle of real work. */
 async function record({ inquiryId = null, direction, kind, counterparty = null, subject = null, excerpt = null,
-  approvalId = null, automatic = false, actor, sourceRef = null, alreadyTold = null }, deps = {}) {
+  approvalId = null, automatic = false, actor, sourceRef = null, threadRef = null, alreadyTold = null }, deps = {}) {
   let ev;
   try {
-    ev = await insertEvent({ inquiryId, direction, kind, counterparty, subject, excerpt, approvalId, automatic, actor, sourceRef }, deps);
+    ev = await insertEvent({ inquiryId, direction, kind, counterparty, subject, excerpt, approvalId, automatic, actor, sourceRef, threadRef }, deps);
   } catch (e) {
     console.error(`[communication] ${kind} for ${inquiryId || counterparty} was NOT recorded: ${e.message}`);
     return null;

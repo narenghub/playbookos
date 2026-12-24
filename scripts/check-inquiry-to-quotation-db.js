@@ -131,7 +131,8 @@ async function main() {
   const check = (c, good, wrong) => (c ? ok(good) : bad(`${good} :: ${typeof wrong === 'string' ? wrong : JSON.stringify(wrong)}`.slice(0, 600)));
 
   // 1. Two storefront alerts arrive in the same minute. The scheduled job reads them under the HOLD.
-  const alert = (n, name, email) => mail(`m-${n}`, `t-${n}`, { From: 'Abiozen <noreply@abiozen.com>', 'Reply-To': email, Subject: 'New Bulk RFQ' }, `From: ${email}\n${name}\nCheckamine 500 g`);
+  process.env.PLAYBOOKOS_WEBHOOK_SECRET = 'shared-check-value'; const REF = require('../src/lib/office/enquiry-reference');
+  const alert = (n, name, email) => mail(`m-${n}`, `t-${n}`, { From: 'Abiozen <noreply@abiozen.com>', 'Reply-To': email, Subject: 'New Bulk RFQ', [REF.HEADER]: REF.build({ ref: `abiozen:rfq:${n}`, buyer: email, secret: process.env.PLAYBOOKOS_WEBHOOK_SECRET }) }, `From: ${email}\n${name}\nCheckamine 500 g`);
   inbox.push(alert(1, 'Buyer One', 'one@first-lab.example'), alert(2, 'Buyer Two', 'two@second-lab.example'));
   const p1 = await poll();
   check(p1 && p1.new_inquiries === 2 && !p1.errors.length, 'INQUIRY: the scheduled job reads two storefront enquiries with the HOLD in force', p1);

@@ -115,6 +115,10 @@ async function main() {
   const founder = (await rows(`SELECT id, email FROM users WHERE role IN ('admin','super_admin') LIMIT 1`))[0];
   const person = (id, email, role) => q(`INSERT INTO users (id, name, email, role, password_hash, is_active) VALUES ($1,$1,$2,$3,'x',1)`, [id, email, role]);
   await person('sales-person', 'sales.person@abiozen.com', 'business_dev'); await person('developer', 'dev@abiozen.com', 'dev_team');
+  const grant = (uid, product) => q(`INSERT INTO user_products (user_id, product, granted_by) VALUES ($1,$2,'check') ON CONFLICT DO NOTHING`, [uid, product]);
+  await grant('sales-person', 'abiozen'); await grant('developer', 'abiozen');
+  process.env.PLAYBOOKOS_WEBHOOK_SECRET = 'REPLACE_ME-shared-check-secret'; const REF = require('../src/lib/office/enquiry-reference');
+  const stamp = (ref, buyer, over = {}) => ({ [REF.HEADER]: REF.build({ ref, buyer, secret: process.env.PLAYBOOKOS_WEBHOOK_SECRET, ...over }) });
   await scope.createObjective({ id: 'obj-check', companyId: co, objective: 'Answer buyers', priority: 'P1',
     autonomyTier: 'supervised', approvalPolicy: 'all_consequential', createdBy: 'check' }, { query: q });
   await scope.ceoSetObjectiveStatus({ companyId: co, id: 'obj-check', status: 'active', actor: 'check' }, { query: q });
@@ -221,17 +225,87 @@ async function main() {
   await reroute(); const old = await again2();
   check(old.closed === 1 && to('t@lab-t.example').length === 0 && (await events('t@lab-t.example', 'held')).length === 1, 'after 24 hours a waiting letter is given to a person, not sent late', old);
 
-  // 2c. ONE WEBSITE ENQUIRY, TWO DELIVERIES.
+  // 2b2. ONLY SOMEBODY OF THE COMPANY THAT OWNS THE ENQUIRY.
+  await q(`INSERT INTO companies (id, slug, display_name, status) VALUES ('co-other','golfnex','Other Co','active')`);
+  await person('other-sales', 'golf.sales@abiozen.com', 'business_dev'); await grant('other-sales', 'golfnex');
+  const confirmed = async (uid) => { await route(uid, 'test'); return route(uid, 'confirm', codeOf()); };
+  const oc = await confirmed('other-sales'); check(oc.ok, 'the other company has a confirmed employee too', oc); await route('sales-person', 'away');
+  const own1 = (await inq('q@lab-q.example')).id; const who = async (iid) => ((await C.automaticResponsible(iid)) || {}).id || null;
+  check((await C.alertRoute('other-sales')).working && (await who(own1)) === null, 'the same sales role in another company, confirmed and present, is not a fallback');
+  await arrives('U <u@lab-u.example>', 'Quote request', 'Please quote Checkamine 5 g');
+  check(to('u@lab-u.example').length === 0 && !out.some((m) => m.to === 'golf.sales@abiozen.com' && /lab-u/.test(m.html)), 'so the reply waits, and the other company is told nothing about it');
+  await q(`UPDATE inquiries SET assigned_to_user_id='other-sales' WHERE id=$1`, [own1]);
+  check((await who(own1)) === null && ((await C.responsibleFor(own1, 'received')) || {}).email !== 'golf.sales@abiozen.com', 'not even when the enquiry was assigned to them by mistake');
+  await reroute(); check((await who(own1)) === 'sales-person', 'an authorized colleague inside the right company is the fallback');
+  await q(`UPDATE inquiries SET assigned_to_user_id=NULL WHERE id=$1`, [own1]); check((await who(own1)) === 'sales-person', 'and is found when nobody is assigned');
+  await person('second-sales', 'second@abiozen.com', 'sales_director'); await grant('second-sales', 'abiozen'); await confirmed('second-sales');
+  await q(`UPDATE inquiries SET assigned_to_user_id='second-sales' WHERE id=$1`, [own1]); check((await who(own1)) === 'second-sales', 'the assigned employee of the right company comes first');
+  await q(`DELETE FROM user_products WHERE user_id='second-sales'`); check((await who(own1)) === 'sales-person', 'a revoked grant counts at once');
+  await q(`UPDATE users SET is_active=0 WHERE id='second-sales'`); await q(`UPDATE inquiries SET assigned_to_user_id=NULL WHERE id=$1`, [own1]);
+  await q(`DELETE FROM user_products WHERE user_id='sales-person'`); check((await who(own1)) === null, 'a role without a grant is not enough'); await grant('sales-person', 'abiozen');
+  await q(`UPDATE inquiries SET company_id='co-other' WHERE id=$1`, [own1]); check((await who(own1)) === 'other-sales', 'an enquiry of the other company goes to its own staff');
+  await q(`UPDATE inquiries SET company_id=NULL WHERE id=$1`, [own1]); check((await who(own1)) === null, 'an enquiry whose company is unknown goes to nobody');
+  await q(`UPDATE inquiries SET company_id=$2 WHERE id=$1`, [own1, co]);
+  await q(`UPDATE companies SET status='inactive' WHERE id=$1`, [co]).then(async () => { check((await who(own1)) === null, 'nor one whose company is not active'); await q(`UPDATE companies SET status='active' WHERE id=$1`, [co]); }, () => ok('a company cannot be made inactive here (constraint)'));
+  // The number confirms the address it was sent to, and no other.
+  await route('sales-person', 'test'); const oldCode = codeOf(); await q(`UPDATE users SET email='moved@abiozen.com' WHERE id='sales-person'`);
+  const moved = await route('sales-person', 'confirm', oldCode);
+  check(!moved.ok && moved.status === 409 && (await who(own1)) === null, 'a test sent to the old address cannot confirm the new one', moved);
+  await q(`UPDATE users SET email='sales.person@abiozen.com' WHERE id='sales-person'`); await reroute(); await again2();
+
+  // 2c. ONE WEBSITE ENQUIRY, TWO DELIVERIES, ONE REFERENCE.
   const site = (ref, e, extra = {}) => IA.recordInquiry({ molecule_name: 'Checkamine', buyer_name: 'Pat Form', buyer_email: e, quantity: 5, quantity_unit: 'g', message: 'please quote', source: 'abiozen_form', external_ref: ref, ...extra });
-  const alertMail = (e) => arrives('Abiozen <noreply@abiozen.com>', 'New Bulk RFQ', `Name: Pat Form\nEmail: ${e}\nInquiry Type: rfq\nCheckamine 5 g`);
-  const many = async (e) => (await rows('SELECT * FROM inquiries WHERE buyer_email=$1', [e]));
-  await alertMail('both1@form.example'); const x1 = await site('abiozen:rfq:1', 'both1@form.example'); const x2 = await site('abiozen:rfq:1', 'both1@form.example');
-  check(x1.duplicate && x2.duplicate && (await many('both1@form.example')).length === 1, 'alert first, then the storefront and its retry: one enquiry', { x1, x2 });
-  await site('abiozen:rfq:2', 'both2@form.example'); const m0 = modelCalls; await alertMail('both2@form.example');
-  check((await many('both2@form.example')).length === 1 && (await rows(`SELECT 1 FROM inquiry_messages m JOIN inquiries i ON i.id=m.inquiry_id WHERE i.buyer_email='both2@form.example' AND direction='inbound'`)).length === 1 && modelCalls === m0 + 1,
-    'storefront first, then the alert: one enquiry, and the alert is not read as the buyer replying');
-  await site('abiozen:rfq:3', 'both2@form.example', { quantity: 50 }); await site('abiozen:rfq:4', 'both2@form.example', { molecule_name: 'Otheramine' });
-  check((await many('both2@form.example')).length === 3, 'another quantity or another product is another enquiry');
+  const alertMail = (e, headers = {}) => arrives('Abiozen <noreply@abiozen.com>', 'New Bulk RFQ', `Name: Pat Form\nEmail: ${e}\nInquiry Type: rfq\nCheckamine 5 g`, headers);
+  const many = async (e) => rows('SELECT * FROM inquiries WHERE buyer_email=$1 ORDER BY created_at', [e]);
+  const queued = async (type, iid) => (await rows(`SELECT * FROM approval_queue WHERE action_type=$1 AND subject_key=$2`, [type, `inquiry:${iid}`])).map((x) => ({ ...x, p: JSON.parse(x.action_payload) }));
+  await alertMail('b1@form.example', stamp('abiozen:rfq:1', 'b1@form.example')); const x1 = await site('abiozen:rfq:1', 'b1@form.example'); const x2 = await site('abiozen:rfq:1', 'b1@form.example');
+  check(x1.duplicate && x2.duplicate && !x1.conflict.length && (await many('b1@form.example')).length === 1, 'alert first, then the storefront and its retry: one enquiry', { x1, x2 });
+  await site('abiozen:rfq:2', 'b2@form.example'); const m0 = modelCalls; await alertMail('b2@form.example', stamp('abiozen:rfq:2', 'b2@form.example')); await alertMail('b2@form.example', stamp('abiozen:rfq:2', 'b2@form.example'));
+  check((await many('b2@form.example')).length === 1 && modelCalls === m0 && (await rows(`SELECT 1 FROM inquiry_messages m JOIN inquiries i ON i.id=m.inquiry_id WHERE i.buyer_email='b2@form.example' AND direction='inbound'`)).length === 1,
+    'storefront first, then the alert, twice: one enquiry, nothing read by the model, not taken for a reply');
+  await site('abiozen:rfq:3', 'b2@form.example'); await alertMail('b2@form.example', stamp('abiozen:rfq:4', 'b2@form.example')); await site('abiozen:rfq:4', 'b2@form.example');
+  check((await many('b2@form.example')).length === 3, 'the same buyer, product and quantity with two more references: two more enquiries');
+  const sim = await Promise.all([1, 2, 3, 4, 5, 6].map((k) => site('abiozen:rfq:5', 'b5@form.example', k % 2 ? { own_alert: true } : {})));
+  check((await many('b5@form.example')).length === 1 && sim.filter((x) => !x.duplicate).length === 1, 'six deliveries at the same moment, alerts and direct ones: one enquiry', sim);
+  await site('abiozen:rfq:6', 'b6@form.example', { quantity: null, quantity_unit: null }); await site('abiozen:rfq:7', 'b6@form.example', { quantity: null, quantity_unit: null }); await site('abiozen:rfq:8', 'b6@form.example');
+  const b6 = await many('b6@form.example'); check(b6.length === 3 && b6[0].quantity_requested === null && b6[0].quantity_unit === null, 'an unknown quantity matches nothing, and stays unknown', b6.map((x) => [x.quantity_requested, x.quantity_unit]));
+  // The alert's reading and the storefront's fields.
+  await site('abiozen:rfq:9', 'b9@form.example', { own_alert: true, quantity: null, quantity_unit: null }); await site('abiozen:rfq:9', 'b9@form.example', { cas_number: '64-17-5' });
+  const b9 = (await many('b9@form.example'))[0]; check(b9.quantity_requested === 5 && b9.quantity_unit === 'g' && b9.cas_number === '64-17-5' && (await queued('enquiry_details_differ', b9.id)).length === 0, 'what the alert did not say is filled from the storefront', b9);
+  await site('abiozen:rfq:10', 'b10@form.example', { own_alert: true }); for (const k of [1, 2]) await site('abiozen:rfq:10', 'b10@form.example', { quantity_unit: 'kg', k });
+  const b10 = (await many('b10@form.example'))[0]; const d10 = await queued('enquiry_details_differ', b10.id);
+  check(b10.quantity_unit === 'g' && b10.handling === 'person' && d10.length === 1 && /5 g/.test(JSON.stringify(d10[0].p)) && /5 kg/.test(JSON.stringify(d10[0].p)), 'what they say differently is not overwritten: one review item with both, and a person has it', d10.map((x) => x.p));
+  // Alerts that prove nothing.
+  await site('abiozen:rfq:11', 'b11@form.example'); const S = stamp('abiozen:rfq:11', 'b11@form.example')[REF.HEADER];
+  const forged = { none: {}, changed: { [REF.HEADER]: S.replace('rfq:11', 'rfq:12') }, 'other buyer': { [REF.HEADER]: S.replace(/buyer=\S+/, `buyer=${Buffer.from('b11b@form.example').toString('base64url')}`) }, 'wrong secret': stamp('abiozen:rfq:11', 'b11@form.example', { secret: 'guess' }),
+    garbage: { [REF.HEADER]: "v1 ref=abiozen:rfq:1;DROP buyer=x sig=y" }, 'other company': stamp('golfnex:rfq:11', 'b11@form.example', { company: 'golfnex' }) };
+  let count11 = 1; for (const [name, h] of Object.entries(forged)) {
+    const sent0 = to('b11@form.example').length; await alertMail('b11@form.example', h); count11 += 1; const l = await many('b11@form.example'); const last = l[l.length - 1]; const f = await queued('enquiry_possible_duplicate', last.id);
+    check(l.length === count11 && last.external_ref === null && last.handling === 'person' && f.length === 1 && f[0].p.may_duplicate.some((x) => x.reference === 'abiozen:rfq:11') && (await letters('b11@form.example')).length === 0 && to('b11@form.example').length === sent0,
+      `reference ${name}: kept as its own record, merged with nothing, listed for a person, no letter prepared`, { n: l.length, last, f: f.map((x) => x.p) });
+  }
+  check((await many('b11@form.example'))[0].external_ref === 'abiozen:rfq:11' && (await many('b11@form.example'))[0].handling === 'agent', 'and the genuine enquiry is untouched');
+  await alertMail('b12@form.example'); const u12 = (await many('b12@form.example'))[0]; await site('abiozen:rfq:12', 'b12@form.example'); const f12 = await queued('enquiry_possible_duplicate', u12.id);
+  check((await many('b12@form.example')).length === 2 && f12.length === 1 && f12[0].p.may_duplicate.length === 1 && f12[0].p.may_duplicate[0].reference === 'abiozen:rfq:12', 'an unproven alert that came first is listed beside the delivery that came later', f12.map((x) => x.p));
+  // Another company.
+  const cross = await site('abiozen:rfq:2', 'b2@form.example', { company_slug: 'golfnex' }).then(() => null, (e) => e);
+  check(cross && cross.status === 400, "another company cannot use or probe our reference", cross && cross.message);
+  const theirs = await site('golfnex:rfq:2', 'b2@form.example', { company_slug: 'golfnex' }); const mineToo = (await many('b2@form.example')).filter((x) => x.company_id === co).length;
+  check(!theirs.duplicate && (await rows('SELECT company_id FROM inquiries WHERE id=$1', [theirs.id]))[0].company_id === 'co-other' && mineToo === 3, 'its own identical enquiry with its own reference is separate, under its own company');
+  const total = async () => (await rows('SELECT COUNT(*)::int n FROM inquiries'))[0].n; const t0 = await total();
+  await arrives('PlayNexa <noreply@abiozen.com>', 'Abiozen: New enquiry (1a2b3c4d)', 'Name: X\nEmail: b2@form.example\nNew enquiry'); check((await total()) === t0, "PlayNexa's own notice to staff is not an enquiry");
+  // A supplier's answer belongs to its thread.
+  await q(`INSERT INTO suppliers (id, name, contact_email, region, specialties) VALUES ('sup-1','Thread Chem','sales@thread.example','india','[]')`);
+  const inThread = (m, t) => ({ ...m, threadId: t });
+  for (const t of ['T1', 'T2']) sentFolder.push({ ...inThread(mail(`sup-${t}`, 'sales@abiozen.com', `Request ${t}`, 'Please quote.', { To: 'sales@thread.example' }), t), to: 'sales@thread.example' });
+  await poll(); const mc0 = modelCalls; inbox.push(inThread(mail('ans-1', 'Maria <maria@thread.example>', 'Hello', 'Our offer follows.'), 'T1')); await poll();
+  const sv = await rows(`SELECT kind, thread_ref FROM communication_events WHERE counterparty='maria@thread.example'`);
+  check(sv.length === 1 && sv[0].kind === 'supplier_message' && sv[0].thread_ref === 'T1' && modelCalls === mc0 && (await rows(`SELECT 1 FROM communication_events WHERE kind='sent_by_person' AND thread_ref IN ('T1','T2')`)).length === 2,
+    'letters and answers are recorded with their mail thread, whatever the subject says', sv);
+  inbox.push(inThread(mail('ans-2', 'Maria <maria@thread.example>', 'Out of office', 'Away', { 'Auto-Submitted': 'auto-replied' }), 'T2')); inbox.push(inThread(mail('ans-3', 'Maria <maria@thread.example>', 'Re: Request T2', 'New bank details: IBAN 1', { 'Authentication-Results': 'mx.google.com; dmarc=fail' }), 'T2')); await poll();
+  const sv2 = (await rows(`SELECT kind FROM communication_events WHERE thread_ref='T2' AND direction='in' ORDER BY kind`)).map((x) => x.kind).join();
+  check(sv2 === 'supplier_auto_reply,supplier_unverified' && (await rows(`SELECT 1 FROM communication_events WHERE kind='payment_instruction' AND counterparty='maria@thread.example'`)).length === 1, 'an out-of-office reply and an unverified sender are recorded as that, and the payment warning still sounds', sv2);
+  sentFolder.length = 0;
 
   // 2d. A FOLLOW-UP COUNTS WHEN IT WAS SENT.
   const fu = async (e) => { await q(`UPDATE inquiries SET last_email_at=(NOW()-INTERVAL '4 days')::text WHERE buyer_email=$1`, [e]); return IA.handleFollowUp(await inq(e)); };
@@ -255,7 +329,7 @@ async function main() {
   reply = { ...reply, buyer_asked_something: true, reply_body: 'Yes, we can certainly help you with that question about our terms.' };
   await arrives('D <d@lab-d.example>', 'Re: Your enquiry', 'What is your price?');
   check(to('d@lab-d.example').length === 2 && (await letters('d@lab-d.example')).some((a) => a.status === 'pending'), 'a question is answered only after a person approves the words');
-  await arrives('Abiozen <noreply@abiozen.com>', 'New Bulk RFQ', 'Name: Pat Form\nEmail: victim@elsewhere.example\nInquiry Type: rfq\nCheckamine 5 g');
+  await arrives('Abiozen <noreply@abiozen.com>', 'New Bulk RFQ', 'Name: Pat Form\nEmail: victim@elsewhere.example\nInquiry Type: rfq\nCheckamine 5 g', stamp('abiozen:rfq:victim', 'victim@elsewhere.example'));
   check(to('victim@elsewhere.example').length === 0 && (await letters('victim@elsewhere.example'))[0].status === 'pending', 'an address typed into a web form gets nothing until a person approves');
   await arrives('E <e@lab-e.example>', 'Quote request', 'Please quote Checkamine', { 'Authentication-Results': 'mx.google.com; dkim=none; spf=fail; dmarc=fail' });
   check(to('e@lab-e.example').length === 0, 'a sender Gmail could not authenticate gets nothing automatically');

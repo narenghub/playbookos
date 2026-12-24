@@ -2329,7 +2329,7 @@ router.post('/inquiry/receive', async (req, res) => {
     molecule_name: b.molecule_name, cas_number: b.cas_number, buyer_name: b.buyer_name,
     buyer_email: b.buyer_email, buyer_company: b.buyer_company, country: b.country,
     quantity: b.quantity, quantity_unit: b.quantity_unit, intended_use: b.intended_use,
-    message: b.message, source: b.source || 'abiozen_form', external_ref: externalRef,
+    message: b.message, source: b.source || 'abiozen_form', external_ref: externalRef, company_slug: 'abiozen',
   };
   let rec;
   try {
