@@ -908,6 +908,44 @@ function escalationReason(inq, text, msgCount) {
 }
 
 // ── Function 3 — process an inbound reply (full stage machine) ─────────────────
+// ── THE AUTOMATION'S ONLY WAY TO MOVE AN INQUIRY ─────────────────────────────
+//
+// A re-read is a CHECK; this is a LOCK. The status test happens inside the
+// UPDATE, in the same statement, so there is no window between deciding and
+// writing. Postgres evaluates the WHERE clause against the row as it is at
+// write time, not as it was when this handler read it — which is the whole
+// point, because a model call sits in between and a colleague can claim the
+// thread while it runs.
+//
+// Returns false when the write did not apply. EVERY CALLER MUST STOP ON FALSE:
+// the row is no longer what the decision was based on, so the rest of that
+// branch is reasoning about a thread that has moved on.
+//
+// WHY A HELPER AND NOT A CONDITION PER STATEMENT. There are fourteen status
+// writes in this file. Fencing them one by one was tried and missed a third
+// one (status='quote_blocked') which the integration check then caught. One
+// primitive that every automated transition goes through cannot be missed by
+// omission — a new branch either uses it or does not write at all.
+//
+// NOT FENCED HERE, DELIBERATELY: writes a HUMAN makes (shipped, completed,
+// closed, payment received) and escalateToHuman itself, which SETS the claim.
+// Blocking those would stop people working on their own threads.
+async function automatedTransition(inquiryId, nextStatus, extra = {}, deps = {}) {
+  const q = deps.query || query;
+  const sets = ['status = $2', 'updated_at = NOW()'];
+  const params = [inquiryId, nextStatus];
+  for (const [col, val] of Object.entries(extra)) {
+    params.push(val);
+    sets.push(`${col} = COALESCE(NULLIF($${params.length}, ''), ${col})`);
+  }
+  const r = await q(
+    `UPDATE inquiries SET ${sets.join(', ')}
+      WHERE id = $1
+        AND status <> 'human_requested'
+      RETURNING status`, params);
+  return r.rowCount > 0;
+}
+
 async function processInboundReply(inquiryId, emailText, { dryRun = false, messageId } = {}) {
   const inq = (await query('SELECT * FROM inquiries WHERE id=$1', [inquiryId])).rows[0];
   if (!inq) return { error: 'inquiry not found' };
@@ -1059,16 +1097,20 @@ Return ONLY JSON:
     // claim is silently overwritten by an automated status change decided
     // before the claim existed. The pattern is already used further down this
     // function; these two writes simply had not adopted it.
-    await query(`UPDATE inquiries SET status='kyb_pending', updated_at=NOW() WHERE id=$1`, [inquiryId]);
+    if (!await automatedTransition(inquiryId, 'kyb_pending')) {
+      return { skipped: 'human_requested', reason: 'claimed while this reply was being analysed; no status change was applied' };
+    }
     action = 'kyb_requested';
   } else if (intent === 'kyb_provided' || intent === 'ready_for_quote') {
     const k = data?.kyb || {};
+    // Fenced in-statement, like every other automated transition: the claim
+    // must not be overwritten by a KYB pass decided before it existed.
     await query(
       `UPDATE inquiries SET kyb_status='passed', status='kyb_passed', updated_at=NOW(),
          buyer_company=COALESCE(NULLIF($2,''), buyer_company),
          country=COALESCE(NULLIF($3,''), country),
          intended_use=COALESCE(NULLIF($4,''), intended_use)
-       WHERE id=$1`,
+       WHERE id=$1 AND status <> 'human_requested'`,
       [inquiryId, k.company || '', k.country || '', k.intended_use || '']);
     // Send exactly ONE email: the formal quote is the response. Only if the
     // molecule can't be priced do we fall back to the conversational note, so the
@@ -1271,7 +1313,7 @@ async function generateQuote(inquiryId) {
   const identity = QUOTE_IDENTITY.assessQuoteIdentity({ inquiry: inq, pricing });
   if (!identity.ok) {
     console.warn(`[quote] inquiry ${inquiryId} BLOCKED (${identity.reason}): ${identity.detail}`);
-    await query(`UPDATE inquiries SET status='quote_blocked', updated_at=NOW() WHERE id=$1`,
+    await query(`UPDATE inquiries SET status='quote_blocked', updated_at=NOW() WHERE id=$1 AND status <> 'human_requested'`,
       [inquiryId]).catch(() => {});
     return { error: identity.detail, blocked_reason: identity.reason,
       identity_unresolved: true, prepared: false, sent: false };
@@ -2239,6 +2281,7 @@ async function getPipeline() {
 }
 
 module.exports = {
+  automatedTransition,
   receiveInquiry, recordInquiry, followUpInquiry, EXTERNAL_REF_DDL, externalRefConflicts, sendFirstResponse, processInboundReply, generateQuote, escalateToHuman,
   handleFollowUp, runInquiryAgent, seedMoleculePricing, findPricing, classifyBuyer,
   pollSalesEmailbox, findStock, findDemand, handleAcceptance, markPaymentReceived, getPipeline,
