@@ -66,6 +66,7 @@ async function main() {
 
   // ── the scripted outside world ──
   const inbox = []; const sentFolder = []; const out = []; const elsewhere = []; let providerDown = false; let reply = {};
+  let refuse = () => false; let onSend = null;
   global.fetch = async (u, o = {}) => {
     const s = String(u); const json = (x, status = 200) => ({ ok: status < 300, status, json: async () => x, text: async () => JSON.stringify(x), headers: { get: () => null } });
     if (/gmail\.googleapis\.com/.test(s)) {
@@ -79,7 +80,9 @@ async function main() {
     }
     if (/api\.resend\.com\/emails/.test(s)) {
       if (providerDown) return json({ message: 'down' }, 500);
-      const m = JSON.parse(o.body); out.push({ to: [].concat(m.to).join(','), subject: m.subject, html: m.html }); return json({ id: `re_${out.length}` });
+      const m = JSON.parse(o.body); if (refuse(m)) return json({ message: 'mailbox unavailable' }, 500);
+      if (onSend) await onSend(m);
+      out.push({ to: [].concat(m.to).join(','), subject: m.subject, html: m.html }); return json({ id: `re_${out.length}` });
     }
     elsewhere.push(`${o.method || 'GET'} ${s}`); throw new Error('network refused in this check');
   };
@@ -163,6 +166,80 @@ async function main() {
   await arrives('C <c@lab-c.example>', 'Quote request', 'Please quote Checkamine 5 g');
   check(to('c@lab-c.example').length === 0 && (await events('c@lab-c.example', 'held')).length === 1, 'the policy alone sends nothing while the objective needs a manual release; a person is told', await events('c@lab-c.example'));
   await scope.setObjectiveReleaseMode({ companyId: co, id: 'obj-check', releaseMode: 'on_approval', actor: founder.id }, { query: q });
+
+  // 2b. NOBODY TOLD, NOTHING SENT.
+  const again2 = () => IA.retryWaitingReplies();
+  const route = (id2, action, code) => C.setAlertRoute({ id: id2 }, { action, code });
+  const codeOf = () => (out[out.length - 1].html.match(/<strong>(\d{6})<\/strong>/) || [])[1];
+  await arrives('Q <q@lab-q.example>', 'Quote request', 'Please quote Checkamine 5 g');
+  const q1 = (await letters('q@lab-q.example'))[0];
+  check(to('q@lab-q.example').length === 0 && q1.status === 'approved' && !q1.release_claimed_at && (await events('q@lab-q.example', 'waiting_alert')).length === 1,
+    'policy approved and hold lifted, but no employee has a confirmed route: the reply waits and nothing is spent', q1);
+  check(Number((await inq('q@lab-q.example')).total_emails_sent || 0) === 0, 'and it is not counted as a reply');
+  check((await route('developer', 'test')).status === 403, 'an employee whose role does not handle customers cannot become the alert route');
+  const tested = await route('sales-person', 'test'); const code = codeOf();
+  check(tested.ok && !tested.route.working && (await again2()).sent === 0, 'a test that was sent but not acknowledged is not a working route');
+  check((await route('sales-person', 'confirm', '000000')).status === 400 && !(await C.alertRoute('sales-person')).working, 'a wrong number does not confirm it');
+  check((await route('sales-person', 'confirm', code)).route.working === true, 'the right number does');
+  check((await route('sales-person', 'confirm', code)).status === 409, 'a number works once');
+  refuse = (m) => [].concat(m.to).includes('sales.person@abiozen.com');
+  const failedOnce = await again2();
+  check(failedOnce.sent === 0 && to('q@lab-q.example').length === 0 && !(await letters('q@lab-q.example'))[0].release_claimed_at
+    && (await events('q@lab-q.example', 'sending'))[0].notify_status !== 'told_responsible', 'the alert for this message is refused by the provider: the message is not sent', failedOnce);
+  refuse = () => false;
+  const mark = out.length; const okNow = await again2(); const order = out.slice(mark).map((m) => m.to);
+  check(okNow.sent === 1 && to('q@lab-q.example').length === 1 && order[0] === 'sales.person@abiozen.com' && order[1] === 'q@lab-q.example',
+    'once the alert is accepted the same letter goes, and the employee was told first', order);
+  const both = await Promise.all([again2(), again2()]);
+  check(both.every((r) => r.sent === 0) && to('q@lab-q.example').length === 1 && (await events('q@lab-q.example', 'sending')).length === 1, 'trying again sends nothing twice', both);
+  // A takeover that lands while the alert is on its way.
+  onSend = async (m) => { const i2 = /being sent now/.test(m.subject) && await inq('r@lab-r.example'); if (i2) { onSend = null; await C.setHandling(i2.id, { action: 'take_over', by: 'sales.person@abiozen.com' }); } };
+  await arrives('R <r@lab-r.example>', 'Quote request', 'Please quote Checkamine 5 g');
+  check(to('r@lab-r.example').length === 0 && (await inq('r@lab-r.example')).handling === 'person', 'an employee who takes over during the alert wins: nothing is sent');
+  // The contact writes again while the letter waits.
+  refuse = (m) => /being sent now/.test(m.subject);
+  await arrives('S <s@lab-s.example>', 'Quote request', 'Please quote Checkamine 5 g');
+  reply = { intent: 'still_qualifying', missing: ['timeline'], buyer_asked_something: true, reply_body: 'We will look at your question and answer you soon.' };
+  await arrives('S <s@lab-s.example>', 'Re: Your enquiry', 'Here is everything. Can you help with this?');
+  refuse = () => false;
+  const late = await again2();
+  check(late.sent === 0 && late.closed === 1 && to('s@lab-s.example').length === 0, 'a waiting letter is dropped once the contact has written again', late);
+  // Away, and a changed address.
+  await route('sales-person', 'away');
+  await arrives('T <t@lab-t.example>', 'Quote request', 'Please quote Checkamine 5 g');
+  check(to('t@lab-t.example').length === 0, 'the only employee is away: automatic replies wait');
+  const reroute = async () => { await route('sales-person', 'test'); return route('sales-person', 'confirm', codeOf()); };
+  await reroute();
+  await q(`UPDATE users SET email='sales.new@abiozen.com' WHERE id='sales-person'`);
+  check(!(await C.alertRoute('sales-person')).working && (await again2()).sent === 0, 'a changed address must be confirmed again');
+  await q(`UPDATE users SET email='sales.person@abiozen.com', is_active=0 WHERE id='sales-person'`);
+  check((await again2()).sent === 0, 'an employee who has left is nobody');
+  await q(`UPDATE users SET is_active=1 WHERE id='sales-person'`);
+  await q(`UPDATE communication_alert_routes SET confirmed_at=NOW()-INTERVAL '31 days'`);
+  check((await again2()).sent === 0, 'a confirmation older than 30 days no longer counts');
+  await q(`ALTER TABLE communication_events DISABLE TRIGGER trg_communication_events_append_only`); await q(`UPDATE communication_events SET at=at-INTERVAL '25 hours' WHERE kind='waiting_alert' AND counterparty='t@lab-t.example'`); await q(`ALTER TABLE communication_events ENABLE TRIGGER trg_communication_events_append_only`);
+  await reroute(); const old = await again2();
+  check(old.closed === 1 && to('t@lab-t.example').length === 0 && (await events('t@lab-t.example', 'held')).length === 1, 'after 24 hours a waiting letter is given to a person, not sent late', old);
+
+  // 2c. ONE WEBSITE ENQUIRY, TWO DELIVERIES.
+  const site = (ref, e, extra = {}) => IA.recordInquiry({ molecule_name: 'Checkamine', buyer_name: 'Pat Form', buyer_email: e, quantity: 5, quantity_unit: 'g', message: 'please quote', source: 'abiozen_form', external_ref: ref, ...extra });
+  const alertMail = (e) => arrives('Abiozen <noreply@abiozen.com>', 'New Bulk RFQ', `Name: Pat Form\nEmail: ${e}\nInquiry Type: rfq\nCheckamine 5 g`);
+  const many = async (e) => (await rows('SELECT * FROM inquiries WHERE buyer_email=$1', [e]));
+  await alertMail('both1@form.example'); const x1 = await site('abiozen:rfq:1', 'both1@form.example'); const x2 = await site('abiozen:rfq:1', 'both1@form.example');
+  check(x1.duplicate && x2.duplicate && (await many('both1@form.example')).length === 1, 'alert first, then the storefront and its retry: one enquiry', { x1, x2 });
+  await site('abiozen:rfq:2', 'both2@form.example'); const m0 = modelCalls; await alertMail('both2@form.example');
+  check((await many('both2@form.example')).length === 1 && (await rows(`SELECT 1 FROM inquiry_messages m JOIN inquiries i ON i.id=m.inquiry_id WHERE i.buyer_email='both2@form.example' AND direction='inbound'`)).length === 1 && modelCalls === m0 + 1,
+    'storefront first, then the alert: one enquiry, and the alert is not read as the buyer replying');
+  await site('abiozen:rfq:3', 'both2@form.example', { quantity: 50 }); await site('abiozen:rfq:4', 'both2@form.example', { molecule_name: 'Otheramine' });
+  check((await many('both2@form.example')).length === 3, 'another quantity or another product is another enquiry');
+
+  // 2d. A FOLLOW-UP COUNTS WHEN IT WAS SENT.
+  const fu = async (e) => { await q(`UPDATE inquiries SET last_email_at=(NOW()-INTERVAL '4 days')::text WHERE buyer_email=$1`, [e]); return IA.handleFollowUp(await inq(e)); };
+  refuse = (m) => /being sent now/.test(m.subject);
+  const f1 = await fu('q@lab-q.example'); const f2 = await fu('q@lab-q.example');
+  check(f1.action === 'follow_up_prepared' && f2.action === 'follow_up_waiting' && Number((await inq('q@lab-q.example')).followups_sent || 0) === 0, 'a follow-up that could not go is not counted and not written again', { f1, f2 });
+  refuse = () => false; await again2();
+  check(Number((await inq('q@lab-q.example')).followups_sent) === 1 && to('q@lab-q.example').length === 2, 'it is counted when it leaves');
 
   // 3. WHAT GOES AUTOMATICALLY.
   await arrives('D <d@lab-d.example>', 'Quote request', 'Please quote Checkamine 5 g');
@@ -267,8 +344,9 @@ async function main() {
   await q(`ALTER TABLE communication_events DISABLE TRIGGER trg_communication_events_append_only`); await q(`UPDATE communication_events SET at=at-INTERVAL '5 minutes' WHERE notify_status='failed'`); await q(`ALTER TABLE communication_events ENABLE TRIGGER trg_communication_events_append_only`);
   const again = await C.retryAnnouncements();
   check(again.tried >= 1 && again.announced === again.tried && (await events('o@lab-o.example', 'enquiry'))[0].notify_status !== 'failed', 'and is sent on the next pass', again);
-  const quiet = (await rows(`SELECT kind, counterparty FROM communication_events WHERE notify_status IN ('pending','failed')`));
-  check(quiet.length === 0, 'every recorded communication reached somebody', quiet);
+  const quiet = (await rows(`SELECT kind, counterparty FROM communication_events e WHERE notify_status IN ('pending','failed')
+    AND NOT (kind='sending' AND EXISTS (SELECT 1 FROM communication_events w WHERE w.approval_id=e.approval_id AND w.kind='waiting_alert' AND w.notify_status NOT IN ('pending','failed')))`));
+  check(quiet.length === 0, 'every recorded communication reached somebody; a refused pre-send alert is itself reported', quiet);
   const buyers = out.filter((m) => !/@abiozen\.com$/.test(m.to)).length;
   const recorded = (await rows(`SELECT COUNT(*)::int n FROM communication_events WHERE kind='sent'`))[0].n;
   check(buyers === recorded, `every message that left is in the record (${recorded})`, { buyers, recorded });
@@ -283,6 +361,9 @@ async function main() {
     r.on('error', reject); r.end(JSON.stringify(body)); });
   const u = async (id2) => { const r = (await rows('SELECT id, email, role FROM users WHERE id=$1', [id2]))[0]; return { id: r.id, email: r.email, role: r.role }; };
   const s1 = await press(await u('sales-person'), { action: 'take_over' }); const s2 = await press(await u('developer'), { action: 'stop', reason: 'no' }); const s3 = await press(null, { action: 'stop', reason: 'no' });
+  const own = (user, body) => new Promise((resolve, reject) => { const r = http.request({ port: server.address().port, path: '/api/inquiry/my-alerts', method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwt.sign(user, process.env.JWT_SECRET)}` } }, (x) => { x.resume(); x.on('end', () => resolve(x.statusCode)); }); r.on('error', reject); r.end(JSON.stringify(body)); });
+  const o1 = await own(await u('sales-person'), { action: 'away', user_id: 'developer' }); const o2 = await own(await u('developer'), { action: 'test' });
+  check(o1 === 200 && o2 === 403 && !(await C.alertRoute('sales-person')).working, 'only the signed-in employee can change their own alert route', { o1, o2 });
   check(s1.status === 200 && s2.status === 403 && s3.status === 401 && (await inq('h@lab-h.example')).handling === 'person', 'a sales employee can take over; a developer and a stranger cannot', { s1, s2, s3 });
   server.close();
 

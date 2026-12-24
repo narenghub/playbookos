@@ -126,6 +126,8 @@ const NOT_REQUIRED_TABLES = Object.freeze([
   // serves and enquiries are still stored, and no buyer letter can leave: sendDecision() counts in this
   // table and refuses when it cannot be read. The absence errs towards silence, so boot need not refuse.
   'communication_events',
+  // communication_alert_routes: absent or empty means no automatic message may leave. Fails closed.
+  'communication_alert_routes',
   // The office kernel beyond companies/objectives. SEVERAL OF THESE ARE ARGUABLY REQUIRED —
   // office_cost_ledger carries the spend ceiling and office_approvals the approval gate, and a
   // database without either runs an agent whose expenditure cannot be recorded. They are excluded

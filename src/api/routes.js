@@ -2529,6 +2529,18 @@ router.get('/inquiry/communications', authMiddleware, requireAnyTier('sales', 'r
   catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// MY OWN ALERTS: is my route working, send me a test, I received it, I am away. Always the signed-in person.
+router.get('/inquiry/my-alerts', authMiddleware, requireAnyTier('sales', 'revenue'), async (req, res) => {
+  try { res.json({ route: await require('../lib/office/conversation-control').alertRoute(req.user.id) }); }
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+router.post('/inquiry/my-alerts', authMiddleware, requireAnyTier('sales', 'revenue'), async (req, res) => {
+  try {
+    const r = await require('../lib/office/conversation-control').setAlertRoute(req.user, { action: req.body?.action, code: req.body?.code });
+    return r.ok ? res.json(r) : res.status(r.status).json({ error: r.error });
+  } catch (e) { return res.status(500).json({ error: e.message }); }
+});
+
 router.get('/inquiry', authMiddleware, requireAnyTier('sales', 'revenue'), async (req, res) => {
   try {
     const where = [], params = [];

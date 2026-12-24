@@ -972,6 +972,8 @@ cron.schedule('0-59/5 * * * *', withAlerts('hourly-45-inquiry-poll', async () =>
   // the AI first response) and route buyer replies into their open threads.
   const r = await pollSalesEmailbox();
   const told = await require('./src/lib/office/conversation-control').retryAnnouncements();
+  const waited = await require('./src/lib/agents/inquiry-agent').retryWaitingReplies();
+  if (waited.waiting) console.log(`[CRON] replies waiting for a staff alert: ${waited.waiting}, sent ${waited.sent}, closed ${waited.closed}`);
   if (told.tried) console.log(`[CRON] communication announcements retried: ${told.announced}/${told.tried}`);
   console.log(`[CRON] Sales mailbox poll — ${r.new_inquiries} new, ${r.replies_routed} replies, ${r.skipped} skipped${r.warning ? ' · ' + r.warning : ''}`);
 }), CST);
