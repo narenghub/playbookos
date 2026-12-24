@@ -189,6 +189,27 @@ test('investment policy: every rule evaluated; the ceiling passes and a dollar m
   assert.equal(maxOffer({ ...inputs, arv_cents: 6000000 }), null);
 });
 
+test('stale status is never actionable: cancelled/sold auctions and ended foreclosure cases defer without a live listing (Directive 013)', () => {
+  const { classify } = require('./classification');
+  const disc = { policy_inputs: null, capital_screen: {}, identity_status: 'provisional', ownership: {}, listing: null };
+  // an early filing with nothing else is still a lead to research — it is NOT suppressed
+  assert.equal(classify({ ...disc, foreclosure_case: { status: 'filed' } }).stage, 'discovered');
+  for (const status of ['dismissed', 'reinstated', 'redeemed', 'sold']) {
+    const c = classify({ ...disc, foreclosure_case: { status } });
+    assert.equal(c.stage, 'rejected_or_deferred', status); assert.equal(c.outcome, 'deferred'); assert.match(c.reason, new RegExp(status));
+  }
+  for (const status of ['cancelled', 'sold', 'sold_to_plaintiff']) {
+    const c = classify({ ...disc, ownership: { auction: { status } } });
+    assert.equal(c.stage, 'rejected_or_deferred', status); assert.match(c.reason, /auction is/);
+  }
+  // a live listing is current evidence: a dismissed case does not suppress an active REO/agency listing
+  assert.notEqual(classify({ ...disc, foreclosure_case: { status: 'dismissed' }, listing: { listing_status: 'active', asking_price_cents: null } }).stage, 'rejected_or_deferred');
+  // a dismissed case with a newer SCHEDULED sale still routes to the judicial path, not to suppression
+  assert.doesNotMatch(String(classify({ ...disc, foreclosure_case: { status: 'dismissed' }, ownership: { auction: { status: 'scheduled' } } }).reason), /foreclosure case is/);
+  // an 'unknown' listing status is not live evidence
+  assert.equal(classify({ ...disc, foreclosure_case: { status: 'dismissed' }, listing: { listing_status: 'unknown', asking_price_cents: null } }).stage, 'rejected_or_deferred');
+});
+
 test('acquisition classification: one stage each, with the reason and the evidence to advance (Directive 012 §4)', () => {
   const { classify } = require('./classification');
   const V = (status) => ({ after_repair: { status } });
@@ -237,4 +258,34 @@ test('daily screen: a sheriff-sale property is screened ONLY on the cash-only ju
   const listed = { ...judicial, judicial_sale_screen: null };
   assert.strictEqual(R.dailyScreen(listed).max_offer_cents, 99900000);    // a listed property keeps its own ceiling
   assert.strictEqual(R.dailyScreen({ ...listed, capital_screen: { status: 'above_capital' } }), null);
+});
+
+test('portfolio feasibility: founder-confirmed capital only, peak cash counted once, judicial cash-only (Directive 013 §5)', () => {
+  const { portfolioFeasibility, capitalPlan } = require('./readiness');
+  const inputs = { price_cents: 10000000, price_basis: 'asking', arv_cents: 20000000, renovation_cents: 3750000, holding_months: 6,
+    holding_monthly_cents: 100000, closing_cents: 300000, resale_bps: 700 };
+  const fin = { ltc_bps: 8500, ltv_arv_bps: 7000, rate_bps: 1200, points_bps: 200, fees_cents: 150000, source: 'stated test terms' };
+  const cashPlan = capitalPlan(inputs); const finPlan = capitalPlan({ ...inputs, financing: fin });
+  // no confirmation → nothing computed, whatever numbers are supplied
+  assert.equal(portfolioFeasibility({ capital: { capital_cents: 20000000, reserve_cents: 4000000 }, plans: [] }).computed, false);
+  assert.equal(portfolioFeasibility({ plans: [] }).computed, false);
+  const capital = { capital_cents: 20000000, reserve_cents: 4000000, confirmed_by: 'founder', confirmed_on: '2026-12-24' };
+  // cash project needs 100,000 + 37,500 + 5,625 + 3,000 + 6,000 = 152,125; free cash is 200,000 − 40,000 = 160,000
+  const one = portfolioFeasibility({ capital, plans: [{ property_id: 1, judicial: false, plan: cashPlan }] });
+  assert.equal(one.free_cash_cents, 16000000); assert.equal(one.projects[0].peak_cash_cents, 15212500); assert.equal(one.funded, 1);
+  // two cash projects: the second is NOT funded from the same cash (no double counting)
+  const two = portfolioFeasibility({ capital, plans: [{ property_id: 1, judicial: false, plan: cashPlan }, { property_id: 2, judicial: false, plan: cashPlan }] });
+  assert.equal(two.funded, 1); assert.equal(two.projects[1].fits, false); assert.equal(two.unallocated_cents, 16000000 - 15212500);
+  // deployed cash already in holdings reduces what is free
+  assert.equal(portfolioFeasibility({ capital, deployed_cents: 1000000, plans: [{ property_id: 1, judicial: false, plan: cashPlan }] }).funded, 0);
+  // a judicial sale ignores financing: charged the full cash requirement
+  const j = portfolioFeasibility({ capital, plans: [{ property_id: 3, judicial: true, plan: finPlan }] });
+  assert.equal(j.projects[0].basis, 'cash only — judicial sale'); assert.equal(j.projects[0].peak_cash_cents, finPlan.base.cash.cash_required_cents);
+  // financed: charged peak cash PLUS the lender liquidity reserve, and the split adds up to the charge
+  const f = portfolioFeasibility({ capital, plans: [{ property_id: 4, judicial: false, plan: finPlan }] }).projects[0];
+  assert.equal(f.peak_cash_cents, finPlan.base.financed.capital_needed_cents);
+  assert.equal(f.deposit_and_closing_cents + f.rehab_funding_cents + f.carrying_reserve_cents, f.peak_cash_cents);
+  assert.equal(f.exit_risk_downside_profit_cents, finPlan.downside.financed.profit_cents);
+  // the same property twice is refused
+  assert.throws(() => portfolioFeasibility({ capital, plans: [{ property_id: 1, judicial: false, plan: cashPlan }, { property_id: 1, judicial: false, plan: cashPlan }] }), /counted once/);
 });

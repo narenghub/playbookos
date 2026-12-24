@@ -222,6 +222,30 @@ async function main() {
     if (cx_badLp.imported === 0 && /must be on/.test(JSON.stringify(cx_badLp.errors)) && /recorded_on is after/.test(JSON.stringify(cx_badLp.errors))) ok('a row from the wrong host, with a bad document number or a future recording, is rejected');
     else bad(`bad cx_lp: ${JSON.stringify(cx_badLp.errors)}`);
 
+    // ── 6b. foreclosure case events (Directive 013) — lifecycle after the filing; synthetic case 2099CH00001 ──
+    const cePropsBefore = await n(`SELECT COUNT(*)::int n FROM estatenex_properties`);
+    const ceH = 'source_url,observed_on,case_number,event_type,event_date,document_number\n';
+    const ce1 = await imports.importCaseEventsCsv(q, { sourceKey: 'il_cook_clerk_recordings', filename: 'fx-ce1.csv', importedBy: user,
+      csvText: ceH + `${cx_CLERK},2026-12-20,2099CH00001,dismissed,2026-12-18,\n${cx_CLERK},2026-12-20,2099CH99999,sold,2026-12-18,\n` });
+    const ceCase = async () => (await q(`SELECT status FROM estatenex_foreclosure_cases WHERE case_number='2099CH00001'`)).rows[0].status;
+    const ceProps = await n(`SELECT COUNT(*)::int n FROM estatenex_properties`);
+    if (ce1.events_recorded === 1 && ce1.status_changes === 1 && ce1.unknown_cases === 1 && await ceCase() === 'dismissed' && ceProps === cePropsBefore)
+      ok('case event: a dismissal moves the case to dismissed; an unknown case creates nothing (no property, no case)'); else bad(`case events: ${JSON.stringify(ce1)} status ${await ceCase()} props ${ceProps}`);
+    const ceEv = (await q(`SELECT signal_date::text d, observed_at::date::text o FROM estatenex_distress_signals WHERE source_ref='CE|2099CH00001|dismissed|2026-12-18'`)).rows[0];
+    if (ceEv && ceEv.d === '2026-12-18' && ceEv.o === '2026-12-20') ok('event date (2026-12-18) and observed date (2026-12-20) are stored separately'); else bad(`event dates: ${JSON.stringify(ceEv)}`);
+    const ce2 = await imports.importCaseEventsCsv(q, { sourceKey: 'il_cook_clerk_recordings', filename: 'fx-ce2.csv', importedBy: user,
+      csvText: ceH + `${cx_CLERK},2026-12-21,2099CH00001,dismissed,2026-12-18,\n${cx_CLERK},2026-12-21,2099CH00001,sale_scheduled,2026-12-01,\n` });
+    if (ce2.duplicates_prevented === 1 && ce2.out_of_order === 1 && ce2.status_changes === 0 && await ceCase() === 'dismissed')
+      ok('a retried event is not recorded twice; an older event is kept as history but never moves a dismissed case back to active'); else bad(`retry/order: ${JSON.stringify(ce2)} status ${await ceCase()}`);
+    const ceBad = await imports.importCaseEventsCsv(q, { sourceKey: 'il_cook_clerk_recordings', filename: 'fx-ce3.csv', importedBy: user,
+      csvText: ceH + `https://aggregator.example/x,2026-12-21,2099CH00001,paid_off,2026-12-30,\n` });
+    if (ceBad.imported === 0 && /must be on/.test(JSON.stringify(ceBad.errors)) && /event_type must be/.test(JSON.stringify(ceBad.errors)) && /after observed_on/.test(JSON.stringify(ceBad.errors)))
+      ok('a case event from the wrong host, of an unknown type (no "paid_off" inference), or dated after it was observed is rejected'); else bad(`bad events: ${JSON.stringify(ceBad.errors)}`);
+    await q(`UPDATE estatenex_sources SET access_status='pending_review' WHERE key='il_cook_clerk_recordings'`);
+    let ceRefused = ''; try { await imports.importCaseEventsCsv(q, { sourceKey: 'il_cook_clerk_recordings', csvText: ceH, importedBy: user }); } catch (e) { ceRefused = e.message; }
+    await q(`UPDATE estatenex_sources SET access_status='manual_only' WHERE key='il_cook_clerk_recordings'`);
+    if (/pending_review/.test(ceRefused)) ok('case events are refused while the source permission is pending review'); else bad(`permission gate: ${ceRefused}`);
+
     // ── 7. manual comparable sales (fixture subject; authorised/manual-only source; batch is all-or-nothing) ──
     const compsLib = require('../src/lib/estatenex/comps');
     const cs0 = await n(`SELECT COUNT(*)::int n FROM estatenex_comparable_sales`);

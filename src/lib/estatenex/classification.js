@@ -42,6 +42,20 @@ function classify(d) {
   // ── rejected ──
   if (d.gates && d.gates.title === 'fail') return out('rejected_or_deferred', { outcome: 'rejected', reason: 'the latest ownership verification is a conflict', evidence_to_advance: ['a resolved ownership chain from a title commitment'] });
   if (d.gates && d.gates.compliance === 'fail') return out('rejected_or_deferred', { outcome: 'rejected', reason: 'the latest compliance review failed', evidence_to_advance: ['a passing compliance review by counsel'] });
+  // Directive 013 — stale status never stays actionable. With no live listing, a lead that rests on a cancelled or
+  // completed auction, or on a foreclosure case that ended without a sale, is no current opportunity. A dismissal or
+  // redemption says nothing about whether the owner would sell; the property needs fresh evidence, not an inference.
+  const liveListing = ['active', 'pending'].includes(listingStatus);
+  const auctionStatus = d.ownership && d.ownership.auction ? d.ownership.auction.status : null;
+  if (!liveListing && ['cancelled', 'sold', 'sold_to_plaintiff'].includes(auctionStatus)) {
+    return out('rejected_or_deferred', { outcome: 'deferred', reason: `the auction is ${auctionStatus.replace(/_/g, ' ')} and no live listing is recorded`,
+      evidence_to_advance: ['a current listing, a rescheduled sale, or a REO/agency listing with the date checked'] });
+  }
+  const caseStatus = d.foreclosure_case ? d.foreclosure_case.status : null;
+  if (!liveListing && !['scheduled', 'postponed'].includes(auctionStatus) && ['dismissed', 'reinstated', 'redeemed', 'sold'].includes(caseStatus)) {
+    return out('rejected_or_deferred', { outcome: 'deferred', reason: `the foreclosure case is ${caseStatus} and no live listing or scheduled sale is recorded`,
+      evidence_to_advance: ['a new filing, a current listing or a scheduled sale, with the date checked'] });
+  }
   if (['sold', 'withdrawn', 'expired'].includes(listingStatus)) return out('rejected_or_deferred', { outcome: 'rejected', reason: `the listing is ${listingStatus}`, evidence_to_advance: ['a new active listing'] });
   if (hasValue && ceiling === null) {
     return out('rejected_or_deferred', { outcome: 'rejected', reason: 'no purchase price meets the investment policy at the conservative value',

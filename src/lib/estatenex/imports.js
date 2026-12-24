@@ -279,6 +279,101 @@ async function importLisPendensCsv(q, { csvText, filename, importedBy, sourceKey
   return { duplicate: false, report_id: report.id, run_id: finished.id, imported: rows.length, errors, ...stats };
 }
 
+// 3b. FORECLOSURE CASE EVENTS (Directive 013) — what happened to a filing AFTER it was recorded, copied by a person
+//     from the court docket or the recorder (automated access is not permitted for either source). A row needs a case
+//     already in EstateNex (from a lis pendens import): an event never creates a property or a case.
+//     Event date (when it happened) and observed date (when we saw it) are kept apart. An event older than the
+//     case's latest recorded event is kept as history but does not move the status back. Nothing is inferred:
+//     a dismissal says nothing about a sale, a release says nothing about a payoff.
+const CE_REQUIRED = ['source_url', 'observed_on', 'case_number', 'event_type', 'event_date'];
+const CE_OPTIONAL = ['document_number', 'notes'];
+// event → case status (null: recorded as a disposition signal, status unchanged)
+const CE_EVENTS = { dismissed: 'dismissed', released: null, judgment_entered: 'judgment_entered', sale_scheduled: 'sale_scheduled',
+  sold: 'sold', reinstated: 'reinstated', redeemed: 'redeemed' };
+
+function validateCaseEventsCsv(csvText, source, today = new Date().toISOString().slice(0, 10)) {
+  const all = parseCsv(csvText);
+  if (!all.length) return { rows: [], errors: [{ line: 1, error: 'the file is empty' }] };
+  const header = all[0].map((h) => h.trim().toLowerCase());
+  const missingCols = CE_REQUIRED.filter((c) => !header.includes(c));
+  if (missingCols.length) return { rows: [], errors: [{ line: 1, error: `missing required column(s): ${missingCols.join(', ')}` }] };
+  const unknown = header.filter((h) => h && !CE_REQUIRED.includes(h) && !CE_OPTIONAL.includes(h));
+  const errors = unknown.length ? [{ line: 1, error: `unknown column(s) ignored: ${unknown.join(', ')}`, warning: true }] : [];
+  const allowedHost = source.base_url ? new URL(source.base_url).host : null;
+  const rows = [];
+  all.slice(1).forEach((cells, i) => {
+    const line = i + 2;
+    const r = Object.fromEntries(header.map((h, j) => [h, String(cells[j] == null ? '' : cells[j]).trim()]));
+    if (!Object.values(r).some(Boolean)) return;
+    const e = [];
+    let url = null; try { url = new URL(r.source_url); } catch (_) { /* reported below */ }
+    if (!url || !/^https?:$/.test(url.protocol)) e.push('source_url must be the http(s) address the row was copied from');
+    else if (allowedHost && url.host !== allowedHost) e.push(`source_url must be on ${allowedHost} for this source`);
+    if (!isDate(r.observed_on)) e.push('observed_on must be YYYY-MM-DD');
+    else if (r.observed_on > today) e.push('observed_on is in the future');
+    if (!r.case_number) e.push('case_number is required');
+    r.event_type = String(r.event_type || '').toLowerCase();
+    if (!Object.prototype.hasOwnProperty.call(CE_EVENTS, r.event_type)) e.push(`event_type must be one of ${Object.keys(CE_EVENTS).join(', ')}`);
+    if (!isDate(r.event_date)) e.push('event_date must be YYYY-MM-DD');
+    else if (isDate(r.observed_on) && r.event_date > r.observed_on && r.event_type !== 'sale_scheduled') e.push('event_date is after observed_on');
+    if (e.length) errors.push({ line, error: e.join('; ') }); else rows.push({ line, ...r });
+  });
+  return { rows, errors };
+}
+
+async function importCaseEventsCsv(q, { sourceKey, csvText, filename, importedBy }) {
+  const source = await ingest.getSource(q, sourceKey);
+  if (!LP_ALLOWED_ACCESS.includes(source.access_status)) {
+    throw new Error(`source ${sourceKey} is ${source.access_status}; case events need an access review of authorized or manual_only`);
+  }
+  if (!source.county || !source.state) throw new Error(`source ${sourceKey} has no state/county`);
+  const { rows, errors } = validateCaseEventsCsv(csvText, source);
+  const hash = ingest.sha256(String(csvText));
+  const dup = (await q('SELECT id, imported_at FROM estatenex_external_reports WHERE content_sha256 = $1', [hash])).rows[0];
+  if (dup) return { duplicate: true, report_id: dup.id, imported_at: dup.imported_at, imported: 0, errors: [] };
+  const { run } = await ingest.startRun(q, source.id, { trigger: 'import', idempotencyKey: `import:${hash}`, startedBy: importedBy });
+  const report = (await q(`INSERT INTO estatenex_external_reports (source_id, run_id, original_filename, content_sha256, imported_by, status, row_count, raw_content, rejection_reason)
+                           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
+  [source.id, run.id, filename || null, hash, importedBy, rows.length ? 'parsed' : 'rejected', rows.length, String(csvText),
+    rows.length ? null : (errors[0] && errors[0].error) || 'no valid rows'])).rows[0];
+  const stats = { records_seen: 0, events_recorded: 0, status_changes: 0, out_of_order: 0, unknown_cases: 0, duplicates_prevented: 0 };
+  for (const r of rows) {
+    const c = (await q(`SELECT id, property_id, status FROM estatenex_foreclosure_cases WHERE state=$1 AND county=$2 AND case_number=$3`,
+      [source.state, source.county, r.case_number])).rows[0];
+    if (!c) { stats.unknown_cases++; errors.push({ line: r.line, error: `case ${r.case_number} is not in EstateNex; import its filing first — nothing recorded` }); continue; }
+    const ref = `CE|${r.case_number}|${r.event_type}|${r.event_date}`;
+    const rec = await ingest.upsertRecord(q, { sourceId: source.id, runId: run.id, externalId: ref, recordKind: 'manual', sourceUrl: r.source_url,
+      payload: { ...r, line: undefined, imported_from: filename || null }, externalReportId: report.id });
+    await q('UPDATE estatenex_source_records SET property_id = $2 WHERE id = $1 AND property_id IS NULL', [rec.record.id, c.property_id]);
+    const latest = (await q(`SELECT MAX(signal_date)::text d FROM estatenex_distress_signals
+                              WHERE property_id=$1 AND signal='court_disposition' AND details->>'case_number' = $2`, [c.property_id, r.case_number])).rows[0].d;
+    const sig = await q(`INSERT INTO estatenex_distress_signals (property_id, signal, signal_date, details, source_id, source_record_id, source_ref, observed_at)
+        SELECT $1, 'court_disposition', $2, $3, $4, $5, $6, $7
+         WHERE NOT EXISTS (SELECT 1 FROM estatenex_distress_signals WHERE property_id=$1 AND signal='court_disposition' AND source_ref=$6)
+        RETURNING id`, [c.property_id, r.event_date, JSON.stringify({ case_number: r.case_number, event: r.event_type, document_number: r.document_number || null }),
+      source.id, rec.record.id, ref, `${r.observed_on}T12:00:00Z`]);
+    stats.records_seen++;
+    if (!sig.rows.length) { stats.duplicates_prevented++; continue; }
+    stats.events_recorded++;
+    const next = CE_EVENTS[r.event_type];
+    if (latest && r.event_date < latest) { stats.out_of_order++; continue; }      // history only: never moves the status back
+    if (next && next !== c.status) {
+      await q(`UPDATE estatenex_foreclosure_cases SET status=$2,
+                 judgment_on = CASE WHEN $2='judgment_entered' THEN $3::date ELSE judgment_on END,
+                 sale_date   = CASE WHEN $2 IN ('sale_scheduled','sold') THEN $3::date ELSE sale_date END
+               WHERE id=$1`, [c.id, next, r.event_date]);
+      stats.status_changes++;
+    }
+    await ingest.addEvent(q, { propertyId: c.property_id, type: 'status_changed', sourceId: source.id, recordId: rec.record.id, runId: run.id, by: importedBy,
+      detail: { case_number: r.case_number, event: r.event_type, event_date: r.event_date, observed_on: r.observed_on, case_status_from: c.status, case_status_to: next || c.status } });
+  }
+  const hard = errors.filter((e) => !e.warning);
+  const finished = await ingest.finishRun(q, run.id, { records_seen: stats.records_seen, records_new: stats.events_recorded, records_changed: stats.status_changes,
+    duplicates_prevented: stats.duplicates_prevented, status: stats.records_seen ? (hard.length ? 'partial' : 'succeeded') : 'failed',
+    error_count: hard.length, error_summary: hard.slice(0, 20).map((e) => `line ${e.line}: ${e.error}`).join(' | ') || null });
+  return { duplicate: false, report_id: report.id, run_id: finished.id, imported: stats.records_seen, errors, ...stats };
+}
+
 // County Property Watch: keep the report; extract address CLAIMS; create nothing authoritative.
 const ADDRESS_LINE = /\b(\d{1,6}\s+(?:[NSEW]\.?\s+)?[A-Za-z0-9.'\- ]{2,40}?\b(?:St|Street|Ave|Avenue|Rd|Road|Dr|Drive|Ct|Court|Ln|Lane|Blvd|Boulevard|Pl|Place|Ter|Terrace|Cir|Circle|Way|Pkwy|Parkway|Hwy|Highway|Trl|Trail)\b\.?(?:\s*(?:#|Unit|Apt)\s*[\w-]+)?,?\s+[A-Za-z .]{2,30},?\s+(?:IL|Illinois)\b\.?\s*(?:\d{5})?)/i;
 async function importExternalReport(q, { text, filename, reportDate, importedBy, sourceKey = 'ext_county_property_watch' }) {
@@ -506,7 +601,7 @@ async function importParcelFactsCsv(q, { sourceKey, csvText, filename, importedB
   return { duplicate: false, report_id: report.id, run_id: finished.id, imported: stats.records_seen, errors, ...stats };
 }
 
-module.exports = { parseCsv, validateAuctionCsv, importAuctionCsv, importExternalReport, REQUIRED, OPTIONAL, chicagoTimestamp,
+module.exports = { parseCsv, validateCaseEventsCsv, importCaseEventsCsv, CE_EVENTS, validateAuctionCsv, importAuctionCsv, importExternalReport, REQUIRED, OPTIONAL, chicagoTimestamp,
   validateLisPendensCsv, importLisPendensCsv, LP_REQUIRED, LP_OPTIONAL, LP_ALLOWED_ACCESS,
   validateListingCsv, importListingCsv, LI_REQUIRED, LI_OPTIONAL, LI_ALLOWED_ACCESS, LI_COUNTIES,
   validateParcelFactsCsv, importParcelFactsCsv, PF_REQUIRED, PF_OPTIONAL };

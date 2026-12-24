@@ -3083,6 +3083,18 @@ module.exports = {
     defaultDeny: true,
   },
   {
+    key: 'estatenex.imports.case_events',
+    label: "Import foreclosure case events copied from the docket or recorder (CSV) — POST /api/estatenex/imports/case-events",
+    domain: 'estatenex',
+    surface: 'api_route',
+    ref: "POST /api/estatenex/imports/case-events",
+    cost: 'free',
+    spend: [],
+    dangerous: false,
+    implies: [],
+    defaultDeny: true,
+  },
+  {
     key: 'estatenex.imports.listings',
     label: "Import listed bank/agency inventory (CSV) — POST /api/estatenex/imports/listings",
     domain: 'estatenex',

@@ -23,6 +23,41 @@ const CAPITAL_SCREEN = Object.freeze({ capital_cents: { min: 10000000, max: 2000
   purchase_band_cents: [6000000, 12000000], min_profit_cents: 3000000 });
 
 /**
+ * Portfolio feasibility — can these projects be carried AT THE SAME TIME (Directive 013 §5)?
+ * capital: { capital_cents, reserve_cents, confirmed_by, confirmed_on } from the FOUNDER. Without a named confirmation
+ *   nothing is computed: the screening band (CAPITAL_SCREEN) is an assumption, never a balance.
+ * deployed_cents: cash already committed to holdings (operations.portfolio totals.capital_deployed_cents).
+ * plans: [{ property_id, judicial, plan }] in rank order, plan = capitalPlan(...). A judicial sale is cash only: its
+ *   financed scenario is ignored. Each project is charged its PEAK cash (financed: cash required + one draw float +
+ *   the lender's liquidity reserve; cash: everything up front), counted once, and no resale proceeds are assumed
+ *   before every project is funded. The split is reported: deposit/closing, rehab funding, carrying, exit risk.
+ */
+function portfolioFeasibility({ capital, deployed_cents: deployed = 0, plans }) {
+  if (!capital || !Number.isInteger(capital.capital_cents) || !Number.isInteger(capital.reserve_cents) || !capital.confirmed_by || !capital.confirmed_on) {
+    return { computed: false, reason: 'capital and reserve are not founder-confirmed; the screening band is an assumption, not available cash' };
+  }
+  if (!Number.isInteger(deployed) || deployed < 0) throw new Error('deployed_cents must be a non-negative integer');
+  const free = capital.capital_cents - capital.reserve_cents - deployed;
+  let remaining = free; const seen = new Set(); const rows = [];
+  for (const { property_id: id, judicial, plan } of plans) {
+    if (seen.has(id)) throw new Error(`property ${id} appears twice; each project is counted once`);
+    seen.add(id);
+    const fin = !judicial && plan.base.financed ? plan.base.financed : null;
+    const peak = fin ? fin.capital_needed_cents : plan.base.cash.cash_required_cents;
+    const downside = fin ? plan.downside.financed.profit_cents : plan.downside.cash.profit_cents;
+    const split = fin
+      ? { deposit_and_closing_cents: fin.cash_at_closing_cents, rehab_funding_cents: fin.cash_required_cents - fin.cash_at_closing_cents + fin.draw_float_cents, carrying_reserve_cents: fin.liquidity_reserve_cents }
+      : { deposit_and_closing_cents: plan.price_cents, rehab_funding_cents: peak - plan.price_cents, carrying_reserve_cents: 0 };
+    const fits = peak <= remaining;
+    if (fits) remaining -= peak;
+    rows.push({ property_id: id, basis: fin ? 'financed (stated terms)' : judicial ? 'cash only — judicial sale' : 'cash', peak_cash_cents: peak, ...split,
+      exit_risk_downside_profit_cents: downside, fits, remaining_after_cents: remaining });
+  }
+  return { computed: true, confirmed_by: capital.confirmed_by, confirmed_on: capital.confirmed_on, free_cash_cents: free,
+    funded: rows.filter((r) => r.fits).length, projects: rows, unallocated_cents: remaining };
+}
+
+/**
  * Per-property capital plan (Founder Directive 008 §6). Everything in integer cents.
  *   price_cents      the PRICE BASIS: an asking price for a listed property; for a sheriff-sale property
  *                    with no price, the maximum allowable offer — labelled as a ceiling, never a price.
@@ -146,6 +181,7 @@ async function load(q, propertyId) {
       WHERE property_id=$1 AND role='recorded_owner' AND verification_status='verified' AND interest_to IS NULL ORDER BY interest_from DESC NULLS LAST LIMIT 1`, [propertyId]);
   const liens = await all(`SELECT lien_type, holder_name, recorded_amount, recorded_on::text, document_number, lien_status, verified_payoff_amount FROM estatenex_liens WHERE property_id=$1`, [propertyId]);
   const auction = await one(`SELECT plaintiff, scheduled_for, auction_status, opening_bid, opening_bid_observed_at, judgment_amount, case_number FROM estatenex_auctions WHERE property_id=$1 ORDER BY updated_at DESC LIMIT 1`, [propertyId]);
+  const fcase = await one(`SELECT case_number, status, lis_pendens_recorded_on::text, observed_at FROM estatenex_foreclosure_cases WHERE property_id=$1 ORDER BY COALESCE(lis_pendens_recorded_on, filed_on) DESC NULLS LAST, id DESC LIMIT 1`, [propertyId]);
   // Directive 012 §4–§5: the latest listing (asking price, type, status, listed date) and the verified access facts.
   const listing = await one(`SELECT l.listing_type, l.listing_status, l.asking_price, l.listed_on::text, l.delisted_on::text, l.updated_at, s.key AS source_key
       FROM estatenex_listings l JOIN estatenex_sources s ON s.id = l.source_id WHERE l.property_id=$1 ORDER BY l.updated_at DESC LIMIT 1`, [propertyId]);
@@ -155,7 +191,7 @@ async function load(q, propertyId) {
   const offerApproval = await one(`SELECT a.id, a.decided_by, a.decided_at FROM estatenex_approval_refs a JOIN estatenex_deals d ON d.id = a.deal_id
       WHERE d.property_id=$1 AND a.action='enter:offer_approved' AND a.status='approved' ORDER BY a.id DESC LIMIT 1`, [propertyId]);
   const salesNearby = await one(`SELECT COUNT(*)::int n FROM estatenex_comparable_sales WHERE subject_property_id=$1 AND distance_miles <= 0.5 AND sale_date > CURRENT_DATE - 365`, [propertyId]);
-  return { p, facts, comps, verifications, documents, valuationReviews, scope, weights: weights.weights, gates, compliance, owner, liens, auction, salesNearby: salesNearby.n,
+  return { p, facts, comps, verifications, documents, valuationReviews, scope, weights: weights.weights, gates, compliance, owner, liens, auction, fcase, salesNearby: salesNearby.n,
     listing, priceHistory, access, offerApproval };
 }
 
@@ -307,6 +343,7 @@ async function dossierCore(q, propertyId, { today, availableCapitalCents = null 
     capital_screen: null,
     listing: d.listing ? { ...d.listing, asking_price_cents: d.listing.asking_price !== null ? Math.round(Number(d.listing.asking_price) * 100) : null } : null,
     price_history: d.priceHistory, access: d.access, offer_approval: d.offerApproval || null,
+    foreclosure_case: d.fcase ? { case_number: d.fcase.case_number, status: d.fcase.status, lis_pendens_recorded_on: d.fcase.lis_pendens_recorded_on, observed_at: d.fcase.observed_at } : null,
     policy_inputs: arv.scenarios && arv.scenarios.conservative ? { arv_cents: arv.scenarios.conservative * 100,
       renovation_cents: reno.subtotal_cents != null ? reno.subtotal_cents : reno.total_cents, holding_months: S.holding_months,
       holding_monthly_cents: S.holding_cost_monthly_cents, closing_cents: S.acquisition_closing_cents, resale_bps: S.resale_cost_bps } : null,
@@ -419,4 +456,4 @@ async function runDailyCycle(q, { today, by, trigger = 'manual', env = process.e
   return { id: row.id, created_at: row.created_at, status, summary };
 }
 
-module.exports = { dailyScreen, researchedPropertyIds, financedMaxOffer, capitalPlan, capitalScreen, CAPITAL_SCREEN, dossier, valuationFor, compInputs, subjectOf, renovationFor, gatesFor, load, dailySummary, runDailyCycle, cycleEnabled, BASE, OPERATING_RADIUS_MILES };
+module.exports = { portfolioFeasibility, dailyScreen, researchedPropertyIds, financedMaxOffer, capitalPlan, capitalScreen, CAPITAL_SCREEN, dossier, valuationFor, compInputs, subjectOf, renovationFor, gatesFor, load, dailySummary, runDailyCycle, cycleEnabled, BASE, OPERATING_RADIUS_MILES };

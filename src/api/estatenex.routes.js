@@ -377,6 +377,14 @@ router.post('/estatenex/imports/auctions', ...gate, async (req, res) => {
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
+router.post('/estatenex/imports/case-events', ...gate, async (req, res) => {
+  try {
+    const { source_key: sourceKey, csv, filename } = req.body || {};
+    if (!sourceKey || !csv) return res.status(400).json({ error: 'source_key and csv are required' });
+    if (String(csv).length > 2000000) return res.status(413).json({ error: 'file too large (2 MB limit)' });
+    res.json(await asActor(req, (q) => imports.importCaseEventsCsv(q, { sourceKey, csvText: String(csv), filename, importedBy: String(req.user.id) })));
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
 router.post('/estatenex/imports/lis-pendens', ...gate, async (req, res) => {
   try {
     const { source_key: sourceKey, csv, filename } = req.body || {};
