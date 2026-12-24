@@ -410,7 +410,8 @@ async function pushSeoContentToAbiozen({ dryRun = false } = {}) {
   out.eligible = eligible.length;
   if (dryRun) return { ...out, dryRun: true };
 
-  const pool = new Pool({ connectionString: abiozenUrl, ssl: { rejectUnauthorized: false } });
+  // TLS VERIFIED — see src/lib/db-tls.js. Was `rejectUnauthorized: false`.
+  const pool = new Pool({ connectionString: abiozenUrl, ssl: storefrontSsl() });
   try {
     for (const r of eligible) {
       try {
