@@ -24,9 +24,9 @@ const SE = require('./supplier-evidence');
 const AGENT = 'procurement-agent'; const WORKFLOW = 'procurement-preparation-hourly'; const OWNER_SLUG = 'abiozen';
 const KINDS = Object.freeze(['supplier_rfq_draft', 'supplier_options', 'supplier_reply_overdue']);
 const OVERDUE_WORKING_DAYS = 3; const TOP = 5;
-// Each run prepares up to 50 of a kind and continues where the last one stopped. The LIST it checks against is
-// always the whole one; if it were ever longer than this, nothing would be settled from it.
-const MAX_PER_KIND = 50; const MAX_LISTED = 10000;
+// Each run prepares up to 50 of a kind and continues where the last one stopped. Pages are read from the
+// database in one fixed order, so there is no list to outgrow; these only bound the work of one run.
+const PAGE = 50; const MAX_PER_KIND = 50; const MAX_LOOKED_AT = 1000; const MAX_SETTLE_CHECKS = 1000;
 // The founder's team handles this carrier and this shipment by hand; no agent prepares anything about them.
 const HANDS_OFF = /\bDHL\b|[@.]dhl\.|CANB44213/i;
 
@@ -69,15 +69,38 @@ async function put(query, kind, subject, payload, priority) {
   return waiting ? 'replaced' : 'prepared';
 }
 
-/** Items whose reason has gone leave the queue, with the reason kept. Only against a complete list, and never an
- * item written after that list was read: another run may know something this one does not. */
-async function settle(query, kind, still, why, listedAt) {
-  const gone = (await query(`UPDATE approval_queue SET status='superseded', notes=$3 WHERE action_type=$1 AND status='pending'
-      AND agent_name=$4 AND NOT (subject_key = ANY($2)) AND created_at::timestamptz < $5::timestamptz
-      RETURNING subject_key`, [kind, still, why, AGENT, listedAt])).rows;
-  for (const g of gone) await note(query, 'procurement_item_settled', `${kind} ${g.subject_key}: ${why}`);
-  return gone.length;
+/** Items whose reason has gone leave the queue, with the reason kept. Each waiting item is asked about by
+ * itself: is THIS request still open? No list is compared, so nothing can be settled because a list was short.
+ * An item changed since it was read is left alone, and so is one whose question could not be answered. */
+async function settle(query, kind, source, why, stopped, out) {
+  const cursor = `${kind}/settle`; let looked = 0; let at = await placeOf(query, cursor); const start = at; let wrapped = false;
+  while (looked < MAX_SETTLE_CHECKS) {
+    if (await stopped()) return;
+    const items = (await query(`SELECT id, subject_key FROM approval_queue WHERE action_type=$1 AND status='pending' AND agent_name=$2
+        AND subject_key COLLATE "C" > $3 AND ($4::text IS NULL OR subject_key COLLATE "C" <= $4)
+        ORDER BY subject_key COLLATE "C" LIMIT ${PAGE}`, [kind, AGENT, at, wrapped ? start : null])).rows;
+    if (!items.length) {
+      if (!await movePlace(query, cursor, at, '') || wrapped || !start) return;
+      at = ''; wrapped = true; continue;
+    }
+    const open = await source.still(items.map((x) => x.subject_key));
+    for (const x of items.filter((y) => !open.has(y.subject_key))) {
+      const gone = (await query(`UPDATE approval_queue SET status='superseded', notes=$2 WHERE id=$1 AND status='pending' RETURNING subject_key`, [x.id, why])).rows[0];
+      if (gone) { out.settled += 1; await note(query, 'procurement_item_settled', `${kind} ${gone.subject_key}: ${why}`); }
+    }
+    looked += items.length; const next = items[items.length - 1].subject_key;
+    if (!await movePlace(query, cursor, at, next)) return; // another run is doing this
+    at = next;
+  }
 }
+
+/** A plain query as a source: pages after a subject, and which of these subjects are still in it. */
+const sqlSource = (query, sql) => ({
+  page: async (after, upTo) => (await query(`SELECT * FROM (${sql}) x WHERE subject COLLATE "C" > $1 AND ($2::text IS NULL OR subject COLLATE "C" <= $2)
+      ORDER BY subject COLLATE "C" LIMIT ${PAGE}`, [after, upTo])).rows,
+  still: async (subjects) => new Set((await query(`SELECT subject FROM (${sql}) x WHERE subject = ANY($1)`, [subjects])).rows.map((x) => x.subject)),
+  count: async () => (await query(`SELECT COUNT(*)::int AS n FROM (${sql}) x`)).rows[0].n,
+});
 
 // ── 1. A DRAFT REQUEST FOR EVERY WAITING BUYER ───────────────────────────────
 //
@@ -91,11 +114,12 @@ function draftRequest({ product, cas, quantity, unit }) {
       + '5. Lead time and what you have ready to ship\n6. Pack sizes, delivery terms and transport hazard class\n\nKind regards,\nAbiozen Procurement' };
 }
 
-const listRequests = async (query) => (await query(`SELECT 'inquiry:' || i.id AS subject, i.id, i.molecule_name, i.cas_number, i.quantity_requested,
+// Not while its two deliveries contradict each other: the draft would repeat one of the two amounts.
+const OPEN_REQUESTS = `SELECT 'inquiry:' || i.id AS subject, i.id, i.molecule_name, i.cas_number, i.quantity_requested,
       i.quantity_unit, i.buyer_name, i.buyer_email, i.buyer_company FROM inquiries i
       WHERE i.status NOT IN ('closed','spam','test_data') AND COALESCE(i.handling,'agent') <> 'stopped'
         AND EXISTS (SELECT 1 FROM approval_queue a WHERE a.action_type='source_for_inquiry' AND a.status='pending' AND a.subject_key='inquiry:' || i.id)
-      LIMIT ${MAX_LISTED + 1}`)).rows;
+        AND NOT EXISTS (SELECT 1 FROM approval_queue d WHERE d.action_type='enquiry_details_differ' AND d.status='pending' AND d.subject_key='inquiry:' || i.id)`;
 
 /** Prepares one enquiry. What every item needs is read once per run. */
 async function requestBuilder(query) {
@@ -141,8 +165,8 @@ async function requestBuilder(query) {
 //
 // Ordered by how much of the evidence is there, then by price per kg within one currency. No winner is
 // named: these are prices for goods, and freight, duty and handling are not in them.
-const listOptions = async (query) => (await query(`SELECT 'rfq:' || q.id AS subject, q.id, q.molecule_name FROM rfq_requests q
-      WHERE q.status IN ('sent','responded','compared') AND EXISTS (SELECT 1 FROM rfq_responses r WHERE r.rfq_id=q.id) LIMIT ${MAX_LISTED + 1}`)).rows;
+const OPEN_OPTIONS = `SELECT 'rfq:' || q.id AS subject, q.id, q.molecule_name FROM rfq_requests q
+      WHERE q.status IN ('sent','responded','compared') AND EXISTS (SELECT 1 FROM rfq_responses r WHERE r.rfq_id=q.id)`;
 function optionBuilder(query) {
   return async (rfq) => {
     const list = (await query('SELECT * FROM rfq_responses WHERE rfq_id=$1 ORDER BY id', [rfq.id])).rows;
@@ -179,46 +203,62 @@ const domainOf = (a) => String(a || '').toLowerCase().split('@')[1] || '';
 const sameSide = (from, addresses) => addresses.some((a) => a === String(from).toLowerCase()
   || (domainOf(a) && domainOf(a) === domainOf(from) && !SHARED_MAIL.test(domainOf(a))));
 
-async function listOverdue(query, now) {
-  const suppliers = (await query(`SELECT id, name, LOWER(contact_email) AS email FROM suppliers WHERE contact_email IS NOT NULL ORDER BY id`)).rows;
-  const byEmail = new Map(); for (const x of suppliers) if (!byEmail.has(x.email)) byEmail.set(x.email, x);
-  const rfqs = (await query(`SELECT l.rfq_id, l.supplier_id, s.name, l.sent_at::timestamptz AS at, l.email_subject AS subject,
+// Our own letters to a supplier that no RFQ record already covers.
+const LETTERS = `SELECT e.id, e.at, e.subject AS about, LOWER(e.counterparty) AS who, e.thread_ref,
+        CASE WHEN e.thread_ref IS NOT NULL THEN 'thread:' || e.thread_ref ELSE 'letter:' || e.id END AS subject
+      FROM communication_events e WHERE e.inquiry_id IS NULL AND e.direction='out'
+        AND (e.kind='sent_by_person' OR (e.kind='sent' AND NOT EXISTS (SELECT 1 FROM supplier_outreach_log l WHERE l.approval_id=e.approval_id)))
+        AND EXISTS (SELECT 1 FROM suppliers s WHERE LOWER(s.contact_email) = ANY(string_to_array(LOWER(e.counterparty), ', ')))`;
+const RFQS_ASKED = `SELECT 'rfq:' || l.rfq_id || ':' || l.supplier_id AS subject, l.rfq_id, l.supplier_id, s.name, l.sent_at::timestamptz AS at, l.email_subject AS about,
         LOWER(COALESCE(l.email_sent_to, s.contact_email)) AS address
       FROM supplier_outreach_log l JOIN suppliers s ON s.id=l.supplier_id LEFT JOIN rfq_requests q ON q.id=l.rfq_id
       WHERE l.sent_at IS NOT NULL AND l.replied_at IS NULL AND l.status IN ('sent','no_response') AND l.rfq_id IS NOT NULL
         AND COALESCE(q.status,'sent') NOT IN ('approved','ordered')
         AND NOT EXISTS (SELECT 1 FROM rfq_responses r WHERE r.rfq_id=l.rfq_id
-          AND (r.supplier_id=l.supplier_id OR (r.supplier_id IS NULL AND LOWER(r.supplier_name)=LOWER(s.name))))
-      LIMIT ${MAX_LISTED + 1}`)).rows;
-  const mail = (await query(`SELECT id, at, direction, kind, LOWER(counterparty) AS who, subject, thread_ref FROM communication_events e
-      WHERE inquiry_id IS NULL AND (kind IN ('sent_by_person','supplier_message','supplier_unverified')
-        OR (kind='sent' AND NOT EXISTS (SELECT 1 FROM supplier_outreach_log l WHERE l.approval_id=e.approval_id)))
-      ORDER BY at, id LIMIT ${MAX_LISTED + 1}`)).rows;
-  const complete = rfqs.length <= MAX_LISTED && mail.length <= MAX_LISTED;
+          AND (r.supplier_id=l.supplier_id OR (r.supplier_id IS NULL AND LOWER(r.supplier_name)=LOWER(s.name))))`;
+// Old enough that it could be overdue. Whether it is, and whether it was answered, is decided one by one below.
+const ASKED = `SELECT subject FROM (SELECT subject, MAX(at) AS at FROM (${RFQS_ASKED}) r GROUP BY subject
+      UNION ALL SELECT subject, MAX(at) AS at FROM (${LETTERS}) m GROUP BY subject) a WHERE at < $AT::timestamptz - INTERVAL '3 days'`;
 
-  const asked = rfqs.map((r) => ({ subject: `rfq:${r.rfq_id}:${r.supplier_id}`, supplier_id: r.supplier_id, supplier: r.name, at: r.at, about: r.subject,
-    addresses: [r.address], matched_by: 'the RFQ', rfq_id: r.rfq_id }));
-  const threads = new Map(); // one per mail thread, moved forward by our latest letter in it
-  for (const m of mail) {
-    if (m.direction !== 'out') continue;
-    const addresses = String(m.who || '').split(', '); const supplier = addresses.map((a) => byEmail.get(a)).find(Boolean);
-    if (!supplier) continue;
-    const key = m.thread_ref ? `thread:${m.thread_ref}` : `letter:${m.id}`; const had = threads.get(key);
-    threads.set(key, { subject: key, thread: m.thread_ref, supplier_id: supplier.id, supplier: supplier.name, at: m.at, about: (had && had.about) || m.subject,
-      addresses: [...new Set([...(had ? had.addresses : []), ...addresses])], matched_by: m.thread_ref ? 'the mail thread' : null });
+/** This one request, if the supplier still owes an answer to it; otherwise null. */
+async function overdueRequest(query, subject, now) {
+  let t;
+  if (subject.startsWith('rfq:')) {
+    const asked = (await query(`SELECT * FROM (${RFQS_ASKED}) r WHERE subject=$1 ORDER BY at`, [subject])).rows; const r = asked[asked.length - 1];
+    if (!r) return null;
+    t = { subject, supplier_id: r.supplier_id, supplier: r.name, at: r.at, about: r.about, addresses: [...new Set(asked.map((x) => x.address))], matched_by: 'the RFQ', rfq_id: r.rfq_id };
+  } else {
+    const sent = (await query(`SELECT * FROM (${LETTERS}) m WHERE subject=$1 ORDER BY at, id`, [subject])).rows; const m = sent[sent.length - 1];
+    if (!m) return null;
+    const list = String(m.who).split(', ');
+    const s = (await query(`SELECT id, name FROM suppliers WHERE LOWER(contact_email) = ANY($1) ORDER BY array_position($1, LOWER(contact_email)), id LIMIT 1`, [list])).rows[0];
+    if (!s) return null;
+    t = { subject, thread: m.thread_ref, supplier_id: s.id, supplier: s.name, at: m.at, about: (sent.find((x) => x.about) || {}).about,
+      addresses: [...new Set(sent.flatMap((x) => String(x.who).split(', ')))], matched_by: m.thread_ref ? 'the mail thread' : null };
   }
-  const incoming = mail.filter((m) => m.direction === 'in');
-  const ours = new Set([...threads.values()].map((t) => t.thread).filter(Boolean));
-  const open = [...asked, ...[...threads.values()].filter((t) => !(t.thread && incoming.some((m) => m.kind === 'supplier_message'
-    && m.thread_ref === t.thread && m.at > t.at && sameSide(m.who, t.addresses))))];
-  const rows = open.filter((t) => workingDaysSince(t.at, now) > OVERDUE_WORKING_DAYS && !HANDS_OFF.test(`${t.supplier} ${t.addresses.join(' ')} ${t.about}`))
-    .map((t) => ({ ...t, related: incoming.filter((m) => m.at > t.at && sameSide(m.who, t.addresses)
-      // In another thread of ours it answers that one, unless nobody could verify who wrote it.
-      && (!m.thread_ref || !ours.has(m.thread_ref) || (m.thread_ref === t.thread && m.kind === 'supplier_unverified')))
-      .slice(-3).map((m) => ({ received: new Date(m.at).toISOString().slice(0, 10), from: m.who, subject: m.subject, sender_verified: m.kind === 'supplier_message' })) }));
-  return { rows, complete };
+  if (!(workingDaysSince(t.at, now) > OVERDUE_WORKING_DAYS) || HANDS_OFF.test(`${t.supplier} ${t.addresses.join(' ')} ${t.about}`)) return null;
+  if (t.thread) {
+    const answers = (await query(`SELECT DISTINCT LOWER(counterparty) AS who FROM communication_events WHERE inquiry_id IS NULL AND direction='in'
+        AND kind='supplier_message' AND thread_ref=$1 AND at > $2`, [t.thread, t.at])).rows;
+    if (answers.some((m) => sameSide(m.who, t.addresses))) return null;
+  }
+  // What else this supplier wrote since. In another thread of ours it answers that one, unless nobody could verify who wrote it.
+  const companies = [...new Set(t.addresses.map(domainOf))].filter((d) => d && !SHARED_MAIL.test(d));
+  const related = (await query(`SELECT at, kind, LOWER(counterparty) AS who, subject FROM communication_events e WHERE inquiry_id IS NULL AND direction='in'
+      AND kind IN ('supplier_message','supplier_unverified') AND at > $1
+      AND (LOWER(counterparty) = ANY($2) OR SPLIT_PART(LOWER(counterparty), '@', 2) = ANY($3))
+      AND (thread_ref IS NULL OR (thread_ref=$4 AND kind='supplier_unverified') OR NOT EXISTS (SELECT 1 FROM (${LETTERS}) o WHERE o.thread_ref=e.thread_ref))
+      ORDER BY at DESC, id DESC LIMIT 3`, [t.at, t.addresses, companies, t.thread || null])).rows.reverse();
+  t.related = related.map((m) => ({ received: new Date(m.at).toISOString().slice(0, 10), from: m.who, subject: m.subject, sender_verified: m.kind === 'supplier_message' }));
+  return t;
 }
-const overdueBuilder = () => async (r) => {
+function overdueSource(query, now) {
+  const sql = ASKED.replace('$AT', `'${now.toISOString()}'`); const all = sqlSource(query, sql);
+  return { ...all, // the page holds candidates; the builder answers null for one that is not overdue
+    still: async (subjects) => { const open = new Set(); for (const x of subjects) if (await overdueRequest(query, x, now)) open.add(x); return open; } };
+}
+const overdueBuilder = (query, now) => async ({ subject }) => {
+  const r = await overdueRequest(query, subject, now); if (!r) return null;
   const day = new Date(r.at).toISOString().slice(0, 10);
   return { kind: 'supplier_reply_overdue', subject: r.subject, priority: 'MEDIUM', payload: { supplier_id: r.supplier_id, supplier: r.supplier, rfq_id: r.rfq_id || null,
     last_written: day, about: r.about || null, answered_only_by: r.matched_by ? `a reply matched by ${r.matched_by}` : 'nothing: this letter has no mail thread on record, so a person must check',
@@ -231,22 +271,37 @@ const overdueBuilder = () => async (r) => {
 // ── WHERE THE LAST RUN STOPPED ───────────────────────────────────────────────
 //
 // Subjects are taken in one fixed order, starting after the last one handled and beginning again at the end, so
-// every item is looked at within ceil(n / 50) runs however long the first ones stay open. The place is written
-// after each item: a crash repeats at most one, and repeating is harmless. A failing item is passed, reported,
-// and met again on the next round, so it cannot hold up the others.
-const placeOf = async (query, kind) => ((await query('SELECT last_subject FROM procurement_preparation_state WHERE kind=$1', [kind])).rows[0] || {}).last_subject || '';
-const setPlace = (query, kind, subject) => query(`INSERT INTO procurement_preparation_state (kind, last_subject) VALUES ($1,$2)
-    ON CONFLICT (kind) DO UPDATE SET last_subject=EXCLUDED.last_subject, updated_at=NOW()`, [kind, subject]);
-function nextBatch(rows, after, size = MAX_PER_KIND) {
-  const all = [...rows].sort((a, b) => (a.subject < b.subject ? -1 : a.subject > b.subject ? 1 : 0));
-  const from = all.findIndex((r) => r.subject > after); const at = from < 0 ? 0 : from;
-  return [...all.slice(at), ...all.slice(0, at)].slice(0, size);
+// every item is reached however many there are and however long the first ones stay open. The place is moved
+// after each item, and only by the run that still holds it: when two runs meet, the second stops, so the place
+// never goes backwards. A crash repeats at most one item, and repeating is harmless. A failing item is passed,
+// reported, and met again on the next round, so it cannot hold up the others.
+async function placeOf(query, kind) {
+  await query(`INSERT INTO procurement_preparation_state (kind, last_subject) VALUES ($1,'') ON CONFLICT (kind) DO NOTHING`, [kind]);
+  return (await query('SELECT last_subject FROM procurement_preparation_state WHERE kind=$1', [kind])).rows[0].last_subject;
+}
+const movePlace = async (query, kind, from, to) => (await query(`UPDATE procurement_preparation_state SET last_subject=$3, updated_at=NOW()
+    WHERE kind=$1 AND last_subject=$2 RETURNING kind`, [kind, from, to])).rows.length > 0;
+
+/** Take the next items of one kind. Ends after 50 prepared or looked over, one full round, a stop, or another run. */
+async function takeTurn(query, kind, source, build, stopped, out) {
+  let at = await placeOf(query, kind); const start = at; let wrapped = false; let looked = 0; let built = 0;
+  while (built < MAX_PER_KIND && looked < MAX_LOOKED_AT) {
+    const rows = await source.page(at, wrapped ? start : null);
+    if (!rows.length) { if (wrapped || !start) break; if (!await movePlace(query, kind, at, '')) { out.yielded.push(kind); break; } at = ''; wrapped = true; continue; }
+    for (const row of rows) {
+      if (built >= MAX_PER_KIND || await stopped()) return looked;
+      try { const it = await build(row); if (it) { built += 1; out[await put(query, it.kind, it.subject, it.payload, it.priority)] += 1; } } catch (e) { built += 1; out.failed.push(`${kind} ${row.subject}: ${e.message}`); }
+      if (!await movePlace(query, kind, at, row.subject)) { out.yielded.push(kind); return looked; }
+      at = row.subject; looked += 1;
+    }
+  }
+  return looked;
 }
 
 // ── THE RUN ──────────────────────────────────────────────────────────────────
 async function runPreparation({ now = new Date() } = {}, deps = {}) {
   const query = q(deps);
-  const out = { worked: false, prepared: 0, replaced: 0, unchanged: 0, settled: 0, visited: {}, failed: [], sent: 0 };
+  const out = { worked: false, prepared: 0, replaced: 0, unchanged: 0, settled: 0, visited: {}, yielded: [], failed: [], sent: 0 };
   // These tables carry no company, and belong to one. An agent assigned elsewhere, or to nobody, reads nothing.
   const co = await require('./financial-ownership').resolveCompanyForAgent(AGENT, { query });
   const owner = (await query('SELECT id FROM companies WHERE slug=$1', [OWNER_SLUG])).rows[0];
@@ -262,33 +317,22 @@ async function runPreparation({ now = new Date() } = {}, deps = {}) {
     return !!s;
   };
   out.worked = true;
-  const plain = (list) => async () => { const rows = await list(query); return { rows, complete: rows.length <= MAX_LISTED }; };
-  for (const [kind, list, builder, why] of [
-    ['supplier_rfq_draft', plain(listRequests), requestBuilder, 'the buyer is no longer waiting for a cost'],
-    ['supplier_options', plain(listOptions), optionBuilder, 'the request is closed'],
-    ['supplier_reply_overdue', () => listOverdue(query, now), overdueBuilder, 'this request was answered, or written to again']]) {
+  for (const [kind, source, builder, why] of [
+    ['supplier_rfq_draft', sqlSource(query, OPEN_REQUESTS), requestBuilder, 'the buyer is no longer waiting for a cost, or a person must first compare the details'],
+    ['supplier_options', sqlSource(query, OPEN_OPTIONS), optionBuilder, 'the request is closed'],
+    ['supplier_reply_overdue', overdueSource(query, now), overdueBuilder, 'this request was answered, or written to again']]) {
     if (await stopped()) break;
-    let listed; let listedAt; let batch; let build;
     try {
-      listedAt = (await query('SELECT NOW()::text AS t')).rows[0].t; // before the list, so nothing newer can be settled
-      listed = await list(); batch = nextBatch(listed.rows, await placeOf(query, kind)); build = batch.length ? await builder(query) : null;
-    } catch (e) { out.failed.push(`${kind}: ${e.message}`); continue; } // and nothing is settled on a failed read
-    let n = 0;
-    for (const row of batch) {
-      if (await stopped()) break;
-      try { const it = await build(row); out[await put(query, it.kind, it.subject, it.payload, it.priority)] += 1; } catch (e) { out.failed.push(`${kind} ${row.subject}: ${e.message}`); }
-      try { await setPlace(query, kind, row.subject); } catch (e) { out.failed.push(`${kind}: the place was not kept: ${e.message}`); break; }
-      n += 1;
-    }
-    out.visited[kind] = `${n} of ${listed.rows.length}`;
+      const total = await source.count();
+      const looked = total ? await takeTurn(query, kind, source, await builder(query, now), stopped, out) : 0;
+      out.visited[kind] = `${looked} of ${total}`;
+    } catch (e) { out.failed.push(`${kind}: ${e.message}`); continue; }
     if (out.stopped) break;
-    if (!listed.complete) { out.failed.push(`${kind}: more than ${MAX_LISTED} open, so nothing was settled`); continue; }
-    if (await stopped()) break;
-    try { out.settled += await settle(query, kind, listed.rows.map((x) => x.subject), why, listedAt); } catch (e) { out.failed.push(`${kind} settling: ${e.message}`); }
+    try { await settle(query, kind, source, why, stopped, out); } catch (e) { out.failed.push(`${kind} settling: ${e.message}`); }
   }
   await note(query, 'procurement_preparation_run', `prepared=${out.prepared} replaced=${out.replaced} unchanged=${out.unchanged} settled=${out.settled} `
     + `failed=${out.failed.length} sent=0 looked at ${Object.entries(out.visited).map(([k, v]) => `${k} ${v}`).join(', ')}${out.stopped ? ` STOPPED ${out.stopped}` : ''}`);
   return out;
 }
 
-module.exports = { AGENT, WORKFLOW, KINDS, OVERDUE_WORKING_DAYS, MAX_PER_KIND, workingDaysSince, draftRequest, nextBatch, runPreparation };
+module.exports = { AGENT, WORKFLOW, KINDS, OVERDUE_WORKING_DAYS, MAX_PER_KIND, workingDaysSince, draftRequest, runPreparation };

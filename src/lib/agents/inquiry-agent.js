@@ -820,46 +820,87 @@ async function secondDelivery(seen, data, externalRef, companyId) {
   if (seen.company_id && companyId !== seen.company_id) {
     throw Object.assign(new Error('external_ref does not belong to this company'), { status: 400 });
   }
-  const dup = (conflict) => ({ id: seen.id, duplicate: true, conflict, spam: seen.status === 'spam' });
-  if (data.own_alert) return dup([]); // the signature already tied this alert to this reference and buyer
-  const conflict = externalRefConflicts(seen, data);
-  if (!seen.from_own_alert || conflict.includes('buyer_email')) return dup(conflict);
-  // The alert came first and was read by a model; the storefront's own fields come now. What the alert did
-  // not say is filled in. What it said differently is NOT overwritten: a person compares the two.
-  const say = statedQuantity(data.quantity, data.quantity_unit);
-  await query(`UPDATE inquiries SET molecule_name=COALESCE(molecule_name,$2), cas_number=COALESCE(cas_number,$3),
-      buyer_name=COALESCE(buyer_name,$4), buyer_company=COALESCE(buyer_company,$5), country=COALESCE(country,$6),
-      intended_use=COALESCE(intended_use,$7), quantity_unit=CASE WHEN quantity_requested IS NULL THEN $9 ELSE COALESCE(quantity_unit,$9) END,
-      quantity_requested=COALESCE(quantity_requested,$8), updated_at=NOW() WHERE id=$1`,
-  [seen.id, data.molecule_name || null, data.cas_number || null, data.buyer_name || null, data.buyer_company || null, data.country || null,
-    data.intended_use || null, say.quantity, say.unit]);
-  const now = (await query('SELECT * FROM inquiries WHERE id=$1', [seen.id])).rows[0];
-  const same = (a, b) => String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase();
-  const differ = {};
-  if (data.molecule_name && !same(now.molecule_name, data.molecule_name)) differ.product = [now.molecule_name, data.molecule_name];
-  if (data.cas_number && !same(now.cas_number, data.cas_number)) differ.cas_number = [now.cas_number, data.cas_number];
-  if (say.quantity !== null && inKg(now.quantity_requested, now.quantity_unit) !== inKg(say.quantity, say.unit)) {
-    differ.quantity = [`${now.quantity_requested} ${now.quantity_unit || '(no unit)'}`, `${say.quantity} ${say.unit || '(no unit)'}`];
+  const conflict = data.own_alert ? [] : externalRefConflicts(seen, data);
+  const otherBuyer = !same(seen.buyer_email, data.buyer_email);
+  let now = seen;
+  if (!data.own_alert && seen.from_own_alert && !otherBuyer) {
+    // The alert came first and was read by a model; the storefront's own fields come now. What the alert did
+    // not say is filled in. What it said differently is not overwritten.
+    const say = statedQuantity(data.quantity, data.quantity_unit);
+    await query(`UPDATE inquiries SET molecule_name=COALESCE(molecule_name,$2), cas_number=COALESCE(cas_number,$3),
+        buyer_name=COALESCE(buyer_name,$4), buyer_company=COALESCE(buyer_company,$5), country=COALESCE(country,$6),
+        intended_use=COALESCE(intended_use,$7), quantity_unit=CASE WHEN quantity_requested IS NULL THEN $9 ELSE COALESCE(quantity_unit,$9) END,
+        quantity_requested=COALESCE(quantity_requested,$8), updated_at=NOW() WHERE id=$1`,
+    [seen.id, data.molecule_name || null, data.cas_number || null, data.buyer_name || null, data.buyer_company || null, data.country || null,
+      data.intended_use || null, say.quantity, say.unit]);
+    now = (await query('SELECT * FROM inquiries WHERE id=$1', [seen.id])).rows[0];
   }
-  if (Object.keys(differ).length) {
-    const open = (await query(`SELECT 1 FROM approval_queue WHERE action_type='enquiry_details_differ' AND subject_key=$1 LIMIT 1`, [`inquiry:${seen.id}`])).rows.length;
-    if (!open) {
-      await enqueueApproval({ agent_name: AGENT, action_type: 'enquiry_details_differ', priority: 'HIGH', subject_key: `inquiry:${seen.id}`,
-        action_payload: { inquiry_id: seen.id, external_ref: externalRef, alert_said_then_storefront_said: differ,
-          task: `The alert and the storefront give different details for one enquiry: ${Object.keys(differ).join(', ')}. Check with the buyer before sourcing or quoting.` } });
-      await CONVERSATION.setHandling(seen.id, { action: 'take_over', by: AGENT, reason: 'the alert and the storefront give different details' });
-    }
-  }
-  return dup([]);
+  // Whichever came first, the two must agree on who asked for how much of what. If they do not, neither is
+  // believed: a person compares them, and until then nothing is prepared, sourced or quoted from this record.
+  // Compared with what the first one itself said: a CAS number just filled in from the second would vouch for
+  // any product name. A missing unit is the exception; filling it in is what the storefront's fields are for.
+  const differ = contradictions({ ...seen, quantity_requested: now.quantity_requested, quantity_unit: now.quantity_unit }, data);
+  if (Object.keys(differ).length && seen.status !== 'spam') await holdForComparison(seen.id, externalRef, differ);
+  const kept = data.own_alert || (seen.from_own_alert && !otherBuyer) ? [] : conflict; // 409 only for the storefront
+  return { id: seen.id, duplicate: true, conflict: kept, differ: Object.keys(differ), spam: seen.status === 'spam' };
 }
 
+const same = (a, b) => String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase();
+const letters = (v) => String(v || '').toLowerCase().normalize('NFKD').replace(/[^\p{L}\p{N}]/gu, '');
+
+/** What two deliveries of one reference say differently: { fact: [recorded, second] }. A fact only one of
+ * them states is a gap, not a contradiction. */
+function contradictions(had, said) {
+  const out = {}; const both = (a, b) => letters(a) !== '' && letters(b) !== '';
+  if (both(had.buyer_email, said.buyer_email) && !same(had.buyer_email, said.buyer_email)) out.buyer_email = [had.buyer_email, said.buyer_email];
+  if (both(had.buyer_company, said.buyer_company) && letters(had.buyer_company) !== letters(said.buyer_company)) out.buyer_company = [had.buyer_company, said.buyer_company];
+  const cas = both(had.cas_number, said.cas_number);
+  if (cas && !same(had.cas_number, said.cas_number)) out.cas_number = [had.cas_number, said.cas_number];
+  // One CAS number is one substance, under whichever of its names.
+  if (both(had.molecule_name, said.molecule_name) && letters(had.molecule_name) !== letters(said.molecule_name)
+    && !(cas && !out.cas_number)) out.product = [had.molecule_name, said.molecule_name];
+  const a = statedQuantity(had.quantity_requested, had.quantity_unit); const b = statedQuantity(said.quantity, said.quantity_unit);
+  const words = (x) => (x.quantity === null ? 'not readable' : `${x.quantity} ${x.unit || '(no unit)'}`);
+  const kg = (x) => (x.unit === null ? null : Number(inKg(x.quantity, x.unit).toPrecision(9)));
+  // A quote form always asks for the amount. When the storefront could not read it, a model's reading of the
+  // alert is not a better source.
+  const unread = had.from_own_alert && !said.own_alert && /rfq/.test(String(said.source || ''));
+  if (a.quantity !== null && (b.quantity !== null ? kg(a) !== kg(b) || (kg(a) === null && a.quantity !== b.quantity) : unread)) out.quantity = [words(a), words(b)];
+  return out;
+}
+
+const COMPARE = 'enquiry_details_differ';
+/** Hand the enquiry to a person, then list why. In that order, so that a failure in between leaves it held. */
+async function holdForComparison(id, externalRef, differ, reason = 'the two deliveries of this enquiry give different details') {
+  const subject = `inquiry:${id}`;
+  const items = (await query(`SELECT id, status, action_payload FROM approval_queue WHERE action_type=$1 AND subject_key=$2 ORDER BY created_at`, [COMPARE, subject])).rows;
+  const told = (x) => JSON.parse(x.action_payload || '{}').recorded_then_second_delivery || {};
+  const isNew = (x) => Object.entries(differ).some(([k, v]) => JSON.stringify((told(x)[k] || [])) !== JSON.stringify(v));
+  if (items.some((x) => !isNew(x))) return; // waiting, or a person has already decided exactly this
+  const st = await CONVERSATION.stateOf(id);
+  if (st && st.handling === 'agent') await CONVERSATION.setHandling(id, { action: 'take_over', by: AGENT, reason });
+  const waiting = items.find((x) => x.status === 'pending');
+  const all = { ...(waiting ? told(waiting) : {}), ...differ };
+  const payload = { inquiry_id: id, external_ref: externalRef, recorded_then_second_delivery: all,
+    task: `${reason[0].toUpperCase()}${reason.slice(1)}: ${Object.keys(all).join(', ')}. Compare the storefront record with the alert, ask the buyer if needed, then resolve this item. Until then nothing is sourced or quoted for it.` };
+  if (waiting) await query(`UPDATE approval_queue SET action_payload=$2 WHERE id=$1 AND status='pending'`, [waiting.id, JSON.stringify(payload)]);
+  else await enqueueApproval({ agent_name: AGENT, action_type: COMPARE, priority: 'HIGH', subject_key: subject, action_payload: payload });
+}
+/** Are this enquiry's facts still in dispute? */
+const inDispute = async (id) => (await query(`SELECT 1 FROM approval_queue WHERE status='pending' AND action_type=$1 AND subject_key=$2 LIMIT 1`,
+  [COMPARE, `inquiry:${id}`])).rows.length > 0;
+const DISPUTED = 'the two deliveries of this enquiry give different details, and nobody has compared them yet';
+
+
 /** Every unproven alert from this buyer gets one review item naming what it may duplicate. Nothing is merged. */
-async function flagUnprovenAlerts(buyerEmail, reason = null) {
-  if (!buyerEmail) return;
+// Only inside the company that owns the alert: another company's enquiry from the same buyer is neither
+// compared nor mentioned. Records without a company are left out too, because whose they are is not known.
+async function flagUnprovenAlerts(buyerEmail, companyId, reason = null) {
+  if (!buyerEmail || !companyId) return;
   const rows = (await query(`SELECT id, external_ref, molecule_name, quantity_requested, quantity_unit, created_at, status FROM inquiries
-      WHERE LOWER(buyer_email)=LOWER($1) AND created_at::timestamptz > NOW() - INTERVAL '30 days' ORDER BY created_at`, [buyerEmail])).rows;
-  const unproven = (await query(`SELECT id FROM inquiries WHERE LOWER(buyer_email)=LOWER($1) AND from_own_alert AND external_ref IS NULL
-      AND created_at::timestamptz > NOW() - INTERVAL '30 days'`, [buyerEmail])).rows.map((r) => r.id);
+      WHERE LOWER(buyer_email)=LOWER($1) AND company_id=$2 AND created_at::timestamptz > NOW() - INTERVAL '30 days' ORDER BY created_at`, [buyerEmail, companyId])).rows;
+  const unproven = (await query(`SELECT id FROM inquiries WHERE LOWER(buyer_email)=LOWER($1) AND company_id=$2 AND from_own_alert AND external_ref IS NULL
+      AND created_at::timestamptz > NOW() - INTERVAL '30 days'`, [buyerEmail, companyId])).rows.map((r) => r.id);
   for (const id of unproven) {
     const may = rows.filter((r) => r.id !== id).map((r) => ({ inquiry_id: r.id, reference: r.external_ref, product: r.molecule_name,
       quantity: r.quantity_requested == null ? null : `${r.quantity_requested} ${r.quantity_unit || '(no unit)'}`, received: r.created_at, status: r.status }));
@@ -962,7 +1003,7 @@ async function recordInquiry(data) {
     console.log(`[inquiry] spam blocked ${data.buyer_email} — ${verdict.reasons.join(', ')}`);
   }
   if (!verdict.spam && (unproven || externalRef !== null)) {
-    await flagUnprovenAlerts(data.buyer_email, data.reference_problem).catch((e) => console.error(`[inquiry] ${id}: possible duplicates not listed: ${e.message}`));
+    await flagUnprovenAlerts(data.buyer_email, companyId, data.reference_problem).catch((e) => console.error(`[inquiry] ${id}: possible duplicates not listed: ${e.message}`));
   }
   return { id, duplicate: false, conflict: [], spam: !!verdict.spam, priority, unproven };
 }
@@ -1396,6 +1437,7 @@ async function currentQuoteCommercial(frozen = {}, inquiryId, { now = new Date()
     return { ok: false, reason: 'quotation_expired',
       detail: `the quotation was valid until ${validUntil || 'an unrecorded date'}; prepare a new one` };
   }
+  if (await inDispute(inq.id)) return { ok: false, reason: 'enquiry_details_differ', detail: DISPUTED };
   const pricing = await findPricing(inq.molecule_name, inq.cas_number);
   if (!pricing) {
     return { ok: false, reason: 'pricing_row_missing',
@@ -1453,6 +1495,7 @@ async function recordDocumentedCost(inquiryId, body = {}, { by } = {}) {
   if (!by) return bad(401, 'no authenticated user');
   const inq = (await query('SELECT * FROM inquiries WHERE id=$1', [inquiryId])).rows[0];
   if (!inq) return bad(404, 'inquiry not found');
+  if (await inDispute(inq.id)) return bad(409, DISPUTED);
   const name = moleculeLabel(inq.molecule_name);
   if (!name) return bad(409, 'the enquiry names no product');
   const qty = Number(inq.quantity_requested);
@@ -1509,6 +1552,7 @@ async function linkQuotation(inquiryId, quoteId) {
 async function generateQuote(inquiryId) {
   const inq = (await query('SELECT * FROM inquiries WHERE id=$1', [inquiryId])).rows[0];
   if (!inq) return { error: 'inquiry not found' };
+  if (await inDispute(inq.id)) return { error: DISPUTED, blocked_reason: 'enquiry_details_differ', prepared: false, sent: false };
   const pricing = await findPricing(inq.molecule_name, inq.cas_number);
 
   // ── IDENTITY AND PRICE ARE SETTLED BEFORE ANYTHING IS PREPARED ───────────
@@ -1879,17 +1923,20 @@ function parseFromHeader(v) {
 // prior processed message in the same thread already mapped to an inquiry), then
 // by From/Reply-To address matching an open inquiry's buyer_email.
 const OPEN_STATUSES = "('new','in_conversation','kyb_pending','kyb_provided','kyb_passed','quote_blocked','quote_awaiting_approval','quote_sent','negotiating','accepted','payment_link_sent','payment_pending','payment_received','in_production','shipped','human_requested')";
+// The mailbox belongs to one company, so a message in it can only answer that company's enquiries. Records
+// from before 23 Dec 2026 name no company and stay matchable; they get no automatic letter.
+const MAILBOX_COMPANY = `(company_id IS NULL OR company_id=(SELECT id FROM companies WHERE slug='${REFERENCE.COMPANY}'))`;
 async function matchReplyInquiry(candidateEmails, threadId) {
   if (threadId) {
     const t = (await query(
       `SELECT i.id FROM processed_emails p JOIN inquiries i ON i.id=p.inquiry_id
-       WHERE p.thread_id=$1 AND p.inquiry_id IS NOT NULL AND i.status IN ${OPEN_STATUSES}
+       WHERE p.thread_id=$1 AND p.inquiry_id IS NOT NULL AND i.status IN ${OPEN_STATUSES} AND ${MAILBOX_COMPANY}
        ORDER BY p.processed_at DESC LIMIT 1`, [threadId])).rows[0];
     if (t) return t.id;
   }
   for (const em of (candidateEmails || [])) {
     const r = (await query(
-      `SELECT id FROM inquiries WHERE LOWER(buyer_email)=LOWER($1) AND status IN ${OPEN_STATUSES} ORDER BY created_at DESC LIMIT 1`,
+      `SELECT id FROM inquiries WHERE LOWER(buyer_email)=LOWER($1) AND status IN ${OPEN_STATUSES} AND ${MAILBOX_COMPANY} ORDER BY created_at DESC LIMIT 1`,
       [em])).rows[0];
     if (r) return r.id;
   }
@@ -1980,15 +2027,8 @@ async function pollSalesEmailbox({ dryRun = false, maxMessages = 40 } = {}) {
       // show that the buyer wrote it.
       const ownAlert = /@abiozen\.com$/i.test(from.email || '');
       const proof = ownAlert ? REFERENCE.verify(gmailHeaders(msg.payload, REFERENCE.HEADER)) : { ok: false, reason: 'not_our_alert' };
-      if (proof.ok) {
-        const known = (await query(`SELECT id FROM inquiries WHERE source='abiozen_form' AND external_ref=$1`, [proof.ref])).rows[0];
-        if (known) {
-          if (!dryRun) await query(`UPDATE processed_emails SET inquiry_id=$1 WHERE id=$2`, [known.id, gmailId]);
-          out.copies = (out.copies || 0) + 1; sample(subject, from.email, 'copy');
-          await markGmailRead(user, gmailId, tok.access_token, dryRun);
-          continue;
-        }
-      }
+      // Already recorded: this alert starts nothing, but it is still read and compared (secondDelivery).
+      const known = proof.ok ? (await query(`SELECT id FROM inquiries WHERE source='abiozen_form' AND external_ref=$1`, [proof.ref])).rows[0] : null;
       // PlayNexa's own alerts to staff are not enquiries, wherever they are delivered.
       if (ownAlert && !proof.ok && /^(?:Abiozen: .+ \([^)]{0,8}\)|PlayNexa: )/.test(subject || '')) {
         out.skipped_internal++; sample(subject, from.email, 'skip:own-notice'); await markGmailRead(user, gmailId, tok.access_token, dryRun); continue;
@@ -2004,7 +2044,7 @@ async function pollSalesEmailbox({ dryRun = false, maxMessages = 40 } = {}) {
       const candidateEmails = (ownAlert ? [] : [from.email, replyTo.email])
         .filter(e => e && !/@abiozen\.com$/i.test(e));
       // Gmail puts alerts with the same subject into one thread; that says nothing about our own alerts.
-      const replyInquiryId = await matchReplyInquiry(candidateEmails, ownAlert && ALERT_SENDER.test(from.email) ? null : threadId);
+      const replyInquiryId = await matchReplyInquiry(candidateEmails, ownAlert && (proof.ok || ALERT_SENDER.test(from.email)) ? null : threadId);
       if (replyInquiryId) {
         if (dryRun) { out.replies_routed++; sample(subject, candidateEmails[0] || from.email, 'reply(dry)'); continue; }
         if (authentic) await confirmSender(replyInquiryId, from.email);
@@ -2034,7 +2074,7 @@ async function pollSalesEmailbox({ dryRun = false, maxMessages = 40 } = {}) {
       const isRelay = proof.ok || relaySender || contactFormBody;
       if (internal && !isRelay) { out.skipped_internal++; sample(subject, from.email, 'skip:internal'); continue; }
 
-      const { data } = await callClaude(
+      const read = callClaude(
         `Extract structured fields from this inbound sales email to a chemical/API supplier (Abiozen). The product may be a RESEARCH CHEMICAL or a PHARMACEUTICAL API — both are valid inquiries.
 
 From header: ${gmailHeader(msg.payload, 'From')}
@@ -2049,6 +2089,21 @@ Return ONLY JSON:
 "sender_role" is "supplier" when the sender offers, quotes or can make the product FOR Abiozen, or is answering Abiozen's own request for a quotation, even if the subject says "enquiry". It is "buyer" only when they want to obtain it FROM Abiozen.
 Set "is_inquiry": false ONLY if this is clearly NOT a buyer inquiry (newsletter, auto-reply, spam, internal notice).`,
         { maxTokens: 700, json: true });
+      let data;
+      if (known) {
+        // It cannot start a second enquiry, so all that is left is the comparison. If that fails, a person makes it.
+        try { ({ data } = await read); } catch (e) { data = null; out.errors.push(`${gmailId}: alert not compared: ${e.message}`); }
+        if (dryRun) { out.copies = (out.copies || 0) + 1; continue; }
+        if (data) {
+          await recordInquiry({ molecule_name: data.molecule_name, cas_number: data.cas_number, buyer_email: proof.buyer, buyer_company: data.buyer_company,
+            quantity: data.quantity, quantity_unit: data.quantity_unit, own_alert: true, external_ref: proof.ref, source: 'abiozen_form' });
+        } else await holdForComparison(known.id, proof.ref, { alert: ['recorded', `not read (message ${gmailId})`] }, 'the alert for this enquiry could not be read');
+        await query(`UPDATE processed_emails SET inquiry_id=$1 WHERE id=$2`, [known.id, gmailId]);
+        out.copies = (out.copies || 0) + 1; sample(subject, from.email, 'copy');
+        await markGmailRead(user, gmailId, tok.access_token, dryRun);
+        continue;
+      }
+      ({ data } = await read);
 
       // A SUPPLIER IS NOT A BUYER. On 19 Dec 2026 our cinitapride supplier's answer was filed as a 25 kg
       // customer enquiry, and two letters were queued thanking them for their order interest. It goes
@@ -2067,7 +2122,7 @@ Set "is_inquiry": false ONLY if this is clearly NOT a buyer inquiry (newsletter,
 
       // Our own storefront alert is a copy of an enquiry, never the buyer replying to one.
       const openByBuyer = ownAlert && isRelay ? null : (await query(
-        `SELECT id FROM inquiries WHERE LOWER(buyer_email)=LOWER($1) AND status IN ('new','in_conversation','quote_sent','human_requested') ORDER BY created_at DESC LIMIT 1`,
+        `SELECT id FROM inquiries WHERE LOWER(buyer_email)=LOWER($1) AND status IN ('new','in_conversation','quote_sent','human_requested') AND ${MAILBOX_COMPANY} ORDER BY created_at DESC LIMIT 1`,
         [buyerEmail])).rows[0];
       if (openByBuyer) {
         if (dryRun) { out.replies_routed++; sample(subject, buyerEmail, 'reply(dry)'); continue; }
