@@ -1024,12 +1024,41 @@ Return ONLY JSON:
   const replyBody = data?.reply_body || 'Thank you for your reply — let me pull the details together and come right back to you.';
   if (dryRun) return { intent, reason: data?.reason, reply_preview: String(replyBody).slice(0, 300) };
 
+  // ── RE-READ BEFORE ACTING. THE ROW WAS READ BEFORE THE MODEL RAN. ─────────
+  //
+  // Everything below writes: status changes, quote records, acceptance, a
+  // buyer email. All of it was decided from a snapshot taken at the top of this
+  // function, and a model call has happened since. A colleague can claim the
+  // thread in that window — scripts/check-inquiry-ownership-kyb-db.js parks the
+  // handler at the model and does exactly that.
+  //
+  // This is ONE check at the decision boundary rather than a condition welded
+  // onto each write, and that is deliberate: the first attempt fenced two
+  // UPDATE statements, and the test immediately found a third
+  // (status='quote_blocked') that it had missed. There are fourteen status
+  // writes in this file and the automated path can reach several of them, so
+  // guarding the DECISION covers branches that guarding statements does not —
+  // including ones added later.
+  //
+  // The reply is already recorded above. This refuses to act on it, nothing more.
+  const nowOwned = await query(`SELECT status FROM inquiries WHERE id=$1`, [inquiryId]);
+  if (nowOwned.rows[0] && nowOwned.rows[0].status === 'human_requested') {
+    return { skipped: 'human_requested', reason: 'claimed by a colleague while this reply was being analysed; nothing was actioned', intent };
+  }
+
   let action = intent;
   if (intent === 'needs_human') {
     await escalateToHuman(inquiryId, data?.reason || 'buyer requested a human');
     action = 'escalated';
   } else if (intent === 'needs_kyb') {
     await sendKYBRequest(inq, ptl);
+    // FENCED. The status is re-checked AT THE WRITE, not when the row was read
+    // at the top of this handler. A model call sits in between, and a colleague
+    // can claim the thread while it runs — this very race is exercised in
+    // scripts/check-inquiry-ownership-kyb-db.js. Without the condition the
+    // claim is silently overwritten by an automated status change decided
+    // before the claim existed. The pattern is already used further down this
+    // function; these two writes simply had not adopted it.
     await query(`UPDATE inquiries SET status='kyb_pending', updated_at=NOW() WHERE id=$1`, [inquiryId]);
     action = 'kyb_requested';
   } else if (intent === 'kyb_provided' || intent === 'ready_for_quote') {

@@ -1,0 +1,257 @@
+#!/usr/bin/env node
+/*
+ * check-inquiry-ownership-kyb-db.js — run the REAL reply handler against a REAL
+ * database and prove what it refuses.
+ *
+ * ── WHY THIS REPLACES WHAT CAME BEFORE ──────────────────────────────────────
+ *
+ * The first pass at the human-ownership guard was pinned by reading the source
+ * and by one handler call with the database stubbed. That is not evidence that
+ * the handler refuses: it is evidence that a string appears in a file. A source
+ * assertion cannot see a stale read, a concurrent status change, or a second
+ * delivery, and those are the ways this actually breaks.
+ *
+ * So: real inquiries rows, real inquiry_messages, the real processInboundReply,
+ * on a disposable Postgres.
+ *
+ * ── WHAT IS FAKE, AND WHY ONLY THIS ─────────────────────────────────────────
+ *
+ * Exactly two modules are replaced, both at the provider boundary:
+ *   ../llm-spend  — meteredCall THROWS. A model call here would be real spend.
+ *   ../mailer     — every send THROWS. A send here would reach a real buyer.
+ * Both are destructured at require time in inquiry-agent, so the stub has to be
+ * installed through Module._load BEFORE the handler loads; patching the module
+ * object afterwards would silently do nothing and every assertion below would
+ * pass while proving the opposite.
+ *
+ * Everything else is the application: the database, the handler, the schema and
+ * its constraints.
+ *
+ * A THROW IS THE ASSERTION. If the guard fails, the model or mailer stub fires
+ * and the test fails loudly, rather than a counter quietly reading zero.
+ *
+ * ── WHAT THIS DOES NOT ESTABLISH ────────────────────────────────────────────
+ *
+ * LOCAL evidence about handler behaviour. Not evidence that the deployed
+ * application behaves this way on a schedule, and not a commercial outcome.
+ *
+ * Exit: 0 all passed · 1 a failure · 3 nothing executed.
+ */
+'use strict';
+
+const Module = require('node:module');
+const DISPOSABLE = require('./lib/pg-disposable');
+
+let pass = 0, fail = 0, executed = 0;
+const ok = (c, m) => { executed++; if (c) { pass++; console.log(`  ok    ${m}`); } else { fail++; console.log(`  FAIL  ${m}`); } };
+
+// Anything the providers are asked to do is recorded here AND throws. The
+// record is what makes a failure legible; the throw is what makes it safe.
+const attempts = { model: [], mail: [] };
+// The model stub normally THROWS, because reaching it means a guard failed.
+// One case needs the opposite: to prove the FENCE at the write, the handler has
+// to get past the model and actually attempt its UPDATE. So for that case the
+// stub returns a canned envelope instead — still no network, still no spend,
+// but the race now reaches the statement under test rather than stopping short.
+let modelReturns = null;
+let modelGate = null;
+const PROVIDER_STUBS = new Map([
+  ['../llm-spend', {
+    meteredCall: async (a) => {
+      attempts.model.push(a && a.agent);
+      if (modelReturns) {
+        // Hold the handler here until the test says the claim has landed. This
+        // is what makes the race real: the status changes BETWEEN the read at
+        // the top of the handler and the write below it. A timing delay cannot
+        // do this — a first attempt used setTimeout and the handler simply won
+        // the race, so the assertion passed with the fence REMOVED and proved
+        // nothing at all.
+        if (modelGate) await modelGate;
+        return modelReturns;
+      }
+      throw new Error('MODEL CALLED — the guard did not hold');
+    },
+    worstCaseUsd: () => 0,
+  }],
+  ['../mailer', {
+    sendEmail: async (a) => { attempts.mail.push(a); throw new Error('MAIL SENT — the guard did not hold'); },
+    sendEmailOrReport: async (a) => { attempts.mail.push(a); throw new Error('MAIL SENT — the guard did not hold'); },
+    sendEmailDetailed: async (a) => { attempts.mail.push(a); throw new Error('MAIL SENT — the guard did not hold'); },
+  }],
+]);
+
+function loadHandlerWithFakeProviders() {
+  const orig = Module._load;
+  Module._load = function (request, parent, isMain) {
+    if (PROVIDER_STUBS.has(request)) return PROVIDER_STUBS.get(request);
+    return orig.call(this, request, parent, isMain);
+  };
+  try {
+    delete require.cache[require.resolve('../src/lib/agents/inquiry-agent.js')];
+    return require('../src/lib/agents/inquiry-agent.js');
+  } finally { Module._load = orig; }
+}
+
+(async () => {
+  let cluster;
+  try { cluster = await DISPOSABLE.create({ label: 'inquiry-ownership-kyb' }); }
+  catch (e) {
+    console.log(`  --    no disposable Postgres: ${e.message}`);
+    console.log('  --    NOT EXECUTED — this is not a pass.');
+    process.exit(3);
+  }
+
+  process.env.DATABASE_URL = cluster.url;
+  process.env.MIGRATION_DATABASE_URL = cluster.url;
+  process.env.ADMIN_EMAIL = 'fixture-admin@fixture.invalid';
+  process.env.ADMIN_PASSWORD = require('node:crypto').randomBytes(24).toString('hex');
+  process.env.JWT_SECRET = process.env.JWT_SECRET || require('node:crypto').randomBytes(32).toString('hex');
+
+  const { Pool } = require('pg');
+  const pool = new Pool({ connectionString: cluster.url });
+  const query = (sql, params) => pool.query(sql, params);
+
+  try {
+    const { runAll } = require('../src/lib/migrate-all');
+    const res = await runAll(query, { seeds: false, log: () => {} });
+    ok(res && res.ok, `the full migration chain applies (${(res && res.steps || []).length} steps)`);
+    if (!(res && res.ok)) throw new Error('migration chain failed');
+
+    const AGENT = loadHandlerWithFakeProviders();
+    ok(typeof AGENT.processInboundReply === 'function', 'the real reply handler loaded with fake providers');
+
+    const mk = async (id, status, kyb) => {
+      await query(
+        `INSERT INTO inquiries (id, molecule_name, buyer_name, buyer_email, buyer_company, status, kyb_status)
+         VALUES ($1,'Synthetic Molecule','Synthetic Buyer','buyer@fixture.invalid','Fixture Labs',$2,$3)`,
+        [id, status, kyb]);
+    };
+    const msgs = async id => (await query(
+      `SELECT direction, COUNT(*)::int n FROM inquiry_messages WHERE inquiry_id=$1 GROUP BY direction`, [id])).rows;
+    const statusOf = async id => (await query(`SELECT status, kyb_status FROM inquiries WHERE id=$1`, [id])).rows[0];
+    const inboundCount = async id => {
+      const r = await msgs(id); const row = r.find(x => x.direction === 'inbound'); return row ? row.n : 0;
+    };
+    const outboundCount = async id => {
+      const r = await msgs(id); const row = r.find(x => x.direction === 'outbound'); return row ? row.n : 0;
+    };
+
+    // ── 1. HUMAN-OWNED: records, does not act ──────────────────────────────
+    await mk('INQ-OWNED', 'human_requested', null);
+    const before = attempts.model.length + attempts.mail.length;
+    const r1 = await AGENT.processInboundReply('INQ-OWNED', 'Any update on pricing? We are ready to move.');
+    ok(r1 && r1.skipped === 'human_requested', `a human-owned thread is skipped (${JSON.stringify(r1)})`);
+    ok(attempts.model.length + attempts.mail.length === before,
+      'NO model call and NO send were attempted on a human-owned thread');
+    ok(await inboundCount('INQ-OWNED') === 1,
+      'POSITIVE: the buyer reply IS recorded — refusing to automate must not lose the message');
+    ok(await outboundCount('INQ-OWNED') === 0, 'nothing outbound was drafted or queued for it');
+    const s1 = await statusOf('INQ-OWNED');
+    ok(s1.status === 'human_requested', 'the human keeps ownership: the status was not quietly moved');
+
+    // ── 2. POSITIVE CONTROL: an eligible record DOES progress ──────────────
+    // Without this the suite proves only that a broken handler refuses
+    // everything. The eligible case must reach the model — and because the
+    // model is a throwing stub, reaching it is observable.
+    await mk('INQ-ELIGIBLE', 'in_conversation', 'passed');
+    const modelBefore = attempts.model.length;
+    let eligibleReachedProvider = false;
+    try { await AGENT.processInboundReply('INQ-ELIGIBLE', 'Please send a formal quote for 5kg.'); }
+    catch (e) { eligibleReachedProvider = /MODEL CALLED|MAIL SENT/.test(e.message); }
+    ok(eligibleReachedProvider || attempts.model.length > modelBefore,
+      'POSITIVE CONTROL: an eligible, KYB-passed thread DOES reach the provider boundary — '
+      + 'the guard is selective, not a blanket refusal');
+    ok(await inboundCount('INQ-ELIGIBLE') === 1, 'the eligible reply was recorded too');
+
+    // ── 3. KYB UNRESOLVED: no automated external progression ───────────────
+    await mk('INQ-KYB', 'in_conversation', null);
+    const mailBeforeKyb = attempts.mail.length;
+    try { await AGENT.processInboundReply('INQ-KYB', 'We accept your terms, please invoice us.'); } catch { /* provider stub */ }
+    ok(attempts.mail.length === mailBeforeKyb,
+      'KYB UNRESOLVED: no send was attempted — nothing external progressed');
+    const sK = await statusOf('INQ-KYB');
+    ok(sK.kyb_status === null, 'KYB UNRESOLVED: the hold is preserved, not cleared by the reply');
+    ok(sK.status !== 'quote_sent' && sK.status !== 'order_placed',
+      `KYB UNRESOLVED: the inquiry did not advance to a committed state (status=${sK.status})`);
+    ok(await outboundCount('INQ-KYB') === 0, 'KYB UNRESOLVED: no outbound record was created');
+
+    // ── 4. CONCURRENT OWNERSHIP CHANGE BETWEEN READ AND ACT ────────────────
+    // The realistic race: the handler reads an eligible inquiry, and a
+    // colleague claims it while the model is still thinking. Whatever happens
+    // next must not be a send, and must not strip the human's claim.
+    await mk('INQ-RACE', 'in_conversation', 'passed');
+    const mailBeforeRace = attempts.mail.length;
+    // Let the model "answer" so the handler proceeds to its status write. The
+    // reply is shaped as a KYB submission, which is the branch that writes
+    // status='kyb_passed' — one of the two writes that used to be unfenced.
+    modelReturns = {
+      text: JSON.stringify({ intent: 'kyb_provided', kyb: { company: 'Fixture Labs', country: 'US', use: 'research' } }),
+      json: { intent: 'kyb_provided', kyb: { company: 'Fixture Labs', country: 'US', use: 'research' } },
+      usage: { input_tokens: 1, output_tokens: 1 }, costKnown: true, ok: true,
+    };
+    // The claim lands while the handler is PARKED at the model: after its read,
+    // before its write. That is the only ordering that tests the fence.
+    let releaseModel;
+    modelGate = new Promise(r => { releaseModel = r; });
+    const inflight = AGENT.processInboundReply('INQ-RACE', 'Here are our KYB details, please proceed.')
+      .catch(e => ({ threw: e.message }));
+    // Wait until the handler has actually reached the model, then claim it.
+    const reachedModel = attempts.model.length;
+    for (let i = 0; i < 200 && attempts.model.length === reachedModel; i++) await new Promise(r => setTimeout(r, 10));
+    ok(attempts.model.length > reachedModel, 'RACE: the handler is parked at the model, mid-flight');
+    await query(`UPDATE inquiries SET status='human_requested' WHERE id=$1`, ['INQ-RACE']);
+    releaseModel();                       // now let it proceed to its write
+    const raceResult = await inflight;
+    modelReturns = null; modelGate = null;
+    ok(attempts.model.length > 0, 'RACE: the handler genuinely reached the model, so the write was attempted');
+    ok(attempts.mail.length === mailBeforeRace,
+      'RACE: a claim landing mid-flight still resulted in no send');
+    const sR = await statusOf('INQ-RACE');
+    ok(sR.status === 'human_requested',
+      `RACE: the colleague's claim SURVIVED the in-flight handler (status=${sR.status}) — `
+      + 'a stale decision did not overwrite it');
+    ok(await outboundCount('INQ-RACE') === 0, 'RACE: nothing outbound was persisted');
+    if (raceResult && raceResult.threw) {
+      ok(/MODEL CALLED|MAIL SENT/.test(raceResult.threw),
+        'RACE: the in-flight run stopped at the provider stub, as designed in this harness');
+    }
+
+    // ── 5. DUPLICATE DELIVERY / RETRY ──────────────────────────────────────
+    // The same reply delivered twice is ordinary: a webhook retry, a lapsed
+    // lease, a second poll. It must not double anything.
+    const dupBefore = await inboundCount('INQ-OWNED');
+    const r2 = await AGENT.processInboundReply('INQ-OWNED', 'Any update on pricing? We are ready to move.');
+    ok(r2 && r2.skipped === 'human_requested', 'RETRY: the second delivery is refused the same way');
+    const dupAfter = await inboundCount('INQ-OWNED');
+    ok(dupAfter >= dupBefore, 'RETRY: no inbound record was lost');
+    ok(await outboundCount('INQ-OWNED') === 0, 'RETRY: still nothing outbound after a repeat delivery');
+
+    // ── 6. A MISSING INQUIRY IS NOT A SILENT SUCCESS ───────────────────────
+    let missingHandled = false;
+    try {
+      const rm = await AGENT.processInboundReply('INQ-DOES-NOT-EXIST', 'hello?');
+      missingHandled = !!(rm && (rm.error || rm.skipped || rm.notFound));
+    } catch { missingHandled = true; }
+    ok(missingHandled, 'a reply for an inquiry that does not exist is refused, not silently accepted');
+
+    // ── 7. NOTHING LEFT THE BUILDING, STATED NOT ASSUMED ───────────────────
+    ok(attempts.mail.length === 0, `ZERO sends attempted across every case (${attempts.mail.length})`);
+    const totalOutbound = (await query(`SELECT COUNT(*)::int n FROM inquiry_messages WHERE direction='outbound'`)).rows[0].n;
+    ok(totalOutbound === 0, `ZERO outbound rows in the database across every case (${totalOutbound})`);
+  } catch (e) {
+    fail++;
+    console.log(`  FAIL  the handler threw rather than refusing cleanly: ${e.message}`);
+    if (process.env.DEBUG) console.error(e);
+  } finally {
+    await pool.end().catch(() => {});
+    cluster.destroy();
+  }
+
+  console.log(`\n  ${executed} assertion(s): ${pass} passed · ${fail} failed`);
+  console.log(`  model calls attempted: ${attempts.model.length} · sends attempted: ${attempts.mail.length}`);
+  console.log('  --    LOCAL evidence about handler behaviour. NOT the deployed application,');
+  console.log('  --    NOT on a schedule, NOT a commercial outcome.');
+  if (fail) process.exit(1);
+  if (!executed) process.exit(3);
+  process.exit(0);
+})();
