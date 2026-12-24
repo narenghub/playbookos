@@ -288,7 +288,7 @@ async function importLisPendensCsv(q, { csvText, filename, importedBy, sourceKey
 const CE_REQUIRED = ['source_url', 'observed_on', 'case_number', 'event_type', 'event_date'];
 const CE_OPTIONAL = ['document_number', 'notes'];
 // event → case status (null: recorded as a disposition signal, status unchanged)
-const CE_EVENTS = { dismissed: 'dismissed', released: null, judgment_entered: 'judgment_entered', sale_scheduled: 'sale_scheduled',
+const CE_EVENTS = { dismissed: 'dismissed', released: null, reopened: 'filed', judgment_entered: 'judgment_entered', sale_scheduled: 'sale_scheduled',
   sold: 'sold', reinstated: 'reinstated', redeemed: 'redeemed' };
 
 function validateCaseEventsCsv(csvText, source, today = new Date().toISOString().slice(0, 10)) {
@@ -341,6 +341,7 @@ async function importCaseEventsCsv(q, { sourceKey, csvText, filename, importedBy
     const c = (await q(`SELECT id, property_id, status FROM estatenex_foreclosure_cases WHERE state=$1 AND county=$2 AND case_number=$3`,
       [source.state, source.county, r.case_number])).rows[0];
     if (!c) { stats.unknown_cases++; errors.push({ line: r.line, error: `case ${r.case_number} is not in EstateNex; import its filing first — nothing recorded` }); continue; }
+    // Concurrency: ingest.startRun updates the source row, so imports from one source already serialise until commit.
     const ref = `CE|${r.case_number}|${r.event_type}|${r.event_date}`;
     const rec = await ingest.upsertRecord(q, { sourceId: source.id, runId: run.id, externalId: ref, recordKind: 'manual', sourceUrl: r.source_url,
       payload: { ...r, line: undefined, imported_from: filename || null }, externalReportId: report.id });
@@ -357,6 +358,21 @@ async function importCaseEventsCsv(q, { sourceKey, csvText, filename, importedBy
     stats.events_recorded++;
     const next = CE_EVENTS[r.event_type];
     if (latest && r.event_date < latest) { stats.out_of_order++; continue; }      // history only: never moves the status back
+    // Same date, different outcome (e.g. dismissed and sale_scheduled on one day): the order is unknowable from the
+    // docket rows, so the case becomes 'unknown' and a person reads the docket. Nothing is guessed.
+    const sameDay = latest === r.event_date ? (await q(`SELECT 1 FROM estatenex_distress_signals WHERE property_id=$1 AND signal='court_disposition'
+        AND details->>'case_number'=$2 AND signal_date=$3 AND details->>'event' <> $4 LIMIT 1`, [c.property_id, r.case_number, r.event_date, r.event_type])).rows.length : 0;
+    if (sameDay) {
+      stats.conflicts = (stats.conflicts || 0) + 1;
+      if (c.status !== 'unknown') { await q(`UPDATE estatenex_foreclosure_cases SET status='unknown' WHERE id=$1`, [c.id]); stats.status_changes++; }
+      await q(`INSERT INTO estatenex_research_tasks (property_id, task_type, title, due_on, created_by)
+          SELECT $1, 'case_docket_review', $2, ($3::date + 3), $4
+           WHERE NOT EXISTS (SELECT 1 FROM estatenex_research_tasks WHERE property_id=$1 AND task_type='case_docket_review' AND status IN ('open','in_progress','blocked'))`,
+      [c.property_id, `Read the docket for case ${r.case_number}: conflicting events recorded for ${r.event_date}`, r.observed_on, importedBy]);
+      await ingest.addEvent(q, { propertyId: c.property_id, type: 'status_changed', sourceId: source.id, recordId: rec.record.id, runId: run.id, by: importedBy,
+        detail: { case_number: r.case_number, event: r.event_type, event_date: r.event_date, observed_on: r.observed_on, conflict: true, case_status_from: c.status, case_status_to: 'unknown' } });
+      continue;
+    }
     if (next && next !== c.status) {
       await q(`UPDATE estatenex_foreclosure_cases SET status=$2,
                  judgment_on = CASE WHEN $2='judgment_entered' THEN $3::date ELSE judgment_on END,

@@ -246,6 +246,36 @@ async function main() {
     await q(`UPDATE estatenex_sources SET access_status='manual_only' WHERE key='il_cook_clerk_recordings'`);
     if (/pending_review/.test(ceRefused)) ok('case events are refused while the source permission is pending review'); else bad(`permission gate: ${ceRefused}`);
 
+    // ── 6c. case events: same-date conflict, reopen, re-filing, multi-case parcel, county isolation, concurrency ──
+    const ceRun = (name, rows) => imports.importCaseEventsCsv(q, { sourceKey: 'il_cook_clerk_recordings', filename: name, importedBy: user, csvText: ceH + rows });
+    const cf = await ceRun('fx-ce4.csv', `${cx_CLERK},2026-12-21,2099CH00001,sale_scheduled,2026-12-18,\n`);
+    const cfTask = await n(`SELECT COUNT(*)::int n FROM estatenex_research_tasks WHERE task_type='case_docket_review' AND status='open'`);
+    if (cf.conflicts === 1 && await ceCase() === 'unknown' && cfTask === 1) ok('same-date conflicting events (dismissed + sale_scheduled on 2026-12-18) → case status unknown and a docket-review task; no order is guessed');
+    else bad(`same-date conflict: ${JSON.stringify(cf)} status ${await ceCase()} tasks ${cfTask}`);
+    const ro = await ceRun('fx-ce5.csv', `${cx_CLERK},2026-12-22,2099CH00001,reopened,2026-12-22,\n`);
+    if (ro.status_changes === 1 && await ceCase() === 'filed') ok('a later "reopened" event returns the case to filed'); else bad(`reopen: ${JSON.stringify(ro)} ${await ceCase()}`);
+    const readiness = require('../src/lib/estatenex/readiness');
+    const refile = cx_lp.split('\n')[0] + `\n${cx_CLERK},2026-12-23,9933400009,2026-12-23,99-99-999-001-0000,1 Fixture Ave,Chicago,60601,2099CH00002,2026-12-22,Fixture Bank NA,,,,,,\n`;
+    const rf = await imports.importLisPendensCsv(q, { csvText: refile, filename: 'fx-refile.csv', importedBy: user });
+    const rfCases = await n(`SELECT COUNT(*)::int n FROM estatenex_foreclosure_cases WHERE property_id=$1`, [cx_lpProp.id]);
+    const rfD = await readiness.load(q, cx_lpProp.id);
+    if (rf.properties_created === 0 && rfCases === 2 && rfD.fcase && rfD.fcase.case_number === '2099CH00002' && rfD.fcase.status === 'filed')
+      ok('a re-filing on the same parcel adds a second case to the same property; the dossier reads the newest case'); else bad(`refile: ${JSON.stringify(rf)} cases ${rfCases} fcase ${JSON.stringify(rfD.fcase)}`);
+    const lakeSrc = (await q(`SELECT key, base_url, access_status FROM estatenex_sources WHERE key='il_lake_circuit_clerk_cases'`)).rows[0];
+    await q(`UPDATE estatenex_sources SET access_status='manual_only' WHERE key=$1`, [lakeSrc.key]);
+    const lakeUrl = lakeSrc.base_url ? new URL('/fx', lakeSrc.base_url).href : 'https://example.invalid/fx';
+    const iso = await imports.importCaseEventsCsv(q, { sourceKey: lakeSrc.key, filename: 'fx-ce-lake.csv', importedBy: user, csvText: ceH + `${lakeUrl},2026-12-23,2099CH00002,dismissed,2026-12-23,\n` });
+    await q(`UPDATE estatenex_sources SET access_status=$2 WHERE key=$1`, [lakeSrc.key, lakeSrc.access_status]);
+    const isoStatus = (await q(`SELECT status FROM estatenex_foreclosure_cases WHERE case_number='2099CH00002'`)).rows[0].status;
+    if (iso.unknown_cases === 1 && iso.events_recorded === 0 && isoStatus === 'filed') ok('a Lake source cannot change a Cook case with the same number (county isolation)'); else bad(`isolation: ${JSON.stringify(iso)} ${isoStatus}`);
+    const conc = async (obs) => { const c = await pool.connect(); try { await c.query('BEGIN'); const r = await imports.importCaseEventsCsv((sql, p) => c.query(sql, p),
+      { sourceKey: 'il_cook_clerk_recordings', filename: `fx-conc-${obs}.csv`, importedBy: user, csvText: ceH + `${cx_CLERK},${obs},2099CH00002,judgment_entered,2026-12-23,\n` });
+      await new Promise((res) => setTimeout(res, 150)); await c.query('COMMIT'); return r; } catch (e) { await c.query('ROLLBACK'); throw e; } finally { c.release(); } };
+    const [k1, k2] = await Promise.all([conc('2026-12-23'), conc('2026-12-24')]);
+    const concN = await n(`SELECT COUNT(*)::int n FROM estatenex_distress_signals WHERE source_ref='CE|2099CH00002|judgment_entered|2026-12-23'`);
+    if (concN === 1 && k1.events_recorded + k2.events_recorded === 1 && k1.duplicates_prevented + k2.duplicates_prevented === 1) ok('two concurrent imports of the same event record it exactly once');
+    else bad(`concurrency: ${concN} ${JSON.stringify([k1, k2])}`);
+
     // ── 7. manual comparable sales (fixture subject; authorised/manual-only source; batch is all-or-nothing) ──
     const compsLib = require('../src/lib/estatenex/comps');
     const cs0 = await n(`SELECT COUNT(*)::int n FROM estatenex_comparable_sales`);

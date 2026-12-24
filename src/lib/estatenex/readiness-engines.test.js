@@ -289,3 +289,43 @@ test('portfolio feasibility: founder-confirmed capital only, peak cash counted o
   // the same property twice is refused
   assert.throws(() => portfolioFeasibility({ capital, plans: [{ property_id: 1, judicial: false, plan: cashPlan }, { property_id: 1, judicial: false, plan: cashPlan }] }), /counted once/);
 });
+
+test('ambiguous or stale case evidence never ranks as available (Directive 013 follow-through)', () => {
+  const { classify, CASE_FRESH_DAYS } = require('./classification');
+  const disc = { policy_inputs: null, capital_screen: {}, identity_status: 'provisional', ownership: {}, listing: null, as_of: '2026-12-24' };
+  const amb = classify({ ...disc, foreclosure_case: { status: 'unknown', observed_at: '2026-12-23T12:00:00Z' } });
+  assert.equal(amb.stage, 'rejected_or_deferred'); assert.match(amb.reason, /ambiguous/);
+  assert.equal(CASE_FRESH_DAYS, 90);
+  assert.equal(classify({ ...disc, foreclosure_case: { status: 'filed', observed_at: '2026-09-25T12:00:00Z' } }).stage, 'discovered', '90 days: still fresh');
+  const old = classify({ ...disc, foreclosure_case: { status: 'filed', observed_at: '2026-09-24T12:00:00Z' } });
+  assert.equal(old.stage, 'rejected_or_deferred'); assert.match(old.reason, /more than 90 days/);
+  // a live listing is its own current evidence; an old case does not suppress it
+  assert.notEqual(classify({ ...disc, foreclosure_case: { status: 'filed', observed_at: '2025-01-01T00:00:00Z' }, listing: { listing_status: 'active', asking_price_cents: null } }).stage, 'rejected_or_deferred');
+});
+
+test('portfolio feasibility is pure: repeated or interleaved calls never share or mutate cash', () => {
+  const { portfolioFeasibility, capitalPlan } = require('./readiness');
+  const plan = capitalPlan({ price_cents: 10000000, price_basis: 'asking', arv_cents: 20000000, renovation_cents: 3750000, holding_months: 6,
+    holding_monthly_cents: 100000, closing_cents: 300000, resale_bps: 700 });
+  const capital = Object.freeze({ capital_cents: 20000000, reserve_cents: 4000000, confirmed_by: 'founder', confirmed_on: '2026-12-24' });
+  const plans = Object.freeze([Object.freeze({ property_id: 1, judicial: false, plan })]);
+  const a = portfolioFeasibility({ capital, plans }); const b = portfolioFeasibility({ capital, plans });
+  assert.deepEqual(a, b); assert.equal(a.funded, 1);
+  assert.throws(() => portfolioFeasibility({ capital, deployed_cents: -1, plans }), /non-negative/);
+  assert.equal(portfolioFeasibility({ capital: { ...capital, confirmed_by: '' }, plans }).computed, false);
+});
+
+test('the case-events importer is behind auth, the EstateNex tier and the grant; its permission is default-deny', () => {
+  const router = require('../../api/estatenex.routes');
+  const l = router.stack.find((x) => x.route && x.route.path === '/estatenex/imports/case-events' && x.route.methods.post);
+  const names = l.route.stack.map((h) => h.handle.name);
+  for (const n of ['requireEstateNexGrant']) assert.ok(names.indexOf(n) >= 0 && names.indexOf(n) < names.length - 1, n);
+  assert.ok(names.length >= 4, 'auth, tier and grant run before the handler');
+  assert.ok(!names.includes('operationalWriter'), 'not an associate write');
+  const reg = require('../permissions/registry');
+  const entry = (reg.REGISTRY || reg.FEATURES || reg).find ? (reg.REGISTRY || reg.FEATURES || reg).find((f) => f.key === 'estatenex.imports.case_events') : null;
+  assert.ok(entry && entry.defaultDeny === true);
+  const { TEMPLATES } = require('../permissions/templates');
+  const holders = Object.entries(TEMPLATES).filter(([, t]) => JSON.stringify(t).includes('estatenex.imports.case_events')).map(([k]) => k).sort();
+  assert.deepEqual(holders, ['admin', 'super_admin']);
+});

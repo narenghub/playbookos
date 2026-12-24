@@ -22,6 +22,7 @@
 //
 // The policy is never relaxed here: the ceilings come from policy.js. Owner circumstances are not inputs.
 
+const CASE_FRESH_DAYS = 90;
 const STAGES = Object.freeze(['discovered', 'screened', 'verified', 'inspection_ready', 'acquisition_approved', 'rejected_or_deferred']);
 const usd = (c) => `$${Math.round(c / 100).toLocaleString('en-US')}`;
 const verifiedFact = (d, field, value) => !!(d.access && d.access[field] && d.access[field].verification_status === 'verified'
@@ -52,6 +53,18 @@ function classify(d) {
       evidence_to_advance: ['a current listing, a rescheduled sale, or a REO/agency listing with the date checked'] });
   }
   const caseStatus = d.foreclosure_case ? d.foreclosure_case.status : null;
+  if (!liveListing && !['scheduled', 'postponed'].includes(auctionStatus) && caseStatus === 'unknown') {
+    return out('rejected_or_deferred', { outcome: 'deferred', reason: 'the foreclosure case status is ambiguous (conflicting or unknown docket events)',
+      evidence_to_advance: ['a person reads the docket and records the current case status'] });
+  }
+  // A case that nobody has re-checked for CASE_FRESH_DAYS is not current evidence of anything.
+  const day = (x) => new Date(`${new Date(x).toISOString().slice(0, 10)}T00:00:00Z`);
+  const seen = d.foreclosure_case && d.foreclosure_case.observed_at ? day(d.foreclosure_case.observed_at) : null;
+  const asOf = d.as_of ? day(`${String(d.as_of).slice(0, 10)}T00:00:00Z`) : null;
+  if (!liveListing && !['scheduled', 'postponed'].includes(auctionStatus) && caseStatus && seen && asOf && (asOf - seen) / 86400000 > CASE_FRESH_DAYS) {
+    return out('rejected_or_deferred', { outcome: 'deferred', reason: `the foreclosure case was last checked ${seen.toISOString().slice(0, 10)}, more than ${CASE_FRESH_DAYS} days ago`,
+      evidence_to_advance: ['a fresh docket or recorder check, with the date checked'] });
+  }
   if (!liveListing && !['scheduled', 'postponed'].includes(auctionStatus) && ['dismissed', 'reinstated', 'redeemed', 'sold'].includes(caseStatus)) {
     return out('rejected_or_deferred', { outcome: 'deferred', reason: `the foreclosure case is ${caseStatus} and no live listing or scheduled sale is recorded`,
       evidence_to_advance: ['a new filing, a current listing or a scheduled sale, with the date checked'] });
@@ -116,4 +129,4 @@ function judicial(d, out, hasValue) {
   return res('verified', { evidence_to_advance: [...J.bid_prerequisites] });
 }
 
-module.exports = { STAGES, classify };
+module.exports = { CASE_FRESH_DAYS, STAGES, classify };

@@ -181,7 +181,11 @@ async function load(q, propertyId) {
       WHERE property_id=$1 AND role='recorded_owner' AND verification_status='verified' AND interest_to IS NULL ORDER BY interest_from DESC NULLS LAST LIMIT 1`, [propertyId]);
   const liens = await all(`SELECT lien_type, holder_name, recorded_amount, recorded_on::text, document_number, lien_status, verified_payoff_amount FROM estatenex_liens WHERE property_id=$1`, [propertyId]);
   const auction = await one(`SELECT plaintiff, scheduled_for, auction_status, opening_bid, opening_bid_observed_at, judgment_amount, case_number FROM estatenex_auctions WHERE property_id=$1 ORDER BY updated_at DESC LIMIT 1`, [propertyId]);
-  const fcase = await one(`SELECT case_number, status, lis_pendens_recorded_on::text, observed_at FROM estatenex_foreclosure_cases WHERE property_id=$1 ORDER BY COALESCE(lis_pendens_recorded_on, filed_on) DESC NULLS LAST, id DESC LIMIT 1`, [propertyId]);
+  // The latest case on the parcel (a re-filing supersedes a dismissed case) and when anything about it was last observed.
+  const fcase = await one(`SELECT c.case_number, c.status, c.lis_pendens_recorded_on::text,
+         GREATEST(c.observed_at, (SELECT MAX(s.observed_at) FROM estatenex_distress_signals s WHERE s.property_id = c.property_id
+            AND s.signal IN ('lis_pendens','court_disposition') AND (s.details->>'case_number') = c.case_number)) AS observed_at
+       FROM estatenex_foreclosure_cases c WHERE c.property_id=$1 ORDER BY COALESCE(c.lis_pendens_recorded_on, c.filed_on) DESC NULLS LAST, c.id DESC LIMIT 1`, [propertyId]);
   // Directive 012 §4–§5: the latest listing (asking price, type, status, listed date) and the verified access facts.
   const listing = await one(`SELECT l.listing_type, l.listing_status, l.asking_price, l.listed_on::text, l.delisted_on::text, l.updated_at, s.key AS source_key
       FROM estatenex_listings l JOIN estatenex_sources s ON s.id = l.source_id WHERE l.property_id=$1 ORDER BY l.updated_at DESC LIMIT 1`, [propertyId]);
