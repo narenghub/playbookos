@@ -43,6 +43,8 @@
 
 'use strict';
 
+const { inKg } = require('../quantity-unit');
+
 const { validCas } = require('../catalogue/cas');
 
 /** A CAS that passes its own checksum, or null. Not "the CAS", just a readable one. */
@@ -112,7 +114,8 @@ function assessQuoteIdentity({ inquiry = {}, pricing = null } = {}) {
   // ── QUANTITY THE PRICE ACTUALLY COVERS ───────────────────────────────────
   const qty = Number(inquiry.quantity_requested);
   if (Number.isFinite(qty) && qty > 0) {
-    const qtyKg = inquiry.quantity_unit === 'kg' ? qty : qty / 1000;
+    const qtyKg = inKg(qty, inquiry.quantity_unit);
+    if (qtyKg === null) return no('quantity_unit_unknown', `the enquiry says ${qty} without a readable unit; grams and kilograms are a thousandfold apart`);
     const maxKg = Number(pricing.max_quantity_kg);
     if (Number.isFinite(maxKg) && maxKg > 0 && qtyKg > maxKg) {
       return no('quantity_above_catalogue_max', `the buyer wants ${qtyKg} kg; the priced row covers `

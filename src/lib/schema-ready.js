@@ -128,6 +128,8 @@ const NOT_REQUIRED_TABLES = Object.freeze([
   'communication_events',
   // communication_alert_routes: absent or empty means no automatic message may leave. Fails closed.
   'communication_alert_routes',
+  // procurement_preparation_state: without it procurement preparation reports a failure and prepares nothing.
+  'procurement_preparation_state',
   // The office kernel beyond companies/objectives. SEVERAL OF THESE ARE ARGUABLY REQUIRED —
   // office_cost_ledger carries the spend ceiling and office_approvals the approval gate, and a
   // database without either runs an agent whose expenditure cannot be recorded. They are excluded
@@ -202,6 +204,9 @@ const REQUIRED_COLUMNS = Object.freeze([
   // storefront enquiry would 500. The storefront retries a 500, so nothing is lost, but nothing
   // arrives either.
   ['inquiries', 'external_ref'],
+  // Written on every enquiry since 23 Dec 2026, so an enquiry could not be recorded without them.
+  ['inquiries', 'company_id'],
+  ['inquiries', 'from_own_alert'],
 ]);
 
 // ── A CHECK CONSTRAINT IS THE THIRD WAY A MIGRATION APPLIES ONLY PARTLY ─────

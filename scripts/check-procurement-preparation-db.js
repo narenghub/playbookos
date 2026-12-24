@@ -75,7 +75,7 @@ async function main() {
     await q(`INSERT INTO approval_queue (id, agent_name, action_type, action_payload, status, subject_key) VALUES ($1,'inquiry-agent','source_for_inquiry','{}','pending',$2)`, [`src-${id}`, `inquiry:${id}`]);
   };
   const supplier = (id, name, email, over = {}) => q(`INSERT INTO suppliers (id, name, contact_email, region, specialties, gmp_certified, reliability_score) VALUES ($1,$2,$3,'india','[]',$4,$5)`, [id, name, email, over.gmp || 0, over.score || 50]);
-  const event = (kind, dir, who, ago, subject = 'Quotation request') => q(`INSERT INTO communication_events (id, at, direction, kind, counterparty, subject, actor) VALUES ($1, NOW() - $2::interval, $3, $4, $5, $6, 'check')`, [require('crypto').randomUUID(), ago, dir, kind, who, subject]);
+  const event = (kind, dir, who, ago, subject = 'Quotation request', thread = null) => q(`INSERT INTO communication_events (id, at, direction, kind, counterparty, subject, actor, thread_ref) VALUES ($1, NOW() - $2::interval, $3, $4, $5, $6, 'check', $7)`, [require('crypto').randomUUID(), ago, dir, kind, who, subject, thread]);
   await q('DELETE FROM suppliers');
   await supplier('s-seeded', 'Seeded Pharma', 'bd@seeded.example', { gmp: 1, score: 99 }); await supplier('s-real', 'Replies Chem', 'sales@replies.example');
   await supplier('s-dhl', 'DHL Express', 'desk@dhl.com', { score: 100 });
@@ -122,16 +122,55 @@ async function main() {
   check(r.failed.length === 1 && (await pending('supplier_rfq_draft')).length === 1, 'a database failure is reported, not swallowed', r);
   r = await cron(); check(r.prepared === 1 && (await pending('supplier_rfq_draft')).length === 2, 'and the next run prepares what was missed, once', r);
 
-  // 4. WHO HAS NOT ANSWERED, INCLUDING LETTERS SENT BY HAND.
-  await supplier('s-quiet', 'Quiet Chem', 'sales@quiet.example'); await supplier('s-fresh', 'Fresh Chem', 'sales@fresh.example'); await supplier('s-log', 'Logged Chem', 'sales@logged.example');
-  await event('sent_by_person', 'out', 'sales@quiet.example, copy@quiet.example', '9 days'); await event('sent_by_person', 'out', 'sales@fresh.example', '1 hour');
-  await event('sent_by_person', 'out', 'desk@dhl.com', '9 days', 'CANB44213'); await event('sent_by_person', 'out', 'sales@replies.example', '9 days'); await event('supplier_message', 'in', 'sales@replies.example', '7 days');
-  await q(`INSERT INTO supplier_outreach_log (id, rfq_id, supplier_id, email_sent_to, email_subject, sent_at, status) VALUES ('log-1','rfq-x','s-log','sales@logged.example','RFQ',(NOW()-INTERVAL '12 days')::text,'no_response')`);
-  await cron(); let od = await pending('supplier_reply_overdue');
-  check(od.map((x) => x.p.supplier).sort().join() === 'Logged Chem,Quiet Chem', 'overdue: a letter sent by hand and one sent by PlayNexa; not the recent, the answered or the excluded one', od.map((x) => x.p.supplier));
-  check(/has not answered/.test(od[0].p.task) && od[0].p.draft && (await rows(`SELECT status FROM supplier_outreach_log WHERE id='log-1'`))[0].status === 'no_response', 'each has a reminder draft, and the original record is untouched');
-  await event('supplier_message', 'in', 'sales@quiet.example', '1 minute'); r = await cron(); od = await pending('supplier_reply_overdue');
-  check(od.length === 1 && r.settled === 1 && (await rows(`SELECT notes FROM approval_queue WHERE action_type='supplier_reply_overdue' AND subject_key='supplier:s-quiet'`))[0].notes.includes('answered'), 'when the answer arrives the item leaves the queue with the reason', r);
+  // 3b. A UNIT IS STATED OR IT IS MISSING.
+  const units = { 'u-null': [5, null], 'u-g': [250, 'g'], 'u-kg': [2, 'kg'] };
+  for (const [k, [n1, u1]] of Object.entries(units)) await enquiry(k, { quantity_requested: n1, quantity_unit: u1 });
+  await cron(); const drafts = Object.fromEntries((await pending('supplier_rfq_draft')).map((x) => [x.subject_key.slice(8), x.p]));
+  check(!drafts['u-null'].ready && drafts['u-null'].draft === null && drafts['u-null'].missing.includes('unit of the quantity') && !drafts['u-null'].missing.includes('quantity'),
+    'a quantity without a unit: no draft, and the unit is what is missing', drafts['u-null']);
+  check(/Quantity: 250 g\n/.test(drafts['u-g'].draft.body) && /Quantity: 2 kg\n/.test(drafts['u-kg'].draft.body), 'g and kg are repeated as stated');
+  // Twenty times more, because this once depended on the order in which the two runs happened to write.
+  await enquiry('u-race'); await cron();
+  let dangling = 0; let doubled = 0;
+  for (let n = 0; n < 20; n += 1) {
+    await q(`UPDATE inquiries SET quantity_requested=$1 WHERE id='u-race'`, [20 + n]);
+    await Promise.all([PP.runPreparation({}), PP.runPreparation({}), PP.runPreparation({})]);
+    const h = await rows(`SELECT id, status, superseded_by FROM approval_queue WHERE action_type='supplier_rfq_draft' AND subject_key='inquiry:u-race'`);
+    dangling += h.filter((x) => x.status === 'superseded' && !h.some((y) => y.id === x.superseded_by)).length; doubled += h.filter((x) => x.status === 'pending').length === 1 ? 0 : 1;
+  }
+  check(dangling === 0 && doubled === 0, 'three runs together, twenty times: always one waiting item, and every replaced one names a real successor', { dangling, doubled });
+  await q(`UPDATE inquiries SET status='closed' WHERE id LIKE 'u-%'`); await cron();
+
+  // 4. WHO HAS NOT ANSWERED: ONE ITEM PER REQUEST.
+  await supplier('s-two', 'Two Asks Chem', 'sales@two.example'); await supplier('s-fresh', 'Fresh Chem', 'sales@fresh.example'); await supplier('s-gm', 'Shared Mail Chem', 'supplier.one@gmail.com');
+  const sentRfq = (rfq, sup, email) => q(`INSERT INTO supplier_outreach_log (id, rfq_id, supplier_id, email_sent_to, email_subject, sent_at, status) VALUES ($1,$2,$3,$4,$5,(NOW()-INTERVAL '12 days')::text,'no_response')`, [`log-${rfq}`, rfq, sup, email, `RFQ ${rfq}`]);
+  const od = async () => { await cron(); return pending('supplier_reply_overdue'); }; const keys = (l) => l.map((x) => x.subject_key).sort().join();
+  await sentRfq('rfq-A', 's-two', 'sales@two.example'); await sentRfq('rfq-B', 's-two', 'sales@two.example');
+  await event('sent_by_person', 'out', 'sales@two.example, copy@two.example', '9 days', 'Product C', 'th-C'); await event('sent_by_person', 'out', 'sales@two.example', '9 days', 'Product D', 'th-D');
+  await event('sent_by_person', 'out', 'sales@fresh.example', '1 hour', 'New', 'th-F'); await event('sent_by_person', 'out', 'desk@dhl.com', '9 days', 'CANB44213', 'th-X');
+  let l4 = await od();
+  check(keys(l4) === 'rfq:rfq-A:s-two,rfq:rfq-B:s-two,thread:th-C,thread:th-D', 'four open requests to one supplier are four overdue items; the recent and the excluded one are not there', keys(l4));
+  await event('supplier_message', 'in', 'maria@two.example', '7 days', 'Re: Product C', 'th-C'); l4 = await od();
+  check(keys(l4) === 'rfq:rfq-A:s-two,rfq:rfq-B:s-two,thread:th-D', 'an answer in one thread closes that request and none of the other three', keys(l4));
+  check(l4.every((x) => x.p.possibly_related.length === 0), 'and is not offered as a hint for them either, because it is known what it answers', l4.map((x) => x.p.possibly_related));
+  const settledNote = (await rows(`SELECT notes FROM approval_queue WHERE subject_key='thread:th-C' AND action_type='supplier_reply_overdue'`))[0].notes;
+  check(/answered/.test(settledNote), 'the closed one keeps the reason', settledNote);
+  await q(`INSERT INTO rfq_responses (id, rfq_id, supplier_id, supplier_name) VALUES ('resp-A','rfq-A','s-two','Two Asks Chem')`); l4 = await od();
+  check(keys(l4) === 'rfq:rfq-B:s-two,thread:th-D', 'a reply recorded against one RFQ closes that RFQ only', keys(l4));
+  await event('supplier_message', 'in', 'sales@two.example', '2 days', 'Season greetings and new prices', 'th-new'); l4 = await od();
+  check(keys(l4) === 'rfq:rfq-B:s-two,thread:th-D' && l4.every((x) => x.p.possibly_related.length === 1 && /check whether it answers this/.test(x.p.task)),
+    'an unrelated or unlinked message closes nothing; it is shown for a person to judge', l4.map((x) => x.p));
+  await event('supplier_unverified', 'in', 'sales@two.example', '1 day', 'Re: Product D', 'th-D'); await event('supplier_auto_reply', 'in', 'sales@two.example', '1 day', 'Out of office', 'th-D');
+  await event('supplier_message', 'in', 'stranger@elsewhere.example', '1 day', 'Re: Product D', 'th-D'); l4 = await od();
+  check(keys(l4).includes('thread:th-D'), 'an unverified sender, an out-of-office reply and a stranger in the thread do not close it', keys(l4));
+  const n4 = (await rows('SELECT COUNT(*)::int n FROM approval_queue'))[0].n; await cron(); await cron();
+  check((await rows('SELECT COUNT(*)::int n FROM approval_queue'))[0].n === n4, 'running again adds nothing');
+  await event('sent_by_person', 'out', 'sales@two.example', '8 days', 'Re: Product C', 'th-C2'); await event('sent_by_person', 'out', 'sales@two.example', '9 days', 'Old letter', null);
+  await event('sent_by_person', 'out', 'supplier.one@gmail.com', '9 days', 'Product G', 'th-G'); await event('supplier_message', 'in', 'other.person@gmail.com', '1 day', 'Re: Product G', 'th-G'); l4 = await od();
+  const loose = l4.find((x) => x.subject_key.startsWith('letter:'));
+  check(loose && /a person must check/.test(loose.p.answered_only_by), 'a letter without a thread stays for a person, whatever arrives later', loose && loose.p);
+  check(keys(l4).includes('thread:th-G'), 'somebody else at a shared mail provider is not the supplier');
+  check((await rows(`SELECT status, replied_at FROM supplier_outreach_log WHERE id='log-rfq-B'`))[0].replied_at === null && l4.every((x) => x.p.draft), 'each has a reminder draft, and the original records are untouched');
   const D = (s) => new Date(`${s}T18:00:00Z`);
   check(PP.workingDaysSince(D('2026-12-18'), D('2026-12-21')) === 1 && PP.workingDaysSince(D('2026-12-21'), D('2026-12-24')) === 3 && PP.workingDaysSince(D('2026-12-19'), D('2026-12-20')) === 0, 'weekends are not counted');
 
@@ -155,10 +194,43 @@ async function main() {
   await cron(); const left = (await pending('supplier_rfq_draft')).map((x) => x.subject_key);
   check(left.includes('inquiry:i-stop2') && !left.includes('inquiry:i-stop1') && !left.includes('inquiry:i-new'), 'a stopped or closed enquiry needs no supplier', left);
 
+  // 6b. MORE THAN ONE RUN CAN HOLD. 130 items that never change must not keep the later ones waiting.
+  await q(`UPDATE inquiries SET status='closed'`); await cron(); await cron(); await cron();
+  for (let k = 0; k < 130; k += 1) await enquiry(`bulk-${String(k).padStart(3, '0')}`);
+  const have = async () => new Set((await pending('supplier_rfq_draft')).map((x) => x.subject_key.slice(8)));
+  await q('DELETE FROM procurement_preparation_state'); const r1 = await cron(); const h1 = await have();
+  check(r1.prepared === 50 && h1.size === 50 && r1.visited.supplier_rfq_draft === '50 of 130' && r1.settled === 0, 'a run prepares 50 of 130, says so, and settles nothing it did not reach', r1);
+  // A crash in the middle of the second run: the connection dies for good at the 20th item.
+  let writes = 0; const dies = (sql, p2) => { if (/INSERT INTO approval_queue/.test(sql)) writes += 1; return writes > 20 ? Promise.reject(new Error('process killed')) : pool(sql, p2); };
+  await PP.runPreparation({}, { query: dies }).catch(() => {}); const h2 = await have();
+  check(h2.size === 70, 'the second run dies after 20 more', h2.size);
+  const r3 = await cron(); const h3 = await have();
+  check(r3.prepared === 50 && h3.size === 120, 'the next continues where it died: nothing twice, nothing lost', { r3, size: h3.size });
+  await enquiry('aaa-new'); await q(`UPDATE inquiries SET quantity_requested=9 WHERE id='bulk-005'`); await q(`UPDATE inquiries SET status='closed' WHERE id='bulk-001'`);
+  let poison = 0; const sick = (sql, p2) => (/INSERT INTO approval_queue/.test(sql) && p2 && p2[5] === 'inquiry:bulk-125' ? (poison += 1, Promise.reject(new Error('bad row'))) : pool(sql, p2));
+  const r4 = await PP.runPreparation({}, { query: sick }); const h4 = await have();
+  check(r4.failed.length === 1 && poison === 1 && h4.has('bulk-129') && h4.has('aaa-new') && !h4.has('bulk-125'), 'one item that always fails is reported and does not hold up the others; it goes round to a new entry', r4);
+  check(!h4.has('bulk-001') && r4.settled >= 1, 'a closed enquiry is settled from the whole list, although this run did not visit it', r4);
+  await cron(); await cron(); await cron(); const all6 = await pending('supplier_rfq_draft');
+  check(all6.length === 130 && /9 kg/.test(all6.find((x) => x.subject_key === 'inquiry:bulk-005').p.draft.body) && new Set(all6.map((x) => x.subject_key)).size === 130,
+    'within three more runs all 130 are there once each, the failed one and the changed one included', all6.length);
+  // A restart keeps the place, because it is in the database and not in the process.
+  const child = (n2) => { const c = require('child_process').spawnSync(process.execPath, ['-e', `require(${JSON.stringify(require.resolve('../src/lib/office/procurement-preparation'))}).runPreparation().then(async (x) => { console.log('OUT' + JSON.stringify(x)); await require(${JSON.stringify(require.resolve('../src/lib/db'))}).pool.end(); })`], { env: process.env, encoding: 'utf8' }); const m = /OUT(.*)/.exec(c.stdout); if (!m) throw new Error(`run ${n2}: ${c.stderr}`); return JSON.parse(m[1]); };
+  const place = async () => (await rows(`SELECT last_subject FROM procurement_preparation_state WHERE kind='supplier_rfq_draft'`))[0].last_subject;
+  const p0 = await place(); child(1); const p1 = await place(); child(2); const p2 = await place(); child(3); const p3 = await place();
+  check(new Set([p0, p1, p2, p3]).size === 4, 'separate processes each take the next part', [p0, p1, p2, p3]);
+  // An item another run writes after this run read its list is not settled by this run.
+  let once = true; const race = async (sql, p4) => { const x = await pool(sql, p4); if (once && /FROM inquiries i/.test(sql)) { once = false; await enquiry('zzz-late'); await pool(`INSERT INTO approval_queue (id, agent_name, action_type, action_payload, status, subject_key, created_at) VALUES ('late','procurement-agent','supplier_rfq_draft','{}','pending','inquiry:zzz-late',NOW())`); } return x; };
+  await PP.runPreparation({}, { query: race });
+  check((await rows(`SELECT status FROM approval_queue WHERE id='late'`))[0].status === 'pending', 'what another run wrote meanwhile is not settled by mistake');
+  await autonomy.stop({ scope_type: 'agent', scope_key: 'procurement-agent', reason: 'emergency stop in the check', actor: 'founder' }); const pStop = await place(); const rs = await PP.runPreparation({});
+  check(rs.stopped && (await place()) === pStop && rs.settled === 0, 'a stop moves no place and settles nothing', rs);
+  await autonomy.resume({ scope_type: 'agent', scope_key: 'procurement-agent', reason: 'end of the emergency stop', actor: 'founder' });
+
   // 7. THE RECORD, AND NOTHING ELSE.
   const log = await rows(`SELECT action_type, COUNT(*)::int n FROM agent_activity_log WHERE agent_name='procurement-agent' GROUP BY 1`);
   const n = Object.fromEntries(log.map((x) => [x.action_type, x.n]));
-  check(n.procurement_preparation_refused === 2 && n.procurement_item_prepared >= 6 && n.procurement_item_replaced >= 1 && n.procurement_item_settled >= 2 && n.procurement_preparation_run >= 8, 'every refusal, item, replacement, settlement and run is in the activity log', n);
+  check(n.procurement_preparation_refused === 2 && n.procurement_item_prepared >= 6 && n.procurement_item_replaced >= 1 && n.procurement_item_settled >= 3 && n.procurement_preparation_run >= 8, 'every refusal, item, replacement, settlement and run is in the activity log', n);
   check(network.length === 0, 'no network call of any kind was attempted', network);
   check((await rows(`SELECT 1 FROM email_log`)).length === 0 && (await require('../src/lib/office/scope').approvalsForReview(Object.freeze({ companyId: co }), { statuses: ['pending', 'approved'] }, { query: q })).length === 0, 'no email was attempted, and no sendable letter was created');
 
