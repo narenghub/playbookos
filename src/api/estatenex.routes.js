@@ -567,6 +567,13 @@ router.put('/estatenex/research-tasks/:id', ...opGate, async (req, res) => {
 // The clock is read HERE, once per request, in Chicago time; the engines below never read it.
 const chicagoToday = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
 
+// Directive 015 — today's top 1–5 live listed homes to ask a listing broker about. Read-only.
+router.get('/estatenex/inquiry-candidates', ...gate, async (req, res) => {
+  try {
+    const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago' }).format(new Date());
+    res.json(await require('../lib/estatenex/readiness').inquiryCandidates((sql, p) => query(sql, p), { today }));
+  } catch (e) { res.status(500).json({ error: 'inquiry candidates failed', detail: e.message }); }
+});
 router.get('/estatenex/early-acquisition/briefing', ...gate, async (req, res) => {
   try { res.json(await early.briefing((sql, p) => query(sql, p), { today: chicagoToday() })); }
   catch (e) { fail(res, e, 'build the briefing'); }

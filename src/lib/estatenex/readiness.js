@@ -278,6 +278,65 @@ async function researchedPropertyIds(q, { limit = 100 } = {}) {
   return (r.rows || []).map((x) => Number(x.id));
 }
 
+/**
+ * Today's inquiry candidates (Directive 015): live listed homes a person can ask the listing broker about today.
+ * A candidate is the LATEST listing for a property that is 'active', was observed within freshDays, names a
+ * listing broker, and is not deferred or rejected by classification. Everything else goes to the watchlist with
+ * its reason. Ranked: advertised terms first, then asking at or under the policy ceiling, then most recently observed.
+ * Availability is not purchase readiness: no lender approval, assumption eligibility or title is implied.
+ */
+const INQUIRY_FRESH_DAYS = 7;
+async function inquiryCandidates(q, { today, limit = 5, freshDays = INQUIRY_FRESH_DAYS } = {}) {
+  const day = today || new Date().toISOString().slice(0, 10);
+  const n = Math.min(Math.max(Number(limit) || 5, 1), 5);
+  const rows = (await q(`SELECT l.property_id, l.listing_type, l.listing_status, l.asking_price, l.listed_on::text, l.listing_url, l.contact_name, l.contact_phone,
+         COALESCE((r.current_payload->>'observed_on')::date, r.last_seen_at::date)::text AS last_seen_at, ($1::date - COALESCE((r.current_payload->>'observed_on')::date, r.last_seen_at::date))::int AS age_days, p.normalized_address, p.county,
+         (SELECT f.value_text FROM estatenex_property_facts f WHERE f.property_id = l.property_id AND f.field = 'advertised_terms'
+            AND f.verification_status <> 'superseded' ORDER BY f.observed_at DESC, f.id DESC LIMIT 1) AS advertised_terms,
+         (SELECT f.value_date::text FROM estatenex_property_facts f WHERE f.property_id = l.property_id AND f.field = 'source_updated_on'
+            AND f.verification_status <> 'superseded' ORDER BY f.observed_at DESC, f.id DESC LIMIT 1) AS source_updated_on
+       FROM estatenex_listings l JOIN estatenex_source_records r ON r.id = l.source_record_id JOIN estatenex_properties p ON p.id = l.property_id
+      WHERE l.id IN (SELECT DISTINCT ON (property_id) id FROM estatenex_listings ORDER BY property_id, updated_at DESC, id DESC)`, [day])).rows;
+  const top = []; const watch = [];
+  for (const x of rows) {
+    const base = { property_id: Number(x.property_id), address: x.normalized_address, county: x.county, listing_type: x.listing_type, status: x.listing_status,
+      asking_price_cents: x.asking_price != null ? Math.round(Number(x.asking_price) * 100) : null, listed_on: x.listed_on, source_updated_on: x.source_updated_on,
+      last_observed_at: x.last_seen_at, listing_url: x.listing_url, broker: x.contact_name ? { name: x.contact_name, phone: x.contact_phone || null } : null,
+      advertised_terms: x.advertised_terms ? x.advertised_terms.split(';') : [] };
+    const why = [];
+    if (x.listing_status !== 'active') why.push(`listing is ${x.listing_status}`);
+    if (x.age_days > freshDays) why.push(`last observed ${x.age_days} days ago (over ${freshDays})`);
+    if (!x.contact_name) why.push('no listing broker recorded');
+    if (base.asking_price_cents == null) why.push('no published asking price');
+    if (why.length) { watch.push({ ...base, excluded_because: why }); continue; }
+    let d = null; try { d = await dossier(q, base.property_id, { today: day }); } catch (e) { watch.push({ ...base, excluded_because: [`dossier failed: ${e.message}`] }); continue; }
+    const c = d.classification || {};
+    if (c.stage === 'rejected_or_deferred') { watch.push({ ...base, excluded_because: [c.reason] }); continue; }
+    const pi = d.policy_inputs;
+    const plan = pi ? capitalPlan({ ...pi, price_cents: base.asking_price_cents, price_basis: 'asking price' }) : null;
+    const assumable = base.advertised_terms.filter((t) => t.startsWith('assumable_'));
+    const ask = ['confirm the listing is still active and not under contract', 'interior condition, known defects and inspection access'];
+    if (assumable.length) ask.push('the servicer, unpaid balance, rate, arrears and whether the servicer will approve an investor or LLC (VA needs servicer approval; FHA assumptions are generally limited to owner-occupants); the cash needed to cover the seller\'s equity');
+    if (base.advertised_terms.includes('seller_financing')) ask.push('the seller-financing terms offered, for attorney review');
+    top.push({ ...base, stage: c.stage,
+      conservative_arv_cents: pi ? pi.arv_cents : null, arv_status: d.valuation && d.valuation.after_repair ? d.valuation.after_repair.status || 'estimated' : 'unknown',
+      price_ceiling_cents: c.ceiling_cents ?? null,
+      cash_required_at_asking_cents: plan ? plan.base.cash.cash_required_cents : null,
+      profit_at_asking_cents: plan ? plan.base.cash.profit_cents : null, downside_profit_at_asking_cents: plan ? plan.downside.cash.profit_cents : null,
+      unknown: [...(pi ? [] : ['after-repair value (comparable sales needed)']), ...(assumable.length ? ['loan balance, rate, servicer, investor eligibility'] : []), 'interior condition'],
+      readiness: 'inquiry candidate — availability only; not purchase-ready, no lender, assumption or title approval implied',
+      next_action: `Ask ${base.broker.name}${base.broker.phone ? ` (${base.broker.phone})` : ''}: ${ask.join('; ')}. No offer without founder approval.`,
+      reasons: [...(base.advertised_terms.length ? [`advertises ${base.advertised_terms.join(', ').replace(/_/g, ' ')}`] : []),
+        ...(c.ceiling_cents != null && base.asking_price_cents <= c.ceiling_cents ? ['asking at or under the policy ceiling'] : []),
+        `observed ${x.age_days === 0 ? 'today' : `${x.age_days} day(s) ago`}`] });
+  }
+  const atCeiling = (t) => (t.price_ceiling_cents != null && t.asking_price_cents <= t.price_ceiling_cents ? 0 : 1);
+  top.sort((a, b) => (b.advertised_terms.length > 0) - (a.advertised_terms.length > 0) || atCeiling(a) - atCeiling(b)
+    || String(b.last_observed_at).localeCompare(String(a.last_observed_at)) || a.property_id - b.property_id);
+  return { as_of: day, fresh_days: freshDays, top: top.slice(0, n), more_candidates: Math.max(0, top.length - n), watchlist: watch.slice(0, 25), watchlist_total: watch.length,
+    basis: 'latest listing per property; active, observed within the window and with a listing broker; classification not deferred' };
+}
+
 async function dossier(q, propertyId, opts = {}) {
   const d = await dossierCore(q, propertyId, opts);
   if (d) {
@@ -460,4 +519,4 @@ async function runDailyCycle(q, { today, by, trigger = 'manual', env = process.e
   return { id: row.id, created_at: row.created_at, status, summary };
 }
 
-module.exports = { portfolioFeasibility, dailyScreen, researchedPropertyIds, financedMaxOffer, capitalPlan, capitalScreen, CAPITAL_SCREEN, dossier, valuationFor, compInputs, subjectOf, renovationFor, gatesFor, load, dailySummary, runDailyCycle, cycleEnabled, BASE, OPERATING_RADIUS_MILES };
+module.exports = { inquiryCandidates, INQUIRY_FRESH_DAYS, portfolioFeasibility, dailyScreen, researchedPropertyIds, financedMaxOffer, capitalPlan, capitalScreen, CAPITAL_SCREEN, dossier, valuationFor, compInputs, subjectOf, renovationFor, gatesFor, load, dailySummary, runDailyCycle, cycleEnabled, BASE, OPERATING_RADIUS_MILES };

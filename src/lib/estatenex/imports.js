@@ -435,7 +435,11 @@ async function importExternalReport(q, { text, filename, reportDate, importedBy,
 //        status becomes sold/withdrawn/expired.
 //    An asking price is what a seller asks — never a value or a sale price.
 const LI_REQUIRED = ['source_url', 'observed_on', 'listing_type', 'address', 'city', 'county', 'asking_price', 'status'];
-const LI_OPTIONAL = ['zip', 'pin', 'listing_id', 'listed_on', 'investor_eligible_on', 'broker_name', 'broker_phone', 'notes'];
+const LI_OPTIONAL = ['zip', 'pin', 'listing_id', 'listed_on', 'investor_eligible_on', 'broker_name', 'broker_phone', 'notes', 'advertised_terms', 'source_updated_on'];
+// What the listing ADVERTISES (Directive 015). A claim in the remarks, never eligibility: "assumable VA" is not a
+// lender's approval, "seller financing" is not agreed terms, "as-is" is not an inspection.
+const LI_TERMS = ['assumable_va', 'assumable_fha', 'assumable_conventional', 'assumable_unspecified', 'seller_financing', 'price_reduced',
+  'as_is', 'fixer', 'motivated_seller', 'reo', 'fsbo', 'short_sale'];
 const LI_ALLOWED_ACCESS = ['authorized', 'manual_only'];
 const LI_COUNTIES = ['Cook', 'Lake', 'DuPage', 'Will'];
 const { LISTING_TYPES, LISTING_STATUSES } = require('./schema');
@@ -462,6 +466,14 @@ function validateListingCsv(csvText, source, today = new Date().toISOString().sl
     else if (r.observed_on > today) e.push('observed_on is in the future');
     if (!LISTING_TYPES.includes(r.listing_type)) e.push(`listing_type must be one of ${LISTING_TYPES.join(', ')}`);
     if (!LISTING_STATUSES.includes(r.status)) e.push(`status must be one of ${LISTING_STATUSES.join(', ')}`);
+    if (r.advertised_terms) {
+      const t = r.advertised_terms.split(/[;|]/).map((x) => x.trim().toLowerCase()).filter(Boolean);
+      const bad = t.filter((x) => !LI_TERMS.includes(x));
+      if (bad.length) e.push(`advertised_terms must be from: ${LI_TERMS.join(', ')} (got ${bad.join(', ')})`);
+      else r.advertised_terms = [...new Set(t)].sort().join(';');
+    }
+    if (r.source_updated_on && !isDate(r.source_updated_on)) e.push('source_updated_on must be YYYY-MM-DD');
+    else if (r.source_updated_on && isDate(r.observed_on) && r.source_updated_on > r.observed_on) e.push('source_updated_on is after observed_on');
     if (!r.address) e.push('address is required');
     if (!r.city) e.push('city is required');
     if (!LI_COUNTIES.includes(r.county)) e.push(`county must be one of ${LI_COUNTIES.join(', ')}`);
@@ -522,6 +534,11 @@ async function importListingCsv(q, { sourceKey, csvText, filename, importedBy })
     }
     if (price != null) await ingest.recordFact(q, { propertyId: prop.id, sourceId: source.id, recordId: rec.record.id, factClass: 'monetary', field: 'asking_price',
       valueNumeric: price, currency: 'USD', asOf: r.observed_on, note: 'asking price from a listing page (manual import) — not a value or a sale price' });
+    if (r.advertised_terms) await ingest.recordFact(q, { propertyId: prop.id, sourceId: source.id, recordId: rec.record.id, factClass: 'status',
+      field: 'advertised_terms', valueText: r.advertised_terms, asOf: r.observed_on,
+      note: 'as advertised in the listing — a claim, not eligibility, lender approval or agreed terms' });
+    if (r.source_updated_on) await ingest.recordFact(q, { propertyId: prop.id, sourceId: source.id, recordId: rec.record.id, factClass: 'date',
+      field: 'source_updated_on', valueDate: r.source_updated_on, asOf: r.observed_on, note: 'the listing source\'s own "updated" date' });
     if (r.investor_eligible_on) await ingest.recordFact(q, { propertyId: prop.id, sourceId: source.id, recordId: rec.record.id, factClass: 'date',
       field: 'investor_eligible_on', valueDate: r.investor_eligible_on, asOf: r.observed_on, note: 'as stated on the listing page — unverified' });
     stats.records_seen++;
@@ -617,7 +634,7 @@ async function importParcelFactsCsv(q, { sourceKey, csvText, filename, importedB
   return { duplicate: false, report_id: report.id, run_id: finished.id, imported: stats.records_seen, errors, ...stats };
 }
 
-module.exports = { parseCsv, validateCaseEventsCsv, importCaseEventsCsv, CE_EVENTS, validateAuctionCsv, importAuctionCsv, importExternalReport, REQUIRED, OPTIONAL, chicagoTimestamp,
+module.exports = { parseCsv, LI_TERMS, validateCaseEventsCsv, importCaseEventsCsv, CE_EVENTS, validateAuctionCsv, importAuctionCsv, importExternalReport, REQUIRED, OPTIONAL, chicagoTimestamp,
   validateLisPendensCsv, importLisPendensCsv, LP_REQUIRED, LP_OPTIONAL, LP_ALLOWED_ACCESS,
   validateListingCsv, importListingCsv, LI_REQUIRED, LI_OPTIONAL, LI_ALLOWED_ACCESS, LI_COUNTIES,
   validateParcelFactsCsv, importParcelFactsCsv, PF_REQUIRED, PF_OPTIONAL };

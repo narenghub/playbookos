@@ -336,6 +336,52 @@ async function main() {
       ok('an unpriced listing with status unknown is stored with no asking price and no price fact; a blank price on an active listing is rejected');
     else bad(`unpriced listing: ${JSON.stringify(liU)} ${JSON.stringify(uRow)} facts ${uFacts}`);
 
+    // ── 8d. today's inquiry candidates (Directive 015): live, fresh, broker-routed listings only ──
+    const BH = 'source_url,observed_on,listing_type,address,city,county,zip,asking_price,status,listing_id,listed_on,broker_name,broker_phone,advertised_terms,source_updated_on\n';
+    const BU = 'https://broker.example/mls';
+    let bRef = ''; try { await imports.importListingCsv(q, { sourceKey: 'il_broker_mls_listings', csvText: BH, importedBy: user }); } catch (e) { bRef = e.message; }
+    if (/pending_review/.test(bRef)) ok('the broker MLS source is off by default (pending review)'); else bad(`broker gate: ${bRef}`);
+    await q(`UPDATE estatenex_sources SET access_status='manual_only' WHERE key='il_broker_mls_listings'`);
+    const b1 = await imports.importListingCsv(q, { sourceKey: 'il_broker_mls_listings', filename: 'fx-b1.csv', importedBy: user, csvText: BH
+      + `${BU}/A,2026-12-23,mls,21 Fixture Ln,Winthrop Harbor,Lake,60096,405000,active,FXM-A,2026-12-01,Fixture Agent,555-0100,assumable_va;price_reduced,2026-12-20\n`
+      + `${BU}/B,2026-12-23,mls,22 Fixture Ln,Antioch,Lake,60002,300000,pending,FXM-B,,Fixture Agent,,,\n`
+      + `${BU}/C,2026-12-01,mls,23 Fixture Ln,Antioch,Lake,60002,120000,active,FXM-C,,Fixture Agent,,as_is,\n`
+      + `${BU}/D,2026-12-23,mls,24 Fixture Ln,Zion,Lake,60099,110000,active,FXM-D,,,,fixer,\n`
+      + `${BU}/E,2026-12-23,mls,25 Fixture Ln,Zion,Lake,60099,,unknown,FXM-E,,Fixture Agent,,,\n`
+      + `${BU}/F,2026-12-23,mls,26 Fixture Ln,Zion,Lake,60099,99000,sold,FXM-F,,Fixture Agent,,,\n`
+      + `${BU}/G,2026-12-23,mls,27 Fixture Ln,Zion,Lake,60099,99000,active,FXM-G,,Fixture Agent,,subject_to,\n` });
+    if (b1.imported === 6 && /advertised_terms must be from/.test(JSON.stringify(b1.errors))) ok('an unknown advertised term ("subject_to") is rejected; six listings stored'); else bad(`broker import: ${JSON.stringify(b1)}`);
+    const termFact = (await q(`SELECT f.value_text, f.verification_status, f.note FROM estatenex_property_facts f JOIN estatenex_source_records r ON r.property_id=f.property_id
+        WHERE r.external_id='listing:FXM-A' AND f.field='advertised_terms'`)).rows[0];
+    if (termFact && termFact.value_text === 'assumable_va;price_reduced' && termFact.verification_status === 'unverified' && /not eligibility/.test(termFact.note))
+      ok('advertised terms are stored as an unverified claim, never as eligibility'); else bad(`terms fact: ${JSON.stringify(termFact)}`);
+    await imports.importListingCsv(q, { sourceKey: 'il_broker_mls_listings', filename: 'fx-b1h.csv', importedBy: user, csvText: BH
+      + `${BU}/H,2026-12-23,mls,28 Fixture Ln,Zion,Lake,60099,98000,active,FXM-H,,Fixture Agent,,as_is,\n` });
+    const hRec = (await q(`SELECT id, property_id, source_id FROM estatenex_source_records WHERE external_id='listing:FXM-H'`)).rows[0];
+    await ingest.recordFact(q, { propertyId: hRec.property_id, sourceId: hRec.source_id, recordId: hRec.id, factClass: 'status', field: 'occupancy', valueText: 'occupied', asOf: '2026-12-23', note: 'fixture' });
+    await q(`UPDATE estatenex_property_facts SET verification_status='verified', verified_by='fixture', verified_at=NOW() WHERE property_id=$1 AND field='occupancy'`, [hRec.property_id]);
+    const ic = await readiness.inquiryCandidates(q, { today: '2026-12-24' });
+    const icTop = ic.top.filter((t) => /fixture ln/i.test(t.address));
+    const icW = Object.fromEntries(ic.watchlist.filter((t) => /fixture ln/i.test(t.address)).map((t) => [t.address.split(',')[0], t.excluded_because.join('|')]));
+    if (icTop.length === 1 && /21 FIXTURE/i.test(icTop[0].address) && /servicer/.test(icTop[0].next_action) && /investor or LLC/.test(icTop[0].next_action)
+        && /not purchase-ready/.test(icTop[0].readiness) && icTop[0].unknown.some((u) => /after-repair value/.test(u)) && icTop[0].cash_required_at_asking_cents === null)
+      ok('only the active, fresh, broker-routed listing is a top candidate; its unknowns stay unknown and it is labelled not purchase-ready'); else bad(`top: ${JSON.stringify(icTop)}`);
+    const wv = Object.values(icW).join(' ; ');
+    if (/occupied/.test(wv) && /listing is pending/.test(wv) && /last observed 23 days ago/.test(wv) && /no listing broker/.test(wv) && /listing is unknown/.test(wv) && /listing is sold/.test(wv))
+      ok('pending, stale, broker-less, unknown, sold and classification-deferred (verified occupied) listings go to the watchlist with their reasons'); else bad(`watch: ${JSON.stringify(icW)}`);
+    const b2 = await imports.importListingCsv(q, { sourceKey: 'il_broker_mls_listings', filename: 'fx-b2.csv', importedBy: user, csvText: BH
+      + `${BU}/A,2026-12-24,mls,21 Fixture Ln,Winthrop Harbor,Lake,60096,399000,active,FXM-A,2026-12-01,Fixture Agent,555-0100,assumable_va;price_reduced,2026-12-24\n` });
+    const ic2 = (await readiness.inquiryCandidates(q, { today: '2026-12-24' })).top.filter((t) => /fixture ln/i.test(t.address));
+    if (b2.properties_created === 0 && b2.price_changes === 1 && ic2.length === 1 && ic2[0].asking_price_cents === 39900000) ok('a re-observed listing is deduplicated (same property, price change recorded, one candidate)');
+    else bad(`dedupe: ${JSON.stringify(b2)} ${JSON.stringify(ic2.map((t) => t.asking_price_cents))}`);
+    await imports.importListingCsv(q, { sourceKey: 'il_broker_mls_listings', filename: 'fx-b3.csv', importedBy: user, csvText: BH
+      + `${BU}/A,2026-12-24,mls,21 Fixture Ln,Winthrop Harbor,Lake,60096,399000,pending,FXM-A,,,,,\n` });
+    const ic3 = await readiness.inquiryCandidates(q, { today: '2026-12-24' });
+    if (!ic3.top.some((t) => /fixture ln/i.test(t.address)) && ic3.watchlist.some((t) => /21 FIXTURE/i.test(t.address) && /pending/.test(t.excluded_because.join()))) ok('a listing that goes contingent leaves the top list the same day');
+    else bad('contingent listing still ranked');
+    const icLate = (await readiness.inquiryCandidates(q, { today: '2027-01-10' })).top.filter((t) => /fixture ln/i.test(t.address));
+    if (icLate.length === 0) ok('candidates expire when not re-observed within the freshness window'); else bad(`expiry: ${icLate.length}`);
+
     // ── 9. county-record facts for an existing property, matched by PIN only ──
     await imports.importListingCsv(q, { sourceKey: 'us_fannie_homepath', filename: 'fx-li9.csv', importedBy: user,
       csvText: 'source_url,observed_on,listing_type,address,city,county,zip,asking_price,status,listing_id,pin\nhttps://homepath.example/p/9,2026-12-15,gse,19 Fixture Ct,Lansing,Cook,60438,200000,active,FX-9,29-36-999-001-0000\n' });
