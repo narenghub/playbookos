@@ -104,7 +104,9 @@ function productToRecord(p) {
 async function syncAbiozenProducts() {
   const abiozenUrl = process.env.ABIOZEN_DATABASE_URL;
   if (!abiozenUrl) throw new Error('ABIOZEN_DATABASE_URL is not configured');
-  const pool = new Pool({ connectionString: abiozenUrl, ssl: { rejectUnauthorized: false } });
+  // TLS VERIFIED. This read `rejectUnauthorized: false`, which accepted any certificate and left
+  // the channel encrypted but unauthenticated. See src/lib/db-tls.js.
+  const pool = new Pool({ connectionString: abiozenUrl, ssl: storefrontSsl() });
   let products;
   try {
     // status is VARCHAR in the Abiozen prod DB (documented schema drift) —
