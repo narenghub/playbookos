@@ -737,7 +737,21 @@ const PAYLOAD_BUILDERS = Object.freeze({
     },
   },
   'retrieve.business_data': {
-    build: async (args, opts, deps) => gatherBusinessData(args, opts, deps),
+    // THE AUTONOMOUS CYCLE COULD NEVER RUN THIS TYPE. `worker-cycle.js` builds with
+    // `{ asOf, objectiveId }` and nothing else, so `gatherBusinessData` refused for want of a
+    // dataset and every cycle recorded `payload_build_failed`. The datasets were deployed and
+    // reachable only by a human choosing one in the dashboard — which is manual operation, not an
+    // autonomous office.
+    //
+    // The dataset now comes from CYCLE_RETRIEVAL_DATASET, following the same governance pattern as
+    // the SAM harvest: an environment flag the founder sets, and WITHOUT IT NOTHING CHANGES —
+    // `gatherBusinessData` still refuses, exactly as it does today. Setting it to an allowlisted
+    // key turns on recurring objective-level retrieval; unsetting it turns it off. An explicit
+    // dataset in `opts` (the dashboard path) always wins, so manual assignment is unaffected.
+    build: async (args, opts, deps) => gatherBusinessData(args, {
+      ...opts,
+      dataset: (opts && opts.dataset) || process.env.CYCLE_RETRIEVAL_DATASET || null,
+    }, deps),
     appliesTo: async ({ companyId }, deps) => {
       const query = deps.query || require('../db').query;
       const slug = BUSINESS_DATASETS[BUSINESS_DATASET_KEYS[0]].ownerSlug;
