@@ -88,14 +88,15 @@ async function main() {
   };
   const stub = (p, exports) => { const f = require.resolve(p); require.cache[f] = { id: f, filename: f, loaded: true, exports }; };
   stub('../src/lib/google-auth', { getGoogleAccessToken: async () => ({ access_token: 'check' }), SCOPES: {} });
-  let modelCalls = 0;
+  let modelCalls = 0; let alertSays = {}; // what the alert says, when a test needs it to differ
   stub('../src/lib/llm-spend', { ...require('../src/lib/llm-spend'), meteredCall: async ({ prompt }) => {
     modelCalls += 1;
     if (/^Extract structured fields/.test(prompt)) {
+      if (alertSays === 'down') throw new Error('model unavailable');
       const from = (prompt.match(/From header: .*?<?([^\s<>]+@[^\s<>]+)>?/) || [])[1];
       const form = (prompt.match(/Email: (\S+@\S+)/) || [])[1]; const name = (prompt.match(/Name: (.+)/) || [])[1];
       return { text: JSON.stringify({ is_inquiry: true, sender_role: 'buyer', buyer_name: name || 'Alex Buyer', buyer_email: form || from, buyer_company: 'Check Lab',
-        molecule_name: 'Checkamine', quantity: 5, quantity_unit: 'g', message: 'please quote' }) };
+        molecule_name: 'Checkamine', quantity: 5, quantity_unit: 'g', message: 'please quote', ...alertSays }) };
     }
     return { text: JSON.stringify(reply) };
   } });
@@ -261,8 +262,8 @@ async function main() {
   await alertMail('b1@form.example', stamp('abiozen:rfq:1', 'b1@form.example')); const x1 = await site('abiozen:rfq:1', 'b1@form.example'); const x2 = await site('abiozen:rfq:1', 'b1@form.example');
   check(x1.duplicate && x2.duplicate && !x1.conflict.length && (await many('b1@form.example')).length === 1, 'alert first, then the storefront and its retry: one enquiry', { x1, x2 });
   await site('abiozen:rfq:2', 'b2@form.example'); const m0 = modelCalls; await alertMail('b2@form.example', stamp('abiozen:rfq:2', 'b2@form.example')); await alertMail('b2@form.example', stamp('abiozen:rfq:2', 'b2@form.example'));
-  check((await many('b2@form.example')).length === 1 && modelCalls === m0 && (await rows(`SELECT 1 FROM inquiry_messages m JOIN inquiries i ON i.id=m.inquiry_id WHERE i.buyer_email='b2@form.example' AND direction='inbound'`)).length === 1,
-    'storefront first, then the alert, twice: one enquiry, nothing read by the model, not taken for a reply');
+  check((await many('b2@form.example')).length === 1 && modelCalls === m0 + 2 && (await many('b2@form.example'))[0].handling === 'agent' && (await rows(`SELECT 1 FROM inquiry_messages m JOIN inquiries i ON i.id=m.inquiry_id WHERE i.buyer_email='b2@form.example' AND direction='inbound'`)).length === 1,
+    'storefront first, then the alert, twice: one enquiry, each alert read and found to agree, not taken for a reply');
   await site('abiozen:rfq:3', 'b2@form.example'); await alertMail('b2@form.example', stamp('abiozen:rfq:4', 'b2@form.example')); await site('abiozen:rfq:4', 'b2@form.example');
   check((await many('b2@form.example')).length === 3, 'the same buyer, product and quantity with two more references: two more enquiries');
   const sim = await Promise.all([1, 2, 3, 4, 5, 6].map((k) => site('abiozen:rfq:5', 'b5@form.example', k % 2 ? { own_alert: true } : {})));
@@ -275,6 +276,53 @@ async function main() {
   await site('abiozen:rfq:10', 'b10@form.example', { own_alert: true }); for (const k of [1, 2]) await site('abiozen:rfq:10', 'b10@form.example', { quantity_unit: 'kg', k });
   const b10 = (await many('b10@form.example'))[0]; const d10 = await queued('enquiry_details_differ', b10.id);
   check(b10.quantity_unit === 'g' && b10.handling === 'person' && d10.length === 1 && /5 g/.test(JSON.stringify(d10[0].p)) && /5 kg/.test(JSON.stringify(d10[0].p)), 'what they say differently is not overwritten: one review item with both, and a person has it', d10.map((x) => x.p));
+  // 2c2. THE TWO DELIVERIES CONTRADICT EACH OTHER, IN EITHER ORDER.
+  const PP = require('../src/lib/office/procurement-preparation'); await require('../src/lib/office/financial-ownership').assignAgentToCompany(ctx, { agentName: 'procurement-agent', assignedBy: 'check' }, { query: q });
+  await q(`INSERT INTO molecule_pricing (id, molecule_name, price_per_kg_usd, lead_time_days, active, created_at, updated_at) VALUES ('px','Otheramine',100,10,1,NOW(),NOW())`);
+  const facts = { product: [{ molecule_name: 'Otheramine' }, 'product'], amount: [{ quantity: 50 }, 'quantity'], unit: [{ quantity_unit: 'kg' }, 'quantity'],
+    CAS: [{ cas_number: '67-64-1' }, 'cas_number'], company: [{ buyer_company: 'Somebody Else' }, 'buyer_company'] };
+  let k13 = 20; for (const [name, [over, key]] of Object.entries(facts)) for (const first of ['storefront', 'alert']) {
+    k13 += 1; const ref = `abiozen:rfq:${k13}`; const e = `c${k13}@form.example`; const base13 = { cas_number: '64-17-5', buyer_company: 'Check Lab' };
+    alertSays = { cas_number: '64-17-5', ...over, ...(name === 'product' ? { cas_number: null } : {}) };
+    const byMail = () => alertMail(e, stamp(ref, e)); const direct = () => site(ref, e, base13);
+    if (first === 'storefront') { await direct(); await byMail(); } else { await byMail(); await direct(); }
+    const l = await many(e); const d = await queued('enquiry_details_differ', l[0].id);
+    check(l.length === 1 && l[0].handling === 'person' && d.length === 1 && Object.keys(d[0].p.recorded_then_second_delivery).join() === key, `${name} differs, ${first} first: one record, one item with both values, a person has it`, { n: l.length, h: l[0].handling, d: d.map((x) => x.p) });
+    if (first === 'storefront') check((name === 'product' ? l[0].molecule_name === 'Checkamine' : l[0].quantity_requested === 5 && l[0].quantity_unit === 'g'), '  and the storefront record is not overwritten', l[0]);
+    // Repeats add nothing; nothing is quoted or sourced while it is open.
+    await byMail(); await direct(); check((await queued('enquiry_details_differ', l[0].id)).length === 1, '  repeats of both add nothing');
+    const quote = await IA.generateQuote(l[0].id); const cost = await IA.recordDocumentedCost(l[0].id, { documented_cost_usd: 1, price_per_kg_usd: 9, lead_time_days: 3, cost_basis: 'supplier and freight quotation' }, { by: 'check' });
+    await q(`INSERT INTO approval_queue (id, agent_name, action_type, action_payload, status, subject_key, created_at) VALUES ($1,'inquiry-agent','source_for_inquiry','{}','pending',$2,NOW()) ON CONFLICT DO NOTHING`, [`s13-${k13}`, `inquiry:${l[0].id}`]);
+    await PP.runPreparation({}); check(quote.blocked_reason === 'enquiry_details_differ' && cost.status === 409 && (await queued('supplier_rfq_draft', l[0].id)).length === 0 && (await rows(`SELECT status FROM inquiries WHERE id=$1`, [l[0].id]))[0].status !== 'quote_blocked', '  no quotation, no recorded cost and no supplier request is prepared from it', { quote, cost });
+    // A person decides. The same difference is not raised again, and preparation goes on.
+    await q(`UPDATE approval_queue SET status='approved', reviewed_by='check' WHERE id=$1`, [d[0].id]); await byMail(); await PP.runPreparation({});
+    check((await queued('enquiry_details_differ', l[0].id)).length === 1 && (await queued('supplier_rfq_draft', l[0].id)).length === 1, '  after a person decided, it is not asked again, and preparation continues');
+  }
+  alertSays = {};
+  // Two references are two enquiries, however alike, and a dispute about one says nothing about the other.
+  await site('abiozen:rfq:41', 'tw@form.example'); await site('abiozen:rfq:42', 'tw@form.example', { quantity_unit: 'kg' }); alertSays = { quantity_unit: 'kg' }; await alertMail('tw@form.example', stamp('abiozen:rfq:42', 'tw@form.example'));
+  const tw = await many('tw@form.example'); check(tw.length === 2 && tw.every((x) => x.handling === 'agent') && (await queued('enquiry_details_differ', tw[0].id)).length === 0, '5 g and 5 kg under two references are two enquiries, and no contradiction', tw.map((x) => x.handling));
+  await alertMail('tw@form.example', stamp('abiozen:rfq:41', 'tw@form.example')); const tw2 = await many('tw@form.example');
+  check(tw2[0].handling === 'person' && tw2[1].handling === 'agent', 'a contradiction holds its own reference only', tw2.map((x) => x.handling)); alertSays = {};
+  // The signed buyer is not the recorded one.
+  await site('abiozen:rfq:43', 'one@form.example'); await alertMail('two@form.example', stamp('abiozen:rfq:43', 'two@form.example')); const o43 = (await many('one@form.example'))[0];
+  check(o43.handling === 'person' && (await many('two@form.example')).length === 0 && 'buyer_email' in (await queued('enquiry_details_differ', o43.id))[0].p.recorded_then_second_delivery, 'one reference, two buyers: held, and no second record');
+  await alertMail('three@form.example', stamp('abiozen:rfq:44', 'three@form.example')); const c44 = await site('abiozen:rfq:44', 'four@form.example'); const o44 = (await many('three@form.example'))[0];
+  check(c44.conflict.includes('buyer_email') && o44.handling === 'person' && (await many('four@form.example')).length === 0, 'the same with the alert first: the storefront is told 409 and a person has it', c44);
+  // A repeat from the storefront itself with other facts is refused as before, and now also held.
+  await site('abiozen:rfq:45', 'rep@form.example'); const c45 = await site('abiozen:rfq:45', 'rep@form.example', { quantity: 7 }); check(c45.conflict.includes('quantity') && (await many('rep@form.example'))[0].handling === 'person', 'one reference sent twice by the storefront with two amounts: refused and held', c45);
+  // A stop is not undone by a dispute, and names that differ only in writing are not one.
+  await site('abiozen:rfq:46', 'st@form.example'); const o46 = (await many('st@form.example'))[0]; await C.setHandling(o46.id, { action: 'stop', by: 'check', reason: 'buyer opted out' }); alertSays = { quantity: 9 }; await alertMail('st@form.example', stamp('abiozen:rfq:46', 'st@form.example'));
+  check((await many('st@form.example'))[0].handling === 'stopped' && (await queued('enquiry_details_differ', o46.id)).length === 1, 'a stopped conversation stays stopped');
+  await site('abiozen:rfq:47', 'wr@form.example', { cas_number: '64-17-5', quantity: 0.005, quantity_unit: 'kg' }); alertSays = { molecule_name: 'CHECK-AMINE', cas_number: '64-17-5' }; await alertMail('wr@form.example', stamp('abiozen:rfq:47', 'wr@form.example'));
+  check((await many('wr@form.example'))[0].handling === 'agent', '0.005 kg and 5 g, "Checkamine" and "CHECK-AMINE" agree');
+  // An amount the storefront could not read is not taken from the model instead.
+  alertSays = { quantity: 1500, quantity_unit: 'g' }; await alertMail('un@form.example', stamp('abiozen:webinquiry:48', 'un@form.example')); await site('abiozen:webinquiry:48', 'un@form.example', { source: 'inline_rfq', quantity: null, quantity_unit: null });
+  check((await many('un@form.example'))[0].handling === 'person', 'the storefront could not read the amount and the alert gave one: a person decides');
+  // The alert cannot be read at all.
+  await site('abiozen:rfq:49', 'dn@form.example'); alertSays = 'down'; await alertMail('dn@form.example', stamp('abiozen:rfq:49', 'dn@form.example')); alertSays = {};
+  const o49 = (await many('dn@form.example'))[0]; check(o49.handling === 'person' && (await queued('enquiry_details_differ', o49.id)).length === 1, 'an alert that could not be compared is held for a person, not taken as agreement');
+
   // Alerts that prove nothing.
   await site('abiozen:rfq:11', 'b11@form.example'); const S = stamp('abiozen:rfq:11', 'b11@form.example')[REF.HEADER];
   const forged = { none: {}, changed: { [REF.HEADER]: S.replace('rfq:11', 'rfq:12') }, 'other buyer': { [REF.HEADER]: S.replace(/buyer=\S+/, `buyer=${Buffer.from('b11b@form.example').toString('base64url')}`) }, 'wrong secret': stamp('abiozen:rfq:11', 'b11@form.example', { secret: 'guess' }),
@@ -292,6 +340,15 @@ async function main() {
   check(cross && cross.status === 400, "another company cannot use or probe our reference", cross && cross.message);
   const theirs = await site('golfnex:rfq:2', 'b2@form.example', { company_slug: 'golfnex' }); const mineToo = (await many('b2@form.example')).filter((x) => x.company_id === co).length;
   check(!theirs.duplicate && (await rows('SELECT company_id FROM inquiries WHERE id=$1', [theirs.id]))[0].company_id === 'co-other' && mineToo === 3, 'its own identical enquiry with its own reference is separate, under its own company');
+  // The same buyer writes to both companies. Neither learns of the other.
+  await site('golfnex:rfq:60', 'both@form.example', { company_slug: 'golfnex', molecule_name: 'SecretGolfProduct' }); await alertMail('both@form.example'); const mineB = (await many('both@form.example')).find((x) => x.company_id === co);
+  const fb = await queued('enquiry_possible_duplicate', mineB.id); check(fb.length === 1 && fb[0].p.may_duplicate.length === 0 && !/golfnex|SecretGolf|other enquir/i.test(JSON.stringify(fb[0].p)), "another company's enquiry from the same buyer is not listed, counted or named", fb.map((x) => x.p));
+  await site('golfnex:rfq:61', 'both@form.example', { company_slug: 'golfnex', molecule_name: 'SecretGolfProduct' }); const fb2 = await queued('enquiry_possible_duplicate', mineB.id); check(JSON.stringify(fb2.map((x) => x.p)) === JSON.stringify(fb.map((x) => x.p)), 'and when it orders again there, our item does not change');
+  await site('abiozen:rfq:62', 'both@form.example'); const fb3 = await queued('enquiry_possible_duplicate', mineB.id); check(fb3[0].p.may_duplicate.length === 1 && fb3[0].p.may_duplicate[0].reference === 'abiozen:rfq:62', 'our own is listed', fb3[0].p);
+  await q(`INSERT INTO inquiries (id, molecule_name, buyer_email, status, from_own_alert, created_at, updated_at, company_id) VALUES ('g-unproven','SecretGolfProduct','both@form.example','new',true,NOW(),NOW(),'co-other')`); await site('abiozen:rfq:63', 'both@form.example');
+  check((await queued('enquiry_possible_duplicate', 'g-unproven')).length === 0, "and an unproven alert of theirs is not worked on by our delivery");
+  await site('golfnex:rfq:64', 'onlythere@form.example', { company_slug: 'golfnex' }); const there = (await many('onlythere@form.example'))[0]; await arrives('Pat <onlythere@form.example>', 'Quote request', 'Please quote Checkamine 5 g');
+  const now64 = await many('onlythere@form.example'); check(now64.length === 2 && now64[1].company_id === co && (await rows(`SELECT 1 FROM inquiry_messages WHERE inquiry_id=$1 AND subject LIKE '%Quote request%'`, [there.id])).length === 0, "a letter to our mailbox is not filed under the other company's enquiry", now64.map((x) => x.company_id));
   const total = async () => (await rows('SELECT COUNT(*)::int n FROM inquiries'))[0].n; const t0 = await total();
   await arrives('PlayNexa <noreply@abiozen.com>', 'Abiozen: New enquiry (1a2b3c4d)', 'Name: X\nEmail: b2@form.example\nNew enquiry'); check((await total()) === t0, "PlayNexa's own notice to staff is not an enquiry");
   // A supplier's answer belongs to its thread.
