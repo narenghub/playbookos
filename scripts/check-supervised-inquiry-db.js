@@ -71,7 +71,7 @@ const OBJ_OTHER = 'obj-supervised-other';
     const stopCount = (await query(`SELECT COUNT(*)::int n FROM autonomy_stops`)).rows[0].n;
     ok(stopCount === 3, `the production-shaped holds are in place (${stopCount} stop rows)`);
 
-    const deps = { query, checkStopped: AUTONOMY.checkStopped };
+    const deps = { query, checkStopped: AUTONOMY.checkStopped, pool };
     const payload = { molecule: 'FIXTURE-ONLY Compound', quantity_kg: 5, note: 'approved for draft only' };
 
     // ── CAPABILITY STOPS REFUSE, GRANT OR NO GRANT ─────────────────────────
@@ -186,6 +186,77 @@ const OBJ_OTHER = 'obj-supervised-other';
       { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-NONE', action: 'read_inquiry', payload, grantedBy: 'naren@fixture.invalid' }, deps);
     ok((await SUP.runSupervised({ ...g7, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-NONE', action: 'read_inquiry', payload }, deps)).refused === 'inquiry_missing',
       'a grant for an inquiry that does not exist refuses, and says which');
+
+    // ── EVERY HOLD KIND, INDEPENDENTLY ─────────────────────────────────────
+    // Each is set ALONE, so a pass cannot be another stop's doing.
+    for (const [kind, key] of [
+      ['capability', 'email.send'], ['capability', 'whatsapp.send'],
+      ['capability', 'llm.call'], ['capability', 'worker.execute'],
+      ['agent', SUP.SCOPE_AGENT], ['workflow', SUP.SCOPE_WORKFLOW],
+      ['global', '*'],
+    ]) {
+      await mkInq(`SUP-H-${key}`, 'in_conversation', 'passed');
+      const gh = await SUP.grantSupervisedAccess(
+        { companyId: CO, objectiveId: OBJ, inquiryId: `SUP-H-${key}`, action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+      await setStops([[kind, key, `${kind} hold`]]);
+      const r = await SUP.runSupervised({ ...gh, companyId: CO, objectiveId: OBJ, inquiryId: `SUP-H-${key}`, action: 'prepare_draft', payload }, deps);
+      ok(!r.ok && /stop/.test(String(r.refused)), `HOLD ${kind}:${key} alone refuses the path (${r.refused})`);
+      const c = (await query(`SELECT consumed_at FROM inquiry_supervised_grants WHERE id=$1`, [gh.id])).rows[0];
+      ok(c.consumed_at === null, `HOLD ${kind}:${key} — the grant was NOT consumed by the refusal`);
+    }
+    await setStops([['company', 'abiozen', 'hold']]);
+
+    // A caller cannot name its own agent/workflow: the scopes are constants.
+    ok(SUP.SCOPE_AGENT === 'inquiry-agent' && SUP.SCOPE_WORKFLOW === 'supervised-inquiry-draft',
+      'SCOPES: agent and workflow are module constants, not caller-supplied');
+
+    // ── RACE: OWNERSHIP CHANGES BETWEEN VALIDATION AND THE DRAFT ───────────
+    // The claim and the eligibility read are one transaction with the inquiry
+    // row FOR UPDATE, so a concurrent claim either lands before (and the path
+    // refuses) or waits (and the path has already decided). Either way the two
+    // decisions linearize; they never interleave.
+    await mkInq('SUP-RACE2', 'in_conversation', 'passed');
+    const gR2 = await SUP.grantSupervisedAccess(
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-RACE2', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+    const [pathResult] = await Promise.all([
+      SUP.runSupervised({ ...gR2, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-RACE2', action: 'prepare_draft', payload }, deps),
+      query(`UPDATE inquiries SET status='human_requested' WHERE id=$1`, ['SUP-RACE2']),
+    ]);
+    const finalOwn = (await query(`SELECT status FROM inquiries WHERE id=$1`, ['SUP-RACE2'])).rows[0].status;
+    const grantR2 = (await query(`SELECT consumed_at FROM inquiry_supervised_grants WHERE id=$1`, [gR2.id])).rows[0];
+    ok(finalOwn === 'human_requested', 'RACE/OWNERSHIP: the colleague\'s claim stands afterwards');
+    ok(pathResult.ok === true || pathResult.refused === 'human_owned',
+      `RACE/OWNERSHIP: the path either prepared before the claim or refused as human_owned — never both (${pathResult.ok ? 'prepared' : pathResult.refused})`);
+    ok(pathResult.ok ? grantR2.consumed_at !== null : grantR2.consumed_at === null,
+      'RACE/OWNERSHIP: the grant is consumed only if the run SUCCEEDED');
+
+    // ── RACE: REVOCATION LANDS DURING THE RUN ─────────────────────────────
+    await mkInq('SUP-RACE3', 'in_conversation', 'passed');
+    const gR3 = await SUP.grantSupervisedAccess(
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-RACE3', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+    const [res3] = await Promise.all([
+      SUP.runSupervised({ ...gR3, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-RACE3', action: 'prepare_draft', payload }, deps),
+      SUP.revokeSupervisedAccess({ id: gR3.id, revokedBy: 'naren@fixture.invalid' }, deps),
+    ]);
+    ok(res3.ok === true || res3.refused === 'grant_not_claimable',
+      `RACE/REVOKE: the run either completed before revocation or was refused (${res3.ok ? 'completed' : res3.refused})`);
+
+    // ── A FAILED PREPARATION IS NEVER A SUCCESS ───────────────────────────
+    await mkInq('SUP-FAIL', 'in_conversation', 'passed');
+    const gF = await SUP.grantSupervisedAccess(
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-FAIL', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+    const broken = await SUP.runSupervised(
+      { ...gF, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-FAIL', action: 'prepare_draft', payload },
+      { query, checkStopped: AUTONOMY.checkStopped, pool: { connect: async () => { throw new Error('connection refused'); } } });
+    ok(!broken.ok && broken.refused === 'preparation_failed',
+      `FAILURE: a broken preparation returns a refusal, not a success (${broken.refused})`);
+    ok((await query(`SELECT consumed_at FROM inquiry_supervised_grants WHERE id=$1`, [gF.id])).rows[0].consumed_at === null,
+      'FAILURE: and it did not consume the grant');
+
+    // ── AN UNKNOWN ACTION NEVER REACHES THE DATABASE ──────────────────────
+    const badAct = await SUP.runSupervised(
+      { id: 'x', nonce: 'y', companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-FAIL', action: 'send_quote', payload }, deps);
+    ok(badAct.refused === 'action_not_permitted', `ACTION: send_quote is refused at the door (${badAct.refused})`);
 
     // ── STOP ROWS UNTOUCHED, NOTHING SENT ──────────────────────────────────
     const finalStops = (await query(`SELECT scope_type, scope_key FROM autonomy_stops ORDER BY scope_type`)).rows;

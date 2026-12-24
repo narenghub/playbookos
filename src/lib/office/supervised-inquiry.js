@@ -45,6 +45,19 @@ const crypto = require('node:crypto');
 
 const ALLOWED_ACTIONS = Object.freeze(['read_inquiry', 'prepare_draft']);
 
+// CANONICAL SCOPES, DERIVED HERE — NEVER SUPPLIED BY A CALLER.
+// A caller that could name its own agent or workflow could name one that has no
+// stop against it, which is a bypass wearing a parameter's clothing. These are
+// constants in the module that owns the path.
+const SCOPE_AGENT = 'inquiry-agent';
+const SCOPE_WORKFLOW = 'supervised-inquiry-draft';
+
+// Every capability this path could conceivably touch, checked by name. The path
+// makes NO model call and NO dispatch, so llm.call and worker.execute are
+// belt-and-braces rather than load-bearing — but a future edit that introduces
+// one should find the stop already honoured rather than discover it in prod.
+const GUARDED_CAPABILITIES = Object.freeze(['email.send', 'whatsapp.send', 'llm.call', 'worker.execute']);
+
 const MIGRATION = `
   CREATE TABLE IF NOT EXISTS inquiry_supervised_grants (
     id            TEXT PRIMARY KEY,
@@ -166,60 +179,139 @@ async function claimSupervisedGrant(req, deps = {}) {
  *
  * It never sends, never releases a quote, never advances status.
  */
+/**
+ * Check every hold that applies, by name, with scopes this module derives.
+ * Returns a refusal object or null.
+ *
+ * ORDER: broadest first, so the reported reason is the broadest true one.
+ */
+async function holdsRefusing(q, checkStopped) {
+  const scoped = { query: q };
+  // A global stop means everything stops. matchStop lets read-only work PAST a
+  // global stop (measured), so this path refuses it here rather than changing
+  // shared policy other callers depend on.
+  const g = await checkStopped({ global: '*' }, { consequential: true, deps: scoped });
+  if (g && g.scope_type === 'global') return { refused: 'global_stop', detail: g.reason || 'a global stop is in force' };
+
+  // Agent and workflow, on the canonical keys above — not on anything a caller
+  // passed in.
+  const a = await checkStopped({ agent: SCOPE_AGENT }, { consequential: true, deps: scoped });
+  if (a && a.scope_type === 'agent') return { refused: 'agent_stop', scope: SCOPE_AGENT, detail: a.reason || 'stopped' };
+
+  const w = await checkStopped({ workflow: SCOPE_WORKFLOW }, { consequential: true, deps: scoped });
+  if (w && w.scope_type === 'workflow') return { refused: 'workflow_stop', scope: SCOPE_WORKFLOW, detail: w.reason || 'stopped' };
+
+  for (const cap of GUARDED_CAPABILITIES) {
+    const c = await checkStopped({ capability: cap }, { consequential: true, deps: scoped });
+    if (c) return { refused: 'capability_stop', capability: cap, detail: c.reason || 'stopped' };
+  }
+  return null;
+}
+
+/**
+ * The entry point. Read or prepare for ONE inquiry under ONE approval.
+ *
+ * ── LINEARIZATION, AND WHY A ROLLBACK MATTERS MORE THAN A BURNED GRANT ──────
+ *
+ * The claim and the eligibility read happen in ONE transaction, with the
+ * inquiry row taken FOR UPDATE. So a colleague cannot claim the thread between
+ * the grant being consumed and the draft being produced: their UPDATE waits on
+ * the row lock, and whichever lands first is the one everybody sees.
+ *
+ * If anything refuses after the claim — a hold appeared, ownership changed, the
+ * row vanished — the transaction ROLLS BACK, so the grant is NOT consumed. An
+ * earlier version burned the grant on a refusal, which is fail-closed but
+ * punishes the approver for a race they did not cause. A refusal now leaves the
+ * approval intact and retryable, and a SUCCESS is the only thing that spends it.
+ *
+ * Holds are checked twice: before the transaction (cheap, avoids taking a lock
+ * at all) and again inside it, after the claim, because a stop set in between
+ * must still win. A failed preparation NEVER returns a successful outcome.
+ */
 async function runSupervised(req, deps = {}) {
   const q = deps.query;
   const checkStopped = deps.checkStopped;
+  const pool = deps.pool;
   if (!q || !checkStopped) throw new Error('runSupervised requires query and checkStopped');
-
-  // 1. A global stop means everything stops, including this.
-  const globalStop = await checkStopped({ global: '*' }, { consequential: true, deps: { query: q } });
-  if (globalStop && globalStop.scope_type === 'global') {
-    return { refused: 'global_stop', detail: globalStop.reason || 'a global stop is in force' };
+  if (!pool) throw new Error('runSupervised requires a pool: the claim and the eligibility read must be one transaction');
+  if (!ALLOWED_ACTIONS.includes(req && req.action)) {
+    return { refused: 'action_not_permitted', detail: `this path prepares; permitted actions are ${ALLOWED_ACTIONS.join(', ')}` };
   }
 
-  // 2. Transport capabilities, asked for by name. A grant never unlocks these.
-  for (const cap of ['email.send', 'whatsapp.send']) {
-    const s = await checkStopped({ capability: cap }, { consequential: true, deps: { query: q } });
-    if (s) return { refused: 'capability_stop', capability: cap, detail: s.reason || 'stopped' };
+  // Cheap pre-check, so an obviously stopped call never takes a row lock.
+  const pre = await holdsRefusing(q, checkStopped);
+  if (pre) return pre;
+
+  // connect() INSIDE the try: a connection failure is a refusal like any other.
+  // It sat outside, and the test that broke the pool got an exception instead
+  // of a refusal — which is still not a false success, but it is not clean
+  // either, and a caller should never have to catch to stay safe.
+  let client;
+  try {
+    client = await pool.connect();
+    await client.query('BEGIN');
+    const tq = (sql, params) => client.query(sql, params);
+
+    const claimed = await claimSupervisedGrant(req, { query: tq });
+    if (!claimed) {
+      await client.query('ROLLBACK');
+      return { refused: 'grant_not_claimable', detail: 'no live, unconsumed, matching grant' };
+    }
+
+    // A stop set between the pre-check and here must still win. Re-read inside
+    // the transaction, and roll back rather than burn the approval.
+    const mid = await holdsRefusing(tq, checkStopped);
+    if (mid) {
+      await client.query('ROLLBACK');
+      return { ...mid, note: 'a hold was in force at claim time; the grant was not consumed' };
+    }
+
+    // FOR UPDATE: ownership cannot change between this read and the draft.
+    const row = (await tq(
+      `SELECT id, status, kyb_status, buyer_email, molecule_name
+         FROM inquiries WHERE id = $1 FOR UPDATE`, [claimed.inquiry_id])).rows[0];
+
+    if (!row) {
+      await client.query('ROLLBACK');
+      return { refused: 'inquiry_missing', detail: 'the approved inquiry does not exist; the grant was not consumed' };
+    }
+    if (row.status === 'human_requested') {
+      await client.query('ROLLBACK');
+      return { refused: 'human_owned', detail: 'a colleague owns this thread; the grant was not consumed' };
+    }
+
+    const result = claimed.action === 'read_inquiry'
+      ? { ok: true, action: 'read_inquiry', grant: claimed.id, inquiry: row.id, status: row.status, kyb_status: row.kyb_status, sent: false }
+      : {
+        ok: true, action: 'prepare_draft', grant: claimed.id, inquiry: row.id, sent: false,
+        draft: {
+          to: row.buyer_email, molecule: row.molecule_name,
+          state: 'draft', released: false,
+          kyb_settled: row.kyb_status === 'passed',
+          note: row.kyb_status === 'passed'
+            ? 'KYB settled; a human may review and release this draft.'
+            : 'KYB unresolved: prepared for review only, and not releasable until KYB is settled.',
+        },
+      };
+
+    // Only a success spends the approval.
+    await client.query('COMMIT');
+    return result;
+  } catch (e) {
+    if (client) { try { await client.query('ROLLBACK'); } catch { /* going away anyway */ } }
+    // A failure is a refusal, never a successful outcome with an error attached.
+    return { refused: 'preparation_failed', detail: e.message };
+  } finally {
+    if (client) client.release();
   }
-
-  // 3. The claim. Null means refused, for any of the bound reasons.
-  const claimed = await claimSupervisedGrant(req, { query: q });
-  if (!claimed) return { refused: 'grant_not_claimable', detail: 'no live, unconsumed, matching grant' };
-
-  // 4. Eligibility on the row as it is NOW, not as the approval imagined it.
-  const row = (await q(
-    `SELECT id, status, kyb_status, buyer_email, molecule_name FROM inquiries WHERE id = $1`,
-    [claimed.inquiry_id])).rows[0];
-  if (!row) return { refused: 'inquiry_missing', grant: claimed.id };
-  if (row.status === 'human_requested') {
-    return { refused: 'human_owned', grant: claimed.id, detail: 'a colleague owns this thread' };
-  }
-
-  if (claimed.action === 'read_inquiry') {
-    return {
-      ok: true, action: 'read_inquiry', grant: claimed.id, inquiry: row.id,
-      status: row.status, kyb_status: row.kyb_status,
-    };
-  }
-
-  // prepare_draft: a draft, and nothing that looks like a sent thing.
-  return {
-    ok: true, action: 'prepare_draft', grant: claimed.id, inquiry: row.id,
-    draft: {
-      to: row.buyer_email, molecule: row.molecule_name,
-      state: 'draft', released: false,
-      kyb_settled: row.kyb_status === 'passed',
-      note: row.kyb_status === 'passed'
-        ? 'KYB settled; a human may review and release this draft.'
-        : 'KYB unresolved: prepared for review only, and not releasable until KYB is settled.',
-    },
-    sent: false,
-  };
 }
 
 module.exports = {
   ALLOWED_ACTIONS,
+  SCOPE_AGENT,
+  SCOPE_WORKFLOW,
+  GUARDED_CAPABILITIES,
+  holdsRefusing,
   migrateSupervisedGrants,
   payloadHash,
   grantSupervisedAccess,
