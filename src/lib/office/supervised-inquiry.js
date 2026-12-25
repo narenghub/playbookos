@@ -52,11 +52,34 @@ const ALLOWED_ACTIONS = Object.freeze(['read_inquiry', 'prepare_draft']);
 const SCOPE_AGENT = 'inquiry-agent';
 const SCOPE_WORKFLOW = 'supervised-inquiry-draft';
 
-// Every capability this path could conceivably touch, checked by name. The path
-// makes NO model call and NO dispatch, so llm.call and worker.execute are
-// belt-and-braces rather than load-bearing — but a future edit that introduces
-// one should find the stop already honoured rather than discover it in prod.
-const GUARDED_CAPABILITIES = Object.freeze(['email.send', 'whatsapp.send', 'llm.call', 'worker.execute']);
+// ── CAPABILITIES THIS PATH CHECKS, AND THE TWO IT DELIBERATELY DOES NOT ─────
+//
+// OPTION B, approved 2026-12-24. email.send and whatsapp.send are NOT checked
+// here, because this path CANNOT DISPATCH: it has no mailer import, no
+// whatsapp import, and no transport call of any kind — asserted below and in
+// scripts/check-supervised-inquiry-db.js, which fails if one ever appears.
+//
+// Checking them here blocked a draft-only path with a rule about sending, and
+// measurement is what settled it: under the holds production actually has, the
+// path refused with capability_stop:email.send. The only way to use it would
+// have been to turn the email stop OFF — removing the protection for the whole
+// system in order to write a draft.
+//
+// NOTHING IS WEAKENED. The stops stay ON and transport is still refused where
+// transport happens: src/lib/mailer.js takes `capability = 'email.send'` and
+// checks it "before the provider call ... so every path is covered and a path
+// added tomorrow is covered by default", and src/lib/whatsapp.js does the same
+// with 'whatsapp.send'. The guard lives at the dispatch boundary, which is the
+// only place it can be enforced for every caller rather than one.
+//
+// STILL CHECKED, and load-bearing: global, agent, workflow (above), plus the
+// two capabilities a future edit here could plausibly reach.
+const GUARDED_CAPABILITIES = Object.freeze(['llm.call', 'worker.execute']);
+
+// The dispatch capabilities this path is PROVED unable to use. Named so the
+// test can assert they are absent from the module, rather than trusting a
+// comment that says so.
+const UNREACHABLE_CAPABILITIES = Object.freeze(['email.send', 'whatsapp.send']);
 
 const MIGRATION = `
   CREATE TABLE IF NOT EXISTS inquiry_supervised_grants (
@@ -311,6 +334,7 @@ module.exports = {
   SCOPE_AGENT,
   SCOPE_WORKFLOW,
   GUARDED_CAPABILITIES,
+  UNREACHABLE_CAPABILITIES,
   holdsRefusing,
   migrateSupervisedGrants,
   payloadHash,

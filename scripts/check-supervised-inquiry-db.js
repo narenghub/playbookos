@@ -78,12 +78,46 @@ const OBJ_OTHER = 'obj-supervised-other';
     await mkInq('SUP-1', 'in_conversation', 'passed');
     const g1 = await SUP.grantSupervisedAccess(
       { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-1', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
-    const capRefused = await SUP.runSupervised(
+    // ── OPTION B: THE PATH IS INCAPABLE OF DISPATCH, PROVED FROM SOURCE ─────
+    const srcPath = require.resolve('../src/lib/office/supervised-inquiry');
+    const src = require('node:fs').readFileSync(srcPath, 'utf8');
+    for (const forbidden of ["require('../mailer')", "require('../whatsapp')", 'sendEmail', 'sendWhatsApp', 'sendEmailDetailed']) {
+      ok(!src.includes(forbidden),
+        `INCAPABLE OF DISPATCH: the module contains no ${forbidden} — it cannot send, which is why it need not check sending`);
+    }
+    ok(!SUP.GUARDED_CAPABILITIES.includes('email.send') && !SUP.GUARDED_CAPABILITIES.includes('whatsapp.send'),
+      'OPTION B: the dispatch capabilities are not in this path\'s checked set');
+    ok(SUP.UNREACHABLE_CAPABILITIES.includes('email.send') && SUP.UNREACHABLE_CAPABILITIES.includes('whatsapp.send'),
+      'OPTION B: and they are named as unreachable, so the omission is deliberate and testable');
+    ok(SUP.GUARDED_CAPABILITIES.includes('llm.call') && SUP.GUARDED_CAPABILITIES.includes('worker.execute'),
+      'OPTION B: llm.call and worker.execute are STILL checked');
+
+    // Under the holds production actually has, the draft path now WORKS.
+    const underProd = await SUP.runSupervised(
       { ...g1, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-1', action: 'prepare_draft', payload }, deps);
-    ok(capRefused.refused === 'capability_stop',
-      `CAPABILITY: a live email.send stop refuses the path even WITH a valid grant (${JSON.stringify(capRefused).slice(0, 110)})`);
+    ok(underProd.ok === true,
+      `PRODUCTION HOLDS + OPTION B: draft-only RUNS under company:abiozen + email.send + whatsapp.send (${underProd.action})`);
+    ok(underProd.sent === false && underProd.draft.released === false,
+      'PRODUCTION HOLDS + OPTION B: and what it produced is a draft — not sent, not released');
+
+    // ── A SEND STILL FAILS AT THE PROVIDER BOUNDARY, STOPS UNCHANGED ────────
+    // The same stop rows, asked the way the mailer asks. This is the guarantee
+    // Option B relies on, so it is asserted rather than assumed.
+    const mailGate = await AUTONOMY.checkStopped({ capability: 'email.send' }, { consequential: true, deps: { query } });
+    ok(!!mailGate && mailGate.scope_type === 'capability',
+      `TRANSPORT: email.send is STILL stopped at the dispatch boundary (${mailGate && mailGate.scope_key})`);
+    const waGate = await AUTONOMY.checkStopped({ capability: 'whatsapp.send' }, { consequential: true, deps: { query } });
+    ok(!!waGate && waGate.scope_type === 'capability',
+      `TRANSPORT: whatsapp.send is STILL stopped at the dispatch boundary (${waGate && waGate.scope_key})`);
+
+    // ── AN UNRELATED JOB STILL CANNOT RUN ───────────────────────────────────
+    const unrelated = await AUTONOMY.checkStopped(
+      AUTONOMY.scopesForCron('hourly-45-inquiry-poll'), { consequential: true, deps: { query } });
+    ok(!!unrelated,
+      `UNRELATED JOB: hourly-45-inquiry-poll is still stopped (${unrelated && unrelated.scope_type}:${unrelated && unrelated.scope_key}) — Option B freed ONE path, not the office`);
+
     const unconsumed = (await query(`SELECT consumed_at FROM inquiry_supervised_grants WHERE id=$1`, [g1.id])).rows[0];
-    ok(unconsumed.consumed_at === null, 'CAPABILITY: the grant was NOT consumed by a refused run');
+    ok(unconsumed.consumed_at !== null, 'the grant WAS consumed by the successful run — only success spends it');
 
     // From here the capability stops are lifted IN THE FIXTURE ONLY, so the
     // grant mechanics themselves can be exercised. Production keeps them.
@@ -98,19 +132,22 @@ const OBJ_OTHER = 'obj-supervised-other';
     await setStops([['company', 'abiozen', 'hold']]);
 
     // ── THE COMPANY HOLD DOES NOT BLOCK READ/PREPARE, BY EXISTING DESIGN ───
+    await mkInq('SUP-1B', 'in_conversation', 'passed');
+    const g1b = await SUP.grantSupervisedAccess(
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-1B', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
     const under = await SUP.runSupervised(
-      { ...g1, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-1', action: 'prepare_draft', payload }, deps);
+      { ...g1b, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-1B', action: 'prepare_draft', payload }, deps);
     ok(under.ok === true, `COMPANY HOLD: read/prepare proceeds under the hold (${under.action})`);
     ok(under.draft && under.draft.state === 'draft' && under.draft.released === false && under.sent === false,
       'the result is a DRAFT, not released, not sent');
-    ok((await query(`SELECT COUNT(*)::int n FROM inquiry_quotes WHERE inquiry_id=$1`, ['SUP-1'])).rows[0].n === 0,
+    ok((await query(`SELECT COUNT(*)::int n FROM inquiry_quotes WHERE inquiry_id=$1`, ['SUP-1B'])).rows[0].n === 0,
       'no quote row was created — preparing is not quoting');
-    ok((await query(`SELECT status FROM inquiries WHERE id=$1`, ['SUP-1'])).rows[0].status === 'in_conversation',
+    ok((await query(`SELECT status FROM inquiries WHERE id=$1`, ['SUP-1B'])).rows[0].status === 'in_conversation',
       'the inquiry status was not advanced');
 
     // ── ONE USE ────────────────────────────────────────────────────────────
     const second = await SUP.runSupervised(
-      { ...g1, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-1', action: 'prepare_draft', payload }, deps);
+      { ...g1b, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-1B', action: 'prepare_draft', payload }, deps);
     ok(second.refused === 'grant_not_claimable', 'ONE-USE: the same grant cannot be used twice');
 
     // ── CONCURRENCY: TWO CALLERS, ONE GRANT ────────────────────────────────
@@ -190,7 +227,6 @@ const OBJ_OTHER = 'obj-supervised-other';
     // ── EVERY HOLD KIND, INDEPENDENTLY ─────────────────────────────────────
     // Each is set ALONE, so a pass cannot be another stop's doing.
     for (const [kind, key] of [
-      ['capability', 'email.send'], ['capability', 'whatsapp.send'],
       ['capability', 'llm.call'], ['capability', 'worker.execute'],
       ['agent', SUP.SCOPE_AGENT], ['workflow', SUP.SCOPE_WORKFLOW],
       ['global', '*'],
@@ -268,12 +304,11 @@ const OBJ_OTHER = 'obj-supervised-other';
     await setStops(HOLDS);
     const prodShaped = await SUP.runSupervised(
       { ...gProd, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-PROD', action: 'prepare_draft', payload }, deps);
-    ok(prodShaped.ok !== true,
-      `PRODUCTION-SHAPED HOLDS: the supervised path REFUSES under the holds production has today (${prodShaped.refused}${prodShaped.capability ? ':' + prodShaped.capability : ''})`);
-    ok(prodShaped.refused === 'capability_stop' && prodShaped.capability === 'email.send',
-      'PRODUCTION-SHAPED HOLDS: the refusal is capability:email.send — so a live pilot CANNOT run while that stop stands');
-    ok((await query(`SELECT consumed_at FROM inquiry_supervised_grants WHERE id=$1`, [gProd.id])).rows[0].consumed_at === null,
-      'PRODUCTION-SHAPED HOLDS: fail-closed, and the approval is left intact for later');
+    ok(prodShaped.ok === true,
+      `PRODUCTION-SHAPED HOLDS: with Option B the draft path RUNS under all three holds (${prodShaped.action})`);
+    ok(prodShaped.sent === false, 'PRODUCTION-SHAPED HOLDS: and still sends nothing');
+    const stillStopped = await AUTONOMY.checkStopped({ capability: 'email.send' }, { consequential: true, deps: { query } });
+    ok(!!stillStopped, 'PRODUCTION-SHAPED HOLDS: email.send remains stopped throughout — the draft ran BESIDE the stop, not instead of it');
     await setStops([['company', 'abiozen', 'hold']]);
 
     // ── STOP ROWS UNTOUCHED, NOTHING SENT ──────────────────────────────────
