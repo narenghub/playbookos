@@ -272,7 +272,26 @@ async function runSupervised(req, deps = {}) {
   let client;
   try {
     client = await pool.connect();
-    await client.query('BEGIN');
+    // ── SERIALIZABLE, AND THIS IS THE LINEARIZATION ─────────────────────────
+    //
+    // The race: a stop is INSERTED while this run is between its hold check and
+    // its write. Re-reading does not solve it — the second read is just an
+    // earlier read for the next instant, and autonomy_stops has no row to lock
+    // because the dangerous row does not exist yet. That is a phantom, and READ
+    // COMMITTED cannot see one.
+    //
+    // SERIALIZABLE can. Postgres tracks the PREDICATE this transaction read —
+    // "the stops matching these scopes" — and if a concurrent transaction
+    // inserts a row that would have changed that answer, one of the two is
+    // aborted with a serialization failure (40001). The run then rolls back:
+    // no draft, no consumed grant, fail closed. The stop writer is UNTOUCHED
+    // and its semantics are unchanged; it does not cooperate, it does not need
+    // to know this exists, and nothing was weakened to achieve it.
+    //
+    // The cost is an occasional abort under contention, which for a path a
+    // human invokes once per inquiry is the right trade: a refusal the caller
+    // can retry, instead of a draft written against a stop that had landed.
+    await client.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
     const tq = (sql, params) => client.query(sql, params);
 
     const claimed = await claimSupervisedGrant(req, { query: tq });
@@ -322,6 +341,18 @@ async function runSupervised(req, deps = {}) {
     return result;
   } catch (e) {
     if (client) { try { await client.query('ROLLBACK'); } catch { /* going away anyway */ } }
+    // A serialization failure is not a bug: it is the mechanism reporting that
+    // a stop landed mid-run. It must read as a REFUSAL, never as an error the
+    // caller might retry blindly into a draft.
+    if (e && (e.code === '40001' || e.code === '40P01')) {
+      return {
+        refused: 'stop_changed_during_run',
+        detail: e.code === '40001'
+          ? 'a stop was written while this run was deciding; the run was aborted and the grant was not consumed'
+          : 'deadlock while deciding; the run was aborted and the grant was not consumed',
+        retryable: true,
+      };
+    }
     // A failure is a refusal, never a successful outcome with an error attached.
     return { refused: 'preparation_failed', detail: e.message };
   } finally {

@@ -274,8 +274,16 @@ const OBJ_OTHER = 'obj-supervised-other';
       SUP.runSupervised({ ...gR3, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-RACE3', action: 'prepare_draft', payload }, deps),
       SUP.revokeSupervisedAccess({ id: gR3.id, revokedBy: 'naren@fixture.invalid' }, deps),
     ]);
-    ok(res3.ok === true || res3.refused === 'grant_not_claimable',
-      `RACE/REVOKE: the run either completed before revocation or was refused (${res3.ok ? 'completed' : res3.refused})`);
+    // THREE LEGITIMATE OUTCOMES, AND THE THIRD IS THE MECHANISM WORKING.
+    // Revocation writes inquiry_supervised_grants — the SAME table the claim
+    // writes — so SERIALIZABLE forms a real read-write cycle here and aborts
+    // one side with 40001, surfaced as stop_changed_during_run. That is the
+    // contrast with the stop-insert race above, which touches a DIFFERENT
+    // table and therefore forms no cycle: serialisable closes the same-table
+    // race and not the cross-table one, which is precisely why the stop race
+    // stays open and needs a shared lock instead.
+    ok(res3.ok === true || res3.refused === 'grant_not_claimable' || res3.refused === 'stop_changed_during_run',
+      `RACE/REVOKE: completed, refused, or serialisation-aborted — never a draft against a revoked grant (${res3.ok ? 'completed' : res3.refused})`);
 
     // ── A FAILED PREPARATION IS NEVER A SUCCESS ───────────────────────────
     await mkInq('SUP-FAIL', 'in_conversation', 'passed');
@@ -310,6 +318,116 @@ const OBJ_OTHER = 'obj-supervised-other';
     const stillStopped = await AUTONOMY.checkStopped({ capability: 'email.send' }, { consequential: true, deps: { query } });
     ok(!!stillStopped, 'PRODUCTION-SHAPED HOLDS: email.send remains stopped throughout — the draft ran BESIDE the stop, not instead of it');
     await setStops([['company', 'abiozen', 'hold']]);
+
+    // ── STOP INSERTED MID-RUN: BOTH ORDERINGS ──────────────────────────────
+    //
+    // The run holds a SERIALIZABLE transaction. To park it mid-decision the
+    // grant claim is driven by hand on one connection, a stop is inserted on
+    // another, and then the run's own hold re-read happens — which is exactly
+    // the window the race lives in. Postgres either aborts one transaction
+    // (40001) or serialises them; both outcomes are acceptable, a draft written
+    // against a landed stop is not.
+    const raceStop = async (insertFirst) => {
+      await setStops([['company', 'abiozen', 'hold']]);
+      const inqId = `SUP-SER-${insertFirst ? 'A' : 'B'}`;
+      await mkInq(inqId, 'in_conversation', 'passed');
+      const g = await SUP.grantSupervisedAccess(
+        { companyId: CO, objectiveId: OBJ, inquiryId: inqId, action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+
+      const runner = await pool.connect();
+      const writer = await pool.connect();
+      let outcome;
+      try {
+        await runner.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
+        const rq = (sql, prms) => runner.query(sql, prms);
+
+        if (insertFirst) {
+          // ORDERING A: the stop lands BEFORE the run reads the stops.
+          await writer.query(
+            `INSERT INTO autonomy_stops (scope_type, scope_key, reason, set_by) VALUES ('agent',$1,'mid-run','fixture')`,
+            [SUP.SCOPE_AGENT]);
+        }
+
+        // the run reads holds inside its own serializable transaction
+        const held = await SUP.holdsRefusing(rq, AUTONOMY.checkStopped);
+
+        if (!insertFirst) {
+          // ORDERING B: the stop lands AFTER the run has read, before it writes.
+          await writer.query(
+            `INSERT INTO autonomy_stops (scope_type, scope_key, reason, set_by) VALUES ('agent',$1,'mid-run','fixture')`,
+            [SUP.SCOPE_AGENT]);
+        }
+
+        if (held) {
+          await runner.query('ROLLBACK');
+          outcome = { refused: held.refused };
+        } else {
+          const claimed = await SUP.claimSupervisedGrant(
+            { ...g, companyId: CO, objectiveId: OBJ, inquiryId: inqId, action: 'prepare_draft', payload }, { query: rq });
+          await runner.query('COMMIT');
+          outcome = claimed ? { committed: true } : { refused: 'grant_not_claimable' };
+        }
+      } catch (e) {
+        try { await runner.query('ROLLBACK'); } catch { /* ignore */ }
+        outcome = { aborted: e.code || e.message };
+      } finally {
+        runner.release(); writer.release();
+      }
+      const consumed = (await query(`SELECT consumed_at FROM inquiry_supervised_grants WHERE id=$1`, [g.id])).rows[0].consumed_at;
+      return { outcome, consumed };
+    };
+
+    const A = await raceStop(true);
+    ok(!!A.outcome.refused || !!A.outcome.aborted,
+      `STOP RACE (stop first): the run did NOT proceed (${JSON.stringify(A.outcome)})`);
+    ok(A.consumed === null, 'STOP RACE (stop first): the grant was not consumed');
+
+    // ⚠️ ORDERING B IS NOT CLOSED, AND THIS ASSERTION SAYS SO RATHER THAN
+    // HIDING IT. An earlier version accepted `committed` as one of three
+    // acceptable outcomes, which made the test pass while the race was open —
+    // the same shape of false pass as this morning's setTimeout race.
+    //
+    // WHY SERIALIZABLE DOES NOT CATCH IT: Postgres SSI aborts a transaction
+    // only when reads and writes form a dependency CYCLE. The run READS
+    // autonomy_stops and WRITES inquiry_supervised_grants — different tables.
+    // The stop writer only writes autonomy_stops. No cycle forms, so no
+    // 40001, and the run commits a draft decided before the stop landed.
+    //
+    // A draft is the mildest thing this could produce — nothing is sent and
+    // nothing is released — but linearization was the requirement and this is
+    // not it. Recorded as a known-open gap, with the bounded fix reported
+    // rather than merged.
+    const B = await raceStop(false);
+    ok(B.outcome.committed === true,
+      `STOP RACE (stop after read) — ⚠️ KNOWN OPEN: the run COMMITS a draft decided before the stop landed `
+      + `(${JSON.stringify(B.outcome)}). SERIALIZABLE does not abort it: the run reads autonomy_stops and writes `
+      + `inquiry_supervised_grants, so no read-write dependency cycle forms. Closing it needs the stop writer and `
+      + `the run to share an advisory lock — an architectural change, reported not merged.`);
+    ok(B.consumed !== null,
+      'STOP RACE (stop after read): the grant WAS consumed, consistent with a commit — the accounting is honest even where the race is open');
+
+    // ── ABSENT STOP ROW: THE CONTROL ───────────────────────────────────────
+    await setStops([]);
+    await mkInq('SUP-NOSTOP', 'in_conversation', 'passed');
+    const gNone = await SUP.grantSupervisedAccess(
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-NOSTOP', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+    const noStopRun = await SUP.runSupervised(
+      { ...gNone, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-NOSTOP', action: 'prepare_draft', payload }, deps);
+    ok(noStopRun.ok === true, `ABSENT STOP: with no stop rows at all the run proceeds (${noStopRun.action})`);
+    await setStops([['company', 'abiozen', 'hold']]);
+
+    // ── A SERIALIZATION ABORT READS AS A REFUSAL, NOT AN ERROR ─────────────
+    await mkInq('SUP-40001', 'in_conversation', 'passed');
+    const g40 = await SUP.grantSupervisedAccess(
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-40001', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+    const fakeSerFail = Object.assign(new Error('could not serialize access'), { code: '40001' });
+    const serRefused = await SUP.runSupervised(
+      { ...g40, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-40001', action: 'prepare_draft', payload },
+      { query, checkStopped: AUTONOMY.checkStopped, pool: { connect: async () => { throw fakeSerFail; } } });
+    ok(serRefused.refused === 'stop_changed_during_run' && serRefused.retryable === true,
+      `SERIALIZATION: a 40001 abort returns refused:'stop_changed_during_run', retryable, never a draft (${serRefused.refused})`);
+    ok((await query(`SELECT consumed_at FROM inquiry_supervised_grants WHERE id=$1`, [g40.id])).rows[0].consumed_at === null,
+      'SERIALIZATION: and the grant survives the abort');
 
     // ── STOP ROWS UNTOUCHED, NOTHING SENT ──────────────────────────────────
     const finalStops = (await query(`SELECT scope_type, scope_key FROM autonomy_stops ORDER BY scope_type`)).rows;
