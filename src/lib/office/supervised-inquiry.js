@@ -91,7 +91,9 @@ const MIGRATION = `
     inquiry_id    TEXT NOT NULL,
     action        TEXT NOT NULL,
     payload_hash  TEXT NOT NULL,
-    granted_by    TEXT NOT NULL,
+    granted_by    TEXT NOT NULL,          -- the requester; kept as-is so old rows still read
+    approved_by   TEXT,                   -- a DIFFERENT human; NULL = proposed, not yet approved
+    approved_at   TIMESTAMPTZ,
     granted_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     expires_at    TIMESTAMPTZ NOT NULL,
     consumed_at   TIMESTAMPTZ,
@@ -124,12 +126,17 @@ function payloadHash(payload) {
 async function grantSupervisedAccess(spec, deps = {}) {
   const q = deps.query;
   if (!q) throw new Error('grantSupervisedAccess requires an injected query');
-  const { companyId, objectiveId, inquiryId, action, payload, grantedBy, ttlMinutes = 30 } = spec;
+  const { companyId, objectiveId, inquiryId, action, payload, grantedBy, approvedBy, ttlMinutes = 30 } = spec;
 
   if (!companyId) throw new Error('a grant with no company cannot be scoped');
   if (!objectiveId) throw new Error('a grant with no objective has no mandate behind it');
   if (!inquiryId) throw new Error('a grant with no inquiry is not single-record');
   if (!grantedBy) throw new Error('a grant with no authorizing human has no authority behind it');
+  // Two humans, not one. A single person proposing and approving their own grant is
+  // the same person twice, whatever the column says — so the comparison is on the
+  // identity, normalised, and it is made here rather than trusted from a caller.
+  const sameHuman = approvedBy && String(approvedBy).trim().toLowerCase() === String(grantedBy).trim().toLowerCase();
+  if (sameHuman) throw new Error('the approver must be a different human from the requester');
   if (!ALLOWED_ACTIONS.includes(action)) {
     throw new Error(`action must be one of ${ALLOWED_ACTIONS.join(', ')} — this path prepares, it does not send`);
   }
@@ -139,10 +146,46 @@ async function grantSupervisedAccess(spec, deps = {}) {
   const hash = payloadHash(payload || {});
   await q(
     `INSERT INTO inquiry_supervised_grants
-       (id, nonce, company_id, objective_id, inquiry_id, action, payload_hash, granted_by, expires_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8, NOW() + ($9 || ' minutes')::interval)`,
-    [id, nonce, companyId, objectiveId, inquiryId, action, hash, grantedBy, String(ttlMinutes)]);
-  return { id, nonce, payloadHash: hash, action, inquiryId };
+       (id, nonce, company_id, objective_id, inquiry_id, action, payload_hash, granted_by,
+        approved_by, approved_at, expires_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,
+             CASE WHEN $9::text IS NULL THEN NULL ELSE NOW() END,
+             NOW() + ($10 || ' minutes')::interval)`,
+    [id, nonce, companyId, objectiveId, inquiryId, action, hash, grantedBy,
+     approvedBy || null, String(ttlMinutes)]);
+  return { id, nonce, payloadHash: hash, action, inquiryId, approved: !!approvedBy };
+}
+
+/**
+ * The second human. Refuses to approve one's own proposal, refuses to approve twice,
+ * and refuses anything revoked or expired — in ONE conditional UPDATE, so two
+ * approvers racing cannot both win.
+ */
+async function approveSupervisedAccess({ id, approvedBy }, deps = {}) {
+  const q = deps.query;
+  if (!q) throw new Error('approveSupervisedAccess requires an injected query');
+  if (!approvedBy) throw new Error('an approval with no human behind it approves nothing');
+  const r = await q(
+    `UPDATE inquiry_supervised_grants
+        SET approved_by = $2, approved_at = NOW()
+      WHERE id = $1
+        AND approved_by IS NULL
+        AND revoked_at IS NULL
+        AND expires_at > NOW()
+        AND lower(btrim(granted_by)) <> lower(btrim($2))
+      RETURNING id, granted_by, approved_by`,
+    [id, approvedBy]);
+  if (r.rowCount === 1) return { ok: true, grant: r.rows[0] };
+  // Say which of the four it was, without a second query racing the first.
+  const cur = await q(
+    `SELECT granted_by, approved_by, revoked_at, expires_at <= NOW() AS expired
+       FROM inquiry_supervised_grants WHERE id = $1`, [id]);
+  const row = cur.rows[0];
+  if (!row) return { ok: false, refused: 'no_such_grant' };
+  if (row.revoked_at) return { ok: false, refused: 'revoked' };
+  if (row.expired) return { ok: false, refused: 'expired' };
+  if (row.approved_by) return { ok: false, refused: 'already_approved' };
+  return { ok: false, refused: 'self_approval', detail: 'the requester cannot approve their own grant' };
 }
 
 async function revokeSupervisedAccess({ id, revokedBy }, deps = {}) {
@@ -184,7 +227,10 @@ async function claimSupervisedGrant(req, deps = {}) {
         AND consumed_at IS NULL
         AND revoked_at IS NULL
         AND expires_at > NOW()
-      RETURNING id, company_id, objective_id, inquiry_id, action, granted_by, consumed_at`,
+        -- the two-party rule, enforced HERE and not only at the route: an
+        -- unapproved proposal is not a grant, so it can never be claimed.
+        AND approved_by IS NOT NULL
+      RETURNING id, company_id, objective_id, inquiry_id, action, granted_by, approved_by, consumed_at`,
     [id, nonce, companyId, objectiveId, inquiryId, action, payloadHash(payload || {}), runId || null]);
   return r.rowCount === 1 ? r.rows[0] : null;
 }
@@ -209,7 +255,23 @@ async function claimSupervisedGrant(req, deps = {}) {
  *
  * ORDER: broadest first, so the reported reason is the broadest true one.
  */
-async function holdsRefusing(q, checkStopped) {
+/**
+ * The company hold was MISSING from this list until 2026-12-25, and the tests
+ * could not see it: the fixtures held `company:abiozen` while the grant's
+ * company was a UUID, so nothing could have matched even if it had been
+ * checked. A route test that held the grant's OWN company found it.
+ *
+ * The slug is read from the companies table by the grant's company_id, never
+ * taken from the caller — same reason resolveCompanyContext({runId}) has no
+ * company parameter.
+ */
+async function companySlugFor(q, companyId) {
+  if (!companyId) return null;
+  const r = await q(`SELECT slug FROM companies WHERE id = $1`, [companyId]);
+  return r.rows[0] ? r.rows[0].slug : null;
+}
+
+async function holdsRefusing(q, checkStopped, companyId) {
   const scoped = { query: q };
   // A global stop means everything stops. matchStop lets read-only work PAST a
   // global stop (measured), so this path refuses it here rather than changing
@@ -224,6 +286,21 @@ async function holdsRefusing(q, checkStopped) {
 
   const w = await checkStopped({ workflow: SCOPE_WORKFLOW }, { consequential: true, deps: scoped });
   if (w && w.scope_type === 'workflow') return { refused: 'workflow_stop', scope: SCOPE_WORKFLOW, detail: w.reason || 'stopped' };
+
+  // The company that owns this grant. A hold on it stops this path like any
+  // other work for that company; this is not a read-only exemption.
+  const slug = await companySlugFor(q, companyId);
+  if (slug) {
+    const c = await checkStopped({ company: slug }, { consequential: true, deps: scoped });
+    if (c && c.scope_type === 'company') {
+      return { refused: 'company_stop', scope: slug, detail: c.reason || 'this company is on hold' };
+    }
+  }
+  // A company_id with no companies row is not a reason to proceed: it is a
+  // grant whose tenancy cannot be established.
+  if (companyId && !slug) {
+    return { refused: 'company_unknown', detail: 'the grant names a company that does not exist' };
+  }
 
   for (const cap of GUARDED_CAPABILITIES) {
     const c = await checkStopped({ capability: cap }, { consequential: true, deps: scoped });
@@ -263,7 +340,7 @@ async function runSupervised(req, deps = {}) {
   }
 
   // Cheap pre-check, so an obviously stopped call never takes a row lock.
-  const pre = await holdsRefusing(q, checkStopped);
+  const pre = await holdsRefusing(q, checkStopped, req.companyId);
   if (pre) return pre;
 
   // connect() INSIDE the try: a connection failure is a refusal like any other.
@@ -312,7 +389,10 @@ async function runSupervised(req, deps = {}) {
 
     // A stop set between the pre-check and here must still win. Re-read inside
     // the transaction, and roll back rather than burn the approval.
-    const mid = await holdsRefusing(tq, checkStopped);
+    // The claimed row's company, not the request's: the claim predicate already
+    // matched them, but reading it from the row is what makes the tenancy
+    // authoritative rather than asserted.
+    const mid = await holdsRefusing(tq, checkStopped, claimed.company_id);
     if (mid) {
       await client.query('ROLLBACK');
       return { ...mid, note: 'a hold was in force at claim time; the grant was not consumed' };
@@ -374,6 +454,7 @@ async function runSupervised(req, deps = {}) {
 
 module.exports = {
   ALLOWED_ACTIONS,
+  approveSupervisedAccess,
   SCOPE_AGENT,
   SCOPE_WORKFLOW,
   GUARDED_CAPABILITIES,

@@ -49,6 +49,14 @@ const OBJ_OTHER = 'obj-supervised-other';
     await SUP.migrateSupervisedGrants(query);
     ok(true, 'the grant table migrates');
 
+    // Real companies rows. Without them a grant's company_id resolves to no
+    // slug, and the path now refuses as company_unknown — a grant whose
+    // tenancy cannot be established is not a grant.
+    for (const [id, slug, name] of [[CO, 'fixture-co', 'Fixture Co'], [CO_OTHER, 'other-fixture-co', 'Other Fixture Co']]) {
+      await query(`INSERT INTO companies (id, slug, display_name) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
+        [id, slug, name]);
+    }
+
     const mkInq = async (id, status, kyb) => query(
       `INSERT INTO inquiries (id, molecule_name, buyer_name, buyer_email, status, kyb_status)
        VALUES ($1,'FIXTURE-ONLY Compound','Synthetic Buyer','buyer@fixture.invalid',$2,$3)`, [id, status, kyb]);
@@ -84,7 +92,7 @@ const OBJ_OTHER = 'obj-supervised-other';
     // ── CAPABILITY STOPS REFUSE, GRANT OR NO GRANT ─────────────────────────
     await mkInq('SUP-1', 'in_conversation', 'passed');
     const g1 = await SUP.grantSupervisedAccess(
-      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-1', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-1', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid', approvedBy: 'second@fixture.invalid' }, deps);
     // ── OPTION B: THE PATH IS INCAPABLE OF DISPATCH, PROVED FROM SOURCE ─────
     const srcPath = require.resolve('../src/lib/office/supervised-inquiry');
     const src = require('node:fs').readFileSync(srcPath, 'utf8');
@@ -138,19 +146,92 @@ const OBJ_OTHER = 'obj-supervised-other';
       `GLOBAL: a global stop refuses the path (${globalRefused.refused}) — note matchStop ALLOWS read-only past global, so this path refuses it itself`);
     await setStops([['company', 'abiozen', 'hold']]);
 
-    // ── THE COMPANY HOLD DOES NOT BLOCK READ/PREPARE, BY EXISTING DESIGN ───
+    // ── TWO HUMANS, NOT ONE ────────────────────────────────────────────────
+    await setStops([]);
+    await mkInq('SUP-1P', 'in_conversation', 'passed');
+    const proposal = await SUP.grantSupervisedAccess(
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-1P', action: 'prepare_draft', payload,
+        grantedBy: 'naren@fixture.invalid' }, deps);          // no approver
+    ok(proposal.approved === false, 'TWO-PARTY: a grant with one human is a proposal, not a grant');
+    const unapproved = await SUP.runSupervised(
+      { ...proposal, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-1P', action: 'prepare_draft', payload }, deps);
+    ok(unapproved.refused === 'grant_not_claimable',
+      `TWO-PARTY: and an unapproved proposal cannot be claimed (${unapproved.refused})`);
+    let selfThrew = null;
+    try {
+      await SUP.grantSupervisedAccess(
+        { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-1P', action: 'prepare_draft', payload,
+          grantedBy: 'naren@fixture.invalid', approvedBy: ' Naren@Fixture.Invalid ' }, deps);
+    } catch (e) { selfThrew = e.message; }
+    ok(/different human/.test(selfThrew || ''),
+      `TWO-PARTY: one human cannot be both parties, whatever the case and spacing (${selfThrew})`);
+    const appr = await SUP.approveSupervisedAccess({ id: proposal.id, approvedBy: 'second@fixture.invalid' }, deps);
+    ok(appr.ok === true, 'TWO-PARTY: a second human approves it');
+    const nowRuns = await SUP.runSupervised(
+      { ...proposal, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-1P', action: 'prepare_draft', payload }, deps);
+    ok(nowRuns.ok === true, `TWO-PARTY: and then it runs (${nowRuns.action})`);
+    await setStops([['company', 'abiozen', 'hold']]);
+
+    // ── THE COMPANY HOLD ───────────────────────────────────────────────────
+    //
+    // CORRECTED 2026-12-25. This block used to be headed "THE COMPANY HOLD DOES
+    // NOT BLOCK READ/PREPARE, BY EXISTING DESIGN" and asserted that the path
+    // proceeds. It passed for the wrong reason: the fixture holds
+    // `company:abiozen` while the grant's company is a UUID whose slug is
+    // `fixture-co`, so the hold could never have matched whatever the code did.
+    // holdsRefusing did not check the company AT ALL.
+    //
+    // It now does, on the slug of the grant's OWN company, read from the
+    // companies table. That is stricter than matchStop, which lets non-
+    // consequential work past a company hold — deliberately, and consistently
+    // with how this path already treats the global stop. The consequence is
+    // stated plainly in the close notes: while company:abiozen is held, a
+    // supervised draft for abiozen is REFUSED, and lifting that is Naren's
+    // decision, not something to engineer around.
+    //
+    // Two assertions, because one alone proves nothing: another company's hold
+    // must not refuse, and this company's hold must.
     await mkInq('SUP-1B', 'in_conversation', 'passed');
     const g1b = await SUP.grantSupervisedAccess(
-      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-1B', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-1B', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid', approvedBy: 'second@fixture.invalid' }, deps);
     const under = await SUP.runSupervised(
       { ...g1b, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-1B', action: 'prepare_draft', payload }, deps);
-    ok(under.ok === true, `COMPANY HOLD: read/prepare proceeds under the hold (${under.action})`);
+    ok(under.ok === true,
+      `COMPANY HOLD: a hold on ANOTHER company (abiozen) does not refuse this one's grant (${under.action})`);
     ok(under.draft && under.draft.state === 'draft' && under.draft.released === false && under.sent === false,
       'the result is a DRAFT, not released, not sent');
     ok((await query(`SELECT COUNT(*)::int n FROM inquiry_quotes WHERE inquiry_id=$1`, ['SUP-1B'])).rows[0].n === 0,
       'no quote row was created — preparing is not quoting');
     ok((await query(`SELECT status FROM inquiries WHERE id=$1`, ['SUP-1B'])).rows[0].status === 'in_conversation',
       'the inquiry status was not advanced');
+
+    // ...and this company's own hold DOES refuse. The gap that was recorded as
+    // a design until today.
+    await mkInq('SUP-1C', 'in_conversation', 'passed');
+    const g1c = await SUP.grantSupervisedAccess(
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-1C', action: 'prepare_draft', payload,
+        grantedBy: 'naren@fixture.invalid', approvedBy: 'second@fixture.invalid' }, deps);
+    await setStops([['company', 'fixture-co', 'this company is on hold']]);
+    const ownHold = await SUP.runSupervised(
+      { ...g1c, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-1C', action: 'prepare_draft', payload }, deps);
+    ok(ownHold.refused === 'company_stop',
+      `COMPANY HOLD: a hold on the grant's OWN company refuses it (${ownHold.refused})`);
+    ok((await query(`SELECT consumed_at FROM inquiry_supervised_grants WHERE id=$1`, [g1c.id])).rows[0].consumed_at === null,
+      'COMPANY HOLD: and the grant was not consumed');
+
+    // A company_id with no companies row: tenancy cannot be established, so the
+    // path refuses rather than proceeding with an unknown tenant.
+    await setStops([]);
+    await mkInq('SUP-1D', 'in_conversation', 'passed');
+    const gGhost = await SUP.grantSupervisedAccess(
+      { companyId: '99999999-9999-4999-8999-999999999999', objectiveId: OBJ, inquiryId: 'SUP-1D',
+        action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid', approvedBy: 'second@fixture.invalid' }, deps);
+    const ghost = await SUP.runSupervised(
+      { ...gGhost, companyId: '99999999-9999-4999-8999-999999999999', objectiveId: OBJ,
+        inquiryId: 'SUP-1D', action: 'prepare_draft', payload }, deps);
+    ok(ghost.refused === 'company_unknown',
+      `COMPANY HOLD: a grant naming a company that does not exist is refused (${ghost.refused})`);
+    await setStops([['company', 'abiozen', 'hold']]);
 
     // ── ONE USE ────────────────────────────────────────────────────────────
     const second = await SUP.runSupervised(
@@ -160,7 +241,7 @@ const OBJ_OTHER = 'obj-supervised-other';
     // ── CONCURRENCY: TWO CALLERS, ONE GRANT ────────────────────────────────
     await mkInq('SUP-RACE', 'in_conversation', 'passed');
     const gRace = await SUP.grantSupervisedAccess(
-      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-RACE', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-RACE', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid', approvedBy: 'second@fixture.invalid' }, deps);
     const both = await Promise.all([0, 1].map(() => SUP.runSupervised(
       { ...gRace, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-RACE', action: 'prepare_draft', payload }, deps)));
     const winners = both.filter(r => r.ok).length;
@@ -170,7 +251,7 @@ const OBJ_OTHER = 'obj-supervised-other';
     // ── WRONG EVERYTHING ───────────────────────────────────────────────────
     await mkInq('SUP-2', 'in_conversation', 'passed');
     const g2 = await SUP.grantSupervisedAccess(
-      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-2', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-2', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid', approvedBy: 'second@fixture.invalid' }, deps);
 
     ok((await SUP.runSupervised({ ...g2, companyId: CO_OTHER, objectiveId: OBJ, inquiryId: 'SUP-2', action: 'prepare_draft', payload }, deps)).refused === 'grant_not_claimable',
       'CROSS-TENANT: another company cannot claim this grant');
@@ -196,7 +277,7 @@ const OBJ_OTHER = 'obj-supervised-other';
     // ── REVOKED ────────────────────────────────────────────────────────────
     await mkInq('SUP-3', 'in_conversation', 'passed');
     const g3 = await SUP.grantSupervisedAccess(
-      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-3', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-3', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid', approvedBy: 'second@fixture.invalid' }, deps);
     ok(await SUP.revokeSupervisedAccess({ id: g3.id, revokedBy: 'naren@fixture.invalid' }, deps) === true, 'a grant can be revoked');
     ok((await SUP.runSupervised({ ...g3, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-3', action: 'prepare_draft', payload }, deps)).refused === 'grant_not_claimable',
       'REVOKED: a revoked grant cannot be claimed');
@@ -212,14 +293,14 @@ const OBJ_OTHER = 'obj-supervised-other';
     // ── HUMAN OWNERSHIP STILL WINS ─────────────────────────────────────────
     await mkInq('SUP-5', 'human_requested', 'passed');
     const g5 = await SUP.grantSupervisedAccess(
-      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-5', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-5', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid', approvedBy: 'second@fixture.invalid' }, deps);
     const owned = await SUP.runSupervised({ ...g5, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-5', action: 'prepare_draft', payload }, deps);
     ok(owned.refused === 'human_owned', 'OWNERSHIP: a claimed thread refuses even with a valid grant');
 
     // ── KYB UNRESOLVED: PREPARES, BUT SAYS SO ──────────────────────────────
     await mkInq('SUP-6', 'in_conversation', null);
     const g6 = await SUP.grantSupervisedAccess(
-      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-6', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-6', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid', approvedBy: 'second@fixture.invalid' }, deps);
     const kyb = await SUP.runSupervised({ ...g6, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-6', action: 'prepare_draft', payload }, deps);
     ok(kyb.ok === true && kyb.draft.kyb_settled === false, 'KYB: a KYB-unresolved inquiry still prepares a draft');
     ok(/not releasable/i.test(kyb.draft.note), 'KYB: and the draft says it is not releasable until KYB is settled');
@@ -227,7 +308,7 @@ const OBJ_OTHER = 'obj-supervised-other';
 
     // ── MISSING INQUIRY ────────────────────────────────────────────────────
     const g7 = await SUP.grantSupervisedAccess(
-      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-NONE', action: 'read_inquiry', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-NONE', action: 'read_inquiry', payload, grantedBy: 'naren@fixture.invalid', approvedBy: 'second@fixture.invalid' }, deps);
     ok((await SUP.runSupervised({ ...g7, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-NONE', action: 'read_inquiry', payload }, deps)).refused === 'inquiry_missing',
       'a grant for an inquiry that does not exist refuses, and says which');
 
@@ -240,7 +321,7 @@ const OBJ_OTHER = 'obj-supervised-other';
     ]) {
       await mkInq(`SUP-H-${key}`, 'in_conversation', 'passed');
       const gh = await SUP.grantSupervisedAccess(
-        { companyId: CO, objectiveId: OBJ, inquiryId: `SUP-H-${key}`, action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+        { companyId: CO, objectiveId: OBJ, inquiryId: `SUP-H-${key}`, action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid', approvedBy: 'second@fixture.invalid' }, deps);
       await setStops([[kind, key, `${kind} hold`]]);
       const r = await SUP.runSupervised({ ...gh, companyId: CO, objectiveId: OBJ, inquiryId: `SUP-H-${key}`, action: 'prepare_draft', payload }, deps);
       ok(!r.ok && /stop/.test(String(r.refused)), `HOLD ${kind}:${key} alone refuses the path (${r.refused})`);
@@ -260,7 +341,7 @@ const OBJ_OTHER = 'obj-supervised-other';
     // decisions linearize; they never interleave.
     await mkInq('SUP-RACE2', 'in_conversation', 'passed');
     const gR2 = await SUP.grantSupervisedAccess(
-      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-RACE2', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-RACE2', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid', approvedBy: 'second@fixture.invalid' }, deps);
     const [pathResult] = await Promise.all([
       SUP.runSupervised({ ...gR2, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-RACE2', action: 'prepare_draft', payload }, deps),
       query(`UPDATE inquiries SET status='human_requested' WHERE id=$1`, ['SUP-RACE2']),
@@ -276,7 +357,7 @@ const OBJ_OTHER = 'obj-supervised-other';
     // ── RACE: REVOCATION LANDS DURING THE RUN ─────────────────────────────
     await mkInq('SUP-RACE3', 'in_conversation', 'passed');
     const gR3 = await SUP.grantSupervisedAccess(
-      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-RACE3', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-RACE3', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid', approvedBy: 'second@fixture.invalid' }, deps);
     const [res3] = await Promise.all([
       SUP.runSupervised({ ...gR3, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-RACE3', action: 'prepare_draft', payload }, deps),
       SUP.revokeSupervisedAccess({ id: gR3.id, revokedBy: 'naren@fixture.invalid' }, deps),
@@ -295,7 +376,7 @@ const OBJ_OTHER = 'obj-supervised-other';
     // ── A FAILED PREPARATION IS NEVER A SUCCESS ───────────────────────────
     await mkInq('SUP-FAIL', 'in_conversation', 'passed');
     const gF = await SUP.grantSupervisedAccess(
-      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-FAIL', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-FAIL', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid', approvedBy: 'second@fixture.invalid' }, deps);
     const broken = await SUP.runSupervised(
       { ...gF, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-FAIL', action: 'prepare_draft', payload },
       { query, checkStopped: AUTONOMY.checkStopped, pool: { connect: async () => { throw new Error('connection refused'); } } });
@@ -315,7 +396,7 @@ const OBJ_OTHER = 'obj-supervised-other';
     // capability:whatsapp.send. Set all three and run the path.
     await mkInq('SUP-PROD', 'in_conversation', 'passed');
     const gProd = await SUP.grantSupervisedAccess(
-      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-PROD', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-PROD', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid', approvedBy: 'second@fixture.invalid' }, deps);
     await setStops(HOLDS);
     const prodShaped = await SUP.runSupervised(
       { ...gProd, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-PROD', action: 'prepare_draft', payload }, deps);
@@ -336,7 +417,7 @@ const OBJ_OTHER = 'obj-supervised-other';
     // ORDERING A — the stop lands and commits BEFORE the run starts.
     await mkInq('SUP-ORD-A', 'in_conversation', 'passed');
     const gA = await SUP.grantSupervisedAccess(
-      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-ORD-A', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-ORD-A', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid', approvedBy: 'second@fixture.invalid' }, deps);
     const wrote = await AUTONOMY.stop(
       { scope_type: 'agent', scope_key: SUP.SCOPE_AGENT, reason: 'mid-run ordering A fixture', actor: 'fixture' },
       { deps: { query, withTransaction: DBW } });
@@ -355,7 +436,7 @@ const OBJ_OTHER = 'obj-supervised-other';
     // recorded only afterwards. Both facts are asserted.
     await mkInq('SUP-ORD-B', 'in_conversation', 'passed');
     const gB = await SUP.grantSupervisedAccess(
-      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-ORD-B', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-ORD-B', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid', approvedBy: 'second@fixture.invalid' }, deps);
 
     let stopFinishedAt = 0; let runFinishedAt = 0;
     const runP = (async () => {
@@ -393,7 +474,7 @@ const OBJ_OTHER = 'obj-supervised-other';
     // forever: lock_timeout turns it into a refusal.
     await mkInq('SUP-TMO', 'in_conversation', 'passed');
     const gT = await SUP.grantSupervisedAccess(
-      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-TMO', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-TMO', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid', approvedBy: 'second@fixture.invalid' }, deps);
     const holder = await pool.connect();
     let timedOut;
     try {
@@ -451,7 +532,7 @@ const OBJ_OTHER = 'obj-supervised-other';
     // (b) WRITER HOLDS EXCLUSIVE -> THE REAL RUN BLOCKS AND THEN REFUSES.
     await mkInq('SUP-PROTO', 'in_conversation', 'passed');
     const gP = await SUP.grantSupervisedAccess(
-      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-PROTO', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-PROTO', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid', approvedBy: 'second@fixture.invalid' }, deps);
     const writerHold = await pool.connect();
     let runOutcome = null;
     try {
@@ -474,7 +555,7 @@ const OBJ_OTHER = 'obj-supervised-other';
     await setStops([]);
     await mkInq('SUP-NOSTOP', 'in_conversation', 'passed');
     const gNone = await SUP.grantSupervisedAccess(
-      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-NOSTOP', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-NOSTOP', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid', approvedBy: 'second@fixture.invalid' }, deps);
     const noStopRun = await SUP.runSupervised(
       { ...gNone, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-NOSTOP', action: 'prepare_draft', payload }, deps);
     ok(noStopRun.ok === true, `ABSENT STOP: with no stop rows at all the run proceeds (${noStopRun.action})`);
@@ -513,7 +594,7 @@ const OBJ_OTHER = 'obj-supervised-other';
       const AUT2 = require('../src/lib/autonomy');
       await mkInq('SUP-SPY', 'in_conversation', 'passed');
       const gS = await SUP2.grantSupervisedAccess(
-        { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-SPY', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' },
+        { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-SPY', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid', approvedBy: 'second@fixture.invalid' },
         { query });
       spiedResult = await SUP2.runSupervised(
         { ...gS, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-SPY', action: 'prepare_draft', payload },
