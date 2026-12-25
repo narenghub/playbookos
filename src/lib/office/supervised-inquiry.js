@@ -398,7 +398,21 @@ async function runSupervised(req, deps = {}) {
     //
     // lock_timeout bounds the wait: a stuck writer must not hang a human's
     // draft forever. A timeout surfaces as a refusal, never as a draft.
-    await client.query('BEGIN');
+    // READ COMMITTED, PINNED EXPLICITLY — not inherited.
+    //
+    // A bare BEGIN takes default_transaction_isolation, which is a server, role
+    // or database setting that lives entirely outside this code: one
+    // `ALTER DATABASE ... SET default_transaction_isolation = 'serializable'`
+    // and this transaction becomes SERIALIZABLE with no diff to review. That is
+    // not hypothetical — switching it is exactly how the committed-stop test was
+    // made to fail: under SERIALIZABLE the snapshot is taken at the first
+    // statement, BEFORE the lock wait, so a run that waited reads a view the
+    // committed stop has already invalidated, proceeds, and consumes the grant.
+    //
+    // So the isolation level is part of the guarantee and is stated here rather
+    // than assumed. A test sets the database default to serializable and asserts
+    // this transaction is still read committed.
+    await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
     await client.query('SET LOCAL lock_timeout = \'5s\'');
     await client.query('SELECT pg_advisory_xact_lock_shared($1)', [AUTONOMY_STOP_LOCK_KEY]);
     const tq = (sql, params) => client.query(sql, params);

@@ -130,10 +130,18 @@ test('the supervised reader takes the SHARED side of that same key, and is READ 
   // is taken at the lock statement, BEFORE the wait, so a run that waited reads
   // a view the committed stop has already invalidated — proved by switching it
   // and watching the committed-stop test fail with the grant consumed.
+  // PINNED, not inherited. A bare BEGIN takes default_transaction_isolation —
+  // a database/role setting outside this file — so one ALTER DATABASE would
+  // silently make this SERIALIZABLE and reintroduce the stale-snapshot failure
+  // with nothing to review. Measured: with a hostile default and a bare BEGIN,
+  // the run misses a stop that commits during its wait and consumes the grant.
+  assert.match(src, /BEGIN ISOLATION LEVEL READ COMMITTED/,
+    'the supervised transaction must pin READ COMMITTED explicitly; inheriting the database default '
+    + 'means an ALTER DATABASE can break the stop guarantee with no code change');
   const tx = src.slice(src.indexOf("await client.query('BEGIN"));
-  assert.doesNotMatch(tx.slice(0, 200), /BEGIN\s+ISOLATION\s+LEVEL\s+SERIALIZABLE/i,
-    'the supervised transaction must NOT be SERIALIZABLE: its snapshot would predate the lock wait, '
-    + 'and a run that waited would miss the stop that landed during the wait');
+  assert.doesNotMatch(tx.slice(0, 260), /BEGIN\s+ISOLATION\s+LEVEL\s+SERIALIZABLE/i,
+    'and it must not be SERIALIZABLE: its snapshot would predate the lock wait, so a run that waited '
+    + 'would miss the stop that landed during the wait');
   assert.match(src, /SET LOCAL lock_timeout/,
     'the wait must be bounded, or a held exclusive lock hangs a person waiting on their own draft');
 });

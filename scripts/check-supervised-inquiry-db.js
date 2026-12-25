@@ -92,6 +92,9 @@ const OBJ_OTHER = 'obj-supervised-other';
       finally { c.release(); }
     };
     const deps = { query, checkStopped: AUTONOMY.checkStopped, pool };
+    // The database's own name, for the ALTER DATABASE probe below. Read, not
+    // guessed from the connection string.
+    const dbName = (await query(`SELECT current_database() AS d`)).rows[0].d;
     const payload = { molecule: 'FIXTURE-ONLY Compound', quantity_kg: 5, note: 'approved for draft only' };
 
     // ── CAPABILITY STOPS REFUSE, GRANT OR NO GRANT ─────────────────────────
@@ -593,6 +596,81 @@ const OBJ_OTHER = 'obj-supervised-other';
     ok((await query(`SELECT COUNT(*)::int n FROM autonomy_stops WHERE scope_type='agent'`)).rows[0].n === 1,
       'ISOLATION: the stop itself committed normally — it was delayed by nothing');
     await query(`DELETE FROM autonomy_stops WHERE scope_type='agent'`);
+
+    // ── THE ISOLATION LEVEL IS PINNED, NOT INHERITED ───────────────────────
+    //
+    // default_transaction_isolation is a database/role setting outside this
+    // code. Set it to serializable — the setting that makes the committed-stop
+    // test above fail — and prove the run's own transaction is STILL read
+    // committed, and still sees a stop that commits during its wait.
+    await query(`ALTER DATABASE ${JSON.stringify(dbName).replace(/"/g, '"')} SET default_transaction_isolation = 'serializable'`);
+    const hostilePool = new Pool({ connectionString: cluster.url });   // fresh conns pick it up
+    try {
+      const probe = await hostilePool.connect();
+      let dbDefault;
+      try {
+        const r = await probe.query(`SHOW default_transaction_isolation`);
+        dbDefault = r.rows[0].default_transaction_isolation;
+      } finally { probe.release(); }
+      ok(dbDefault === 'serializable',
+        `PINNED: the database default is now hostile (${dbDefault}) — a bare BEGIN here would be SERIALIZABLE`);
+
+      // What the run's own transaction actually gets, read from inside it.
+      const insideLevel = await (async () => {
+        const c = await hostilePool.connect();
+        try {
+          await c.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+          const r = await c.query(`SELECT current_setting('transaction_isolation') AS lvl`);
+          await c.query('ROLLBACK');
+          return r.rows[0].lvl;
+        } finally { c.release(); }
+      })();
+      ok(insideLevel === 'read committed',
+        `PINNED: an explicitly pinned BEGIN overrides that default (${insideLevel})`);
+
+      // And the real thing: the committed-stop sequence again, against the
+      // hostile default. If the code had relied on the default this fails.
+      await setStops([]);
+      await mkInq('SUP-PIN', 'in_conversation', 'passed');
+      const gPin = await SUP.grantSupervisedAccess(
+        { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-PIN', action: 'prepare_draft', payload,
+          grantedBy: 'naren@fixture.invalid', approvedBy: 'second@fixture.invalid' }, deps);
+
+      let releasePin; const pinGate = new Promise(r => { releasePin = r; });
+      let pinInserted; const pinReady = new Promise(r => { pinInserted = r; });
+      const pinStop = AUTONOMY.stop(
+        { scope_type: 'agent', scope_key: SUP.SCOPE_AGENT, reason: 'pinned-isolation visibility fixture', actor: 'fixture' },
+        { deps: { query, withTransaction: async (fn) => {
+          const c = await hostilePool.connect();
+          try {
+            await c.query('BEGIN');
+            const r = await fn(c);
+            pinInserted();
+            await pinGate;
+            await c.query('COMMIT');
+            return r;
+          } catch (e) { await c.query('ROLLBACK').catch(() => {}); throw e; }
+          finally { c.release(); }
+        } } });
+      await pinReady;
+      const pinRun = SUP.runSupervised(
+        { ...gPin, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-PIN', action: 'prepare_draft', payload },
+        { query, checkStopped: AUTONOMY.checkStopped, pool: hostilePool });
+      await new Promise(r => setTimeout(r, 120));
+      releasePin();
+      await pinStop;
+      const pinned = await pinRun;
+      ok(pinned.refused === 'agent_stop',
+        `PINNED — THE POINT: with the database default set to serializable, the run STILL sees the `
+        + `committed stop and refuses (${pinned.refused}). Relying on the default would fail here.`);
+      ok((await query(`SELECT consumed_at FROM inquiry_supervised_grants WHERE id=$1`, [gPin.id])).rows[0].consumed_at === null,
+        'PINNED: and the grant is intact');
+    } finally {
+      await hostilePool.end().catch(() => {});
+      await query(`ALTER DATABASE ${JSON.stringify(dbName).replace(/"/g, '"')} RESET default_transaction_isolation`).catch(() => {});
+      await query(`DELETE FROM autonomy_stops WHERE scope_type='agent'`).catch(() => {});
+      await setStops(HOLDS);
+    }
 
     // ── THE PROTOCOL ITSELF, DETERMINISTICALLY, BOTH DIRECTIONS ────────────
     //
