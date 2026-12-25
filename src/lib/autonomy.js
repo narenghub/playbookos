@@ -164,6 +164,24 @@ function ensureListener(deps) {
 // ── the decision ─────────────────────────────────────────────────────────────
 // Reported broadest-first, so an operator reading a refusal sees "global" rather than whichever
 // narrower scope happened to be checked first.
+// ── THE STOP/READ SERIALISATION KEY ─────────────────────────────────────────
+//
+// One advisory-lock key shared by the stop WRITER and by any reader that must
+// not decide against a stale view of the stops table. A phantom row cannot be
+// locked — it does not exist yet — so row locks and even SERIALIZABLE cannot
+// order an insert against a read that touches a different table. An advisory
+// lock exists whether or not the row does, which is exactly what is needed.
+//
+// EXPORTED so a reader cannot drift onto a different number: both sides import
+// this constant rather than writing their own literal.
+//
+// ⚠️ SCOPE OF THE GUARANTEE: this orders the APPLICATION writer, stop(). A
+// break-glass `INSERT INTO autonomy_stops` typed into a database console takes
+// no lock and is not ordered by it — deliberately, because the emergency path
+// must never be blocked by application code. The audit trigger still records
+// it, so such an insert is visible after the fact, just not serialised.
+const AUTONOMY_STOP_LOCK_KEY = 8472310145;
+
 const BREADTH = { global: 0, company: 1, agent: 2, workflow: 3, capability: 4 };
 
 function matchStop(stops, scopes, consequential) {
@@ -385,6 +403,11 @@ async function stop({ scope_type, scope_key = '', reason, actor }, { deps = {} }
   const withTransaction = deps.withTransaction || require('./db').withTransaction;
   await withTransaction(async (client) => {
     await client.query('SELECT set_config($1, $2, true)', ['autonomy.actor', String(actor || 'unknown')]);
+    // Serialise against readers that are mid-decision. Taken BEFORE the insert
+    // and held to commit, so a reader either sees this stop or ran entirely
+    // before it existed — both are legal serial orders; a reader deciding from
+    // a view this insert has already invalidated is not.
+    await client.query('SELECT pg_advisory_xact_lock($1)', [AUTONOMY_STOP_LOCK_KEY]);
     await client.query(
       `INSERT INTO autonomy_stops (scope_type, scope_key, reason, set_by)
        VALUES ($1, $2, $3, $4)
@@ -607,6 +630,7 @@ function scopesForCron(name) {
 }
 
 module.exports = {
+  AUTONOMY_STOP_LOCK_KEY,
   SCOPE_TYPES, CAPABILITIES, CRON_SCOPES,
   TTL_CONSEQUENTIAL_MS, TTL_READONLY_MS, QUERY_TIMEOUT_MS, MIN_REASON,
   migrateAutonomy, checkStopped, stop, resume, listStops, history,

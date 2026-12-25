@@ -42,6 +42,7 @@
  */
 
 const crypto = require('node:crypto');
+const { AUTONOMY_STOP_LOCK_KEY } = require('../autonomy');
 
 const ALLOWED_ACTIONS = Object.freeze(['read_inquiry', 'prepare_draft']);
 
@@ -272,26 +273,35 @@ async function runSupervised(req, deps = {}) {
   let client;
   try {
     client = await pool.connect();
-    // ── SERIALIZABLE, AND THIS IS THE LINEARIZATION ─────────────────────────
+    // ── THE SHARED LOCK IS THE LINEARIZATION. NOT THE ISOLATION LEVEL. ──────
     //
-    // The race: a stop is INSERTED while this run is between its hold check and
-    // its write. Re-reading does not solve it — the second read is just an
-    // earlier read for the next instant, and autonomy_stops has no row to lock
-    // because the dangerous row does not exist yet. That is a phantom, and READ
-    // COMMITTED cannot see one.
+    // SERIALIZABLE was tried here and does NOT close the race: SSI aborts only
+    // on a read-write dependency CYCLE, and this run reads autonomy_stops while
+    // writing inquiry_supervised_grants — different tables, no cycle, no abort.
+    // Measured: the run committed a draft decided before the stop landed.
     //
-    // SERIALIZABLE can. Postgres tracks the PREDICATE this transaction read —
-    // "the stops matching these scopes" — and if a concurrent transaction
-    // inserts a row that would have changed that answer, one of the two is
-    // aborted with a serialization failure (40001). The run then rolls back:
-    // no draft, no consumed grant, fail closed. The stop writer is UNTOUCHED
-    // and its semantics are unchanged; it does not cooperate, it does not need
-    // to know this exists, and nothing was weakened to achieve it.
+    // It also carries a trap. A SERIALIZABLE transaction takes its snapshot at
+    // its first query, so taking a lock and THEN reading would read through a
+    // snapshot older than the wait — the stop that arrived while we waited
+    // would be invisible. The fix is not a better isolation level.
     //
-    // The cost is an occasional abort under contention, which for a path a
-    // human invokes once per inquiry is the right trade: a refusal the caller
-    // can retry, instead of a draft written against a stop that had landed.
-    await client.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
+    // So: READ COMMITTED, and a SHARED advisory lock on the key that
+    // autonomy.js's stop() takes EXCLUSIVE around its insert. Each statement
+    // then reads a FRESH snapshot taken after the lock was granted, which is
+    // the whole point — a reader that waited sees what it waited for.
+    //
+    // The two legal orders this produces:
+    //   stop commits first  -> we wait, then read fresh, see it, refuse
+    //   we take it first    -> stop() blocks until we commit; our decision was
+    //                          made while no such stop existed
+    // Both are serial. A decision made from a view the insert had already
+    // invalidated is not, and that is the case this removes.
+    //
+    // lock_timeout bounds the wait: a stuck writer must not hang a human's
+    // draft forever. A timeout surfaces as a refusal, never as a draft.
+    await client.query('BEGIN');
+    await client.query('SET LOCAL lock_timeout = \'5s\'');
+    await client.query('SELECT pg_advisory_xact_lock_shared($1)', [AUTONOMY_STOP_LOCK_KEY]);
     const tq = (sql, params) => client.query(sql, params);
 
     const claimed = await claimSupervisedGrant(req, { query: tq });
@@ -344,12 +354,14 @@ async function runSupervised(req, deps = {}) {
     // A serialization failure is not a bug: it is the mechanism reporting that
     // a stop landed mid-run. It must read as a REFUSAL, never as an error the
     // caller might retry blindly into a draft.
-    if (e && (e.code === '40001' || e.code === '40P01')) {
+    if (e && (e.code === '40001' || e.code === '40P01' || e.code === '55P03')) {
       return {
         refused: 'stop_changed_during_run',
         detail: e.code === '40001'
           ? 'a stop was written while this run was deciding; the run was aborted and the grant was not consumed'
-          : 'deadlock while deciding; the run was aborted and the grant was not consumed',
+          : e.code === '55P03'
+            ? 'timed out waiting for the stop lock; the run was aborted and the grant was not consumed'
+            : 'deadlock while deciding; the run was aborted and the grant was not consumed',
         retryable: true,
       };
     }

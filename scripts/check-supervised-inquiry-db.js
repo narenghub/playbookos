@@ -71,6 +71,13 @@ const OBJ_OTHER = 'obj-supervised-other';
     const stopCount = (await query(`SELECT COUNT(*)::int n FROM autonomy_stops`)).rows[0].n;
     ok(stopCount === 3, `the production-shaped holds are in place (${stopCount} stop rows)`);
 
+    // the real stop() writer needs a transaction helper bound to this pool
+    const DBW = async (fn) => {
+      const c = await pool.connect();
+      try { await c.query('BEGIN'); const r = await fn(c); await c.query('COMMIT'); return r; }
+      catch (e) { await c.query('ROLLBACK').catch(() => {}); throw e; }
+      finally { c.release(); }
+    };
     const deps = { query, checkStopped: AUTONOMY.checkStopped, pool };
     const payload = { molecule: 'FIXTURE-ONLY Compound', quantity_kg: 5, note: 'approved for draft only' };
 
@@ -319,92 +326,149 @@ const OBJ_OTHER = 'obj-supervised-other';
     ok(!!stillStopped, 'PRODUCTION-SHAPED HOLDS: email.send remains stopped throughout — the draft ran BESIDE the stop, not instead of it');
     await setStops([['company', 'abiozen', 'hold']]);
 
-    // ── STOP INSERTED MID-RUN: BOTH ORDERINGS ──────────────────────────────
+    // ── STOP INSERTED MID-RUN, AGAINST THE REAL WRITER ─────────────────────
     //
-    // The run holds a SERIALIZABLE transaction. To park it mid-decision the
-    // grant claim is driven by hand on one connection, a stop is inserted on
-    // another, and then the run's own hold re-read happens — which is exactly
-    // the window the race lives in. Postgres either aborts one transaction
-    // (40001) or serialises them; both outcomes are acceptable, a draft written
-    // against a landed stop is not.
-    const raceStop = async (insertFirst) => {
-      await setStops([['company', 'abiozen', 'hold']]);
-      const inqId = `SUP-SER-${insertFirst ? 'A' : 'B'}`;
-      await mkInq(inqId, 'in_conversation', 'passed');
-      const g = await SUP.grantSupervisedAccess(
-        { companyId: CO, objectiveId: OBJ, inquiryId: inqId, action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+    // Uses autonomy.stop() itself — not a hand-written INSERT — on its own
+    // connection, so the protocol is tested as both halves actually ship.
+    // STRICT: these fail if the lock is removed from either side.
+    await setStops([['company', 'abiozen', 'hold']]);
 
-      const runner = await pool.connect();
-      const writer = await pool.connect();
-      let outcome;
+    // ORDERING A — the stop lands and commits BEFORE the run starts.
+    await mkInq('SUP-ORD-A', 'in_conversation', 'passed');
+    const gA = await SUP.grantSupervisedAccess(
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-ORD-A', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+    const wrote = await AUTONOMY.stop(
+      { scope_type: 'agent', scope_key: SUP.SCOPE_AGENT, reason: 'mid-run ordering A fixture', actor: 'fixture' },
+      { deps: { query, withTransaction: DBW } });
+    ok(wrote && wrote.ok !== false, `ORDERING A: the REAL stop() writer recorded an agent stop (${JSON.stringify(wrote).slice(0, 80)})`);
+    const ordA = await SUP.runSupervised(
+      { ...gA, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-ORD-A', action: 'prepare_draft', payload }, deps);
+    ok(ordA.refused === 'agent_stop',
+      `ORDERING A: the run SEES the committed stop and refuses (${ordA.refused})`);
+    ok((await query(`SELECT consumed_at FROM inquiry_supervised_grants WHERE id=$1`, [gA.id])).rows[0].consumed_at === null,
+      'ORDERING A: no draft, and the grant was not consumed');
+    await query(`DELETE FROM autonomy_stops WHERE scope_type='agent'`);
+
+    // ORDERING B — the stop is attempted WHILE the run holds the shared lock.
+    // With the protocol in place stop() must BLOCK until the run commits, so
+    // the run's decision was made when no such stop existed, and the stop is
+    // recorded only afterwards. Both facts are asserted.
+    await mkInq('SUP-ORD-B', 'in_conversation', 'passed');
+    const gB = await SUP.grantSupervisedAccess(
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-ORD-B', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+
+    let stopFinishedAt = 0; let runFinishedAt = 0;
+    const runP = (async () => {
+      const r = await SUP.runSupervised(
+        { ...gB, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-ORD-B', action: 'prepare_draft', payload }, deps);
+      runFinishedAt = Date.now();
+      return r;
+    })();
+    // give the run time to take the shared lock, then try to stop concurrently
+    await new Promise(r => setTimeout(r, 25));
+    const stopP = (async () => {
+      const w = await AUTONOMY.stop(
+        { scope_type: 'agent', scope_key: SUP.SCOPE_AGENT, reason: 'mid-run ordering B fixture', actor: 'fixture' },
+        { deps: { query, withTransaction: DBW } });
+      stopFinishedAt = Date.now();
+      return w;
+    })();
+    const ordB = await runP;
+    await stopP;
+
+    ok(ordB.ok === true || ordB.refused === 'agent_stop',
+      `ORDERING B: the run either decided before the stop or refused — never a draft against a live stop (${ordB.ok ? 'prepared' : ordB.refused})`);
+    if (ordB.ok === true) {
+      ok((await query(`SELECT COUNT(*)::int n FROM autonomy_stops WHERE scope_type='agent'`)).rows[0].n === 1,
+        'ORDERING B: and the stop IS recorded — delayed at most, never dropped');
+      // NOTE, honestly: the wall-clock ordering here does NOT prove the lock.
+      // An earlier version asserted stopFinishedAt >= runFinishedAt and PASSED
+      // with the lock removed — the 25ms head start alone decides it. Racing
+      // cannot prove mutual exclusion; the deterministic pair below does.
+    }
+    await query(`DELETE FROM autonomy_stops WHERE scope_type='agent'`);
+
+    // ── BOUNDED WAIT ───────────────────────────────────────────────────────
+    // A writer holding the exclusive lock must not hang a human's draft
+    // forever: lock_timeout turns it into a refusal.
+    await mkInq('SUP-TMO', 'in_conversation', 'passed');
+    const gT = await SUP.grantSupervisedAccess(
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-TMO', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+    const holder = await pool.connect();
+    let timedOut;
+    try {
+      await holder.query('BEGIN');
+      await holder.query('SELECT pg_advisory_xact_lock($1)', [AUTONOMY.AUTONOMY_STOP_LOCK_KEY]);
+      const fast = await pool.connect();
       try {
-        await runner.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
-        const rq = (sql, prms) => runner.query(sql, prms);
+        await fast.query('BEGIN');
+        await fast.query("SET LOCAL lock_timeout = '150ms'");
+        await fast.query('SELECT pg_advisory_xact_lock_shared($1)', [AUTONOMY.AUTONOMY_STOP_LOCK_KEY]);
+        await fast.query('ROLLBACK'); timedOut = 'acquired';
+      } catch (e) { await fast.query('ROLLBACK').catch(() => {}); timedOut = e.code; }
+      finally { fast.release(); }
+    } finally { await holder.query('ROLLBACK').catch(() => {}); holder.release(); }
+    ok(timedOut === '55P03',
+      `BOUNDED WAIT: a reader blocked by the exclusive lock times out (${timedOut}) rather than hanging`);
+    const tmoRefusal = await SUP.runSupervised(
+      { ...gT, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-TMO', action: 'prepare_draft', payload },
+      { query, checkStopped: AUTONOMY.checkStopped,
+        pool: { connect: async () => { throw Object.assign(new Error('lock timeout'), { code: '55P03' }); } } });
+    ok(tmoRefusal.refused === 'stop_changed_during_run' && tmoRefusal.retryable === true,
+      `BOUNDED WAIT: and a 55P03 surfaces as a retryable refusal, never a draft (${tmoRefusal.refused})`);
+    ok((await query(`SELECT consumed_at FROM inquiry_supervised_grants WHERE id=$1`, [gT.id])).rows[0].consumed_at === null,
+      'BOUNDED WAIT: the grant survives the timeout');
 
-        if (insertFirst) {
-          // ORDERING A: the stop lands BEFORE the run reads the stops.
-          await writer.query(
-            `INSERT INTO autonomy_stops (scope_type, scope_key, reason, set_by) VALUES ('agent',$1,'mid-run','fixture')`,
-            [SUP.SCOPE_AGENT]);
-        }
-
-        // the run reads holds inside its own serializable transaction
-        const held = await SUP.holdsRefusing(rq, AUTONOMY.checkStopped);
-
-        if (!insertFirst) {
-          // ORDERING B: the stop lands AFTER the run has read, before it writes.
-          await writer.query(
-            `INSERT INTO autonomy_stops (scope_type, scope_key, reason, set_by) VALUES ('agent',$1,'mid-run','fixture')`,
-            [SUP.SCOPE_AGENT]);
-        }
-
-        if (held) {
-          await runner.query('ROLLBACK');
-          outcome = { refused: held.refused };
-        } else {
-          const claimed = await SUP.claimSupervisedGrant(
-            { ...g, companyId: CO, objectiveId: OBJ, inquiryId: inqId, action: 'prepare_draft', payload }, { query: rq });
-          await runner.query('COMMIT');
-          outcome = claimed ? { committed: true } : { refused: 'grant_not_claimable' };
-        }
-      } catch (e) {
-        try { await runner.query('ROLLBACK'); } catch { /* ignore */ }
-        outcome = { aborted: e.code || e.message };
-      } finally {
-        runner.release(); writer.release();
-      }
-      const consumed = (await query(`SELECT consumed_at FROM inquiry_supervised_grants WHERE id=$1`, [g.id])).rows[0].consumed_at;
-      return { outcome, consumed };
-    };
-
-    const A = await raceStop(true);
-    ok(!!A.outcome.refused || !!A.outcome.aborted,
-      `STOP RACE (stop first): the run did NOT proceed (${JSON.stringify(A.outcome)})`);
-    ok(A.consumed === null, 'STOP RACE (stop first): the grant was not consumed');
-
-    // ⚠️ ORDERING B IS NOT CLOSED, AND THIS ASSERTION SAYS SO RATHER THAN
-    // HIDING IT. An earlier version accepted `committed` as one of three
-    // acceptable outcomes, which made the test pass while the race was open —
-    // the same shape of false pass as this morning's setTimeout race.
+    // ── THE PROTOCOL ITSELF, DETERMINISTICALLY, BOTH DIRECTIONS ────────────
     //
-    // WHY SERIALIZABLE DOES NOT CATCH IT: Postgres SSI aborts a transaction
-    // only when reads and writes form a dependency CYCLE. The run READS
-    // autonomy_stops and WRITES inquiry_supervised_grants — different tables.
-    // The stop writer only writes autonomy_stops. No cycle forms, so no
-    // 40001, and the run commits a draft decided before the stop landed.
-    //
-    // A draft is the mildest thing this could produce — nothing is sent and
-    // nothing is released — but linearization was the requirement and this is
-    // not it. Recorded as a known-open gap, with the bounded fix reported
-    // rather than merged.
-    const B = await raceStop(false);
-    ok(B.outcome.committed === true,
-      `STOP RACE (stop after read) — ⚠️ KNOWN OPEN: the run COMMITS a draft decided before the stop landed `
-      + `(${JSON.stringify(B.outcome)}). SERIALIZABLE does not abort it: the run reads autonomy_stops and writes `
-      + `inquiry_supervised_grants, so no read-write dependency cycle forms. Closing it needs the stop writer and `
-      + `the run to share an advisory lock — an architectural change, reported not merged.`);
-    ok(B.consumed !== null,
-      'STOP RACE (stop after read): the grant WAS consumed, consistent with a commit — the accounting is honest even where the race is open');
+    // Racing two operations and timing them proves nothing — tried, and it
+    // passed with the lock removed. Instead: hold one side of the lock by hand
+    // and show the other side genuinely blocks. If either side stops taking the
+    // lock, these fail.
+
+    // (a) READER HOLDS SHARED -> THE REAL stop() WRITER BLOCKS.
+    const readerHold = await pool.connect();
+    let writerBlocked = null;
+    try {
+      await readerHold.query('BEGIN');
+      await readerHold.query('SELECT pg_advisory_xact_lock_shared($1)', [AUTONOMY.AUTONOMY_STOP_LOCK_KEY]);
+      // stop() must now wait. Give it a bounded chance to finish; it must not.
+      const slow = AUTONOMY.stop(
+        { scope_type: 'agent', scope_key: SUP.SCOPE_AGENT, reason: 'blocked writer probe fixture', actor: 'fixture' },
+        { deps: { query, withTransaction: DBW } });
+      writerBlocked = await Promise.race([
+        slow.then(() => 'completed'),
+        new Promise(r => setTimeout(() => r('still_waiting'), 600)),
+      ]);
+      await readerHold.query('ROLLBACK');       // release; stop() may now proceed
+      await slow.catch(() => {});
+    } finally { readerHold.release(); }
+    ok(writerBlocked === 'still_waiting',
+      `PROTOCOL (a): while a reader holds the SHARED lock, the real stop() writer BLOCKS (${writerBlocked}). `
+      + 'If stop() stopped taking the exclusive lock this would read "completed".');
+    await query(`DELETE FROM autonomy_stops WHERE scope_type='agent'`);
+
+    // (b) WRITER HOLDS EXCLUSIVE -> THE REAL RUN BLOCKS AND THEN REFUSES.
+    await mkInq('SUP-PROTO', 'in_conversation', 'passed');
+    const gP = await SUP.grantSupervisedAccess(
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-PROTO', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
+    const writerHold = await pool.connect();
+    let runOutcome = null;
+    try {
+      await writerHold.query('BEGIN');
+      await writerHold.query('SELECT pg_advisory_xact_lock($1)', [AUTONOMY.AUTONOMY_STOP_LOCK_KEY]);
+      const runWaiting = SUP.runSupervised(
+        { ...gP, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-PROTO', action: 'prepare_draft', payload }, deps);
+      runOutcome = await Promise.race([
+        runWaiting.then(r => (r.ok ? 'prepared' : 'refused')),
+        new Promise(r => setTimeout(() => r('still_waiting'), 600)),
+      ]);
+      await writerHold.query('ROLLBACK');
+      await runWaiting.catch(() => {});
+    } finally { writerHold.release(); }
+    ok(runOutcome === 'still_waiting',
+      `PROTOCOL (b): while the exclusive lock is held, the supervised run BLOCKS rather than deciding (${runOutcome}). `
+      + 'If the run stopped taking the shared lock this would read "prepared".');
 
     // ── ABSENT STOP ROW: THE CONTROL ───────────────────────────────────────
     await setStops([]);
@@ -416,23 +480,74 @@ const OBJ_OTHER = 'obj-supervised-other';
     ok(noStopRun.ok === true, `ABSENT STOP: with no stop rows at all the run proceeds (${noStopRun.action})`);
     await setStops([['company', 'abiozen', 'hold']]);
 
-    // ── A SERIALIZATION ABORT READS AS A REFUSAL, NOT AN ERROR ─────────────
-    await mkInq('SUP-40001', 'in_conversation', 'passed');
-    const g40 = await SUP.grantSupervisedAccess(
-      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-40001', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' }, deps);
-    const fakeSerFail = Object.assign(new Error('could not serialize access'), { code: '40001' });
-    const serRefused = await SUP.runSupervised(
-      { ...g40, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-40001', action: 'prepare_draft', payload },
-      { query, checkStopped: AUTONOMY.checkStopped, pool: { connect: async () => { throw fakeSerFail; } } });
-    ok(serRefused.refused === 'stop_changed_during_run' && serRefused.retryable === true,
-      `SERIALIZATION: a 40001 abort returns refused:'stop_changed_during_run', retryable, never a draft (${serRefused.refused})`);
-    ok((await query(`SELECT consumed_at FROM inquiry_supervised_grants WHERE id=$1`, [g40.id])).rows[0].consumed_at === null,
-      'SERIALIZATION: and the grant survives the abort');
+    // ── SPIES ON THE REAL PROVIDER MODULES, NOT A SOURCE GREP ──────────────
+    //
+    // Reading the module for the string "sendEmail" shows this file does not
+    // call a provider. It says nothing about what its TRANSITIVE dependencies
+    // do. So: replace ../mailer, ../whatsapp and ../llm-spend in the require
+    // cache with counting spies, re-require the path and everything under it,
+    // and run the real entry point. Any call anywhere in the graph increments a
+    // counter — and a counter that moved is a failure, not a warning.
+    const spy = { mail: 0, whatsapp: 0, model: 0, spendUsd: 0 };
+    const ModuleHook = require('node:module');
+    const origLoad = ModuleHook._load;
+    let spiedResult;
+    try {
+      ModuleHook._load = function (request, parent, isMain) {
+        if (/(^|\/)mailer$/.test(request) || request.endsWith('/mailer')) {
+          return new Proxy({}, { get: () => async () => { spy.mail++; throw new Error('PROVIDER CALLED: mailer'); } });
+        }
+        if (/(^|\/)whatsapp$/.test(request) || request.endsWith('/whatsapp')) {
+          return new Proxy({}, { get: () => async () => { spy.whatsapp++; throw new Error('PROVIDER CALLED: whatsapp'); } });
+        }
+        if (/(^|\/)llm-spend$/.test(request) || request.endsWith('/llm-spend')) {
+          return { meteredCall: async () => { spy.model++; throw new Error('MODEL CALLED'); },
+            worstCaseUsd: () => { spy.spendUsd++; return 0; } };
+        }
+        return origLoad.call(this, request, parent, isMain);
+      };
+      for (const k of Object.keys(require.cache)) {
+        if (/office\/supervised-inquiry|office\/context|autonomy/.test(k)) delete require.cache[k];
+      }
+      const SUP2 = require('../src/lib/office/supervised-inquiry');
+      const AUT2 = require('../src/lib/autonomy');
+      await mkInq('SUP-SPY', 'in_conversation', 'passed');
+      const gS = await SUP2.grantSupervisedAccess(
+        { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-SPY', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid' },
+        { query });
+      spiedResult = await SUP2.runSupervised(
+        { ...gS, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-SPY', action: 'prepare_draft', payload },
+        { query, checkStopped: AUT2.checkStopped, pool });
+    } finally {
+      ModuleHook._load = origLoad;
+      for (const k of Object.keys(require.cache)) {
+        if (/office\/supervised-inquiry|office\/context|autonomy/.test(k)) delete require.cache[k];
+      }
+    }
+    ok(spiedResult && spiedResult.ok === true,
+      `SPY: the real path ran to completion with spies installed (${spiedResult && (spiedResult.action || spiedResult.refused)})`);
+    ok(spy.mail === 0, `SPY: ZERO mailer calls anywhere in the dependency graph (${spy.mail})`);
+    ok(spy.whatsapp === 0, `SPY: ZERO whatsapp calls anywhere in the dependency graph (${spy.whatsapp})`);
+    ok(spy.model === 0, `SPY: ZERO metered model calls — no spend (${spy.model})`);
+    ok(spy.spendUsd === 0, `SPY: no budget was even reserved (${spy.spendUsd})`);
+
+    // The live provider guards must be unchanged by any of this. Restore the
+    // production-shaped holds first: the block above left only the company
+    // hold, so asking for email.send there measured the fixture, not the guard.
+    await setStops(HOLDS);
+    const mg = await AUTONOMY.checkStopped({ capability: 'email.send' }, { consequential: true, deps: { query } });
+    ok(!!mg && mg.scope_type === 'capability', 'SPY: and the live email.send guard is still in force afterwards');
+    const wg = await AUTONOMY.checkStopped({ capability: 'whatsapp.send' }, { consequential: true, deps: { query } });
+    ok(!!wg && wg.scope_type === 'capability', 'SPY: the whatsapp.send guard too — blocked, not merely unused');
 
     // ── STOP ROWS UNTOUCHED, NOTHING SENT ──────────────────────────────────
     const finalStops = (await query(`SELECT scope_type, scope_key FROM autonomy_stops ORDER BY scope_type`)).rows;
-    ok(finalStops.length === 1 && finalStops[0].scope_type === 'company',
-      `the path wrote NO stop rows of its own (${finalStops.map(s => s.scope_type + ':' + s.scope_key).join(', ')})`);
+    // The three production-shaped holds and nothing else: this path writes no
+    // stop rows of its own, and the fixture's own holds are all that remain.
+    const expected = new Set(['company:abiozen', 'capability:email.send', 'capability:whatsapp.send']);
+    const seen = finalStops.map(r => `${r.scope_type}:${r.scope_key}`);
+    ok(seen.length === expected.size && seen.every(k => expected.has(k)),
+      `the path wrote NO stop rows of its own — only the fixture's three remain (${seen.join(', ')})`);
     const outbound = (await query(`SELECT COUNT(*)::int n FROM inquiry_messages WHERE direction='outbound'`)).rows[0].n;
     ok(outbound === 0, `ZERO outbound rows across every case (${outbound})`);
     const quotes = (await query(`SELECT COUNT(*)::int n FROM inquiry_quotes`)).rows[0].n;
