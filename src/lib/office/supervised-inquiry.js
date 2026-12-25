@@ -106,6 +106,13 @@ const MIGRATION = `
   -- to be a deliberate act after the first is consumed or revoked.
   CREATE UNIQUE INDEX IF NOT EXISTS uq_supervised_grant_nonce ON inquiry_supervised_grants (nonce);
   CREATE INDEX IF NOT EXISTS idx_supervised_grant_inquiry ON inquiry_supervised_grants (inquiry_id, action);
+
+  -- UPGRADE PATH. CREATE TABLE IF NOT EXISTS does nothing to a table that
+  -- already exists, so a database carrying the single-party shape from before
+  -- 2026-12-25 would silently keep it and every claim would fail on a missing
+  -- column. These two are what make the step safe to run on both.
+  ALTER TABLE inquiry_supervised_grants ADD COLUMN IF NOT EXISTS approved_by TEXT;
+  ALTER TABLE inquiry_supervised_grants ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ;
 `;
 
 async function migrateSupervisedGrants(query) {

@@ -59,7 +59,11 @@ const REQUESTER_DISGUISED = '  Requester@Fixture.Invalid  ';
 
     const SUP = require('../src/lib/office/supervised-inquiry');
     const AUTONOMY = require('../src/lib/autonomy');
-    await SUP.migrateSupervisedGrants(query);
+    // Created by the migration chain above, not by hand — see the library check.
+    const tbl0 = await query(
+      `SELECT COUNT(*)::int n FROM information_schema.tables
+        WHERE table_name = 'inquiry_supervised_grants'`);
+    ok(tbl0.rows[0].n === 1, 'the grant table came from the migration chain');
 
     // ── fixtures ─────────────────────────────────────────────────────────────
     // objectives go through scope.js, never raw SQL: check-office-scope-discipline

@@ -170,6 +170,16 @@ const NOT_REQUIRED_TABLES = Object.freeze([
   'company_signatories',
   // Opportunity tables past the required set: written only once a proposal or submission exists.
   'opportunity_documents', 'opportunity_proposals', 'opportunity_submissions',
+  // The supervised single-inquiry grant table, registered in the chain 2026-12-25. NOT required to
+  // serve, and the strongest case in this list: the only code that reads or writes it is
+  // src/api/supervised-inquiry-routes.js, which NOTHING MOUNTS. Its migration step is likewise
+  // not required, so a database missing this table starts, serves every request, and differs only
+  // in that a path nobody can reach is also unbacked.
+  //
+  // When the route is mounted, this classification and the step's required flag are the two things
+  // that have to be revisited together — mounting a route whose table may be absent is how a 500
+  // becomes the first thing an approver sees.
+  'inquiry_supervised_grants',
 ]);
 
 // Columns whose absence means a migration applied only partly — the case a table-existence check

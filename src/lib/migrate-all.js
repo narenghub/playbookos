@@ -792,6 +792,26 @@ const SCHEMA_STEPS = [
     required: true,
     run: (q) => require('./commercial/lineage').migrateLineage(q),
   },
+
+  {
+    // ── THE SUPERVISED GRANT TABLE ───────────────────────────────────────────
+    //
+    // Until now this table was created by the tests calling
+    // migrateSupervisedGrants() by hand, which is not a migration: it means a
+    // deployed database would not have the table, and the route — unmounted
+    // today — would 500 the moment anyone mounted it.
+    //
+    // Additive and idempotent: CREATE TABLE IF NOT EXISTS plus ADD COLUMN IF
+    // NOT EXISTS for the two-party columns, so it is safe on a fresh database
+    // and on one that already has the single-party shape from the test runs.
+    //
+    // NOT required. The table backs a path that is deliberately unreachable, so
+    // a failure here must not stop a deploy that has nothing to do with it.
+    // When the route is mounted, this flips to required in the same change.
+    name: 'supervised inquiry grants',
+    required: false,
+    run: (q) => require('./office/supervised-inquiry').migrateSupervisedGrants(q),
+  },
 ];
 
 // Seeds are DML, not DDL — an application role could run them. They are here because they belong

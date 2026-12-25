@@ -46,8 +46,13 @@ const OBJ_OTHER = 'obj-supervised-other';
 
     const SUP = require('../src/lib/office/supervised-inquiry');
     const AUTONOMY = require('../src/lib/autonomy');
-    await SUP.migrateSupervisedGrants(query);
-    ok(true, 'the grant table migrates');
+    // NOT migrated by hand: the chain above creates this table now, which is the
+    // point of wiring it in. Calling migrateSupervisedGrants() here would make
+    // these checks pass on a database a deploy would never produce.
+    const tbl = await query(
+      `SELECT COUNT(*)::int n FROM information_schema.tables
+        WHERE table_name = 'inquiry_supervised_grants'`);
+    ok(tbl.rows[0].n === 1, 'the grant table was created BY THE MIGRATION CHAIN, not by this check');
 
     // Real companies rows. Without them a grant's company_id resolves to no
     // slug, and the path now refuses as company_unknown — a grant whose
@@ -499,6 +504,95 @@ const OBJ_OTHER = 'obj-supervised-other';
       `BOUNDED WAIT: and a 55P03 surfaces as a retryable refusal, never a draft (${tmoRefusal.refused})`);
     ok((await query(`SELECT consumed_at FROM inquiry_supervised_grants WHERE id=$1`, [gT.id])).rows[0].consumed_at === null,
       'BOUNDED WAIT: the grant survives the timeout');
+
+    // ── THE DECIDING TEST: A COMMITTED STOP, SEEN AFTER WAITING ─────────────
+    //
+    // Blocking alone proves nothing about what the run SEES once it unblocks.
+    // The real question is whether a run that waited reads the stop that landed
+    // during the wait, or decides from the view it had before it. SERIALIZABLE
+    // would take its snapshot at the lock statement — BEFORE the wait — and
+    // therefore miss it; READ COMMITTED takes a fresh snapshot per statement,
+    // which is why this path is READ COMMITTED and not SERIALIZABLE.
+    //
+    // Sequence, with no sleeps deciding the outcome:
+    //   A: stop() BEGINs, takes the EXCLUSIVE lock, INSERTs — then HOLDS,
+    //      paused before COMMIT by an instrumented withTransaction. Only the
+    //      transaction helper is instrumented; stop() itself is the real one.
+    //   B: the run starts and BLOCKS on the shared lock.
+    //   A: commits.
+    //   B: acquires, reads, and must REFUSE on the now-committed stop, with the
+    //      grant unconsumed.
+    await setStops([]);
+    await mkInq('SUP-SEEN', 'in_conversation', 'passed');
+    const gSeen = await SUP.grantSupervisedAccess(
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-SEEN', action: 'prepare_draft', payload,
+        grantedBy: 'naren@fixture.invalid', approvedBy: 'second@fixture.invalid' }, deps);
+
+    let releaseCommit;
+    const commitGate = new Promise(r => { releaseCommit = r; });
+    let insertDone;
+    const inserted = new Promise(r => { insertDone = r; });
+
+    // The REAL stop(), with only its transaction helper instrumented to pause
+    // between the INSERT and the COMMIT.
+    const heldStop = AUTONOMY.stop(
+      { scope_type: 'agent', scope_key: SUP.SCOPE_AGENT, reason: 'committed-stop visibility fixture', actor: 'fixture' },
+      { deps: { query, withTransaction: async (fn) => {
+        const c = await pool.connect();
+        try {
+          await c.query('BEGIN');
+          const r = await fn(c);     // takes the exclusive lock and INSERTs
+          insertDone();
+          await commitGate;          // ...and holds, uncommitted
+          await c.query('COMMIT');
+          return r;
+        } catch (e) { await c.query('ROLLBACK').catch(() => {}); throw e; }
+        finally { c.release(); }
+      } } });
+    await inserted;
+
+    // The row is written but NOT yet visible to anyone else: prove it, rather
+    // than assuming the gate worked.
+    const visibleBeforeCommit = (await query(
+      `SELECT COUNT(*)::int n FROM autonomy_stops WHERE scope_type='agent'`)).rows[0].n;
+    ok(visibleBeforeCommit === 0,
+      `ISOLATION: the stop is inserted but uncommitted, so no other session sees it yet (${visibleBeforeCommit})`);
+
+    let seenRunSettled = false;
+    const seenRunP = SUP.runSupervised(
+      { ...gSeen, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-SEEN', action: 'prepare_draft', payload }, deps)
+      .then(r => { seenRunSettled = true; return r; });
+
+    // It must be BLOCKED, and blocked on this exact lock — read from pg_locks,
+    // not inferred from a timer.
+    const blockedOnLock = await (async () => {
+      for (let i = 0; i < 40; i++) {
+        const w = await query(
+          `SELECT COUNT(*)::int n FROM pg_locks
+            WHERE locktype = 'advisory' AND NOT granted
+              AND ((classid::bigint << 32) | objid::bigint) = $1::bigint`,
+          [String(AUTONOMY.AUTONOMY_STOP_LOCK_KEY)]);
+        if (w.rows[0].n > 0) return true;
+        await new Promise(r => setTimeout(r, 25));
+      }
+      return false;
+    })();
+    ok(blockedOnLock,
+      'ISOLATION: and the run is WAITING on that exact advisory lock — read from pg_locks, not from a timer');
+    ok(seenRunSettled === false, 'ISOLATION: the run has not decided anything while it waits');
+
+    releaseCommit();
+    await heldStop;
+    const seenResult = await seenRunP;
+
+    ok(seenResult.refused === 'agent_stop',
+      `ISOLATION — THE POINT: after waiting, the run SEES the committed stop and refuses (${seenResult.refused}). `
+      + 'A stale snapshot taken at the lock statement would have let it proceed.');
+    ok((await query(`SELECT consumed_at FROM inquiry_supervised_grants WHERE id=$1`, [gSeen.id])).rows[0].consumed_at === null,
+      'ISOLATION: and the grant is intact — a refusal rolls back rather than burning the approval');
+    ok((await query(`SELECT COUNT(*)::int n FROM autonomy_stops WHERE scope_type='agent'`)).rows[0].n === 1,
+      'ISOLATION: the stop itself committed normally — it was delayed by nothing');
+    await query(`DELETE FROM autonomy_stops WHERE scope_type='agent'`);
 
     // ── THE PROTOCOL ITSELF, DETERMINISTICALLY, BOTH DIRECTIONS ────────────
     //
