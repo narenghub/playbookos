@@ -115,6 +115,21 @@ const MIGRATION = `
   ALTER TABLE inquiry_supervised_grants ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ;
 `;
 
+// ROLLBACK, documented and executable, following src/lib/outbound/ledger-schema.js.
+//
+// Not needed to roll back the CODE: everything this step adds is additive, so an
+// older release simply ignores the table. It exists so that "undo the schema" is
+// a statement somebody can read and run, rather than a sentence in a release
+// note — and so that check-migration-upgrade-db can prove it is the inverse.
+//
+// Ordered inside-out: indexes, then the table. DROP TABLE would take the indexes
+// with it; dropping them first means a partial rollback leaves no orphans.
+const ROLLBACK = [
+  'DROP INDEX IF EXISTS idx_supervised_grant_inquiry',
+  'DROP INDEX IF EXISTS uq_supervised_grant_nonce',
+  'DROP TABLE IF EXISTS inquiry_supervised_grants',
+];
+
 async function migrateSupervisedGrants(query) {
   await query(MIGRATION);
   return { ok: true };
@@ -461,6 +476,7 @@ async function runSupervised(req, deps = {}) {
 
 module.exports = {
   ALLOWED_ACTIONS,
+  ROLLBACK,
   approveSupervisedAccess,
   SCOPE_AGENT,
   SCOPE_WORKFLOW,

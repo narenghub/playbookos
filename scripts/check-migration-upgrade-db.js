@@ -265,6 +265,47 @@ async function present(query, kind, table, column) {
       }
     }
 
+    // ── PART 5 — THE ROLLBACKS ARE ACTUALLY THE INVERSE ──────────────────────
+    //
+    // A documented rollback nobody runs is a sentence, not a rollback. Run both
+    // against the upgraded database and assert the schema returns to the
+    // baseline shape — and, for orders, that the CANARY ROW SURVIVES, because a
+    // rollback that drops the table to undo a column change is a loss, not an
+    // undo.
+    const rollbackOrder = [
+      ['supervised inquiry grants', require('../src/lib/office/supervised-inquiry').ROLLBACK],
+      ['quotation-order lineage', require('../src/lib/commercial/lineage').ROLLBACK],
+    ];
+    let rollbackOk = true;
+    let rollbackErr = null;
+    for (const [name, stmts] of rollbackOrder) {
+      for (const sql of stmts) {
+        try { await query(sql); }
+        catch (e) { rollbackOk = false; rollbackErr = `${name}: ${sql.slice(0, 60)} — ${e.message}`; }
+      }
+    }
+    ok(rollbackOk, `ROLLBACK: both rollbacks execute without error${rollbackErr ? ' — ' + rollbackErr : ''}`);
+
+    const stillPresent = [];
+    for (const [kind, table, column] of EXPECTED) {
+      if (await present(query, kind, table, column)) stillPresent.push(`${table}${column ? '.' + column : ''}`);
+    }
+    ok(stillPresent.length === 0,
+      `ROLLBACK: every object this release added is gone — the schema is back to the baseline shape (still present: ${stillPresent.join(', ') || 'none'})`);
+
+    const canaryAfterRollback = (await query(`SELECT amount, notes FROM orders WHERE id='UPGRADE-CANARY'`)).rows[0];
+    ok(canaryAfterRollback && Number(canaryAfterRollback.amount) === Number(canaryBefore.amount),
+      'ROLLBACK: and the canary row in orders SURVIVED — the rollback dropped columns, not the table');
+
+    // And the chain can be re-applied over a rolled-back database.
+    const reapply = runChain(REPO);
+    ok(reapply.ok === true, `ROLLBACK: the chain re-applies after a rollback${reapply.error ? ' — ' + reapply.error : ''}`);
+    const backAgain = [];
+    for (const [kind, table, column] of EXPECTED) {
+      if (!(await present(query, kind, table, column))) backAgain.push(`${table}${column ? '.' + column : ''}`);
+    }
+    ok(backAgain.length === 0, `ROLLBACK: and everything is restored (missing: ${backAgain.join(', ') || 'none'})`);
+
   } catch (e) {
     fail++;
     console.log(`  FAIL  the check itself threw: ${e.stack}`);

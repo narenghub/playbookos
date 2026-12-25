@@ -105,6 +105,25 @@ const LOCAL_MIGRATION = `
   CREATE UNIQUE INDEX IF NOT EXISTS uq_order_recon ON order_reconciliations (inquiry_id, quote_id);
 `;
 
+// ROLLBACK, documented and executable, following src/lib/outbound/ledger-schema.js.
+//
+// orders itself is older than this migration and is NEVER dropped — only the two
+// columns this step added to it. Dropping the table would destroy paid orders to
+// undo a lineage change, which is not a rollback, it is a loss.
+//
+// Ordered inside-out: constraints and indexes before the columns they reference,
+// and the two new tables last.
+const ROLLBACK = [
+  'ALTER TABLE orders DROP CONSTRAINT IF EXISTS fk_orders_quote',
+  'DROP INDEX IF EXISTS uq_orders_quote',
+  'DROP INDEX IF EXISTS idx_orders_quote',
+  'DROP INDEX IF EXISTS idx_orders_inquiry',
+  'ALTER TABLE orders DROP COLUMN IF EXISTS quote_id',
+  'ALTER TABLE orders DROP COLUMN IF EXISTS inquiry_id',
+  'DROP TABLE IF EXISTS order_reconciliations',
+  'DROP TABLE IF EXISTS quote_dispatches',
+];
+
 async function migrateLineage(query) {
   await query(LOCAL_MIGRATION);
   return { ok: true };
@@ -225,4 +244,5 @@ async function recordOrderReconciliation(spec, deps = {}) {
   return r.rows[0];
 }
 
-module.exports = { LINEAGE_MIGRATION: LOCAL_MIGRATION, migrateLineage, recordOrderReconciliation, recordOrderForQuote, recordDispatch, quoteEvidence };
+module.exports = {
+  ROLLBACK, LINEAGE_MIGRATION: LOCAL_MIGRATION, migrateLineage, recordOrderReconciliation, recordOrderForQuote, recordDispatch, quoteEvidence };
