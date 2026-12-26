@@ -145,3 +145,32 @@ test('the supervised reader takes the SHARED side of that same key, and is READ 
   assert.match(src, /SET LOCAL lock_timeout/,
     'the wait must be bounded, or a held exclusive lock hangs a person waiting on their own draft');
 });
+
+test('the company-hold exception is reachable ONLY from a claimed grant', () => {
+  const p = path.join(SRC, 'lib', 'office', 'supervised-inquiry.js');
+  const src = fs.readFileSync(p, 'utf8');
+
+  // claimedGrant is what lets a run past a company hold. If a second call site
+  // appears, or one appears before the claim, the exception stops being earned
+  // and becomes a flag — which is the whole failure mode this guards.
+  const sites = src.split('\n')
+    .map((line, i) => ({ line: line.trim(), n: i + 1 }))
+    .filter(({ line }) => /claimedGrant\s*:/.test(line) && !line.startsWith('//') && !line.startsWith('*'));
+  assert.strictEqual(sites.length, 1,
+    `claimedGrant must be passed from exactly ONE call site, found ${sites.length}:\n  `
+    + sites.map(x => `${x.n}: ${x.line}`).join('\n  '));
+  assert.match(sites[0].line, /claimedGrant:\s*!!claimed\b/,
+    'it must derive from the row the atomic claim RETURNED (!!claimed), never from a literal or a caller argument');
+
+  // And that one site must come after the claim, not before it.
+  const claimAt = src.indexOf('claimSupervisedGrant');
+  const siteAt = src.indexOf('claimedGrant: !!claimed');
+  assert.ok(claimAt > -1 && siteAt > claimAt,
+    'the exception must be evaluated AFTER the claim; before it, nothing has been established');
+
+  // The shared primitives stay untouched: a company hold is absolute everywhere else.
+  const aut = fs.readFileSync(path.join(SRC, 'lib', 'autonomy.js'), 'utf8');
+  assert.doesNotMatch(aut, /claimedGrant|supervised|grant_not_claimable/,
+    'autonomy.js must know nothing about grants: matchStop and checkStopped are shared by every '
+    + 'caller, and an exception there would exempt the scheduled jobs too');
+});

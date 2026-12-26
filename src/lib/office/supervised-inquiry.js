@@ -293,7 +293,7 @@ async function companySlugFor(q, companyId) {
   return r.rows[0] ? r.rows[0].slug : null;
 }
 
-async function holdsRefusing(q, checkStopped, companyId) {
+async function holdsRefusing(q, checkStopped, companyId, opts = {}) {
   const scoped = { query: q };
   // A global stop means everything stops. matchStop lets read-only work PAST a
   // global stop (measured), so this path refuses it here rather than changing
@@ -309,12 +309,37 @@ async function holdsRefusing(q, checkStopped, companyId) {
   const w = await checkStopped({ workflow: SCOPE_WORKFLOW }, { consequential: true, deps: scoped });
   if (w && w.scope_type === 'workflow') return { refused: 'workflow_stop', scope: SCOPE_WORKFLOW, detail: w.reason || 'stopped' };
 
-  // The company that owns this grant. A hold on it stops this path like any
-  // other work for that company; this is not a read-only exemption.
+  // ── THE COMPANY HOLD, AND THE ONE THING THAT MAY PASS IT ──────────────────
+  //
+  // A company hold stops that company OPERATING. It is absolute on every other
+  // path in this system — matchStop is untouched, checkStopped is untouched, and
+  // all 37 scheduled jobs scoped to a held company still refuse. Nothing here
+  // overrides the shared primitive; this function is the only caller affected.
+  //
+  // The single exception is a run that has ALREADY ATOMICALLY CLAIMED a
+  // two-party grant. That claim is not a flag a caller can set: it is a
+  // conditional UPDATE that matched, in this transaction, on the exact company,
+  // objective, inquiry, action and payload hash, with approved_by non-null,
+  // unconsumed, unrevoked and unexpired. By the time opts.claimedGrant is true,
+  // the database has already established that two named administrators asked for
+  // this one record and that nobody has used the authorization before.
+  //
+  // So the question this encodes is narrow: a held company does not act, but two
+  // named humans may still prepare a draft about one of its records. It is NOT a
+  // read-only exemption — matchStop's own "thinking is not acting" rule is wider
+  // than this and is deliberately not reused, because it would let ANY
+  // non-consequential work past, with no grant and no second human.
+  //
+  // THE INVARIANT: claimedGrant is passed true from exactly ONE call site, after
+  // the claim, and a static test fails the build if a second appears.
   const slug = await companySlugFor(q, companyId);
   if (slug) {
     const c = await checkStopped({ company: slug }, { consequential: true, deps: scoped });
-    if (c && c.scope_type === 'company') {
+    // Two distinct reasons the company dimension may not refuse here, kept apart
+    // on purpose: `skipCompany` means it cannot be EVALUATED yet (no claim has
+    // been attempted), and is used only by the advisory pre-check; `claimedGrant`
+    // means it was evaluated and a claim earned the exception.
+    if (c && c.scope_type === 'company' && !opts.claimedGrant && !opts.skipCompany) {
       return { refused: 'company_stop', scope: slug, detail: c.reason || 'this company is on hold' };
     }
   }
@@ -362,7 +387,11 @@ async function runSupervised(req, deps = {}) {
   }
 
   // Cheap pre-check, so an obviously stopped call never takes a row lock.
-  const pre = await holdsRefusing(q, checkStopped, req.companyId);
+  // The PRE-check runs before any claim, so it deliberately omits the company
+  // dimension: refusing here would mean the run never reaches the claim that is
+  // the only thing entitled to pass it. This is an optimisation, not the gate —
+  // the in-transaction check below is authoritative and runs under the lock.
+  const pre = await holdsRefusing(q, checkStopped, req.companyId, { skipCompany: true });
   if (pre) return pre;
 
   // connect() INSIDE the try: a connection failure is a refusal like any other.
@@ -428,7 +457,10 @@ async function runSupervised(req, deps = {}) {
     // The claimed row's company, not the request's: the claim predicate already
     // matched them, but reading it from the row is what makes the tenancy
     // authoritative rather than asserted.
-    const mid = await holdsRefusing(tq, checkStopped, claimed.company_id);
+    // AUTHORITATIVE. `claimed` is the row the conditional UPDATE returned, so the
+    // exception below is earned by a claim that already matched on every bound
+    // field — not asserted by the caller.
+    const mid = await holdsRefusing(tq, checkStopped, claimed.company_id, { claimedGrant: !!claimed });
     if (mid) {
       await client.query('ROLLBACK');
       return { ...mid, note: 'a hold was in force at claim time; the grant was not consumed' };

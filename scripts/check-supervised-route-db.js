@@ -294,9 +294,21 @@ const REQUESTER_DISGUISED = '  Requester@Fixture.Invalid  ';
     await query(
       `INSERT INTO autonomy_stops (scope_type, scope_key, reason, set_by)
        VALUES ('company','other-fixture-co','tenant boundary fixture','fixture')`);
+    // SUPERSEDED 2026-12-26. This used the company hold as the instrument for
+    // proving tenancy — a claimed grant under its own company's hold no longer
+    // refuses, so the hold can no longer serve as that instrument. The PROPERTY
+    // is unchanged and is now tested directly: the run resolves the company from
+    // the CLAIMED ROW, never from the request.
+    //
+    // Point the grant at a company with no companies row. company_unknown
+    //      can only fire if the run resolved THAT company from the claimed row;
+    //      had it taken the request's company it would have found a valid row
+    // reference it by FK, and the point here is tenancy, not cascade.)
+    const GHOST = '33333333-3333-4333-8333-333333333333';
+    await query(`UPDATE inquiry_supervised_grants SET company_id = $2 WHERE id = $1`, [p6.body.id, GHOST]);
     const crossed = await call('POST', `/grants/${p6.body.id}/run`, { nonce: p6.body.nonce, payload });
-    ok(crossed.status === 423 && crossed.body.refused === 'company_stop',
-      `TENANT: the other company's hold refuses its own grant (${crossed.status} ${crossed.body.refused})`);
+    ok(crossed.status === 423 && crossed.body.refused === 'company_unknown',
+      `TENANT: the run resolved the company from the CLAIMED ROW, not the request (${crossed.status} ${crossed.body.refused})`);
     ok((await stored(p6.body.id)).consumed_at === null, 'TENANT: and consumed nothing');
     // The mirror: the FIRST company's grant is untouched by the other's hold.
     await mkInq('ROUTE-6B');

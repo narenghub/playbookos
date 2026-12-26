@@ -154,6 +154,65 @@ const OBJ_OTHER = 'obj-supervised-other';
       `GLOBAL: a global stop refuses the path (${globalRefused.refused}) — note matchStop ALLOWS read-only past global, so this path refuses it itself`);
     await setStops([['company', 'abiozen', 'hold']]);
 
+    // ── THE COMPANY EXCEPTION IS EARNED BY A CLAIM, NOT GRANTED BY A PATH ──
+    //
+    // The whole correction in one block. A held company must still refuse every
+    // other way of reaching this code; ONLY a run that atomically claimed a
+    // two-party grant may prepare.
+    await setStops([['company', 'fixture-co', 'this company is on hold']]);
+    await mkInq('SUP-EXC', 'in_conversation', 'passed');
+
+    // (1) A claimed two-party grant PREPARES under the hold.
+    const gExc = await SUP.grantSupervisedAccess(
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-EXC', action: 'prepare_draft', payload,
+        grantedBy: 'naren@fixture.invalid', approvedBy: 'second@fixture.invalid' }, deps);
+    const allowed = await SUP.runSupervised(
+      { ...gExc, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-EXC', action: 'prepare_draft', payload }, deps);
+    ok(allowed.ok === true,
+      `EXCEPTION: a claimed two-party grant prepares under a company hold (${allowed.action || allowed.refused})`);
+
+    // (2) THE TEST THAT MATTERS. holdsRefusing called WITHOUT a claim must still
+    // refuse on company. Without this the correction is a hole, not an exception.
+    const noClaim = await SUP.holdsRefusing(query, AUTONOMY.checkStopped, CO);
+    ok(noClaim && noClaim.refused === 'company_stop',
+      `EXCEPTION — THE GATE: with NO claim, the company hold still refuses (${noClaim && noClaim.refused}). `
+      + 'If this passes the exception is unconditional and the hold means nothing here.');
+
+    // (3) An UNAPPROVED proposal cannot claim, so it cannot reach the exception.
+    await mkInq('SUP-EXC2', 'in_conversation', 'passed');
+    const gUnappr = await SUP.grantSupervisedAccess(
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-EXC2', action: 'prepare_draft', payload,
+        grantedBy: 'naren@fixture.invalid' }, deps);                      // one human
+    const unapprovedUnderHold = await SUP.runSupervised(
+      { ...gUnappr, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-EXC2', action: 'prepare_draft', payload }, deps);
+    ok(unapprovedUnderHold.refused === 'grant_not_claimable',
+      `EXCEPTION: a one-human proposal cannot claim, so it never reaches the exception (${unapprovedUnderHold.refused})`);
+
+    // (4) NO SCHEDULER ESCAPE. The same company, asked for as a scheduled job
+    // would ask, still refuses — matchStop is untouched and this proves it.
+    const sched = await AUTONOMY.checkStopped({ company: 'fixture-co' },
+      { consequential: true, deps: { query } });
+    ok(!!sched && sched.scope_type === 'company',
+      `EXCEPTION: a scheduled-job-shaped check on the same company still refuses (${sched && sched.scope_type})`);
+    const schedRead = await AUTONOMY.checkStopped({ company: 'fixture-co', workflow: 'demand-pipeline' },
+      { consequential: true, deps: { query } });
+    ok(!!schedRead, 'EXCEPTION: and so does a workflow-scoped job under that company');
+
+    // (5) The narrower stops are NOT exempted by a claim. A claimed grant plus an
+    // agent stop must still refuse — the exception is company-only.
+    await mkInq('SUP-EXC3', 'in_conversation', 'passed');
+    const gAgent = await SUP.grantSupervisedAccess(
+      { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-EXC3', action: 'prepare_draft', payload,
+        grantedBy: 'naren@fixture.invalid', approvedBy: 'second@fixture.invalid' }, deps);
+    await setStops([['company', 'fixture-co', 'held'], ['agent', SUP.SCOPE_AGENT, 'agent also held']]);
+    const agentStill = await SUP.runSupervised(
+      { ...gAgent, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-EXC3', action: 'prepare_draft', payload }, deps);
+    ok(agentStill.refused === 'agent_stop',
+      `EXCEPTION: a claim does NOT exempt the agent stop (${agentStill.refused}) — the exception is company-only`);
+    ok((await query(`SELECT consumed_at FROM inquiry_supervised_grants WHERE id=$1`, [gAgent.id])).rows[0].consumed_at === null,
+      'EXCEPTION: and that refusal consumed nothing');
+    await setStops(HOLDS);
+
     // ── TWO HUMANS, NOT ONE ────────────────────────────────────────────────
     await setStops([]);
     await mkInq('SUP-1P', 'in_conversation', 'passed');
@@ -222,10 +281,17 @@ const OBJ_OTHER = 'obj-supervised-other';
     await setStops([['company', 'fixture-co', 'this company is on hold']]);
     const ownHold = await SUP.runSupervised(
       { ...g1c, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-1C', action: 'prepare_draft', payload }, deps);
-    ok(ownHold.refused === 'company_stop',
-      `COMPANY HOLD: a hold on the grant's OWN company refuses it (${ownHold.refused})`);
-    ok((await query(`SELECT consumed_at FROM inquiry_supervised_grants WHERE id=$1`, [g1c.id])).rows[0].consumed_at === null,
-      'COMPANY HOLD: and the grant was not consumed');
+    // SUPERSEDED 2026-12-26, and recorded rather than deleted. This asserted that
+    // a hold on the grant's own company refuses a CLAIMED grant. That was the
+    // behaviour for one day. Under the owner decision of 26 Dec a claimed
+    // two-party grant may prepare under a company hold — see the EXCEPTION block
+    // above, which tests both halves, including that a run with NO claim is
+    // still refused. The company hold remains absolute on every other path.
+    ok(ownHold.ok === true,
+      `COMPANY HOLD: a claimed grant now PREPARES under its own company's hold (${ownHold.action || ownHold.refused}) `
+      + '— superseding the 25 Dec expectation, which refused it');
+    ok((await query(`SELECT consumed_at FROM inquiry_supervised_grants WHERE id=$1`, [g1c.id])).rows[0].consumed_at !== null,
+      'COMPANY HOLD: and it consumed the grant, because it ran');
 
     // A company_id with no companies row: tenancy cannot be established, so the
     // path refuses rather than proceeding with an unknown tenant.
