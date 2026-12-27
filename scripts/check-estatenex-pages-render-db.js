@@ -104,6 +104,13 @@ async function browse(chromium, who, S) {
   const pagesList = [['estatenex-command', /Deal pipeline[\s\S]*/], ['estatenex-find', /./], ['estatenex-early', /./], ['estatenex-sources', /record access review|administrators only/i], ['estatenex-runs', /./], ['estatenex-import', /./]];
   for (const [p, want] of pagesList) {
     await page.evaluate((x) => window.navigate(x), p); await settle();
+    if (p === 'estatenex-command') {   // wait on rendered state, not a timer: the panels load asynchronously
+      await page.waitForFunction(() => /Deal pipeline/.test((document.getElementById('content') || {}).innerText || '')
+        && /top inquiry candidates/i.test((document.getElementById('en-top') || {}).innerText || ''), null, { timeout: 30000 }).catch(() => {});
+      const top = await page.evaluate(() => (document.getElementById('en-top') || {}).innerText || '');
+      if (/top inquiry candidates/i.test(top) && (/No verified live inquiry candidates today/.test(top) || /not purchase-ready/.test(top))) ok(`${who}: Command Center shows today's top inquiry candidates (or the explicit empty state)`);
+      else bad(`${who}: top inquiry candidates panel missing or unlabelled: ${top.slice(0, 160)}`);
+    }
     const text = await content();
     if (!text.trim() || /Loading/.test(text)) bad(`${who}: ${p} did not render`);
     else if (await errorCard()) bad(`${who}: ${p} shows an error card: ${text.slice(0, 160)}`);

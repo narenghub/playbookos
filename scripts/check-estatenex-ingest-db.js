@@ -382,6 +382,25 @@ async function main() {
     const icLate = (await readiness.inquiryCandidates(q, { today: '2027-01-10' })).top.filter((t) => /fixture ln/i.test(t.address));
     if (icLate.length === 0) ok('candidates expire when not re-observed within the freshness window'); else bad(`expiry: ${icLate.length}`);
 
+    // ── 8e. foreclosure sales and pre-foreclosure filings in the shortlist ──
+    const SH = 'source_url,observed_on,address,city,zip,sale_date,status,case_number\n'; const SU = 'https://www.dupagesheriff.org/foreclosureListings';
+    await imports.importAuctionCsv(q, { sourceKey: 'il_dupage_sheriff_sales', filename: 'fx-sale.csv', importedBy: user, csvText: SH
+      + `${SU}/s1,2026-12-23,31 Fixture Ct,Wheaton,60187,2027-01-05,scheduled,2026CH00031\n`
+      + `${SU}/s2,2026-12-23,32 Fixture Ct,Wheaton,60187,2027-01-05,cancelled,2026CH00032\n`
+      + `${SU}/s3,2026-12-01,33 Fixture Ct,Wheaton,60187,2027-01-05,scheduled,2026CH00033\n`
+      + `${SU}/s4,2026-12-23,34 Fixture Ct,Wheaton,60187,2026-12-20,scheduled,2026CH00034\n` });
+    const sc = await readiness.inquiryCandidates(q, { today: '2026-12-24' });
+    const sTop = sc.top.filter((t) => /fixture ct/i.test(t.address));
+    const sW = sc.watchlist.filter((t) => /fixture ct/i.test(t.address)).map((t) => t.excluded_because.join('|')).join(' ; ');
+    if (sTop.length === 1 && /31 FIXTURE/i.test(sTop[0].address) && sTop[0].listing_type === 'judicial_sale' && /sale officer/.test(sTop[0].broker.role)
+        && /cash only/.test(sTop[0].readiness) && /No bid without founder approval/.test(sTop[0].next_action) && sTop[0].unknown.some((u) => /title/.test(u)))
+      ok('a fresh scheduled sale ranks as a cash-only auction prospect routed to the sale officer, with title and condition unknown'); else bad(`sale top: ${JSON.stringify(sTop)}`);
+    if (/sale is cancelled/.test(sW) && /sale status last observed 23 days ago/.test(sW) && /sale date has passed/.test(sW))
+      ok('cancelled, stale and past sales go to the watchlist with their reasons'); else bad(`sale watch: ${sW}`);
+    const pf = sc.watchlist.find((t) => t.listing_type === 'pre_foreclosure');
+    if (pf && /no permitted contact route/.test(pf.excluded_because[0]) && !sc.top.some((t) => t.listing_type === 'pre_foreclosure'))
+      ok('a pre-foreclosure filing is never a top candidate: no permitted contact route for a private homeowner'); else bad(`pre-foreclosure: ${JSON.stringify(pf)}`);
+
     // ── 9. county-record facts for an existing property, matched by PIN only ──
     await imports.importListingCsv(q, { sourceKey: 'us_fannie_homepath', filename: 'fx-li9.csv', importedBy: user,
       csvText: 'source_url,observed_on,listing_type,address,city,county,zip,asking_price,status,listing_id,pin\nhttps://homepath.example/p/9,2026-12-15,gse,19 Fixture Ct,Lansing,Cook,60438,200000,active,FX-9,29-36-999-001-0000\n' });

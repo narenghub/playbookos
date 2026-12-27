@@ -112,10 +112,8 @@ async function enCommandPage() {
     + enPanel('Roadmap', roadmap, 'timelines are estimates')
     + enPanel('Team', teamBody, team.length + ' with access')
     + '</div>';
-  enLoadTop();
-  enLoadPipeline();
-  enLoadQueue();
-  enLoadPortfolio();
+  // The top-candidates read is the heaviest; start it only after the other panels have rendered.
+  Promise.allSettled([enLoadPipeline(), enLoadQueue(), enLoadPortfolio()]).then(() => enLoadTop());
 }
 
 /* ── FIND PROPERTIES: search, filters and a sortable table ─────────────── */
@@ -1174,10 +1172,10 @@ async function enLoadTop() {
   if (!got.ok) { host.innerHTML = apErrorCard('Today\'s top inquiry candidates', got, 'enLoadTop()'); return; }
   const d = got.data;
   const rows = d.top.map(t => '<tr><td><a href="javascript:void(0)" onclick="enShowPropertyFull(' + Number(t.property_id) + ')">' + enEsc(t.address) + '</a>'
-    + '<span class="sn-sub2">' + enEsc(t.county) + ' · ' + enW(t.listing_type) + ' · asking ' + enUsdU(t.asking_price_cents) + (t.advertised_terms.length ? ' · advertises ' + enEsc(t.advertised_terms.join(', ').replace(/_/g, ' ')) : '') + '</span>'
+    + '<span class="sn-sub2">' + enEsc(t.county) + ' · ' + enW(t.listing_type) + (t.listing_type === 'judicial_sale' ? ' · sale ' + enEsc(t.sale_date || 'unknown') + ' · opening bid ' : ' · asking ') + enUsdU(t.asking_price_cents) + (t.advertised_terms.length ? ' · advertises ' + enEsc(t.advertised_terms.join(', ').replace(/_/g, ' ')) : '') + '</span>'
     + '<span class="sn-sub2">' + enEsc(t.reasons.join(' · ')) + ' · listed ' + enEsc(t.listed_on || 'unknown') + ' · source updated ' + enEsc(t.source_updated_on || 'unknown') + '</span></td>'
     + '<td class="sn-fine">ceiling ' + enUsdU(t.price_ceiling_cents) + '<br>cash at asking ' + enUsdU(t.cash_required_at_asking_cents) + '<br>downside ' + enUsdU(t.downside_profit_at_asking_cents) + '<br>ARV ' + enUsdU(t.conservative_arv_cents) + ' (' + enEsc(t.arv_status) + ')</td>'
-    + '<td class="sn-fine">' + enEsc(t.next_action) + '<br><em>' + enEsc(t.readiness) + '</em>' + (t.unknown.length ? '<br>unknown: ' + enEsc(t.unknown.join('; ')) : '') + '</td></tr>').join('');
+    + '<td class="sn-fine">' + (t.broker && t.broker.role ? enEsc(t.broker.role) + ': ' + enEsc(t.broker.name) + '<br>' : '') + enEsc(t.next_action) + '<br><em>' + enEsc(t.readiness) + '</em>' + (t.unknown.length ? '<br>unknown: ' + enEsc(t.unknown.join('; ')) : '') + '</td></tr>').join('');
   host.innerHTML = enPanel('Today\'s top inquiry candidates', rows ? '<table class="sn-table"><tbody>' + rows + '</tbody></table>'
     : '<p class="sn-fine">No verified live inquiry candidates today. A candidate needs an active listing observed in the last ' + Number(d.fresh_days) + ' days, a listing broker to ask, and no deferral. Watchlist: ' + Number(d.watchlist_total) + '.</p>',
   d.top.length + ' of up to 5 · as of ' + enEsc(d.as_of));

@@ -330,11 +330,52 @@ async function inquiryCandidates(q, { today, limit = 5, freshDays = INQUIRY_FRES
         ...(c.ceiling_cents != null && base.asking_price_cents <= c.ceiling_cents ? ['asking at or under the policy ceiling'] : []),
         `observed ${x.age_days === 0 ? 'today' : `${x.age_days} day(s) ago`}`] });
   }
-  const atCeiling = (t) => (t.price_ceiling_cents != null && t.asking_price_cents <= t.price_ceiling_cents ? 0 : 1);
+  // Foreclosure sales (judicial / sheriff): an authorized public auction, contact through the sale officer only.
+  const seenIds = new Set([...top, ...watch].map((t) => t.property_id));
+  const sales = (await q(`SELECT a.property_id, a.auction_status, a.scheduled_for, a.opening_bid, a.sale_authority, a.sale_location, a.case_number, src.name AS source_name,
+         COALESCE((r.current_payload->>'observed_on')::date, r.last_seen_at::date)::text AS last_seen_at,
+         ($1::date - COALESCE((r.current_payload->>'observed_on')::date, r.last_seen_at::date))::int AS age_days, p.normalized_address, p.county
+       FROM estatenex_auctions a JOIN estatenex_source_records r ON r.id = a.source_record_id JOIN estatenex_properties p ON p.id = a.property_id JOIN estatenex_sources src ON src.id = a.source_id
+      WHERE a.id IN (SELECT DISTINCT ON (property_id) id FROM estatenex_auctions ORDER BY property_id, updated_at DESC, id DESC)`, [day])).rows;
+  for (const x of sales) {
+    const pid = Number(x.property_id); if (seenIds.has(pid)) continue;
+    const base = { property_id: pid, address: x.normalized_address, county: x.county, listing_type: 'judicial_sale', status: x.auction_status,
+      asking_price_cents: x.opening_bid != null ? Math.round(Number(x.opening_bid) * 100) : null, listed_on: null, source_updated_on: null,
+      sale_date: x.scheduled_for ? new Date(x.scheduled_for).toISOString().slice(0, 10) : null, last_observed_at: x.last_seen_at, listing_url: null,
+      broker: x.sale_authority ? { name: x.source_name || x.sale_authority, phone: null, role: 'sale officer (public auction)' } : null, advertised_terms: [] };
+    const why = [];
+    if (!['scheduled', 'postponed'].includes(x.auction_status)) why.push(`sale is ${x.auction_status}`);
+    if (base.sale_date && base.sale_date < day) why.push('sale date has passed');
+    if (x.age_days > freshDays) why.push(`sale status last observed ${x.age_days} days ago (over ${freshDays})`);
+    if (!x.sale_authority) why.push('no sale officer recorded');
+    if (why.length) { watch.push({ ...base, excluded_because: why }); continue; }
+    let d = null; try { d = await dossier(q, pid, { today: day }); } catch (e) { watch.push({ ...base, excluded_because: [`dossier failed: ${e.message}`] }); continue; }
+    const c = d.classification || {};
+    if (c.stage === 'rejected_or_deferred') { watch.push({ ...base, excluded_because: [c.reason] }); continue; }
+    const J = d.judicial_sale_screen;
+    top.push({ ...base, stage: c.stage, conservative_arv_cents: d.policy_inputs ? d.policy_inputs.arv_cents : null,
+      arv_status: d.valuation && d.valuation.after_repair ? d.valuation.after_repair.status || 'estimated' : 'unknown',
+      price_ceiling_cents: J ? J.max_bid_cents : null, cash_required_at_asking_cents: null, profit_at_asking_cents: null, downside_profit_at_asking_cents: null,
+      unknown: ['opening bid' + (base.asking_price_cents == null ? '' : ' (posted)'), 'interior condition (no inspection at a judicial sale)', 'occupancy', 'title (judicial sale makes no title guarantee)'].filter((u) => !(u.startsWith('opening bid') && base.asking_price_cents != null)),
+      readiness: 'auction prospect — cash only; not purchase-ready; no bid without title review, occupancy assessment, confirmed terms and founder approval',
+      next_action: `Re-check the sale on the ${x.source_name || x.sale_authority} list before ${base.sale_date}; confirm opening bid and terms with the sale officer. No bid without founder approval.`,
+      reasons: [`scheduled sale ${base.sale_date}`, ...(J && J.max_bid_cents != null ? ['cash-only judicial ceiling computed'] : []), `observed ${x.age_days === 0 ? 'today' : `${x.age_days} day(s) ago`}`] });
+    seenIds.add(pid);
+  }
+  // Pre-foreclosure filings: a prospect, but a private homeowner has no permitted contact route here.
+  const filings = (await q(`SELECT c.property_id, c.case_number, c.status, c.lis_pendens_recorded_on::text AS recorded, p.normalized_address, p.county
+       FROM estatenex_foreclosure_cases c JOIN estatenex_properties p ON p.id = c.property_id WHERE c.status IN ('filed', 'judgment_entered')`)).rows;
+  for (const x of filings) {
+    const pid = Number(x.property_id); if (seenIds.has(pid)) continue; seenIds.add(pid);
+    watch.push({ property_id: pid, address: x.normalized_address, county: x.county, listing_type: 'pre_foreclosure', status: x.status, case_number: x.case_number,
+      lis_pendens_recorded_on: x.recorded, broker: null, advertised_terms: [],
+      excluded_because: ['pre-foreclosure filing: no permitted contact route (homeowner contact only through a counsel-cleared channel; no skip-tracing)'] });
+  }
+  const atCeiling = (t) => (t.price_ceiling_cents != null && t.asking_price_cents != null && t.asking_price_cents <= t.price_ceiling_cents ? 0 : 1);
   top.sort((a, b) => (b.advertised_terms.length > 0) - (a.advertised_terms.length > 0) || atCeiling(a) - atCeiling(b)
     || String(b.last_observed_at).localeCompare(String(a.last_observed_at)) || a.property_id - b.property_id);
   return { as_of: day, fresh_days: freshDays, top: top.slice(0, n), more_candidates: Math.max(0, top.length - n), watchlist: watch.slice(0, 25), watchlist_total: watch.length,
-    basis: 'latest listing per property; active, observed within the window and with a listing broker; classification not deferred' };
+    basis: 'latest listing or scheduled sale per property; active, observed within the window, with a broker or sale officer to ask; classification not deferred; pre-foreclosure filings only on the watchlist' };
 }
 
 async function dossier(q, propertyId, opts = {}) {
