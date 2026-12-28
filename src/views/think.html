@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PLAYNEXA hand-offs — One</title>
+<style>
+body{font-family:system-ui,-apple-system,sans-serif;background:#0f1115;color:#e6e6e6;margin:0;padding:32px;max-width:900px}
+h1{font-size:20px;margin:0 0 6px}p.sub{color:#9aa0a6;margin:0 0 20px;font-size:14px}
+.row{display:flex;gap:8px;align-items:center;background:#171a21;border:1px solid #262a33;border-radius:8px;padding:14px}
+input{flex:1;background:#fff;color:#111;border:0;border-radius:4px;padding:6px 8px;font:13px ui-monospace,monospace}
+button{background:#262a33;color:#e6e6e6;border:1px solid #3a3f4b;border-radius:6px;padding:6px 12px;cursor:pointer}
+button:disabled{opacity:.5;cursor:default}dl{display:grid;grid-template-columns:160px 1fr;gap:8px 16px;margin-top:20px;font-size:14px}
+dt{color:#9aa0a6}dd{margin:0;white-space:pre-wrap}.err{color:#ff8a80;margin-top:16px}a{color:#8ab4f8}
+</style></head><body>
+<h1>PLAYNEXA hand-offs</h1>
+<p class="sub">Paste a hand-off id from PLAYNEXA. One records a proposal awaiting approval, shows what it would plan, and confirms receipt to PLAYNEXA. Nothing is executed.</p>
+<div class="row"><label for="h">Hand-off id</label><input id="h" placeholder="ho_..." autocomplete="off"><button id="go" disabled>Collect</button></div>
+<div id="out"></div>
+<script>
+(function () {
+  var token = null;
+  try { token = localStorage.getItem('pbo_token'); } catch (e) { token = null; }
+  var input = document.getElementById('h'), go = document.getElementById('go'), out = document.getElementById('out');
+  function el(tag, text, cls) { var n = document.createElement(tag); if (text != null) n.textContent = text; if (cls) n.className = cls; return n; }
+  if (!token) { out.appendChild(el('p', 'Sign in to One first, then come back to this page.', 'err')); var a = el('a', 'Open One'); a.href = '/'; out.appendChild(a); return; }
+  input.addEventListener('input', function () { go.disabled = input.value.trim() === ''; });
+  go.addEventListener('click', function () {
+    go.disabled = true; go.textContent = 'Collecting...'; out.textContent = '';
+    fetch('/api/think/intake', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token }, body: JSON.stringify({ handoffId: input.value.trim() }) })
+      .then(function (r) { return r.json().catch(function () { return { error: 'Unexpected response (' + r.status + ')' }; }); })
+      .then(function (b) {
+        if (b.error) { out.appendChild(el('p', b.error, 'err')); return; }
+        var p = b.proposal, dl = el('dl');
+        function row(k, v) { dl.appendChild(el('dt', k)); dl.appendChild(el('dd', v)); }
+        row('Status', p.status);
+        row('Decision', p.decisionText);
+        row('Approved by', p.approvedById || 'unknown');
+        row('Open points', p.unresolved.length ? p.unresolved.join('\n') : 'none');
+        row('Actions taken', p.actionsTaken.length ? p.actionsTaken.join(', ') : 'none');
+        row('Dry run', JSON.stringify(b.dryRun, null, 2));
+        row('Receipt to PLAYNEXA', JSON.stringify(b.receipt));
+        out.appendChild(dl);
+      })
+      .catch(function () { out.appendChild(el('p', 'Could not reach One.', 'err')); })
+      .then(function () { go.disabled = input.value.trim() === ''; go.textContent = 'Collect'; });
+  });
+})();
+</script></body></html>

@@ -298,6 +298,16 @@ app.use('/api', routes);
 // which is why no path may be declared in both — the first mount wins and the second becomes dead code.
 app.use('/api', require('./src/api/sitenex-phase3.routes'));
 
+// PLAYNEXA hand-off intake. Every route in it answers 404 unless ONE_THINK_INTAKE=1, and none executes a
+// business action: a collected decision becomes a proposal awaiting approval. Below both gates, like Phase 3.
+app.use('/api', require('./src/api/think-intake.routes'));
+app.get('/think', (req, res) => {
+  if (process.env.ONE_THINK_INTAKE !== '1') return res.status(404).send('Not found');
+  res.set('Cache-Control', 'no-store');
+  res.set('X-Robots-Tag', 'noindex, nofollow');
+  res.sendFile(path.join(__dirname, 'src', 'views', 'think.html'));
+});
+
 // LabConnect — the QC testing lab directory, under the abiozen product. Same argument for its own
 // router, same ordering constraint: no path may be declared both here and in routes.js, because the
 // first mount wins and the second silently becomes dead code.
