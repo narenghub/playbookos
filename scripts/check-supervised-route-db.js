@@ -366,8 +366,23 @@ const REQUESTER_DISGUISED = '  Requester@Fixture.Invalid  ';
     // ── THE ROUTE IS NOT MOUNTED ─────────────────────────────────────────────
     const fsp = require('node:fs/promises');
     const serverSrc = await fsp.readFile(require('node:path').join(__dirname, '..', 'server.js'), 'utf8');
+
+    // CORRECTED 2026-12-28. This asserted server.js does NOT require the router,
+    // and it kept passing after the mount landed — because it matched
+    // 'supervised-inquiry-routes' (the factory) while server.js requires
+    // 'supervised-inquiry.routes' (the wrapper). A one-character difference, and
+    // the assertion reported the opposite of the truth. It now asserts what is
+    // actually required: mounted, and IMPOSSIBLE to mount ungated.
+    const mountLine = serverSrc.split('\n').find(l => /require\(.\.\/src\/api\/supervised-inquiry\.routes.\)/.test(l));
+    ok(!!mountLine, `MOUNTED: server.js requires the wrapper (${(mountLine || '').trim().slice(0, 70)})`);
+
+    const wrapper = await fsp.readFile(
+      require('node:path').join(__dirname, '..', 'src', 'api', 'supervised-inquiry.routes.js'), 'utf8');
+    ok(/authMiddleware/.test(wrapper) && /adminOnly/.test(wrapper),
+      'MOUNTED: and the wrapper supplies both gates, so mounted and gated cannot come apart');
     ok(!/supervised-inquiry-routes/.test(serverSrc),
-      'UNMOUNTED: server.js does not require this router — reaching it is a separate, authorized act');
+      'MOUNTED: server.js does NOT require the factory directly — the factory refuses to build '
+      + 'without gates, and the wrapper is the only place that supplies them');
 
   } catch (e) {
     fail++;

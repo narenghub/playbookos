@@ -805,11 +805,11 @@ const SCHEMA_STEPS = [
     // NOT EXISTS for the two-party columns, so it is safe on a fresh database
     // and on one that already has the single-party shape from the test runs.
     //
-    // NOT required. The table backs a path that is deliberately unreachable, so
-    // a failure here must not stop a deploy that has nothing to do with it.
-    // When the route is mounted, this flips to required in the same change.
+    // REQUIRED as of 2026-12-28, in the same change that mounted the route. The
+    // table now backs a reachable endpoint: a deploy that left it absent would
+    // give an approver a 500 as the first thing they see.
     name: 'supervised inquiry grants',
-    required: false,
+    required: true,
     run: (q) => require('./office/supervised-inquiry').migrateSupervisedGrants(q),
   },
 ];

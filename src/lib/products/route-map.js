@@ -295,6 +295,16 @@ const INTERNAL = [
 
 // ── Abiozen: the pharma business — revenue, buyers, molecules, its own marketing ──
 const ABIOZEN = [
+  // The supervised single-inquiry READ/PREPARE path, mounted 2026-12-28. Abiozen, because an
+  // inquiry IS Abiozen's commercial record — the grant binds one company, one inquiry and one
+  // action, and the draft it prepares lands on that company's thread as 'outbound_pending'.
+  // Reaching any of these needs two named administrators and an atomically claimed grant; none
+  // of them can dispatch, and releasing a draft still requires capability:email.send.
+  'POST /api/supervised-inquiry/grants',
+  'GET /api/supervised-inquiry/grants/:id',
+  'POST /api/supervised-inquiry/grants/:id/approve',
+  'POST /api/supervised-inquiry/grants/:id/revoke',
+  'POST /api/supervised-inquiry/grants/:id/run',
   // revenue, orders, catalogue, company metrics
   'GET /api/orders', 'POST /api/orders', 'POST /api/orders/webhook',
   // Inbound courier events — shipment, transit and delivery — recorded through the existing

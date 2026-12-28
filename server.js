@@ -341,6 +341,18 @@ app.use('/api', require('./src/api/autonomy-policies.routes'));
 // Operating the office from the application: trigger a shift, and read what the office actually
 // did. Both adminOnly. The trigger calls the SAME runShift the cron calls, so it adds no authority
 // — the employee's module graph still reaches no transport and no model client.
+// The supervised single-inquiry READ/PREPARE path. Mounting changes exactly one
+// thing: these endpoints stop returning 404 and start returning 401. It starts
+// no job, moves no hold, and cannot dispatch — a draft lands as
+// 'outbound_pending' and releasing it still requires capability:email.send,
+// which is held. Reaching it needs an atomically claimed grant that two named
+// administrators created and approved, bound to one company, one inquiry, one
+// action and an immutable payload hash.
+// Mounted under its OWN namespace, not bare /api. The router defines /grants,
+// so mounting it at '/api' would publish 'POST /api/grants' — a name generic
+// enough to collide with anything, and not the path this path's own tests and
+// documentation use. The completeness check in route-map caught exactly that.
+app.use('/api/supervised-inquiry', require('./src/api/supervised-inquiry.routes'));
 app.use('/api', require('./src/api/office-operations.routes'));
 app.use('/api', require('./src/api/office-mandate.routes'));
 // The workflow half of the federal surface: capability registration, assignments and their

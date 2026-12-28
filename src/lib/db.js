@@ -1305,4 +1305,23 @@ async function migrateResearchIntelligencePhase3() {
   } catch (e) { console.error('Research-intel Phase 3 migration error:', e.message); }
 }
 
-module.exports = { query, withTransaction, listen, initDB, initPhase2, migrateSchemas, migrateResearchIntelligence, migrateResearchIntelligencePhase3 };
+// connect() — not the Pool itself.
+//
+// ⚠️ Exporting the `pool` OBJECT here wedged scripts/acceptance-cloud-office.js:
+// the server it boots is loaded under `-r scripts/lib/capture-transport.js`,
+// and something in that path treats this module's exports as functions. With a
+// Pool among them the spawned server served its early requests and then stopped
+// answering, so the acceptance hung at a fetch with no timeout instead of
+// failing. Four preflight runs stalled there and I spent a long time blaming
+// the mount, which was innocent — a no-op middleware at the same position on a
+// clean tree exits 0.
+//
+// A function keeps the export shape uniform. It exists for the ONE caller that
+// genuinely needs its own connection for a transaction it manages itself: the
+// supervised draft path, which takes an advisory lock and holds it across
+// several statements. Everything else uses query() or withTransaction() — reach
+// for those first; a client you forget to release is a connection gone for the
+// life of the process.
+const connect = () => pool.connect();
+
+module.exports = { query, withTransaction, connect, listen, initDB, initPhase2, migrateSchemas, migrateResearchIntelligence, migrateResearchIntelligencePhase3 };
