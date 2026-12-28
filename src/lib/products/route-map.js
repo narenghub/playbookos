@@ -115,6 +115,9 @@ const SHARED = [
   // src/lib/sitenex/intake-mount.test.js, which asserts the mount order and that every path in that
   // router begins with /intake.
   'GET /intake',
+  // PLAYNEXA hand-off intake (flag-gated, 404 unless ONE_THINK_INTAKE=1). The page carries no data and the
+  // key route publishes only the PUBLIC half of One's signing key. The collect route itself is 'internal'.
+  'GET /think', 'GET /api/think/public-key',
   // authentication and own account
   'POST /api/auth/login', 'POST /api/auth/accept-invite', 'GET /api/auth/me', 'PUT /api/auth/password',
   'PUT /api/users/profile',
@@ -140,6 +143,8 @@ const SHARED = [
 // A pseudo-product in user_products. Granted to every internal user by the backfill; a partner
 // account is simply never granted it, so a tier mistake alone cannot expose any of this.
 const INTERNAL = [
+  // Collect a PLAYNEXA hand-off as a proposal. Staff only: it consumes the hand-off in PLAYNEXA.
+  'POST /api/think/intake',
   // The kill-switch control plane (P0.2). 'internal' and not 'param:product': a stop can name a
   // product in its body, but DECIDING to halt autonomy is platform administration, not work inside
   // the product being halted — the same reasoning as user product assignment below. Routing it

@@ -1,0 +1,1514 @@
+{
+  "generatedFrom": "static scan of src (scripts/tenancy-classify.js)",
+  "model": "SINGLE ORGANISATION. Every row of every table belongs to the one Auth0 organisation pinned by ONE_AUTH0_ORG_ID. This file does not claim multi-tenancy: before a second organisation could share this database, every \"unscoped\", \"user\" and \"product\" table would need an owner column and scoped queries.",
+  "classes": {
+    "tenant": "carries tenant_id (present but unread today)",
+    "company": "scoped to an operating company (company_id / organization_id) INSIDE the single One workspace; not an Auth0 organisation",
+    "product": "scoped to a product line only",
+    "user": "owned by a user only",
+    "unscoped": "no scoping column: global to the workspace"
+  },
+  "tables": {
+    "activity_logs": {
+      "class": "user",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "agent_activity_log": {
+      "class": "user",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "agent_company_assignments": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/financial-ownership.js"
+      ]
+    },
+    "agent_memory": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/memory.js"
+      ]
+    },
+    "agent_messages": {
+      "class": "user",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "agent_run_events": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/runs.js"
+      ]
+    },
+    "agent_runs": {
+      "class": "tenant",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/schema.js",
+        "src/lib/runs.js"
+      ]
+    },
+    "ai_analyses": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "alert_deliveries": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/heartbeats.js"
+      ]
+    },
+    "apollo_sequences": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "approval_queue": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "autonomy_events": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/autonomy.js"
+      ]
+    },
+    "autonomy_stops": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/autonomy.js"
+      ]
+    },
+    "buyer_accounts": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "buyer_contacts": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "buyer_engagement": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "capability_scope_items": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/connectors/schema.js"
+      ]
+    },
+    "clinical_studies": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "commercial_fulfillments": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/commercial-records.js"
+      ]
+    },
+    "companies": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/schema.js",
+        "src/lib/worker/synthetic-isolation.js"
+      ]
+    },
+    "company_brands": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/registration-schema.js"
+      ]
+    },
+    "company_registration_observations": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/registration-schema.js"
+      ]
+    },
+    "company_registrations": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/registration-schema.js"
+      ]
+    },
+    "company_signatories": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/signatory-schema.js"
+      ]
+    },
+    "custom_roles": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "daily_tasks": {
+      "class": "user",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "decision_rules": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "dev_operator_auth_events": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/worker/dev-operators-schema.js"
+      ]
+    },
+    "dev_operators": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/worker/dev-operators-schema.js"
+      ]
+    },
+    "document_download_grants": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/intake-schema.js"
+      ]
+    },
+    "document_scan_results": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/intake-schema.js"
+      ]
+    },
+    "eligibility_assessments": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/connectors/schema.js"
+      ]
+    },
+    "eligibility_findings": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/connectors/schema.js"
+      ]
+    },
+    "email_campaigns": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "email_log": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "estatenex_agency_relationships": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/readiness-schema.js"
+      ]
+    },
+    "estatenex_approval_refs": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/schema.js"
+      ]
+    },
+    "estatenex_auction_acquisitions": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/operations-schema.js"
+      ]
+    },
+    "estatenex_auctions": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/schema.js"
+      ]
+    },
+    "estatenex_audit_log": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/schema.js"
+      ]
+    },
+    "estatenex_buyer_offers": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/operations-schema.js"
+      ]
+    },
+    "estatenex_change_orders": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/operations-schema.js"
+      ]
+    },
+    "estatenex_collection_runs": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/schema.js"
+      ]
+    },
+    "estatenex_comp_reviews": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/readiness-schema.js"
+      ]
+    },
+    "estatenex_comparable_sales": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/schema.js"
+      ]
+    },
+    "estatenex_compliance_reviews": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/acquisition-schema.js"
+      ]
+    },
+    "estatenex_contact_access_grants": {
+      "class": "user",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/pilot-schema.js"
+      ]
+    },
+    "estatenex_contact_access_log": {
+      "class": "user",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/pilot-schema.js"
+      ]
+    },
+    "estatenex_contact_suppressions": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/acquisition-schema.js"
+      ]
+    },
+    "estatenex_contacts": {
+      "class": "user",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/acquisition-schema.js"
+      ]
+    },
+    "estatenex_correspondence": {
+      "class": "user",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/readiness-schema.js"
+      ]
+    },
+    "estatenex_daily_runs": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/readiness-schema.js"
+      ]
+    },
+    "estatenex_deal_partner_assignments": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/operations-schema.js"
+      ]
+    },
+    "estatenex_deal_stage_history": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/schema.js"
+      ]
+    },
+    "estatenex_deal_transitions": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/schema.js"
+      ]
+    },
+    "estatenex_deals": {
+      "class": "user",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/schema.js"
+      ]
+    },
+    "estatenex_dispositions": {
+      "class": "user",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/operations-schema.js"
+      ]
+    },
+    "estatenex_distress_signals": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/acquisition-schema.js"
+      ]
+    },
+    "estatenex_evidence_documents": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/readiness-schema.js"
+      ]
+    },
+    "estatenex_external_reports": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/schema.js"
+      ]
+    },
+    "estatenex_foreclosure_cases": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/acquisition-schema.js"
+      ]
+    },
+    "estatenex_founder_decisions": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/readiness-schema.js"
+      ]
+    },
+    "estatenex_jurisdiction_gates": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/schema.js"
+      ]
+    },
+    "estatenex_jurisdictions": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/readiness-schema.js"
+      ]
+    },
+    "estatenex_ledger_entries": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/operations-schema.js"
+      ]
+    },
+    "estatenex_legal_entities": {
+      "class": "user",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/schema.js"
+      ]
+    },
+    "estatenex_liens": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/schema.js"
+      ]
+    },
+    "estatenex_listings": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/schema.js"
+      ]
+    },
+    "estatenex_offer_analyses": {
+      "class": "user",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/acquisition-schema.js"
+      ]
+    },
+    "estatenex_opportunities": {
+      "class": "user",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/schema.js"
+      ]
+    },
+    "estatenex_outreach_log": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/acquisition-schema.js"
+      ]
+    },
+    "estatenex_ownership_records": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/acquisition-schema.js",
+        "src/lib/estatenex/readiness-schema.js",
+        "src/lib/estatenex/schema.js"
+      ]
+    },
+    "estatenex_ownership_verifications": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/readiness-schema.js"
+      ]
+    },
+    "estatenex_parcel_matches": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/schema.js"
+      ]
+    },
+    "estatenex_parties": {
+      "class": "user",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/acquisition-schema.js"
+      ]
+    },
+    "estatenex_partners": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/readiness-schema.js"
+      ]
+    },
+    "estatenex_properties": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/schema.js"
+      ]
+    },
+    "estatenex_property_events": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/schema.js"
+      ]
+    },
+    "estatenex_property_facts": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/schema.js"
+      ]
+    },
+    "estatenex_property_holdings": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/operations-schema.js",
+        "src/lib/estatenex/schema.js"
+      ]
+    },
+    "estatenex_renovation_events": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/operations-schema.js"
+      ]
+    },
+    "estatenex_renovation_lines": {
+      "class": "user",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/operations-schema.js"
+      ]
+    },
+    "estatenex_renovation_projects": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/operations-schema.js"
+      ]
+    },
+    "estatenex_renovation_scopes": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/readiness-schema.js"
+      ]
+    },
+    "estatenex_research_tasks": {
+      "class": "user",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/operations-schema.js",
+        "src/lib/estatenex/schema.js"
+      ]
+    },
+    "estatenex_scoring_configs": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/readiness-schema.js"
+      ]
+    },
+    "estatenex_source_access_reviews": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/schema.js"
+      ]
+    },
+    "estatenex_source_record_snapshots": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/schema.js"
+      ]
+    },
+    "estatenex_source_records": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/schema.js"
+      ]
+    },
+    "estatenex_sources": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/schema.js"
+      ]
+    },
+    "estatenex_valuation_reviews": {
+      "class": "user",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/readiness-schema.js"
+      ]
+    },
+    "estatenex_valuations": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/estatenex/schema.js"
+      ]
+    },
+    "execution_steps": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "federal_awards": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/connectors/schema.js"
+      ]
+    },
+    "federal_opportunities": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/opportunity-schema.js"
+      ]
+    },
+    "federal_rfq_letter_events": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/rfq-letter-schema.js"
+      ]
+    },
+    "federal_rfq_letters": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/rfq-letter-schema.js"
+      ]
+    },
+    "federal_supplier_quotations": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/quotation-schema.js"
+      ]
+    },
+    "financial_reconciliation_tasks": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/financial-ownership.js"
+      ]
+    },
+    "follow_ups": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "fulfillment_authorizations": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/intake-schema.js"
+      ]
+    },
+    "funding_opportunities": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/connectors/schema.js"
+      ]
+    },
+    "funding_opportunity_versions": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/connectors/schema.js"
+      ]
+    },
+    "github_stats": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "gmail_archive_purge_approvals": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/agents/draft-archive.js"
+      ]
+    },
+    "gmail_cleanup_actions": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/agents/draft-archive.js"
+      ]
+    },
+    "gmail_cleanup_manifests": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/agents/draft-cleanup.js"
+      ]
+    },
+    "gmail_cleanup_progress": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/agents/draft-archive.js"
+      ]
+    },
+    "gmail_draft_archive": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/agents/draft-archive.js"
+      ]
+    },
+    "gmail_draft_inventory": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/agents/draft-cleanup.js"
+      ]
+    },
+    "goal_cascades": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "inquiries": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/agents/inquiry-agent.js",
+        "src/lib/db.js"
+      ]
+    },
+    "inquiry_messages": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "inquiry_quotes": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "inquiry_triage_claims": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/agents/triage-ledger.js"
+      ]
+    },
+    "intake_audit": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/intake-schema.js"
+      ]
+    },
+    "intake_documents": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/intake-schema.js"
+      ]
+    },
+    "integrations": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "invoices": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/commercial-records.js"
+      ]
+    },
+    "job_heartbeats": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/heartbeats.js"
+      ]
+    },
+    "job_leases": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/agents/triage-ledger.js"
+      ]
+    },
+    "kpi_hierarchy": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "leads": {
+      "class": "user",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "linkedin_content_queue": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "linkedin_outreach": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "llm_budget_day": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/llm-budget.js"
+      ]
+    },
+    "llm_spend_log": {
+      "class": "product",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/connectors/schema.js"
+      ]
+    },
+    "m76_goals": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/m76/schema.js"
+      ]
+    },
+    "m76_plan_steps": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/m76/schema.js"
+      ]
+    },
+    "m76_plans": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/m76/schema.js"
+      ]
+    },
+    "m76_reports": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/m76/schema.js"
+      ]
+    },
+    "meeting_insights": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "meeting_recordings": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "meeting_tasks": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "metrics_snapshots": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "milestones": {
+      "class": "user",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "molecule_history": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "molecule_pricing": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "objectives": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/schema.js"
+      ]
+    },
+    "office_agent_sessions": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/agent-registry.js"
+      ]
+    },
+    "office_appointments": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/schema.js"
+      ]
+    },
+    "office_approvals": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/schema.js"
+      ]
+    },
+    "office_assignments": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/schema.js"
+      ]
+    },
+    "office_autonomy_policies": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/autonomy-policy.js"
+      ]
+    },
+    "office_autonomy_policy_events": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/autonomy-policy.js"
+      ]
+    },
+    "office_autonomy_policy_usage": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/autonomy-policy.js"
+      ]
+    },
+    "office_budget_exceptions": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/schema.js"
+      ]
+    },
+    "office_campaign_events": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/campaign.js"
+      ]
+    },
+    "office_campaign_sends": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/campaign.js"
+      ]
+    },
+    "office_campaign_suppressions": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/campaign.js"
+      ]
+    },
+    "office_campaigns": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/campaign.js"
+      ]
+    },
+    "office_commercial_links": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/commercial-lifecycle.js"
+      ]
+    },
+    "office_cost_ledger": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/schema.js"
+      ]
+    },
+    "office_exceptions": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/schema.js"
+      ]
+    },
+    "office_outcomes": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/schema.js"
+      ]
+    },
+    "office_work_claims": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/agent-registry.js"
+      ]
+    },
+    "office_work_events": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/agent-registry.js"
+      ]
+    },
+    "office_workforce": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/schema.js"
+      ]
+    },
+    "opportunity_assessments": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/opportunity-schema.js"
+      ]
+    },
+    "opportunity_assignments": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/opportunity-schema.js"
+      ]
+    },
+    "opportunity_audit_events": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/opportunity-audit-schema.js"
+      ]
+    },
+    "opportunity_bid_reviews": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/opportunity-schema.js"
+      ]
+    },
+    "opportunity_documents": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/opportunity-schema.js"
+      ]
+    },
+    "opportunity_duplicate_candidates": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/opportunity-schema.js"
+      ]
+    },
+    "opportunity_import_batches": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/opportunity-schema.js"
+      ]
+    },
+    "opportunity_proposals": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/opportunity-schema.js"
+      ]
+    },
+    "opportunity_submissions": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/opportunity-schema.js"
+      ]
+    },
+    "opportunity_verification_tasks": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/opportunity-schema.js"
+      ]
+    },
+    "orders": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "patent_watch": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "payments": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/commercial-records.js"
+      ]
+    },
+    "performance_scores": {
+      "class": "user",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "processed_emails": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "psc_award_benchmarks": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/connectors/schema.js"
+      ]
+    },
+    "release_migrations": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/release-ledger.js"
+      ]
+    },
+    "reorder_campaigns": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "requirement_matches": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/intake-schema.js"
+      ]
+    },
+    "research_contacts": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "research_findings": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "research_organizations": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "research_outreach": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "research_prospects": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/schema.js"
+      ]
+    },
+    "review_tasks": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/connectors/schema.js"
+      ]
+    },
+    "rfq_identity_decisions": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/procurement/rfq-identity-guard.js"
+      ]
+    },
+    "rfq_requests": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "rfq_responses": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "rotation_snapshots": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/rotation-snapshot.js"
+      ]
+    },
+    "schema_migrations": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/migrate-all.js"
+      ]
+    },
+    "seo_content": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "seo_rankings": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "skus": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "solicitation_amendments": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/connectors/schema.js"
+      ]
+    },
+    "solicitation_requirements": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/office/intake-schema.js"
+      ]
+    },
+    "solicitations": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/connectors/schema.js"
+      ]
+    },
+    "source_call_budget": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/connectors/schema.js"
+      ]
+    },
+    "source_connectors": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/connectors/schema.js"
+      ]
+    },
+    "source_sync_runs": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/connectors/schema.js"
+      ]
+    },
+    "study_molecules": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "supplier_outreach_log": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js",
+        "src/lib/idempotency/supplier-rfq.js"
+      ]
+    },
+    "suppliers": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "targets": {
+      "class": "user",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "users": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "verified_capabilities": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/connectors/schema.js",
+        "src/lib/office/opportunity-schema.js",
+        "src/lib/office/registration-schema.js"
+      ]
+    },
+    "weekly_kpis": {
+      "class": "user",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "whatsapp_log": {
+      "class": "user",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/db.js"
+      ]
+    },
+    "worker_audit": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/worker/audit.js"
+      ]
+    },
+    "worker_enrollment_tokens": {
+      "class": "user",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/worker/identity-schema.js"
+      ]
+    },
+    "worker_identities": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/worker/identity-schema.js"
+      ]
+    },
+    "worker_request_nonces": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/worker/identity-schema.js"
+      ]
+    },
+    "worker_results": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/worker/task-schema.js"
+      ]
+    },
+    "worker_tasks": {
+      "class": "company",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/worker/task-schema.js"
+      ]
+    },
+    "workflow_health": {
+      "class": "unscoped",
+      "pinnedOrg": "single",
+      "definedIn": [
+        "src/lib/workflow-health.js"
+      ]
+    }
+  },
+  "counts": {
+    "user": 24,
+    "company": 66,
+    "unscoped": 120,
+    "tenant": 1,
+    "product": 1
+  }
+}
