@@ -1090,7 +1090,16 @@ Return ONLY JSON:
     { maxTokens: 1400, json: true });
   const intent = data?.intent || 'still_qualifying';
   const replyBody = data?.reply_body || 'Thank you for your reply — let me pull the details together and come right back to you.';
-  if (dryRun) return { intent, reason: data?.reason, reply_preview: String(replyBody).slice(0, 300) };
+  // reply_body is additive, for callers that must PERSIST a reviewable draft
+  // rather than glance at it. Existing callers read reply_preview and are
+  // unaffected; nothing here sends, logs or changes a status.
+  if (dryRun) {
+    return {
+      intent, reason: data?.reason,
+      reply_preview: String(replyBody).slice(0, 300),
+      reply_body: String(replyBody),
+    };
+  }
 
   // ── RE-READ BEFORE ACTING. THE ROW WAS READ BEFORE THE MODEL RAN. ─────────
   //

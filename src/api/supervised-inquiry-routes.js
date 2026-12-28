@@ -38,7 +38,7 @@ const AUTONOMY = require('../lib/autonomy');
  *   this router without a gate is not possible by omission.
  */
 function buildSupervisedInquiryRouter(deps = {}) {
-  const { query, pool, authMiddleware, adminOnly } = deps;
+  const { query, pool, authMiddleware, adminOnly, generateDraft } = deps;
   if (!query) throw new Error('the supervised router requires an injected query');
   if (!pool) throw new Error('the supervised router requires a pool — the run needs its own connection');
   if (!authMiddleware) throw new Error('refusing to build an UNAUTHENTICATED supervised router');
@@ -192,7 +192,7 @@ function buildSupervisedInquiryRouter(deps = {}) {
         nonce: b.nonce,
         companyId, objectiveId, inquiryId, action,
         payload: b.payload || {},
-      }, { query, checkStopped: AUTONOMY.checkStopped, pool });
+      }, { query, checkStopped: AUTONOMY.checkStopped, pool, generateDraft });
     } catch (e) {
       console.error('[supervised] run failed:', e.message);
       return res.status(503).json({ error: 'Service unavailable' });

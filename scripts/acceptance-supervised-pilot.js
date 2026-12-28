@@ -60,7 +60,7 @@ const HOLDS = [
 
   // Provider spies installed BEFORE anything loads, so the whole dependency
   // graph gets them — a source grep proves nothing about transitive callers.
-  const spy = { mail: 0, whatsapp: 0, model: 0 };
+  const spy = { mail: 0, whatsapp: 0, model: 0, budget: 0, modelArgs: [] };
   const ModuleHook = require('node:module');
   const origLoad = ModuleHook._load;
   ModuleHook._load = function (request, parent, isMain) {
@@ -71,7 +71,26 @@ const HOLDS = [
       return new Proxy({}, { get: () => async () => { spy.whatsapp++; throw new Error('PROVIDER CALLED: whatsapp'); } });
     }
     if (/(^|\/)llm-spend$/.test(request)) {
-      return { meteredCall: async () => { spy.model++; throw new Error('MODEL CALLED'); }, worstCaseUsd: () => 0 };
+      // NOT a throwing stub: the real generator must run, so the spy returns a
+      // fixture response in the shape the model would. That exercises the
+      // genuine prompt-building, the no-invented-pricing guard and the JSON
+      // parse, while no model is called and nothing is spent.
+      return {
+        meteredCall: async (args) => {
+          spy.model++;
+          spy.modelArgs.push({ agent: args && args.agent, maxTokens: args && args.maxTokens });
+          return { text: JSON.stringify({
+            intent: 'still_qualifying',
+            reason: 'quantity and intended use not yet stated',
+            reply_body: 'Dear Synthetic Buyer,\n\nThank you for your enquiry about this compound. '
+              + 'So that I can come back with an accurate position, could you confirm the quantity you '
+              + 'require, the intended use, and whether you need documentation beyond a certificate of '
+              + 'analysis?\n\nI have not quoted a price or a lead time here because neither is '
+              + 'confirmed on our side yet.\n\nKind regards,\nAbiozen',
+          }) };
+        },
+        worstCaseUsd: () => { spy.budget++; return 0.01; },
+      };
     }
     return origLoad.call(this, request, parent, isMain);
   };
@@ -115,12 +134,21 @@ const HOLDS = [
     ok(holdCount === HOLDS.length, `production-shaped holds in place, company:abiozen among them (${holdCount})`);
 
     // Mount the real router, with two real identities.
+    // The REAL generator, reached through the real inquiry-agent. The supervised
+    // path supplies it as a dependency rather than importing it, so a build
+    // without it keeps the descriptor-only behaviour.
+    const AGENT = require('../src/lib/agents/inquiry-agent');
+    const generateDraft = async ({ inquiryId }) => AGENT.processInboundReply(
+      inquiryId,
+      'Hello — we are evaluating this compound for an internal programme. Could you send details?',
+      { dryRun: true });
+
     const express = require('express');
     const { buildSupervisedInquiryRouter } = require('../src/api/supervised-inquiry-routes');
     let WHO = { id: 'u1', email: PROPOSER, role: 'admin' };
     const app = express();
     app.use('/api/supervised-inquiry', buildSupervisedInquiryRouter({
-      query, pool,
+      query, pool, generateDraft,
       authMiddleware: (req, res, next) => { if (!WHO) return res.status(401).json({ error: 'Unauthorized' }); req.user = WHO; next(); },
       adminOnly: (req, res, next) => (req.user.role === 'admin' ? next() : res.status(403).json({ error: 'Admin only' })),
     }));
@@ -181,6 +209,7 @@ const HOLDS = [
     step(5, 'run it once, under the company hold');
     as(PROPOSER);
     const run = await call('POST', `/grants/${prop.body.id}/run`, { nonce: prop.body.nonce, payload });
+    if (run.status !== 200) console.log('      refusal:', JSON.stringify(run.body).slice(0,300));
     ok(run.status === 200 && run.body.ok === true,
       `the draft is prepared under company:abiozen, by a claimed two-party grant (${run.status})`);
     ok(run.body.action === 'prepare_draft', `and what it did was prepare a draft (${run.body.action})`);
@@ -198,9 +227,81 @@ const HOLDS = [
     ok(s.whatsapps === 0, `zero whatsapp_log rows (${s.whatsapps})`);
     ok(s.delivered === 0, `zero DELIVERED inquiry messages (${s.delivered})`);
     ok(s.released === 0, `zero released quotations (${s.released})`);
-    ok(spy.mail === 0 && spy.whatsapp === 0 && spy.model === 0,
-      `zero provider and model calls anywhere in the graph (mail ${spy.mail}, wa ${spy.whatsapp}, model ${spy.model})`);
-    const holdsNow = await query(`SELECT scope_type, scope_key FROM autonomy_stops ORDER BY 1,2`);
+    ok(spy.mail === 0 && spy.whatsapp === 0,
+      `zero PROVIDER calls anywhere in the graph (mail ${spy.mail}, whatsapp ${spy.whatsapp})`);
+    ok(spy.model === 1,
+      `EXACTLY ONE model call for one draft (${spy.model}) — not zero, which would mean no draft, and not two, which would be duplicate spend`);
+    // Budget reservation happens INSIDE the real meteredCall, which this spy
+    // replaces — so it cannot be observed from here, and asserting it would be
+    // asserting my own stub. What IS verifiable is that the only route to a
+    // model is meteredCall, which is where reservation and the ceiling live.
+    ok(spy.modelArgs.length === 1 && spy.modelArgs[0].agent === 'inquiry-agent',
+      `the call went through the METERED entry point, attributed (agent=${spy.modelArgs[0] && spy.modelArgs[0].agent}, `
+      + `maxTokens=${spy.modelArgs[0] && spy.modelArgs[0].maxTokens}) — spend accounting and the daily ceiling live inside it`);
+    const agentSrc = require('node:fs').readFileSync(
+      require('node:path').join(__dirname, '..', 'src', 'lib', 'agents', 'inquiry-agent.js'), 'utf8');
+    // Comments in that file DISCUSS api.anthropic.com at length, so strip them
+    // before looking — an earlier version of this assertion matched the prose.
+    const agentCode = agentSrc.split('\n')
+      .filter(l => !/^\s*(\/\/|\*|\/\*)/.test(l))
+      .join('\n');
+    ok(!/api\.anthropic\.com/.test(agentCode),
+      'and the agent reaches no model API directly in CODE — meteredCall is the only door, so no call escapes accounting');
+
+    // ── THE DRAFT ITSELF ─────────────────────────────────────────────────────
+    const drafts = await query(
+      `SELECT id, inquiry_id, direction, subject, body_text, sent_at
+         FROM inquiry_messages WHERE direction = 'outbound_pending' ORDER BY created_at`);
+    ok(drafts.rows.length === 1, `exactly one draft persisted (${drafts.rows.length})`);
+    const d = drafts.rows[0] || {};
+    ok(typeof d.body_text === 'string' && d.body_text.trim().length > 120,
+      `the draft has a REVIEWABLE body, not a descriptor (${(d.body_text || '').length} chars)`);
+    ok(d.inquiry_id === INQ, `bound to the approved inquiry (${d.inquiry_id})`);
+    ok(d.direction === 'outbound_pending', `drafted, NOT delivered (${d.direction})`);
+    ok(d.sent_at === null, 'and it carries no sent_at — nothing claims it left');
+    ok(String(d.subject || '').includes(prop.body.id),
+      `the subject names the grant that authorised it — the audit pairing (${d.subject})`);
+    // Lineage: the draft's inquiry belongs to the approved objective's company.
+    // objectives is a kernel table — read through scope.js, never raw SQL.
+    // check-office-scope-discipline has caught this harness family four times
+    // now, and it has been right every time.
+    const lineage = await query(
+      `SELECT company_id, objective_id, inquiry_id FROM inquiry_supervised_grants WHERE id = $1`,
+      [prop.body.id]);
+    const L = lineage.rows[0];
+    const objRow = await SCOPE.bootstrapObjectiveForContext(L.objective_id, { query });
+    ok(L && objRow && L.company_id === objRow.company_id && L.inquiry_id === INQ,
+      'lineage intact: grant company == objective company, and the inquiry is the approved one');
+    // No invented pricing or supply claims: nothing was staff-entered, so the
+    // generator was told to confirm nothing. Assert the draft asserts nothing.
+    const bodyLower = String(d.body_text || '').toLowerCase();
+    const claims = ['gmp', '$', 'usd', 'per kg', 'lead time of', 'in stock', 'we have', 'price is']
+      .filter(t => bodyLower.includes(t));
+    ok(claims.length === 0,
+      `no pricing, grade or supply claim in a draft with no staff-entered facts (${claims.join(', ') || 'none'})`);
+
+    // ── llm.call STOPPED: no model call at all ───────────────────────────────
+    await query(`INSERT INTO autonomy_stops (scope_type, scope_key, reason, set_by)
+                 VALUES ('capability','llm.call','model spend hold','fixture')`);
+    await query(
+      `INSERT INTO inquiries (id, molecule_name, buyer_name, buyer_email, status, kyb_status)
+       VALUES ('PILOT-INQ-2','FIXTURE-ONLY Compound','Synthetic Buyer','buyer@fixture.invalid','in_conversation','passed')`);
+    const modelBefore = spy.model;
+    as(PROPOSER);
+    const p2 = await call('POST', '/grants',
+      { action: 'prepare_draft', objectiveId: OBJ, inquiryId: 'PILOT-INQ-2', payload: { note: 'second' } });
+    as(APPROVER); await call('POST', `/grants/${p2.body.id}/approve`, {});
+    as(PROPOSER);
+    const stopped = await call('POST', `/grants/${p2.body.id}/run`,
+      { nonce: p2.body.nonce, payload: { note: 'second' } });
+    ok(stopped.status === 423 && stopped.body.refused === 'capability_stop',
+      `with capability:llm.call held the run refuses (${stopped.status} ${stopped.body.refused})`);
+    ok(spy.model === modelBefore,
+      `and NO model call was made (${spy.model - modelBefore} additional) — refused before spending`);
+    ok((await grantRow(p2.body.id)).consumed_at === null,
+      'and the grant survives, because nothing was spent');
+    await query(`DELETE FROM autonomy_stops WHERE scope_key = 'llm.call'`);
+    const holdsNow = await query(`SELECT scope_type, scope_key FROM autonomy_stops WHERE scope_key <> 'llm.call' ORDER BY 1,2`);
     ok(holdsNow.rows.length === HOLDS.length,
       `all ${HOLDS.length} holds still in force, none written or lifted by this path (${holdsNow.rows.length})`);
     const stillHeld = await AUTONOMY.checkStopped({ capability: 'email.send' }, { consequential: true, deps: { query } });
@@ -219,6 +320,64 @@ const HOLDS = [
     const noGrant = await SUP.holdsRefusing(query, AUTONOMY.checkStopped, companyId);
     ok(noGrant && noGrant.refused === 'company_stop',
       `and this very path, with no claim, is still refused (${noGrant && noGrant.refused})`);
+
+    // ── THE RESIDUAL FAILURE, EXERCISED RATHER THAN ASSERTED ─────────────────
+    //
+    // The grant is spent at the end of phase one. If generation then fails, the
+    // approval is gone and no draft exists. That must be a REFUSAL, flagged
+    // auditable, non-retryable — and the orphan must be detectable by query.
+    step(8, 'a generation failure after the grant is spent');
+    await query(
+      `INSERT INTO inquiries (id, molecule_name, buyer_name, buyer_email, status, kyb_status)
+       VALUES ('PILOT-INQ-3','FIXTURE-ONLY Compound','Synthetic Buyer','buyer@fixture.invalid','in_conversation','passed')`);
+    as(PROPOSER);
+    const p3 = await call('POST', '/grants',
+      { action: 'prepare_draft', objectiveId: OBJ, inquiryId: 'PILOT-INQ-3', payload: { note: 'third' } });
+    as(APPROVER); await call('POST', `/grants/${p3.body.id}/approve`, {});
+    as(PROPOSER);
+    const broken = await SUP.runSupervised(
+      { id: p3.body.id, nonce: p3.body.nonce, companyId, objectiveId: OBJ,
+        inquiryId: 'PILOT-INQ-3', action: 'prepare_draft', payload: { note: 'third' } },
+      { query, checkStopped: AUTONOMY.checkStopped, pool,
+        generateDraft: async () => { throw new Error('model unavailable'); } });
+    ok(broken.refused === 'draft_generation_failed' && broken.auditable === true && broken.retryable === false,
+      `a failure after the spend is an AUDITABLE, non-retryable refusal (${broken.refused})`);
+    ok((await grantRow(p3.body.id)).consumed_at !== null,
+      'the grant IS spent — this is the residual failure, stated not hidden');
+    const orphans = await query(
+      `SELECT g.id FROM inquiry_supervised_grants g
+        WHERE g.consumed_at IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM inquiry_messages m
+                           WHERE m.direction = 'outbound_pending' AND m.subject LIKE '%' || g.id || '%')`);
+    ok(orphans.rows.length === 1 && orphans.rows[0].id === p3.body.id,
+      `and the orphan is DETECTABLE by query — exactly the one we broke (${orphans.rows.length})`);
+    ok(spy.model === 1, `no extra model call was made by the failure (${spy.model} total for the whole run)`);
+
+    // ── A COLLEAGUE CLAIMS THE THREAD WHILE THE MODEL RUNS ───────────────────
+    step(9, 'human claims the thread mid-generation');
+    await query(
+      `INSERT INTO inquiries (id, molecule_name, buyer_name, buyer_email, status, kyb_status)
+       VALUES ('PILOT-INQ-4','FIXTURE-ONLY Compound','Synthetic Buyer','buyer@fixture.invalid','in_conversation','passed')`);
+    as(PROPOSER);
+    const p4 = await call('POST', '/grants',
+      { action: 'prepare_draft', objectiveId: OBJ, inquiryId: 'PILOT-INQ-4', payload: { note: 'fourth' } });
+    as(APPROVER); await call('POST', `/grants/${p4.body.id}/approve`, {});
+    as(PROPOSER);
+    const raced = await SUP.runSupervised(
+      { id: p4.body.id, nonce: p4.body.nonce, companyId, objectiveId: OBJ,
+        inquiryId: 'PILOT-INQ-4', action: 'prepare_draft', payload: { note: 'fourth' } },
+      { query, checkStopped: AUTONOMY.checkStopped, pool,
+        generateDraft: async () => {
+          // the colleague claims it while the model is "running"
+          await query(`UPDATE inquiries SET status='human_requested' WHERE id='PILOT-INQ-4'`);
+          return { intent: 'still_qualifying', reply_body: 'a draft that must not land on their thread' };
+        } });
+    ok(raced.refused === 'human_owned_after_generation',
+      `a thread claimed mid-generation refuses at persist (${raced.refused})`);
+    const noLanding = await query(
+      `SELECT COUNT(*)::int n FROM inquiry_messages WHERE inquiry_id='PILOT-INQ-4'`);
+    ok(noLanding.rows[0].n === 0,
+      `and NOTHING was written to the colleague's thread (${noLanding.rows[0].n})`);
 
     console.log('\n── WHAT THE OPERATOR WOULD NOW HAVE ─────────────────────────');
     const draft = await query(

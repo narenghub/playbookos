@@ -480,6 +480,104 @@ async function runSupervised(req, deps = {}) {
       return { refused: 'human_owned', detail: 'a colleague owns this thread; the grant was not consumed' };
     }
 
+    // ── PREPARE_DRAFT: THE MODEL CALL MUST NOT HAPPEN IN HERE ────────────────
+    //
+    // This transaction holds pg_advisory_xact_lock_shared. A model call inside
+    // it would hold the serialisation lock across a network round trip, and
+    // every stop writer would queue behind Anthropic's latency. So the claim
+    // commits FIRST, the model runs with no transaction and no lock, and a
+    // SECOND short transaction persists the draft.
+    //
+    // THE COST, stated rather than hidden: the grant is spent at the end of
+    // phase one. If the model or the persist then fails, the approval is gone
+    // and no draft exists. That is AUDITABLE — a grant with consumed_at set and
+    // no inquiry_messages row carrying its id — and it fails closed: a new
+    // two-party grant is required, so nothing is retried into a second model
+    // call. Duplicate spend is impossible because the claim cannot match twice.
+    // It is a residual failure, not a solved one, and it is listed as such.
+    if (claimed.action === 'prepare_draft' && deps.generateDraft) {
+      await client.query('COMMIT');                 // phase one ends; grant spent
+      client.release(); client = null;
+
+      let generated;
+      try {
+        generated = await deps.generateDraft({
+          inquiryId: row.id, companyId: claimed.company_id, grantId: claimed.id,
+        });
+      } catch (e) {
+        return {
+          refused: 'draft_generation_failed',
+          detail: `the grant was spent and no draft was produced: ${e.message}`,
+          grant: claimed.id, auditable: true, retryable: false,
+        };
+      }
+      const body = generated && typeof generated.reply_body === 'string' ? generated.reply_body.trim() : '';
+      if (!body) {
+        return {
+          refused: 'draft_empty',
+          detail: 'the generator returned no body; the grant was spent and nothing was persisted',
+          grant: claimed.id, auditable: true, retryable: false,
+        };
+      }
+
+      // Phase two: a short transaction, no lock held across anything external.
+      const c2 = await pool.connect();
+      try {
+        await c2.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+        await c2.query("SET LOCAL lock_timeout = '5s'");
+        // The row was read before the model ran. A colleague can claim the
+        // thread in that window, and a draft must not land on their thread.
+        const nowOwned = (await c2.query(
+          `SELECT status FROM inquiries WHERE id = $1 FOR UPDATE`, [row.id])).rows[0];
+        if (nowOwned && nowOwned.status === 'human_requested') {
+          await c2.query('ROLLBACK');
+          return {
+            refused: 'human_owned_after_generation',
+            detail: 'a colleague claimed the thread while the draft was being written; nothing was persisted',
+            grant: claimed.id, auditable: true,
+          };
+        }
+        // IDEMPOTENT: one draft per grant. A retry of phase two cannot produce a
+        // second row, and the grant id is what makes the pairing auditable.
+        // id has no default on this table — logMessage() supplies one too
+        // (inquiry-agent.js:250). The subject carries the grant id, which is
+        // what pairs a persisted draft with the approval that authorised it and
+        // makes a spent-grant-without-draft detectable by query.
+        const subject = `Draft reply — ${row.molecule_name || 'API inquiry'} [grant ${claimed.id}]`;
+        const ins = await c2.query(
+          `INSERT INTO inquiry_messages
+             (id, inquiry_id, direction, sender_name, sender_email, subject, body_text, created_at)
+           SELECT $1, $2, 'outbound_pending', $3, NULL, $4, $5, NOW()
+            WHERE NOT EXISTS (
+              SELECT 1 FROM inquiry_messages
+               WHERE inquiry_id = $2 AND direction = 'outbound_pending' AND subject = $4)
+           RETURNING id`,
+          [require('node:crypto').randomUUID(), row.id, 'Supervised draft', subject, body]);
+        await c2.query('COMMIT');
+        return {
+          ok: true, action: 'prepare_draft', grant: claimed.id, inquiry: row.id, sent: false,
+          draft: {
+            persisted: ins.rowCount > 0, duplicate: ins.rowCount === 0,
+            message_id: ins.rows[0] ? ins.rows[0].id : null,
+            direction: 'outbound_pending', released: false,
+            length: body.length, intent: generated.intent || null,
+            to: row.buyer_email, molecule: row.molecule_name,
+            kyb_settled: row.kyb_status === 'passed',
+            note: row.kyb_status === 'passed'
+              ? 'KYB settled; a human may review and release this draft.'
+              : 'KYB unresolved: prepared for review only, and not releasable until KYB is settled.',
+          },
+        };
+      } catch (e) {
+        try { await c2.query('ROLLBACK'); } catch { /* going away */ }
+        return {
+          refused: 'draft_persist_failed',
+          detail: `the grant was spent and the draft was not persisted: ${e.message}`,
+          grant: claimed.id, auditable: true, retryable: false,
+        };
+      } finally { c2.release(); }
+    }
+
     const result = claimed.action === 'read_inquiry'
       ? { ok: true, action: 'read_inquiry', grant: claimed.id, inquiry: row.id, status: row.status, kyb_status: row.kyb_status, sent: false }
       : {
