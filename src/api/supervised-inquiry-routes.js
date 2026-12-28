@@ -43,6 +43,12 @@ function buildSupervisedInquiryRouter(deps = {}) {
   if (!pool) throw new Error('the supervised router requires a pool — the run needs its own connection');
   if (!authMiddleware) throw new Error('refusing to build an UNAUTHENTICATED supervised router');
   if (!adminOnly) throw new Error('refusing to build a supervised router with no admin gate');
+  // Without a generator the prepare_draft branch used to be SKIPPED silently:
+  // the grant was spent, no draft appeared, and nothing refused. Omission is
+  // now a build-time error, like the two gates above.
+  if (typeof generateDraft !== 'function') {
+    throw new Error('refusing to build a supervised router with no draft generator — prepare_draft would spend a grant and produce nothing');
+  }
 
   const router = express.Router();
   router.use(express.json({ limit: '64kb' }));

@@ -96,6 +96,9 @@ const REQUESTER_DISGUISED = '  Requester@Fixture.Invalid  ';
     const app = express();
     app.use('/api/supervised-inquiry', buildSupervisedInquiryRouter({
       query, pool,
+      // Required as of this commit: without it prepare_draft would spend a
+      // grant and produce nothing, so omission is now a build-time error.
+      generateDraft: async () => ({ reply_body: 'Fixture draft body from the route check.' }),
       authMiddleware: (req, res, next) => {
         if (!CURRENT) return res.status(401).json({ error: 'Unauthorized' });
         req.user = CURRENT; next();

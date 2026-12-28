@@ -91,7 +91,21 @@ const OBJ_OTHER = 'obj-supervised-other';
       catch (e) { await c.query('ROLLBACK').catch(() => {}); throw e; }
       finally { c.release(); }
     };
-    const deps = { query, checkStopped: AUTONOMY.checkStopped, pool };
+    // A generator, because prepare_draft now REFUSES without one.
+    //
+    // ⚠️ This file ran for days with no generator at all. The branch was guarded
+    // `&& deps.generateDraft`, so it was SILENTLY SKIPPED: twelve assertions
+    // passed — including one reading "and what it produced is a draft" — against
+    // a path that produced no draft and persisted nothing. Supplying a generator
+    // is what made those assertions mean what they say.
+    //
+    // The body is a fixture, not a model: this file tests hold, lock and claim
+    // semantics. The REAL agent in dryRun is exercised by
+    // scripts/acceptance-supervised-pilot.js over HTTP, and the wiring of the
+    // mounted wrapper by src/api/supervised-inquiry-wiring.test.js.
+    const DRAFT_BODY = 'Fixture draft body for the supervised path.';
+    const generateDraft = async () => ({ reply_body: DRAFT_BODY });
+    const deps = { query, checkStopped: AUTONOMY.checkStopped, pool, generateDraft };
     // The database's own name, for the ALTER DATABASE probe below. Read, not
     // guessed from the connection string.
     const dbName = (await query(`SELECT current_database() AS d`)).rows[0].d;
@@ -265,8 +279,22 @@ const OBJ_OTHER = 'obj-supervised-other';
       { ...g1b, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-1B', action: 'prepare_draft', payload }, deps);
     ok(under.ok === true,
       `COMPANY HOLD: a hold on ANOTHER company (abiozen) does not refuse this one's grant (${under.action})`);
-    ok(under.draft && under.draft.state === 'draft' && under.draft.released === false && under.sent === false,
-      'the result is a DRAFT, not released, not sent');
+    // Was `under.draft.state === 'draft'`, a field the two-phase shape does not
+    // have — so it read as a strong claim and was checking an undefined against
+    // a string. Assert the ROW instead, which is the thing that matters.
+    ok(under.draft && under.draft.persisted === true
+        && under.draft.direction === 'outbound_pending'
+        && under.draft.released === false && under.sent === false,
+      `the result is a DRAFT, not released, not sent (${JSON.stringify(under.draft).slice(0, 120)})`);
+    {
+      const m = (await query(
+        `SELECT direction, body_text, sender_email FROM inquiry_messages
+          WHERE inquiry_id = $1 AND direction = 'outbound_pending'`, ['SUP-1B'])).rows;
+      ok(m.length === 1 && m[0].body_text === DRAFT_BODY,
+        `the draft is actually IN inquiry_messages as outbound_pending (rows=${m.length})`);
+      ok(m.length === 1 && m[0].sender_email === null,
+        'the persisted draft carries no sender address — it is not addressed to send');
+    }
     ok((await query(`SELECT COUNT(*)::int n FROM inquiry_quotes WHERE inquiry_id=$1`, ['SUP-1B'])).rows[0].n === 0,
       'no quote row was created — preparing is not quoting');
     ok((await query(`SELECT status FROM inquiries WHERE id=$1`, ['SUP-1B'])).rows[0].status === 'in_conversation',
@@ -453,7 +481,7 @@ const OBJ_OTHER = 'obj-supervised-other';
       { companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-FAIL', action: 'prepare_draft', payload, grantedBy: 'naren@fixture.invalid', approvedBy: 'second@fixture.invalid' }, deps);
     const broken = await SUP.runSupervised(
       { ...gF, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-FAIL', action: 'prepare_draft', payload },
-      { query, checkStopped: AUTONOMY.checkStopped, pool: { connect: async () => { throw new Error('connection refused'); } } });
+      { query, checkStopped: AUTONOMY.checkStopped, generateDraft, pool: { connect: async () => { throw new Error('connection refused'); } } });
     ok(!broken.ok && broken.refused === 'preparation_failed',
       `FAILURE: a broken preparation returns a refusal, not a success (${broken.refused})`);
     ok((await query(`SELECT consumed_at FROM inquiry_supervised_grants WHERE id=$1`, [gF.id])).rows[0].consumed_at === null,
@@ -567,7 +595,7 @@ const OBJ_OTHER = 'obj-supervised-other';
       `BOUNDED WAIT: a reader blocked by the exclusive lock times out (${timedOut}) rather than hanging`);
     const tmoRefusal = await SUP.runSupervised(
       { ...gT, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-TMO', action: 'prepare_draft', payload },
-      { query, checkStopped: AUTONOMY.checkStopped,
+      { query, checkStopped: AUTONOMY.checkStopped, generateDraft,
         pool: { connect: async () => { throw Object.assign(new Error('lock timeout'), { code: '55P03' }); } } });
     ok(tmoRefusal.refused === 'stop_changed_during_run' && tmoRefusal.retryable === true,
       `BOUNDED WAIT: and a 55P03 surfaces as a retryable refusal, never a draft (${tmoRefusal.refused})`);
@@ -721,7 +749,7 @@ const OBJ_OTHER = 'obj-supervised-other';
       await pinReady;
       const pinRun = SUP.runSupervised(
         { ...gPin, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-PIN', action: 'prepare_draft', payload },
-        { query, checkStopped: AUTONOMY.checkStopped, pool: hostilePool });
+        { query, checkStopped: AUTONOMY.checkStopped, generateDraft, pool: hostilePool });
       await new Promise(r => setTimeout(r, 120));
       releasePin();
       await pinStop;
@@ -836,7 +864,7 @@ const OBJ_OTHER = 'obj-supervised-other';
         { query });
       spiedResult = await SUP2.runSupervised(
         { ...gS, companyId: CO, objectiveId: OBJ, inquiryId: 'SUP-SPY', action: 'prepare_draft', payload },
-        { query, checkStopped: AUT2.checkStopped, pool });
+        { query, checkStopped: AUT2.checkStopped, pool, generateDraft });
     } finally {
       ModuleHook._load = origLoad;
       for (const k of Object.keys(require.cache)) {

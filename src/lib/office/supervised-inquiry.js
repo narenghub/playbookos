@@ -495,7 +495,18 @@ async function runSupervised(req, deps = {}) {
     // two-party grant is required, so nothing is retried into a second model
     // call. Duplicate spend is impossible because the claim cannot match twice.
     // It is a residual failure, not a solved one, and it is listed as such.
-    if (claimed.action === 'prepare_draft' && deps.generateDraft) {
+    if (claimed.action === 'prepare_draft' && typeof deps.generateDraft !== 'function') {
+      // Was `&& deps.generateDraft`, which SKIPPED the whole branch when no
+      // generator was injected: the claim had already matched, so the grant was
+      // spent and the caller got a success-shaped result with no draft behind
+      // it. Refuse before COMMIT instead, so the grant survives.
+      return {
+        refused: 'no_draft_generator',
+        detail: 'prepare_draft was requested but no generator is wired; nothing was spent',
+        grant: claimed.id, auditable: true, retryable: false,
+      };
+    }
+    if (claimed.action === 'prepare_draft') {
       await client.query('COMMIT');                 // phase one ends; grant spent
       client.release(); client = null;
 

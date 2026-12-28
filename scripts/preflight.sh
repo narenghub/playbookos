@@ -295,6 +295,14 @@ pf_step "research prospect ownership isolates, preserves and rolls back" \
 # passing one and that is why the gate could not see it. This step can.
 pf_step "the aggregate expenditure pool holds under concurrency" \
   node scripts/check-budget-pool-concurrency.js
+# The reservation itself, against a real ledger, with NO model call and no mocked meteredCall.
+# scripts/acceptance-supervised-pilot.js replaces meteredCall with a spy, so everything that
+# happens BEFORE the provider — resolving the model, bounding the worst case, reserving it against
+# both the agent cap and the aggregate pool — is absent from that run; an assertion of mine there
+# once claimed the worst case was consulted and was in fact asserting my own stub. This step also
+# pins the hole it found: reserve(-5) used to CREDIT the day back and reopen the ceiling.
+pf_step "a budget reservation cannot be credited, and the aggregate pool binds across agents" \
+  node scripts/check-budget-reservation-db.js
 # The LEGACY weekly RFQ cron — the one that sends real supplier email with no approval boundary.
 # It resolved its sender with `... AND is_active=1` and a hardcoded fallback to a named human, so
 # DEACTIVATING a departed director SELECTED him. The mailer is a spy here, so "never called" is

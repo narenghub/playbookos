@@ -119,6 +119,18 @@ async function reserve(agent, worstUsd, deps = {}, env = process.env) {
   const cap = capFor(agent, caps);
   const pool = poolCapUsd(env);
   const day = (deps.now ? deps.now() : new Date()).toISOString().slice(0, 10);
+  // A NEGATIVE worst case used to pass straight through here, and reserving
+  // -5 credited the day: usedFraction went to -1.5 and the ceiling reopened.
+  // Not reachable from meteredCall, whose worstCaseUsd is rates x tokens and
+  // cannot go below zero — but this module is the thing that enforces the
+  // ceiling, so it does not get to rely on every caller being careful.
+  // Refused rather than clamped, in the style of the POOL_AGENT refusal above:
+  // a negative amount means the caller is confused, and silently rewriting it
+  // to 0 would hide that while still spending.
+  const wRaw = Number(worstUsd);
+  if (Number.isFinite(wRaw) && wRaw < 0) {
+    return { allowed: false, reason: `refusing a negative reservation (${wRaw}): a budget cannot be credited by spending` };
+  }
   const w = Number(worstUsd) || 0;
   const keys = [agent, POOL_AGENT];
 
