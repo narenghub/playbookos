@@ -173,13 +173,27 @@ async function main() {
       throw new Error('stop');
     }
 
+    // THE PHOTOGRAPH MUST STILL CONTAIN AN UNCONFIRMED DEADLINE after this step, because the checks
+    // below assert that state is rendered. Confirming the deadline on the ONLY unbarred row removed the
+    // last unconfirmed one from the view: on 2026-12-28 the fixture was down to 1 of 2 unbarred rows and
+    // "unconfirmed deadlines are marked as such" went red for a page that renders correctly — the same
+    // fail-by-calendar shape described above, one row later. So the deadline is confirmed only when
+    // another unbarred, unconfirmed row remains to be photographed. The NO-BID is always recorded.
     const target = unbarred[0];
-    await post(`/api/prpa/tracker/opportunities/${target.id}/confirm-deadline`, {});
+    const othersUnconfirmed = unbarred.filter((r) => r.id !== target.id && r.response_deadline && !r.deadline_confirmed);
+    const confirmDeadline = othersUnconfirmed.length > 0;
+    if (confirmDeadline) await post(`/api/prpa/tracker/opportunities/${target.id}/confirm-deadline`, {});
     await post(`/api/prpa/tracker/opportunities/${target.id}/review`, {
       decision: 'no_bid',
       rationale: 'No verified capability and no supplier quote exists for this requirement.',
     });
-    ok(`one deadline confirmed and one NO-BID recorded on an unbarred row (${unbarred.length} of ${all.length} unbarred), so those states are visible`);
+    ok(`${confirmDeadline ? 'one deadline confirmed and ' : ''}one NO-BID recorded on an unbarred row (${unbarred.length} of ${all.length} unbarred), so those states are visible`);
+    // The early warning, made visible rather than left in a count: the fixture is about to expire.
+    if (unbarred.length <= 3) {
+      console.log(`  WARN  only ${unbarred.length} of ${all.length} fixture notices remain unbarred — refresh `
+        + 'fixtures/sam-opportunities-real-*.csv from SAM.gov before they all age out'
+        + (confirmDeadline ? '' : '; the confirmed-deadline state is NOT photographed on this run'));
+    }
 
     browser = await chromium.launch();
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 }, deviceScaleFactor: 2 });
