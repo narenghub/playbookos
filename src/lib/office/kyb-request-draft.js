@@ -19,6 +19,13 @@
  * for the same input. It cannot quote because it has no access to pricing, and
  * nothing here interpolates a number, a product grade, a date or a commitment.
  *
+ * ⚠️ THE WORDING IS LOAD-BEARING. capability-phrasing.test.js rejected an earlier
+ * line, "Once we have these on file we can continue" — a "we can" construction
+ * states a company capability as settled fact, which is the phrasing this
+ * codebase polices. The body therefore makes no first-person capability claim at
+ * all: it asks, and it says nothing is confirmed. Re-run that test after any
+ * edit to the template text.
+ *
  * It is NOT a send. The caller persists the result as 'outbound_pending' with a
  * null sender address; delivery remains a separate, separately authorized act.
  */
@@ -48,13 +55,12 @@ function kybRequestBody({ moleculeName } = {}) {
   return [
     opening,
     '',
-    'Before we can take this further, our compliance process requires a few details',
-    'about your organisation. Could you please confirm:',
+    'Our compliance process requires a few details about your organisation',
+    'before this enquiry proceeds. Could you please confirm:',
     '',
     ...FIELDS.map((f, i) => `  ${i + 1}. ${f}`),
     '',
-    'Once we have these on file we can continue. Nothing is confirmed at this stage,',
-    'and this message is not an offer.',
+    'Nothing is confirmed at this stage, and this message is not an offer.',
     '',
     'Kind regards',
   ].join('\n');
