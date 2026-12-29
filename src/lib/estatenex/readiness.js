@@ -279,6 +279,54 @@ async function researchedPropertyIds(q, { limit = 100 } = {}) {
 }
 
 /**
+ * Exit decision (Directive 017). Pure and deterministic. Routes an opportunity that is ALREADY current and
+ * undeferred; stale, pending or deferred records never reach it (inquiryCandidates excludes them first).
+ *   own_flip     — economics pass AND capital/reserve founder-confirmed AND cash fits AND condition and title verified.
+ *   investor_disposition_review — economics pass but the project does not fit our capital. ALWAYS blocked here:
+ *                  counsel-approved structure, licensing (compliance.evaluate), disclosure, assignability, seller
+ *                  consent, verified buyer demand and an approved fee must all exist first. No marketing, no contact.
+ *   rental_review — rental.analyzeRental on verified inputs only; with none, every missing input is listed.
+ *   rejected     — economics fail: never offered to another investor.
+ */
+function exitDecision({ plan, judicial = false, capital = null, free_cash_cents: freeIn = null, evidence = {}, jurisdiction = null, rental = null } = {}) {
+  const P = require('./policy').INVESTMENT_POLICY;
+  const { analyzeRental } = require('./rental');
+  const { evaluate } = require('./compliance');
+  const rentalOut = (() => { try { return analyzeRental(rental || {}); } catch (e) { return { status: 'blocked', missing: [], not_approvable: [e.message] }; } })();
+  const rentalView = { status: rentalOut.status === 'approvable' ? 'approvable — needs a person' : rentalOut.missing && rentalOut.missing.length ? 'unknown' : 'preliminary',
+    missing: rentalOut.missing || [], not_approvable: rentalOut.not_approvable || [] };
+  if (!plan) return { route: 'insufficient_evidence', reason: 'no after-repair value or costs: economics cannot be computed', own_flip: null, disposition: null, rental: rentalView };
+  const sc = judicial || !plan.base.financed ? plan.base.cash : plan.base.financed;
+  const ds = judicial || !plan.downside.financed ? plan.downside.cash : plan.downside.financed;
+  const fails = [];
+  if (!(sc.profit_cents >= P.min_profit_cents)) fails.push(`projected profit ${sc.profit_cents} below ${P.min_profit_cents}`);
+  if (!(ds.profit_cents >= P.min_downside_profit_cents)) fails.push(`downside profit ${ds.profit_cents} below ${P.min_downside_profit_cents}`);
+  const cashReturnBps = sc.cash_required_cents > 0 ? Math.floor((sc.profit_cents * 10000) / sc.cash_required_cents) : null;
+  if (!(cashReturnBps >= P.min_cash_return_bps)) fails.push(`cash return ${cashReturnBps} bps below ${P.min_cash_return_bps}`);
+  if (fails.length) return { route: 'rejected', reason: `economics fail the policy: ${fails.join('; ')}`, own_flip: null,
+    disposition: { status: 'not_offered', reason: 'bad economics are never passed to another investor' }, rental: rentalView };
+  const confirmed = !!(capital && capital.confirmed_by && capital.confirmed_on && Number.isInteger(capital.capital_cents) && Number.isInteger(capital.reserve_cents));
+  const free = confirmed ? (freeIn != null ? freeIn : capital.capital_cents - capital.reserve_cents) : null;
+  const fits = confirmed ? sc.cash_required_cents <= free : null;
+  const flipBlockers = [];
+  if (!confirmed) flipBlockers.push('capital and reserve not founder-confirmed');
+  else if (!fits) flipBlockers.push(`cash required ${sc.cash_required_cents} exceeds free capital ${free}`);
+  if (!evidence.condition_verified) flipBlockers.push('condition not verified (inspection or contractor quote)');
+  if (!evidence.title_verified) flipBlockers.push('title not verified (owner from deed and a title commitment)');
+  const own = { status: flipBlockers.length ? 'blocked' : 'eligible — founder approval required', blockers: flipBlockers, cash_required_cents: sc.cash_required_cents, profit_cents: sc.profit_cents, downside_profit_cents: ds.profit_cents };
+  let disposition = { status: 'not_needed', reason: 'fits our own capital' };
+  if (fits === false) {
+    const c = evaluate({ jurisdiction, strategy: 'wholesale', activity: 'assignment', units: evidence.units ?? null });
+    disposition = { status: 'blocked', compliance: c.result,
+      blockers: ['counsel-approved lawful structure', ...c.findings.map((f) => f.message), 'written disclosure and assignability confirmed', 'seller consent where required',
+        'verified buyer demand (named, proof of funds)', 'founder-approved fee'],
+      reason: 'profitable but outside our capital: investor review only after every blocker is cleared; no marketing, contact or contract' };
+  } else if (fits === null) disposition = { status: 'undetermined', reason: 'capital not confirmed, so fit cannot be judged' };
+  return { route: own.status.startsWith('eligible') ? 'own_flip' : fits === false ? 'investor_disposition_review' : 'own_flip_blocked',
+    reason: own.status.startsWith('eligible') ? 'all own-flip gates pass' : own.blockers[0], own_flip: own, disposition, rental: rentalView };
+}
+
+/**
  * Today's inquiry candidates (Directive 015): live listed homes a person can ask the listing broker about today.
  * A candidate is the LATEST listing for a property that is 'active', was observed within freshDays, names a
  * listing broker, and is not deferred or rejected by classification. Everything else goes to the watchlist with
@@ -286,11 +334,30 @@ async function researchedPropertyIds(q, { limit = 100 } = {}) {
  * Availability is not purchase readiness: no lender approval, assumption eligibility or title is implied.
  */
 const INQUIRY_FRESH_DAYS = 7;
-async function inquiryCandidates(q, { today, limit = 5, freshDays = INQUIRY_FRESH_DAYS } = {}) {
+// Simultaneous deals: each candidate's own-flip cash counted once, in rank order, against capital minus reserve.
+function portfolioSummary(shown, capital) {
+  if (!capital || !capital.confirmed_by || !capital.confirmed_on || !Number.isInteger(capital.capital_cents) || !Number.isInteger(capital.reserve_cents)) {
+    return { computed: false, reason: 'capital and reserve are not founder-confirmed' };
+  }
+  const seen = new Set(); let remaining = capital.capital_cents - capital.reserve_cents; const projects = [];
+  for (const t of shown) {
+    const own = t.exit_decision && t.exit_decision.own_flip; if (!own || seen.has(t.property_id)) continue; seen.add(t.property_id);
+    const fits = own.cash_required_cents <= remaining; if (fits) remaining -= own.cash_required_cents;
+    projects.push({ property_id: t.property_id, cash_required_cents: own.cash_required_cents, fits, remaining_after_cents: remaining });
+  }
+  return { computed: true, free_cash_cents: capital.capital_cents - capital.reserve_cents, projects, funded: projects.filter((r) => r.fits).length, unallocated_cents: remaining };
+}
+const CHANNELS = ['listing', 'judicial_sale', 'pre_foreclosure'];
+async function inquiryCandidates(q, { today, limit = 5, freshDays = INQUIRY_FRESH_DAYS, state = null, county = null, city = null, channel = null, capital = null } = {}) {
+  if (channel && !CHANNELS.includes(channel)) throw new Error(`channel must be one of ${CHANNELS.join(', ')}`);
+  freshDays = Math.min(Math.max(Number(freshDays) || INQUIRY_FRESH_DAYS, 1), 30);
+  const norm = (v) => (v == null || v === '' ? null : String(v).trim().toUpperCase());
+  const F = { state: norm(state), county: norm(county), city: norm(city) };
+  const inScope = (p) => (!F.state || norm(p.state) === F.state) && (!F.county || norm(p.county) === F.county) && (!F.city || norm(p.municipality) === F.city);
   const day = today || new Date().toISOString().slice(0, 10);
   const n = Math.min(Math.max(Number(limit) || 5, 1), 5);
   const rows = (await q(`SELECT l.property_id, l.listing_type, l.listing_status, l.asking_price, l.listed_on::text, l.listing_url, l.contact_name, l.contact_phone,
-         COALESCE((r.current_payload->>'observed_on')::date, r.last_seen_at::date)::text AS last_seen_at, ($1::date - COALESCE((r.current_payload->>'observed_on')::date, r.last_seen_at::date))::int AS age_days, p.normalized_address, p.county,
+         COALESCE((r.current_payload->>'observed_on')::date, r.last_seen_at::date)::text AS last_seen_at, ($1::date - COALESCE((r.current_payload->>'observed_on')::date, r.last_seen_at::date))::int AS age_days, p.normalized_address, p.county, p.state, p.municipality,
          (SELECT f.value_text FROM estatenex_property_facts f WHERE f.property_id = l.property_id AND f.field = 'advertised_terms'
             AND f.verification_status <> 'superseded' ORDER BY f.observed_at DESC, f.id DESC LIMIT 1) AS advertised_terms,
          (SELECT f.value_date::text FROM estatenex_property_facts f WHERE f.property_id = l.property_id AND f.field = 'source_updated_on'
@@ -299,6 +366,8 @@ async function inquiryCandidates(q, { today, limit = 5, freshDays = INQUIRY_FRES
       WHERE l.id IN (SELECT DISTINCT ON (property_id) id FROM estatenex_listings ORDER BY property_id, updated_at DESC, id DESC)`, [day])).rows;
   const top = []; const watch = [];
   for (const x of rows) {
+    if (channel && channel !== 'listing') break;
+    if (!inScope(x)) continue;
     const base = { property_id: Number(x.property_id), address: x.normalized_address, county: x.county, listing_type: x.listing_type, status: x.listing_status,
       asking_price_cents: x.asking_price != null ? Math.round(Number(x.asking_price) * 100) : null, listed_on: x.listed_on, source_updated_on: x.source_updated_on,
       last_observed_at: x.last_seen_at, listing_url: x.listing_url, broker: x.contact_name ? { name: x.contact_name, phone: x.contact_phone || null } : null,
@@ -318,7 +387,10 @@ async function inquiryCandidates(q, { today, limit = 5, freshDays = INQUIRY_FRES
     const ask = ['confirm the listing is still active and not under contract', 'interior condition, known defects and inspection access'];
     if (assumable.length) ask.push('the servicer, unpaid balance, rate, arrears and whether the servicer will approve an investor or LLC (VA needs servicer approval; FHA assumptions are generally limited to owner-occupants); the cash needed to cover the seller\'s equity');
     if (base.advertised_terms.includes('seller_financing')) ask.push('the seller-financing terms offered, for attorney review');
-    top.push({ ...base, stage: c.stage,
+    const evid = { condition_verified: !!(d.renovation && ['inspection', 'contractor_quote'].includes(d.renovation.basis)), title_verified: !!(d.gates && d.gates.title === 'pass') };
+    const exit = exitDecision({ plan, capital, evidence: evid, jurisdiction: x.state || null });
+    if (exit.route === 'rejected') { watch.push({ ...base, excluded_because: [exit.reason] }); continue; }
+    top.push({ ...base, stage: c.stage, exit_decision: exit,
       conservative_arv_cents: pi ? pi.arv_cents : null, arv_status: d.valuation && d.valuation.after_repair ? d.valuation.after_repair.status || 'estimated' : 'unknown',
       price_ceiling_cents: c.ceiling_cents ?? null,
       cash_required_at_asking_cents: plan ? plan.base.cash.cash_required_cents : null,
@@ -334,10 +406,12 @@ async function inquiryCandidates(q, { today, limit = 5, freshDays = INQUIRY_FRES
   const seenIds = new Set([...top, ...watch].map((t) => t.property_id));
   const sales = (await q(`SELECT a.property_id, a.auction_status, a.scheduled_for, a.opening_bid, a.sale_authority, a.sale_location, a.case_number, src.name AS source_name,
          COALESCE((r.current_payload->>'observed_on')::date, r.last_seen_at::date)::text AS last_seen_at,
-         ($1::date - COALESCE((r.current_payload->>'observed_on')::date, r.last_seen_at::date))::int AS age_days, p.normalized_address, p.county
+         ($1::date - COALESCE((r.current_payload->>'observed_on')::date, r.last_seen_at::date))::int AS age_days, p.normalized_address, p.county, p.state, p.municipality
        FROM estatenex_auctions a JOIN estatenex_source_records r ON r.id = a.source_record_id JOIN estatenex_properties p ON p.id = a.property_id JOIN estatenex_sources src ON src.id = a.source_id
       WHERE a.id IN (SELECT DISTINCT ON (property_id) id FROM estatenex_auctions ORDER BY property_id, updated_at DESC, id DESC)`, [day])).rows;
   for (const x of sales) {
+    if (channel && channel !== 'judicial_sale') break;
+    if (!inScope(x)) continue;
     const pid = Number(x.property_id); if (seenIds.has(pid)) continue;
     const base = { property_id: pid, address: x.normalized_address, county: x.county, listing_type: 'judicial_sale', status: x.auction_status,
       asking_price_cents: x.opening_bid != null ? Math.round(Number(x.opening_bid) * 100) : null, listed_on: null, source_updated_on: null,
@@ -353,7 +427,10 @@ async function inquiryCandidates(q, { today, limit = 5, freshDays = INQUIRY_FRES
     const c = d.classification || {};
     if (c.stage === 'rejected_or_deferred') { watch.push({ ...base, excluded_because: [c.reason] }); continue; }
     const J = d.judicial_sale_screen;
-    top.push({ ...base, stage: c.stage, conservative_arv_cents: d.policy_inputs ? d.policy_inputs.arv_cents : null,
+    const jPlan = d.policy_inputs && J && J.max_bid_cents != null ? capitalPlan({ ...d.policy_inputs, price_cents: J.max_bid_cents, price_basis: 'judicial ceiling' }) : null;
+    const exit = exitDecision({ plan: jPlan, judicial: true, capital, evidence: { condition_verified: false, title_verified: !!(d.gates && d.gates.title === 'pass') }, jurisdiction: x.state || null });
+    if (exit.route === 'rejected') { watch.push({ ...base, excluded_because: [exit.reason] }); continue; }
+    top.push({ ...base, stage: c.stage, exit_decision: exit, conservative_arv_cents: d.policy_inputs ? d.policy_inputs.arv_cents : null,
       arv_status: d.valuation && d.valuation.after_repair ? d.valuation.after_repair.status || 'estimated' : 'unknown',
       price_ceiling_cents: J ? J.max_bid_cents : null, cash_required_at_asking_cents: null, profit_at_asking_cents: null, downside_profit_at_asking_cents: null,
       unknown: ['opening bid' + (base.asking_price_cents == null ? '' : ' (posted)'), 'interior condition (no inspection at a judicial sale)', 'occupancy', 'title (judicial sale makes no title guarantee)'].filter((u) => !(u.startsWith('opening bid') && base.asking_price_cents != null)),
@@ -363,9 +440,11 @@ async function inquiryCandidates(q, { today, limit = 5, freshDays = INQUIRY_FRES
     seenIds.add(pid);
   }
   // Pre-foreclosure filings: a prospect, but a private homeowner has no permitted contact route here.
-  const filings = (await q(`SELECT c.property_id, c.case_number, c.status, c.lis_pendens_recorded_on::text AS recorded, p.normalized_address, p.county
+  const filings = (await q(`SELECT c.property_id, c.case_number, c.status, c.lis_pendens_recorded_on::text AS recorded, p.normalized_address, p.county, p.state, p.municipality
        FROM estatenex_foreclosure_cases c JOIN estatenex_properties p ON p.id = c.property_id WHERE c.status IN ('filed', 'judgment_entered')`)).rows;
   for (const x of filings) {
+    if (channel && channel !== 'pre_foreclosure') break;
+    if (!inScope(x)) continue;
     const pid = Number(x.property_id); if (seenIds.has(pid)) continue; seenIds.add(pid);
     watch.push({ property_id: pid, address: x.normalized_address, county: x.county, listing_type: 'pre_foreclosure', status: x.status, case_number: x.case_number,
       lis_pendens_recorded_on: x.recorded, broker: null, advertised_terms: [],
@@ -374,7 +453,17 @@ async function inquiryCandidates(q, { today, limit = 5, freshDays = INQUIRY_FRES
   const atCeiling = (t) => (t.price_ceiling_cents != null && t.asking_price_cents != null && t.asking_price_cents <= t.price_ceiling_cents ? 0 : 1);
   top.sort((a, b) => (b.advertised_terms.length > 0) - (a.advertised_terms.length > 0) || atCeiling(a) - atCeiling(b)
     || String(b.last_observed_at).localeCompare(String(a.last_observed_at)) || a.property_id - b.property_id);
-  return { as_of: day, fresh_days: freshDays, top: top.slice(0, n), more_candidates: Math.max(0, top.length - n), watchlist: watch.slice(0, 25), watchlist_total: watch.length,
+  // Coverage: what EstateNex can actually say about the requested scope. No source or no legal review = not verified.
+  const covState = F.state || 'IL';
+  const srcRows = (await q(`SELECT key, kind, access_status, last_success_at FROM estatenex_sources WHERE UPPER(COALESCE(state,'')) = $1 OR (state IS NULL AND $1 = 'US')`, [covState])).rows;
+  const jur = (await q(`SELECT status, legal_approval_ref FROM estatenex_jurisdictions WHERE UPPER(state) = $1`, [covState]).catch(() => ({ rows: [] }))).rows[0] || null;
+  const by = (st) => srcRows.filter((r) => r.access_status === st).length;
+  const coverage = { state: covState, jurisdiction_review: jur ? jur.status : 'not reviewed',
+    sources: { total: srcRows.length, authorized: by('authorized'), manual_only: by('manual_only'), pending_review: by('pending_review'), prohibited: by('prohibited') },
+    verdict: !srcRows.length ? 'no verified sources for this state — no availability claim' : !jur || !jur.legal_approval_ref ? 'sources registered; no legal approval recorded — research only' : 'sources and legal review recorded' };
+  const shown = top.slice(0, n);
+  const portfolio = portfolioSummary(shown, capital);
+  return { as_of: day, fresh_days: freshDays, filters: { ...F, channel }, coverage, portfolio, top: shown, more_candidates: Math.max(0, top.length - n), watchlist: watch.slice(0, 25), watchlist_total: watch.length,
     basis: 'latest listing or scheduled sale per property; active, observed within the window, with a broker or sale officer to ask; classification not deferred; pre-foreclosure filings only on the watchlist' };
 }
 
@@ -560,4 +649,4 @@ async function runDailyCycle(q, { today, by, trigger = 'manual', env = process.e
   return { id: row.id, created_at: row.created_at, status, summary };
 }
 
-module.exports = { inquiryCandidates, INQUIRY_FRESH_DAYS, portfolioFeasibility, dailyScreen, researchedPropertyIds, financedMaxOffer, capitalPlan, capitalScreen, CAPITAL_SCREEN, dossier, valuationFor, compInputs, subjectOf, renovationFor, gatesFor, load, dailySummary, runDailyCycle, cycleEnabled, BASE, OPERATING_RADIUS_MILES };
+module.exports = { exitDecision, portfolioSummary, inquiryCandidates, INQUIRY_FRESH_DAYS, portfolioFeasibility, dailyScreen, researchedPropertyIds, financedMaxOffer, capitalPlan, capitalScreen, CAPITAL_SCREEN, dossier, valuationFor, compInputs, subjectOf, renovationFor, gatesFor, load, dailySummary, runDailyCycle, cycleEnabled, BASE, OPERATING_RADIUS_MILES };

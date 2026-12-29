@@ -401,6 +401,27 @@ async function main() {
     if (pf && /no permitted contact route/.test(pf.excluded_because[0]) && !sc.top.some((t) => t.listing_type === 'pre_foreclosure'))
       ok('a pre-foreclosure filing is never a top candidate: no permitted contact route for a private homeowner'); else bad(`pre-foreclosure: ${JSON.stringify(pf)}`);
 
+    // ── 8f. multi-source search filters and coverage (Directive 017) ──
+    const fAll = await readiness.inquiryCandidates(q, { today: '2026-12-24' });
+    const fDu = await readiness.inquiryCandidates(q, { today: '2026-12-24', county: 'dupage' });
+    const fLakeSales = await readiness.inquiryCandidates(q, { today: '2026-12-24', county: 'Lake', channel: 'judicial_sale' });
+    const fCity = await readiness.inquiryCandidates(q, { today: '2026-12-24', city: 'Wheaton', channel: 'judicial_sale' });
+    if (fDu.top.every((x) => /dupage/i.test(x.county)) && fDu.top.some((x) => /31 FIXTURE/i.test(x.address)) && !fLakeSales.top.some((x) => /31 FIXTURE/i.test(x.address))
+        && fCity.top.some((x) => /31 FIXTURE/i.test(x.address)) && fCity.top.every((x) => x.listing_type === 'judicial_sale') && fCity.watchlist.every((x) => x.listing_type === 'judicial_sale'))
+      ok('county, city and channel filters select only matching candidates and watchlist entries'); else bad(`filters: ${JSON.stringify([fAll.top.length, fDu.top.map((x) => x.county), fLakeSales.top.length, fCity.top.length])}`);
+    const pfOnly = await readiness.inquiryCandidates(q, { today: '2026-12-24', channel: 'pre_foreclosure' });
+    if (pfOnly.top.length === 0 && pfOnly.watchlist.length >= 1 && pfOnly.watchlist.every((x) => x.listing_type === 'pre_foreclosure')) ok('the pre-foreclosure channel yields watchlist entries only, never a top candidate');
+    else bad(`pre-foreclosure channel: ${pfOnly.top.length}/${pfOnly.watchlist.length}`);
+    let chErr = ''; try { await readiness.inquiryCandidates(q, { today: '2026-12-24', channel: 'zillow_scrape' }); } catch (e) { chErr = e.message; }
+    const wide = await readiness.inquiryCandidates(q, { today: '2026-12-24', freshDays: 999 });
+    if (/channel must be one of/.test(chErr) && wide.fresh_days === 30) ok('an unknown channel is refused and the freshness window is capped at 30 days'); else bad(`channel/fresh: ${chErr} ${wide.fresh_days}`);
+    const tx = await readiness.inquiryCandidates(q, { today: '2026-12-24', state: 'TX' });
+    if (tx.top.length === 0 && /no verified sources for this state/.test(tx.coverage.verdict) && fAll.coverage.state === 'IL' && fAll.coverage.sources.total > 0 && fAll.portfolio.computed === false)
+      ok('coverage says "no verified sources" for an unregistered state (no national claim); IL shows its registry; portfolio not computed without confirmed capital'); else bad(`coverage: ${JSON.stringify([tx.coverage, fAll.coverage, fAll.portfolio])}`);
+    const sTopEx = fCity.top.find((x) => /31 FIXTURE/i.test(x.address));
+    if (sTopEx && sTopEx.exit_decision && sTopEx.exit_decision.route === 'insufficient_evidence' && sTopEx.exit_decision.rental.status === 'unknown')
+      ok('a candidate without an after-repair value gets exit "insufficient evidence" and rental "unknown" — nothing estimated'); else bad(`exit on candidate: ${JSON.stringify(sTopEx && sTopEx.exit_decision)}`);
+
     // ── 9. county-record facts for an existing property, matched by PIN only ──
     await imports.importListingCsv(q, { sourceKey: 'us_fannie_homepath', filename: 'fx-li9.csv', importedBy: user,
       csvText: 'source_url,observed_on,listing_type,address,city,county,zip,asking_price,status,listing_id,pin\nhttps://homepath.example/p/9,2026-12-15,gse,19 Fixture Ct,Lansing,Cook,60438,200000,active,FX-9,29-36-999-001-0000\n' });

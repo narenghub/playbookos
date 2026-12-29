@@ -571,8 +571,10 @@ const chicagoToday = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'America
 router.get('/estatenex/inquiry-candidates', ...gate, async (req, res) => {
   try {
     const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago' }).format(new Date());
-    res.json(await require('../lib/estatenex/readiness').inquiryCandidates((sql, p) => query(sql, p), { today }));
-  } catch (e) { res.status(500).json({ error: 'inquiry candidates failed', detail: e.message }); }
+    const f = req.query || {}; const one = (v) => (Array.isArray(v) ? v[0] : v);
+    res.json(await require('../lib/estatenex/readiness').inquiryCandidates((sql, p) => query(sql, p), { today,
+      state: one(f.state) || null, county: one(f.county) || null, city: one(f.city) || null, channel: one(f.channel) || null, freshDays: one(f.fresh_days) || undefined }));
+  } catch (e) { res.status(/channel must be/.test(e.message) ? 400 : 500).json({ error: 'inquiry candidates failed', detail: e.message }); }
 });
 router.get('/estatenex/early-acquisition/briefing', ...gate, async (req, res) => {
   try { res.json(await early.briefing((sql, p) => query(sql, p), { today: chicagoToday() })); }

@@ -329,3 +329,52 @@ test('the case-events importer is behind auth, the EstateNex tier and the grant;
   const holders = Object.entries(TEMPLATES).filter(([, t]) => JSON.stringify(t).includes('estatenex.imports.case_events')).map(([k]) => k).sort();
   assert.deepEqual(holders, ['admin', 'super_admin']);
 });
+
+test('exit decision: own flip, investor review (always blocked), rental unknowns, bad deals rejected (Directive 017)', () => {
+  const { exitDecision, capitalPlan } = require('./readiness');
+  const good = capitalPlan({ price_cents: 10000000, price_basis: 'asking', arv_cents: 22000000, renovation_cents: 3000000, holding_months: 5,
+    holding_monthly_cents: 100000, closing_cents: 300000, resale_bps: 700 });
+  const bad = capitalPlan({ price_cents: 10000000, price_basis: 'asking', arv_cents: 14000000, renovation_cents: 3000000, holding_months: 5,
+    holding_monthly_cents: 100000, closing_cents: 300000, resale_bps: 700 });
+  const cap = { capital_cents: 20000000, reserve_cents: 4000000, confirmed_by: 'founder', confirmed_on: '2026-12-29' };
+  const ver = { condition_verified: true, title_verified: true };
+  // no economics → insufficient evidence; rental lists what is missing, nothing invented
+  const none = exitDecision({});
+  assert.equal(none.route, 'insufficient_evidence'); assert.equal(none.rental.status, 'unknown'); assert.ok(none.rental.missing.includes('rent'));
+  // bad economics → rejected and never offered to another investor, even with all evidence and capital
+  const r = exitDecision({ plan: bad, capital: cap, evidence: ver, jurisdiction: 'IL' });
+  assert.equal(r.route, 'rejected'); assert.equal(r.disposition.status, 'not_offered'); assert.equal(r.own_flip, null);
+  // good economics, capital unconfirmed → own flip blocked; fit undetermined
+  const u = exitDecision({ plan: good, evidence: ver, jurisdiction: 'IL' });
+  assert.equal(u.route, 'own_flip_blocked'); assert.match(u.own_flip.blockers[0], /not founder-confirmed/); assert.equal(u.disposition.status, 'undetermined');
+  // all gates pass → own flip, still needs founder approval
+  const ok = exitDecision({ plan: good, capital: cap, evidence: ver, jurisdiction: 'IL' });
+  assert.equal(ok.route, 'own_flip'); assert.match(ok.own_flip.status, /founder approval required/); assert.equal(ok.disposition.status, 'not_needed');
+  // condition or title unverified → blocked even when cash fits
+  assert.equal(exitDecision({ plan: good, capital: cap, evidence: { title_verified: true }, jurisdiction: 'IL' }).route, 'own_flip_blocked');
+  const noTitle = exitDecision({ plan: good, capital: cap, evidence: { condition_verified: true }, jurisdiction: 'IL' });
+  assert.equal(noTitle.route, 'own_flip_blocked'); assert.match(noTitle.own_flip.blockers.join(), /title not verified/);
+  // profitable but too big for our capital → investor review, always blocked, with licensing, buyer demand and fee blockers
+  const big = exitDecision({ plan: good, capital: { ...cap, capital_cents: 10000000 }, evidence: ver, jurisdiction: 'IL' });
+  assert.equal(big.route, 'investor_disposition_review'); assert.equal(big.disposition.status, 'blocked');
+  const bl = big.disposition.blockers.join(' | ');
+  assert.match(bl, /counsel-approved/); assert.match(bl, /buyer demand/); assert.match(bl, /founder-approved fee/); assert.match(bl, /seller consent/);
+  // an unreviewed state blocks disposition outright through the compliance engine
+  assert.equal(exitDecision({ plan: good, capital: { ...cap, capital_cents: 10000000 }, evidence: ver, jurisdiction: 'TX' }).disposition.compliance, 'blocked');
+  // a judicial sale is judged on cash, even if a financed scenario exists
+  const fin = capitalPlan({ price_cents: 10000000, price_basis: 'asking', arv_cents: 22000000, renovation_cents: 3000000, holding_months: 5, holding_monthly_cents: 100000,
+    closing_cents: 300000, resale_bps: 700, financing: { ltc_bps: 8500, ltv_arv_bps: 7000, rate_bps: 1200, points_bps: 200, fees_cents: 150000, source: 'test terms' } });
+  assert.equal(exitDecision({ plan: fin, judicial: true, capital: cap, evidence: ver }).own_flip.cash_required_cents, fin.base.cash.cash_required_cents);
+});
+
+test('portfolio summary: own-flip cash counted once in rank order; nothing without founder-confirmed capital', () => {
+  const { portfolioSummary } = require('./readiness');
+  const t = (id, cash) => ({ property_id: id, exit_decision: { own_flip: { cash_required_cents: cash } } });
+  assert.equal(portfolioSummary([t(1, 100)], null).computed, false);
+  assert.equal(portfolioSummary([t(1, 100)], { capital_cents: 1000, reserve_cents: 100 }).computed, false, 'unconfirmed');
+  const cap = { capital_cents: 20000000, reserve_cents: 4000000, confirmed_by: 'founder', confirmed_on: '2026-12-29' };
+  const p = portfolioSummary([t(1, 9000000), t(2, 9000000), t(1, 9000000), t(3, 5000000), { property_id: 4, exit_decision: { own_flip: null } }], cap);
+  assert.equal(p.free_cash_cents, 16000000);
+  assert.deepEqual(p.projects.map((x) => [x.property_id, x.fits]), [[1, true], [2, false], [3, true]]);
+  assert.equal(p.funded, 2); assert.equal(p.unallocated_cents, 16000000 - 9000000 - 5000000);
+});

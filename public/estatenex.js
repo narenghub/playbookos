@@ -1166,18 +1166,36 @@ async function enAct(method, path, body, msgId, then) {
 
 // ── Today's top inquiry candidates (Directive 015) ──
 const enUsdU = (c) => (c == null ? 'unknown' : '$' + Math.round(c / 100).toLocaleString('en-US'));
+function enTopQuery() {
+  const v = (id) => { const el = document.getElementById(id); return el && el.value ? el.value.trim() : ''; };
+  const qs = [['state', v('en-top-state')], ['county', v('en-top-county')], ['city', v('en-top-city')], ['channel', v('en-top-channel')], ['fresh_days', v('en-top-fresh')]]
+    .filter(([, x]) => x).map(([k, x]) => k + '=' + encodeURIComponent(x)).join('&');
+  return qs ? '?' + qs : '';
+}
 async function enLoadTop() {
   const host = document.getElementById('en-top'); if (!host) return;
-  const got = await apGet('/estatenex/inquiry-candidates');
+  const prev = { state: (document.getElementById('en-top-state') || {}).value || 'IL', county: (document.getElementById('en-top-county') || {}).value || '',
+    city: (document.getElementById('en-top-city') || {}).value || '', channel: (document.getElementById('en-top-channel') || {}).value || '', fresh: (document.getElementById('en-top-fresh') || {}).value || '7' };
+  const got = await apGet('/estatenex/inquiry-candidates' + enTopQuery());
   if (!got.ok) { host.innerHTML = apErrorCard('Today\'s top inquiry candidates', got, 'enLoadTop()'); return; }
   const d = got.data;
   const rows = d.top.map(t => '<tr><td><a href="javascript:void(0)" onclick="enShowPropertyFull(' + Number(t.property_id) + ')">' + enEsc(t.address) + '</a>'
     + '<span class="sn-sub2">' + enEsc(t.county) + ' · ' + enW(t.listing_type) + (t.listing_type === 'judicial_sale' ? ' · sale ' + enEsc(t.sale_date || 'unknown') + ' · opening bid ' : ' · asking ') + enUsdU(t.asking_price_cents) + (t.advertised_terms.length ? ' · advertises ' + enEsc(t.advertised_terms.join(', ').replace(/_/g, ' ')) : '') + '</span>'
     + '<span class="sn-sub2">' + enEsc(t.reasons.join(' · ')) + ' · listed ' + enEsc(t.listed_on || 'unknown') + ' · source updated ' + enEsc(t.source_updated_on || 'unknown') + '</span></td>'
     + '<td class="sn-fine">ceiling ' + enUsdU(t.price_ceiling_cents) + '<br>cash at asking ' + enUsdU(t.cash_required_at_asking_cents) + '<br>downside ' + enUsdU(t.downside_profit_at_asking_cents) + '<br>ARV ' + enUsdU(t.conservative_arv_cents) + ' (' + enEsc(t.arv_status) + ')</td>'
-    + '<td class="sn-fine">' + (t.broker && t.broker.role ? enEsc(t.broker.role) + ': ' + enEsc(t.broker.name) + '<br>' : '') + enEsc(t.next_action) + '<br><em>' + enEsc(t.readiness) + '</em>' + (t.unknown.length ? '<br>unknown: ' + enEsc(t.unknown.join('; ')) : '') + '</td></tr>').join('');
-  host.innerHTML = enPanel('Today\'s top inquiry candidates', rows ? '<table class="sn-table"><tbody>' + rows + '</tbody></table>'
-    : '<p class="sn-fine">No verified live inquiry candidates today. A candidate needs an active listing observed in the last ' + Number(d.fresh_days) + ' days, a listing broker to ask, and no deferral. Watchlist: ' + Number(d.watchlist_total) + '.</p>',
+    + '<td class="sn-fine">' + (t.exit_decision ? '<strong>exit: ' + enEsc(t.exit_decision.route.replace(/_/g, ' ')) + '</strong> — ' + enEsc(t.exit_decision.reason || '') + '<br>' : '') + (t.broker && t.broker.role ? enEsc(t.broker.role) + ': ' + enEsc(t.broker.name) + '<br>' : '') + enEsc(t.next_action) + '<br><em>' + enEsc(t.readiness) + '</em>' + (t.unknown.length ? '<br>unknown: ' + enEsc(t.unknown.join('; ')) : '') + '</td></tr>').join('');
+  const opt = (vals, cur) => vals.map(([v, l]) => '<option value="' + v + '"' + (v === cur ? ' selected' : '') + '>' + l + '</option>').join('');
+  const filters = '<div class="sn-fine" style="margin-bottom:6px">'
+    + '<select id="en-top-state">' + opt([['IL', 'Illinois']], prev.state) + '</select> '
+    + '<select id="en-top-county">' + opt([['', 'All counties'], ['Cook', 'Cook'], ['Lake', 'Lake'], ['DuPage', 'DuPage'], ['Will', 'Will']], prev.county) + '</select> '
+    + '<input id="en-top-city" placeholder="City" size="10" value="' + enEsc(prev.city) + '"> '
+    + '<select id="en-top-channel">' + opt([['', 'All channels'], ['listing', 'Listings / REO'], ['judicial_sale', 'Sheriff / judicial sales'], ['pre_foreclosure', 'Pre-foreclosure']], prev.channel) + '</select> '
+    + '<select id="en-top-fresh">' + opt([['7', 'Seen ≤ 7 days'], ['3', '≤ 3 days'], ['14', '≤ 14 days']], prev.fresh) + '</select> '
+    + '<button onclick="enLoadTop()">Apply</button></div>'
+    + '<p class="sn-fine">Coverage ' + enEsc(d.coverage.state) + ': ' + enEsc(d.coverage.verdict) + ' · sources ' + Number(d.coverage.sources.authorized) + ' authorized, ' + Number(d.coverage.sources.manual_only) + ' manual, '
+    + Number(d.coverage.sources.pending_review) + ' pending · capital: ' + enEsc(d.portfolio.computed ? Number(d.portfolio.funded) + ' of ' + d.portfolio.projects.length + ' fundable together' : d.portfolio.reason) + '</p>';
+  host.innerHTML = enPanel('Today\'s top inquiry candidates', filters + (rows ? '<table class="sn-table"><tbody>' + rows + '</tbody></table>'
+    : '<p class="sn-fine">No verified live inquiry candidates today. A candidate needs an active listing or scheduled sale observed in the last ' + Number(d.fresh_days) + ' days, a broker or sale officer to ask, no deferral and economics that pass. Watchlist: ' + Number(d.watchlist_total) + '.</p>'),
   d.top.length + ' of up to 5 · as of ' + enEsc(d.as_of));
 }
 window.enLoadTop = enLoadTop;
