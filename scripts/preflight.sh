@@ -303,6 +303,14 @@ pf_step "the aggregate expenditure pool holds under concurrency" \
 # pins the hole it found: reserve(-5) used to CREDIT the day back and reopen the ceiling.
 pf_step "a budget reservation cannot be credited, and the aggregate pool binds across agents" \
   node scripts/check-budget-reservation-db.js
+# TWO KEYS NAME ONE JOB. autonomy.scopesForCron('commercial-discovery-daily') reports workflow
+# 'commercial-discovery-daily'; research/discovery-run.js registers and checks
+# 'commercial-discovery'. Each layer honoured only its own, and registerScopes published the SHORT
+# one — so an operator would place a hold on the name the module uses and reasonably believe it was
+# the brake. Survivable only while the cron wrapper also stops the job, which stops being true the
+# moment it joins READ_ONLY_CRONS. Both keys are now checked, and this proves both bind.
+pf_step "a hold on EITHER name for commercial-discovery stops it" \
+  node scripts/check-discovery-stop-keys-db.js
 # The LEGACY weekly RFQ cron — the one that sends real supplier email with no approval boundary.
 # It resolved its sender with `... AND is_active=1` and a hardcoded fallback to a named human, so
 # DEACTIVATING a departed director SELECTED him. The mailer is a spy here, so "never called" is

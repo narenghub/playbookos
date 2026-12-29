@@ -73,8 +73,15 @@ const WORKFLOW = 'commercial-discovery';
 //
 // registerScopes runs as a side effect of requiring this module, which is why the cron requires it
 // by path at firing time and the checker requires it before asserting a stop can be stored.
+// Every workflow key that names this job anywhere. CRON_KEY is what
+// autonomy.scopesForCron reports for the scheduled entry; WORKFLOW is what this
+// module has always registered. Both are published so a hold placed on either
+// name is visible as a registered scope and is honoured by the check below.
+const CRON_KEY = 'commercial-discovery-daily';
+const WORKFLOW_KEYS = Object.freeze([WORKFLOW, CRON_KEY]);
+
 require('../autonomy').registerScopes({
-  workflows: [WORKFLOW],
+  workflows: WORKFLOW_KEYS.slice(),
   agents: [AGENT],
 });
 
@@ -221,8 +228,29 @@ async function runDiscovery(query, opts = {}) {
   // unaimable.
   const AUTONOMY = deps.autonomy || require('../autonomy');
   {
-    const blocked = await AUTONOMY.checkStopped(
-      { workflow: WORKFLOW, agent: AGENT }, { consequential: true, deps });
+    // ── TWO NAMES FOR ONE JOB, AND ONLY ONE OF THEM WAS CHECKED HERE ─────────
+    //
+    // autonomy.scopesForCron('commercial-discovery-daily') reports
+    // workflow 'commercial-discovery-daily'. This module registers and checks
+    // workflow 'commercial-discovery'. Same job, two keys, and each layer saw
+    // only its own: a hold placed on the cron key was honoured by the cron
+    // wrapper, a hold on the registered key only here. registerScopes publishes
+    // the SHORT key, so an operator reading the registered scopes would place a
+    // hold on the name this file uses and reasonably believe it was the brake.
+    //
+    // That is survivable only while the cron wrapper also stops the job. The
+    // moment this job joins READ_ONLY_CRONS the wrapper goes consequential:false
+    // and honours capability stops ONLY — so the cron-key hold silently stops
+    // being a brake, and nobody would find out by reading either file alone.
+    //
+    // Both keys are therefore checked here. This can only ever REFUSE more, never
+    // less, so it is safe to land before any decision about exempting this job.
+    let blocked = null;
+    for (const wf of WORKFLOW_KEYS) {
+      blocked = await AUTONOMY.checkStopped(
+        { workflow: wf, agent: AGENT }, { consequential: true, deps });
+      if (blocked) break;
+    }
     if (blocked) {
       const because = `STOPPED_BY_POLICY: ${blocked.scope_type}`
         + `${blocked.scope_key ? `:${blocked.scope_key}` : ''} — ${blocked.reason}`;
@@ -435,6 +463,7 @@ async function runDiscovery(query, opts = {}) {
 }
 
 module.exports = {
+  WORKFLOW_KEYS, CRON_KEY,
   runDiscovery,
   recordCandidate,
   stripHtml,
