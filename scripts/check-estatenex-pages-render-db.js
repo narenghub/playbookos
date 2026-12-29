@@ -101,6 +101,10 @@ async function browse(chromium, who, S) {
   const content = () => page.evaluate(() => (document.getElementById('content') || {}).innerText || '');
   const errorCard = () => page.evaluate(() => !!document.querySelector('#content .ap-error, #content .error-card') || /could not (load|build|read|list)/i.test((document.getElementById('content') || {}).innerText || ''));
 
+  // The shell opens the user's landing page right after sign-in; let it finish rendering before navigating, or its
+  // late render replaces the next page (a shared-shell race outside EstateNex: navigate() does not cancel it).
+  await page.waitForFunction(() => typeof currentPage !== 'undefined' && currentPage && !/Loading/.test((document.getElementById('content') || {}).innerText || ''), null, { timeout: 30000 }).catch(() => {});
+  const landing = await page.evaluate(() => currentPage);
   const pagesList = [['estatenex-command', /Deal pipeline[\s\S]*/], ['estatenex-find', /./], ['estatenex-early', /./], ['estatenex-sources', /record access review|administrators only/i], ['estatenex-runs', /./], ['estatenex-import', /./]];
   for (const [p, want] of pagesList) {
     await page.evaluate((x) => window.navigate(x), p); await settle();
