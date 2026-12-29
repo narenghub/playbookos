@@ -311,6 +311,21 @@ async function exercise(u, query) {
   if (why.some((w) => /recommended ceiling/.test(w))) ok(`13.6 no offer can be prepared: "${why.join('; ')}"`); else bad(`13.6 unmet for offer_prepared: ${JSON.stringify(why)}`);
   expect('13.8 the deal is rejected with a reason', await mv2('rejected', 'FX: does not meet the investment policy or capital'), 200);
   expect('13.9 a rejected deal takes no new milestones', await request('POST', `/api/estatenex/deals/${d2}/milestones`, A, { kind: 'inspection' }), 409);
+  // Investor disposition (assignment): the route exists, but in Illinois it is blocked until counsel reviews it,
+  // and bad economics never reach an offer through it either (synthetic fixture property only).
+  expect('13.10 an associate cannot open an assignment deal', await request('POST', '/api/estatenex/deals', T, { property_id: P2, strategy: 'wholesale' }), 403);
+  const dw = expect('13.11 administrator opens a wholesale (assignment) deal on the rejected property', await request('POST', '/api/estatenex/deals', A, { property_id: P2, strategy: 'wholesale' }), 200).json.id;
+  const mvw = (to, reason) => request('POST', `/api/estatenex/deals/${dw}/transition`, A, { to, reason });
+  for (const s of ['ownership_research', 'owner_verified', 'contact_verification', 'underwriting', 'compliance_review']) await mvw(s);
+  const crw = expect('13.12 founder records the compliance review without counsel', await request('POST', `/api/estatenex/deals/${dw}/compliance-reviews`, F, {}), 200).json;
+  const fw = JSON.stringify((crw && crw.findings) || []);
+  if (crw && crw.result === 'fail' && /RELA_ASSIGNMENT_REVIEW/.test(fw)) ok('13.13 Illinois assignment review fails without counsel (RELA_ASSIGNMENT_REVIEW)'); else bad(`13.13 ${JSON.stringify(crw).slice(0, 300)}`);
+  expect('13.14 no outreach on an assignment deal without a passing review', await mvw('outreach_approved'), 409);
+  await request('PUT', `/api/estatenex/deals/${dw}/terms`, A, { offer: { amount_cents: D(50000) } });
+  const dwRow = await one(`SELECT * FROM estatenex_deals WHERE id=$1`, [dw]);
+  const whyW = await require('../src/lib/estatenex/deals').unmet(query, dwRow, 'offer_prepared');
+  if (whyW.some((w) => /recommended ceiling/.test(w))) ok('13.15 bad economics block the assignment offer too: not passed to another investor'); else bad(`13.15 ${JSON.stringify(whyW)}`);
+  expect('13.16 the assignment deal is rejected with a reason', await mvw('rejected', 'FX: economics fail; assignment not counsel-approved'), 200);
 
   console.log('\n── 14. source controls (module B0)');
   expect('14.1 enabling collection without an authorised review is refused by the database', await request('POST', '/api/estatenex/sources/fx_recorder/collection', A, { enabled: true }), 409);
