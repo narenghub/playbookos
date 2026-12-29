@@ -747,15 +747,38 @@ async function orVocab() {
 
 // Load status for the rows a list is showing, plus the summary for its bar. `total` is the list's own row
 // count — the server cannot know it, and without it 'new' would report 0 over 1,524 untouched rows.
-async function orLoad(entityType, ids, total) {
+// Entity types whose rows carry their own product column: golfnex / favly / linkabl / sitenex all
+// live in one prospects table (see outreach/registry.js ENTITIES.prospect, product: 'row'). For
+// these the summary MUST be asked for one product, or the server counts every product's rows at
+// once and every product shows the same number.
+const OR_MULTI_PRODUCT = { prospect: true };
+
+async function orLoad(entityType, ids, total, product) {
   await orVocab();
   const clean = (ids || []).map(String).filter(Boolean);
+
+  // FAIL CLOSED. This call used to omit &product= entirely, so four product cards each rendered one
+  // unscoped count: GolfNex, Favly, Linkabl and SiteNex all showed the SAME "31 contacted ·
+  // 3 not interested" over four different populations. A global number presented per product is
+  // worse than no number, so when the scope is unknown the bar says so instead of inventing one.
+  const scoped = !OR_MULTI_PRODUCT[entityType] || !!product;
+  const key = entityType + '|' + (product || '');
+
   const [st, sum] = await Promise.all([
     clean.length ? API('/outreach?entity_type=' + encodeURIComponent(entityType) + '&ids=' + encodeURIComponent(clean.join(','))).catch(() => ({ statuses: {} })) : Promise.resolve({ statuses: {} }),
-    API('/outreach/summary?entity_type=' + encodeURIComponent(entityType) + (total != null ? '&total=' + total : '')).catch(() => null),
+    scoped
+      ? API('/outreach/summary?entity_type=' + encodeURIComponent(entityType)
+          + (total != null ? '&total=' + total : '')
+          + (product ? '&product=' + encodeURIComponent(product) : '')).catch(() => null)
+      : Promise.resolve(null),
   ]);
   OR.status[entityType] = st.statuses || {};
-  if (sum) OR.summary[entityType] = sum;
+  // Keyed by product as well as entity: unkeyed, switching product left the previous product's
+  // counts on screen for a paint, which is the same false reading by a different route.
+  if (sum) OR.summary[key] = sum;
+  else if (!scoped) OR.summary[key] = { unscoped: true };
+  OR.summaryKey = OR.summaryKey || {};
+  OR.summaryKey[entityType] = key;
   return OR.status[entityType];
 }
 
@@ -769,7 +792,13 @@ function orStatusOf(entityType, id) {
 // even at zero — because the POINT is the drop-off between adjacent columns, and a bar that hides its empty
 // stages hides exactly that. "1,522 not contacted · 2 contacted · 0 quote sent" is the reading.
 function orBar(entityType) {
-  const sum = OR.summary[entityType];
+  const sum = OR.summary[(OR.summaryKey || {})[entityType] || entityType];
+  if (sum && sum.unscoped) {
+    return '<div style="font-size:11px;color:#92400e;background:#fffbeb;border:1px solid #fde68a;'
+      + 'padding:6px 10px;border-radius:4px">Stage counts are not shown: this list holds several '
+      + 'products in one table and the product scope was not supplied, so a count here would be the '
+      + 'total across every product.</div>';
+  }
   if (!sum) return '';
   const order = (sum.order && sum.order.length) ? sum.order : orStatusKeys();
   // Show the funnel down to the furthest stage anyone has reached, plus the dead ends that have rows.
@@ -11054,7 +11083,7 @@ pages['prospects'] = async function() {
   // Outreach status for exactly the rows on THIS page, plus the summary for the bar. The total comes from
   // the list (the server cannot know the filter), and without it 'new' would read 0 over hundreds of
   // untouched rows.
-  await orLoad('prospect', window._ppItems.map(i => i.id), window._ppState.total);
+  await orLoad('prospect', window._ppItems.map(i => i.id), window._ppState.total, f.product);
 
   // NO in-page product switcher: the launcher already asked. The product is named in the
   // heading so the scope is still visible, but it is not a control here.
@@ -14709,7 +14738,7 @@ pages['sitenex-prospects'] = async function(){
   st.territories = res.territories || [];
   /* Not even ASKED for when it cannot be used: orLoad would 403 and leave an error in the console on every
      page load for a partner. */
-  if (st.canTrackOutreach) await orLoad('prospect', items.map(i => i.id), st.total);
+  if (st.canTrackOutreach) await orLoad('prospect', items.map(i => i.id), st.total, 'sitenex');
   // First render: learn the shipping subtypes from the server and re-render with them applied.
   const shipping = (res.facets && res.facets.shipping_subtypes) || [];
   if (shipping.length && !window._apShipping) window._apShipping = shipping;

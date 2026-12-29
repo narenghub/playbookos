@@ -318,6 +318,11 @@ pf_step "a hold on EITHER name for commercial-discovery stops it" \
 # an AMBIGUOUS answer refused as loudly as no answer.
 pf_step "two active companies resolve by membership, never by default" \
   node scripts/check-tenant-membership-db.js
+# The bootstrap out of that loop: POST /api/workforce is gated by the resolver it would configure,
+# so the first membership rows can only be written from outside the request path. This proves the
+# script refuses nine ways, plans by default, writes atomically, is idempotent, and revokes.
+pf_step "the workforce bootstrap refuses, plans, applies once and revokes" \
+  node scripts/check-workforce-seed-db.js
 # The LEGACY weekly RFQ cron — the one that sends real supplier email with no approval boundary.
 # It resolved its sender with `... AND is_active=1` and a hardcoded fallback to a named human, so
 # DEACTIVATING a departed director SELECTED him. The mailer is a spy here, so "never called" is
