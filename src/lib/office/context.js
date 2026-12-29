@@ -130,6 +130,17 @@ function assertContext(ctx) {
 // day a second company appears into a loud, immediate failure rather than a silent cross-tenant
 // read. When that day comes the fix is a real user-to-company mapping, which is a ruling, not a
 // patch here.
+// Both resolution paths return the IDENTICAL shape. When this was inline in one
+// branch only, the membership path risked a subtly different object — and
+// assertContext checks `frozen` and `companyId`, so a near-miss would pass.
+function frozenReadSession(companyId, userId) {
+  // userId is part of the shape — the single-company return has always carried
+  // it. My first helper dropped it, which would have handed consumers a context
+  // that looks right (frozen, companyId present, so assertContext passes) and
+  // silently lacks the acting identity.
+  return Object.freeze({ companyId, objectiveId: null, source: 'read_session', userId });
+}
+
 async function resolveCompanyForReadSession({ userId }, deps = {}) {
   const query = deps.query || lazyQuery();
   if (!userId) throw new NoCompanyContext('a read session requires a userId');
@@ -145,10 +156,49 @@ async function resolveCompanyForReadSession({ userId }, deps = {}) {
     );
   }
   if (rows.length > 1) {
+    // ── THE COMMENT ABOVE WAS STALE: A MEMBERSHIP TABLE DOES EXIST ───────────
+    //
+    // It said "no user-to-company mapping anywhere in this system: not a column
+    // on users, not a membership table, nothing". office_workforce is exactly
+    // that mapping — company_id NOT NULL REFERENCES companies(id), user_id NOT
+    // NULL, active BOOLEAN — written by scope.js and already read there as the
+    // membership gate (activeWorkforceMember). What was missing was never the
+    // model; it was that this resolver did not consult it.
+    //
+    // The refusal posture is unchanged and deliberately so: this resolves ONLY
+    // from an explicit, recorded membership. It never defaults, never takes the
+    // first row, and refuses an ambiguous answer as loudly as it refuses no
+    // answer — because showing a person another tenant's review queue is the
+    // failure this whole function exists to prevent.
+    let mine = [];
+    try {
+      // Through the scoped accessor, NOT raw SQL on office_workforce.
+      // check-office-scope-discipline.js refused my first version for exactly
+      // that, and it was right: every read of a kernel table belongs in scope.js
+      // so there is one place to audit. The accessor also filters to active
+      // companies, so the local intersection this used to do is redundant.
+      const SCOPE = require('./scope');
+      mine = await SCOPE.activeCompanyIdsForUser(userId, { query });
+    } catch (e) {
+      // A missing directory is a configuration gap, not an invitation to guess.
+      throw new NoCompanyContext(
+        `${rows.length} active companies exist and the workforce directory could not be read `
+        + `(${e.message}), so which one this person may see is UNKNOWN. Refusing rather than `
+        + 'showing a tenant that may not be theirs.',
+      );
+    }
+    if (mine.length === 1) return frozenReadSession(mine[0], userId);
+    if (mine.length === 0) {
+      throw new NoCompanyContext(
+        `${rows.length} active companies exist and this person is not an active member of any of `
+        + 'them, so which one they may see is UNKNOWN. Refusing rather than showing a tenant that '
+        + 'may not be theirs. Add them to the workforce directory of the company they belong to.',
+      );
+    }
     throw new NoCompanyContext(
-      `${rows.length} active companies exist and this system has no user-to-company mapping, so `
-      + 'which one this person may see is UNKNOWN. Refusing rather than showing a tenant that may '
-      + 'not be theirs. Resolving this needs a membership model, not a default.',
+      `this person is an active member of ${mine.length} companies, so which one this page should `
+      + 'show is AMBIGUOUS. Refusing rather than choosing for them: a person in two tenants needs '
+      + 'to say which, and no route accepts that selection yet.',
     );
   }
   return Object.freeze({

@@ -1185,6 +1185,32 @@ async function completeAssignment(ctx, {
 // member who is inactive", and say which. An unreadable directory THROWS — a membership that
 // cannot be read is not a membership, and treating an error as absence would quietly deny a
 // working employee while treating it as presence would quietly admit a revoked one.
+// The INVERSE of activeWorkforceMember: not "is this person in that company"
+// but "which companies is this person in". Needed by
+// resolveCompanyForReadSession, which cannot ask the question the other way
+// round — it is trying to discover the company, so it has no ctx to assert.
+//
+// Deliberately takes NO ctx for that reason, and is therefore read-only, returns
+// ids only, and filters to active memberships of active companies. It cannot be
+// used to widen anything: a caller still has to decide what to do when the
+// answer is zero or many, and resolveCompanyForReadSession refuses both.
+//
+// Lives here because scripts/check-office-scope-discipline.js requires every
+// office_workforce read to be in this file, and it was right to refuse my first
+// version, which put the SQL in context.js.
+async function activeCompanyIdsForUser(userId, deps = {}) {
+  if (!userId) return [];
+  const res = await q(deps)(
+    `SELECT DISTINCT w.company_id
+       FROM office_workforce w
+       JOIN companies c ON c.id = w.company_id
+      WHERE w.user_id = $1 AND w.active = TRUE AND c.status = 'active'
+      ORDER BY w.company_id`,
+    [String(userId)]
+  );
+  return res.rows.map(r => r.company_id);
+}
+
 async function activeWorkforceMember(ctx, userId, deps = {}) {
   assertContext(ctx);
   if (!userId) return null;
@@ -1800,6 +1826,7 @@ async function unownedContactIds(deps = {}) {
 }
 
 module.exports = {
+  activeCompanyIdsForUser,
   provenance, spendForObjective, unmeasuredForRun, claimApprovalRelease, approvalReleaseState,
   verifyReleasedApprovalForDigest, approvalsForReview, approvalForReview,
   bootstrapObjectiveForContext, bootstrapApprovalForExecution, bootstrapApprovalOwner,

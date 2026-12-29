@@ -311,6 +311,13 @@ pf_step "a budget reservation cannot be credited, and the aggregate pool binds a
 # moment it joins READ_ONLY_CRONS. Both keys are now checked, and this proves both bind.
 pf_step "a hold on EITHER name for commercial-discovery stops it" \
   node scripts/check-discovery-stop-keys-db.js
+# WHICH TENANT A PERSON MAY SEE. resolveCompanyForReadSession refused outright above one active
+# company, stating that no user-to-company mapping existed anywhere — which was STALE:
+# office_workforce is that mapping and scope.js already gates on it. The resolver now consults it,
+# and this proves it resolves ONLY from explicit recorded membership: no default, no first row, and
+# an AMBIGUOUS answer refused as loudly as no answer.
+pf_step "two active companies resolve by membership, never by default" \
+  node scripts/check-tenant-membership-db.js
 # The LEGACY weekly RFQ cron — the one that sends real supplier email with no approval boundary.
 # It resolved its sender with `... AND is_active=1` and a hardcoded fallback to a named human, so
 # DEACTIVATING a departed director SELECTED him. The mailer is a spy here, so "never called" is
