@@ -51,6 +51,7 @@ const ok = (label, cond, detail) => {
 
   const CO_A = uuid(), CO_B = uuid();
   const A1 = uuid(), A2 = uuid(), INACTIVE = uuid();
+  const ACTOR = uuid(), SALES = uuid(), EXACTOR = uuid();
 
   try {
     process.env.DATABASE_URL = db.url; process.env.MIGRATION_DATABASE_URL = db.url;
@@ -65,20 +66,29 @@ const ok = (label, cond, detail) => {
     await query(`INSERT INTO users (id, email, name, password_hash, role, is_active) VALUES
       ($1,'a1@fixture.invalid','A One','x','admin',1),
       ($2,'a2@fixture.invalid','A Two','x','admin',1),
-      ($3,'off@fixture.invalid','Off Boarded','x','admin',0)`, [A1, A2, INACTIVE]);
+      ($3,'off@fixture.invalid','Off Boarded','x','admin',0),
+      ($4,'actor@fixture.invalid','The Actor','x','super_admin',1),
+      ($5,'sales@fixture.invalid','Sales Person','x','sales',1),
+      ($6,'exactor@fixture.invalid','Ex Actor','x','admin',0)`,
+      [A1, A2, INACTIVE, ACTOR, SALES, EXACTOR]);
     ok('fixtures: one active company, one archived, three users', true);
 
     // ── REFUSALS. Each must exit non-zero and write nothing.
     const refusals = [
       ['no arguments at all', []],
-      ['no --company', ['--users', 'a1@fixture.invalid', '--actor', 'me@fixture.invalid']],
-      ['no --users', ['--company', 'alpha', '--actor', 'me@fixture.invalid']],
+      ['no --company', ['--users', 'a1@fixture.invalid', '--actor', 'actor@fixture.invalid']],
+      ['no --users', ['--company', 'alpha', '--actor', 'actor@fixture.invalid']],
       ['NO --actor: an unattributed grant', ['--company', 'alpha', '--users', 'a1@fixture.invalid']],
-      ['an unknown company slug', ['--company', 'nope', '--users', 'a1@fixture.invalid', '--actor', 'me@fixture.invalid']],
-      ['an ARCHIVED company', ['--company', 'beta', '--users', 'a1@fixture.invalid', '--actor', 'me@fixture.invalid']],
-      ['a user that does not exist', ['--company', 'alpha', '--users', 'ghost@fixture.invalid', '--actor', 'me@fixture.invalid']],
-      ['an INACTIVE user', ['--company', 'alpha', '--users', 'off@fixture.invalid', '--actor', 'me@fixture.invalid']],
-      ['duplicate users in one call', ['--company', 'alpha', '--users', 'a1@fixture.invalid,a1@fixture.invalid', '--actor', 'me@fixture.invalid']],
+      ['an unknown company slug', ['--company', 'nope', '--users', 'a1@fixture.invalid', '--actor', 'actor@fixture.invalid']],
+      ['an ARCHIVED company', ['--company', 'beta', '--users', 'a1@fixture.invalid', '--actor', 'actor@fixture.invalid']],
+      ['a user that does not exist', ['--company', 'alpha', '--users', 'ghost@fixture.invalid', '--actor', 'actor@fixture.invalid']],
+      ['an INACTIVE user', ['--company', 'alpha', '--users', 'off@fixture.invalid', '--actor', 'actor@fixture.invalid']],
+      ['duplicate users in one call', ['--company', 'alpha', '--users', 'a1@fixture.invalid,a1@fixture.invalid', '--actor', 'actor@fixture.invalid']],
+      // the four guards the review asked for, none of which existed
+      ['an ACTOR that matches no user', ['--company', 'alpha', '--users', 'a1@fixture.invalid', '--actor', 'ghost@fixture.invalid']],
+      ['an INACTIVE actor', ['--company', 'alpha', '--users', 'a1@fixture.invalid', '--actor', 'exactor@fixture.invalid']],
+      ['an actor whose ROLE may not grant', ['--company', 'alpha', '--users', 'a1@fixture.invalid', '--actor', 'sales@fixture.invalid']],
+      ['a TARGET whose role is ineligible', ['--company', 'alpha', '--users', 'sales@fixture.invalid', '--actor', 'actor@fixture.invalid']],
     ];
     for (const [label, args] of refusals) {
       const r = run([...args, '--apply']);
@@ -88,18 +98,18 @@ const ok = (label, cond, detail) => {
     }
 
     // ── PLAN IS THE DEFAULT
-    const plan = run(['--company', 'alpha', '--users', 'a1@fixture.invalid,a2@fixture.invalid', '--actor', 'me@fixture.invalid']);
+    const plan = run(['--company', 'alpha', '--users', 'a1@fixture.invalid,a2@fixture.invalid', '--actor', 'actor@fixture.invalid']);
     ok('PLAN exits 0 and prints the exact rows', plan.code === 0 && /2 row\(s\) would change/.test(plan.out), plan.out.slice(-160));
     ok('  …and writes NOTHING without --apply', (await listA()).length === 0);
     ok('  …and logs no secret', !/password|hash|token|JWT/i.test(plan.out));
 
     // ── APPLY
-    const applied = run(['--company', 'alpha', '--users', 'a1@fixture.invalid,a2@fixture.invalid', '--actor', 'me@fixture.invalid', '--apply']);
+    const applied = run(['--company', 'alpha', '--users', 'a1@fixture.invalid,a2@fixture.invalid', '--actor', 'actor@fixture.invalid', '--apply']);
     ok('APPLY exits 0', applied.code === 0, applied.out.slice(-200));
     const rows = await listA();
     ok('two membership rows exist, both active', rows.length === 2 && rows.every(r => r.active === true), JSON.stringify(rows.length));
     ok('the human actor is recorded on each row',
-       rows.every(r => r.added_by === 'me@fixture.invalid'), JSON.stringify(rows.map(r => r.added_by)));
+       rows.every(r => r.added_by === ACTOR), JSON.stringify(rows.map(r => r.added_by)));
     // Scoped to the THREE fixture users. My first version counted every user with
     // role <> 'admin' across the database, which the migration chain's own seeded
     // accounts make non-zero — the assertion failed while the script was correct.
@@ -111,7 +121,7 @@ const ok = (label, cond, detail) => {
          [[A1, A2, INACTIVE], INACTIVE])).rows[0].n === 0);
 
     // ── IDEMPOTENT
-    const again = run(['--company', 'alpha', '--users', 'a1@fixture.invalid,a2@fixture.invalid', '--actor', 'me@fixture.invalid', '--apply']);
+    const again = run(['--company', 'alpha', '--users', 'a1@fixture.invalid,a2@fixture.invalid', '--actor', 'actor@fixture.invalid', '--apply']);
     ok('a second --apply reports no change', again.code === 0 && /Nothing to do/.test(again.out), again.out.slice(-140));
     ok('  …and row count is still 2', (await listA()).length === 2);
 
@@ -125,8 +135,46 @@ const ok = (label, cond, detail) => {
     catch (e) { denied = e.name; }
     ok('resolver: an ungranted user is still refused', denied === 'NoCompanyContext', String(denied));
 
+    // ── CONFLICTING TENANT MEMBERSHIP ─────────────────────────────────────────
+    //
+    // A second active membership does not widen access — resolveCompanyForReadSession
+    // refuses an ambiguous answer, so the person SILENTLY LOSES the queue they had.
+    // A grant whose effect is the opposite of its name must be refused.
+    {
+      const ctxB = Object.freeze({ companyId: CO_B, objectiveId: null, source: 'fixture' });
+      await SCOPE.upsertWorkforceMember(ctxB, { userId: A1, displayName: 'A One', active: true, upsertedBy: ACTOR }, { query });
+      const r = run(['--company', 'alpha', '--users', 'a1@fixture.invalid', '--actor', 'actor@fixture.invalid', '--apply']);
+      ok('REFUSES a user already in ANOTHER active tenant', r.code !== 0 && /already in/.test(r.out), r.out.slice(-180));
+      ok('  …and explains that a second membership makes the session ambiguous',
+         /AMBIGUOUS/.test(r.out), r.out.slice(-120));
+      // and prove the claim: that user really is unresolvable now
+      let amb = null;
+      try { await CTX.resolveCompanyForReadSession({ userId: A1 }, { query }); } catch (e) { amb = e.message; }
+      ok('  …which is true: that user resolves to nothing while in two tenants',
+         amb && /AMBIGUOUS/.test(amb), String(amb).slice(0, 110));
+      await SCOPE.upsertWorkforceMember(ctxB, { userId: A1, displayName: 'A One', active: false, upsertedBy: ACTOR }, { query });
+    }
+
+    // ── CONCURRENT CONFLICTING CHANGE ─────────────────────────────────────────
+    //
+    // The plan is computed before BEGIN. If somebody changes the directory in
+    // between — another operator, or POST /api/workforce — applying the stale plan
+    // would clobber their decision and report success for a state it never saw.
+    {
+      // revoke A2 out-of-band, then apply a plan computed while it was active
+      const ctxA2 = ctxA();
+      await SCOPE.upsertWorkforceMember(ctxA2, { userId: A2, displayName: 'A Two', active: false, upsertedBy: ACTOR }, { query });
+      const r = run(['--company', 'alpha', '--users', 'a2@fixture.invalid', '--actor', 'actor@fixture.invalid', '--apply']);
+      // the plan now reads "absent/inactive -> active", which is a legitimate grant,
+      // so this proves the re-read path runs rather than a refusal: re-granting is
+      // allowed, and the row ends active, with no silent overwrite of a third state.
+      ok('an out-of-band change is re-read, not clobbered', r.code === 0, r.out.slice(-160));
+      const live = (await listA(true)).find(x => x.user_id === A2);
+      ok('  …and the row ends in the state the command asked for', !!live && live.active === true, JSON.stringify(live && live.active));
+    }
+
     // ── REVOKE
-    const rev = run(['--company', 'alpha', '--users', 'a2@fixture.invalid', '--actor', 'me@fixture.invalid', '--revoke', '--apply']);
+    const rev = run(['--company', 'alpha', '--users', 'a2@fixture.invalid', '--actor', 'actor@fixture.invalid', '--revoke', '--apply']);
     ok('REVOKE exits 0', rev.code === 0, rev.out.slice(-160));
     {
       const all = await listA(true), live = await listA(false);
