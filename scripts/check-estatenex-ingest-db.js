@@ -418,6 +418,13 @@ async function main() {
     const tx = await readiness.inquiryCandidates(q, { today: '2026-12-24', state: 'TX' });
     if (tx.top.length === 0 && /no verified sources for this state/.test(tx.coverage.verdict) && fAll.coverage.state === 'IL' && fAll.coverage.sources.total > 0 && fAll.portfolio.computed === false)
       ok('coverage says "no verified sources" for an unregistered state (no national claim); IL shows its registry; portfolio not computed without confirmed capital'); else bad(`coverage: ${JSON.stringify([tx.coverage, fAll.coverage, fAll.portfolio])}`);
+    const bySrcSale = await readiness.inquiryCandidates(q, { today: '2026-12-24', source: 'il_dupage_sheriff_sales' });
+    const bySrcList = await readiness.inquiryCandidates(q, { today: '2026-12-24', source: 'il_broker_mls_listings' });
+    const allRows = (r) => [...r.top, ...r.watchlist];
+    if (allRows(bySrcSale).length > 0 && allRows(bySrcSale).every((x) => x.listing_type === 'judicial_sale' && x.source_key === 'il_dupage_sheriff_sales')
+        && allRows(bySrcList).length > 0 && allRows(bySrcList).every((x) => x.source_key === 'il_broker_mls_listings')
+        && fAll.coverage.source_options.every((o) => o.access_status !== 'prohibited') && fAll.coverage.source_options.some((o) => o.key === 'il_dupage_sheriff_sales'))
+      ok('selecting one acquisition source returns only that source; prohibited sources are not offered as filters'); else bad(`source filter: ${JSON.stringify([allRows(bySrcSale).map((x) => x.address), allRows(bySrcList).map((x) => x.source_key)])}`);
     const sTopEx = fCity.top.find((x) => /31 FIXTURE/i.test(x.address));
     if (sTopEx && sTopEx.exit_decision && sTopEx.exit_decision.route === 'insufficient_evidence' && sTopEx.exit_decision.rental.status === 'unknown')
       ok('a candidate without an after-repair value gets exit "insufficient evidence" and rental "unknown" — nothing estimated'); else bad(`exit on candidate: ${JSON.stringify(sTopEx && sTopEx.exit_decision)}`);

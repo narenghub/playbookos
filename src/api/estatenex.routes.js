@@ -573,7 +573,7 @@ router.get('/estatenex/inquiry-candidates', ...gate, async (req, res) => {
     const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago' }).format(new Date());
     const f = req.query || {}; const one = (v) => (Array.isArray(v) ? v[0] : v);
     res.json(await require('../lib/estatenex/readiness').inquiryCandidates((sql, p) => query(sql, p), { today,
-      state: one(f.state) || null, county: one(f.county) || null, city: one(f.city) || null, channel: one(f.channel) || null, freshDays: one(f.fresh_days) || undefined }));
+      state: one(f.state) || null, county: one(f.county) || null, city: one(f.city) || null, channel: one(f.channel) || null, source: one(f.source) || null, freshDays: one(f.fresh_days) || undefined }));
   } catch (e) { res.status(/channel must be/.test(e.message) ? 400 : 500).json({ error: 'inquiry candidates failed', detail: e.message }); }
 });
 router.get('/estatenex/early-acquisition/briefing', ...gate, async (req, res) => {

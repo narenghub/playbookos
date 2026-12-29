@@ -359,6 +359,9 @@ test('exit decision: own flip, investor review (always blocked), rental unknowns
   assert.equal(big.route, 'investor_disposition_review'); assert.equal(big.disposition.status, 'blocked');
   const bl = big.disposition.blockers.join(' | ');
   assert.match(bl, /counsel-approved/); assert.match(bl, /buyer demand/); assert.match(bl, /founder-approved fee/); assert.match(bl, /seller consent/);
+  // cash already committed elsewhere: the same deal no longer fits once free cash is net of commitments
+  const netFree = exitDecision({ plan: good, capital: cap, free_cash_cents: 1000000, evidence: ver, jurisdiction: 'IL' });
+  assert.equal(netFree.route, 'investor_disposition_review'); assert.match(netFree.own_flip.blockers[0], /exceeds free capital 1000000/);
   // an unreviewed state blocks disposition outright through the compliance engine
   assert.equal(exitDecision({ plan: good, capital: { ...cap, capital_cents: 10000000 }, evidence: ver, jurisdiction: 'TX' }).disposition.compliance, 'blocked');
   // a judicial sale is judged on cash, even if a financed scenario exists
@@ -373,8 +376,16 @@ test('portfolio summary: own-flip cash counted once in rank order; nothing witho
   assert.equal(portfolioSummary([t(1, 100)], null).computed, false);
   assert.equal(portfolioSummary([t(1, 100)], { capital_cents: 1000, reserve_cents: 100 }).computed, false, 'unconfirmed');
   const cap = { capital_cents: 20000000, reserve_cents: 4000000, confirmed_by: 'founder', confirmed_on: '2026-12-29' };
-  const p = portfolioSummary([t(1, 9000000), t(2, 9000000), t(1, 9000000), t(3, 5000000), { property_id: 4, exit_decision: { own_flip: null } }], cap);
+  assert.equal(portfolioSummary([t(1, 100)], cap).computed, false, 'committed capital unknown → not computed');
+  const none = { total_cents: 0 };
+  const p = portfolioSummary([t(1, 9000000), t(2, 9000000), t(1, 9000000), t(3, 5000000), { property_id: 4, exit_decision: { own_flip: null } }], cap, none);
   assert.equal(p.free_cash_cents, 16000000);
   assert.deepEqual(p.projects.map((x) => [x.property_id, x.fits]), [[1, true], [2, false], [3, true]]);
   assert.equal(p.funded, 2); assert.equal(p.unallocated_cents, 16000000 - 9000000 - 5000000);
+  // cash already committed elsewhere (holdings, unspent approved renovation, open offers) comes off first
+  const busy = portfolioSummary([t(1, 9000000), t(3, 5000000)], cap, { total_cents: 8000000 });
+  assert.equal(busy.free_cash_cents, 8000000); assert.deepEqual(busy.projects.map((x) => x.fits), [false, true]);
+  // a filter only changes which candidates are shown; it can never raise the free cash
+  const fewer = portfolioSummary([t(3, 5000000)], cap, { total_cents: 8000000 });
+  assert.equal(fewer.free_cash_cents, busy.free_cash_cents);
 });

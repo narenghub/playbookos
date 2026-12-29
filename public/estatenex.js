@@ -26,11 +26,14 @@ const enDate = (v) => {
 const enWhen = (v) => v ? new Date(v).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: 'America/Chicago' }) : enDash;
 const enLink = (u, label) => u ? '<a href="' + enEsc(u) + '" target="_blank" rel="noopener noreferrer">' + enEsc(label || 'source ↗') + '</a>' : enDash;
 async function enSend(method, path, body) {
+  // `stale`: the view that sent this request is no longer on screen, so the caller must not redraw it.
+  const view0 = window._enActiveView || null;
+  const stale = () => !!view0 && !enIsCurrent(view0);
   try {
     const r = await fetch('/api' + path, { method, headers: Object.assign({ 'Content-Type': 'application/json' }, token ? { Authorization: 'Bearer ' + token } : {}), body: body ? JSON.stringify(body) : undefined });
     const d = await r.json().catch(() => ({}));
-    return r.ok ? { ok: true, data: d } : { ok: false, status: r.status, error: d.error || ('HTTP ' + r.status), detail: d.detail };
-  } catch (e) { return { ok: false, status: 0, error: e.message }; }
+    return r.ok ? { ok: true, data: d, stale: stale() } : { ok: false, status: r.status, error: d.error || ('HTTP ' + r.status), detail: d.detail, stale: stale() };
+  } catch (e) { return { ok: false, status: 0, error: e.message, stale: stale() }; }
 }
 
 const EN_PHASE_PILL = { not_started: 's-new', in_progress: 's-intake', awaiting_approval: 's-proposal_sent', done: 's-signed' };
@@ -51,10 +54,17 @@ function enStat(label, v, cls, hint) {
     + '<div class="sn-stat-l">' + enEsc(label) + '</div>' + (hint ? '<div class="sn-stat-h">' + enEsc(hint) + '</div>' : '') + '</div>';
 }
 const enContent = () => document.getElementById('content');
+// Stale-render guard (the race behind the intermittent founder deal-view → Command Center failure): a late response
+// from a view the user has already left must not overwrite the screen they are on now.
+// A view token: claimed by every EstateNex page and full-screen view, together with the page that was current.
+// A response for a token that is no longer current is stale: its view was left, so it must not redraw.
+const enClaim = () => { const t = { page: typeof currentPage !== 'undefined' ? currentPage : null }; window._enActiveView = t; return t; };
+const enIsCurrent = (t) => !!t && window._enActiveView === t && (typeof currentPage === 'undefined' || currentPage === t.page);
+const enView = () => { const t = enClaim(); const root = enContent(); root._enToken = t; return root; };
 
 /* ── ADMIN: the data plumbing, one screen, for administrators only ─────── */
 async function enCommandPage() {
-  const c = enContent();
+  const c = enView();
   c.innerHTML = '<p style="color:#888;padding:20px">Loading EstateNex…</p>';
   const [got, st] = await Promise.all([apGet('/estatenex/overview'), apGet('/estatenex/stats')]);
   if (!got.ok) { c.innerHTML = apErrorCard('EstateNex', got, "pages['estatenex-command']()"); return; }
@@ -201,7 +211,7 @@ function enQualification(p) {
 }
 
 async function enFindPage() {
-  const c = enContent(); const f = window._enF;
+  const c = enView(); const f = window._enF;
   c.innerHTML = '<p style="color:#888;padding:20px">Loading properties…</p>';
   const qs = new URLSearchParams(); Object.entries(f).forEach(([k, v]) => { if (v !== '' && v != null) qs.set(k, v); });
   qs.set('page_size', '50');
@@ -281,11 +291,13 @@ window.enStage = function enStage(v) {
 
 /* ── ONE PROPERTY: what you need to decide, nothing more ──────────────── */
 window.enShowProperty = async function enShowProperty(id) {
-  const c = enContent();
+  const c = enView();
+  const tok = window._enActiveView;
   c.innerHTML = '<p style="color:#888;padding:20px">Loading property…</p>';
   window.scrollTo(0, 0);
   const pid = Number(id);
   const [got, rd] = await Promise.all([apGet('/estatenex/properties/' + pid), apGet('/estatenex/properties/' + pid + '/readiness')]);
+  if (!enIsCurrent(tok)) return;
   if (!got.ok) { c.innerHTML = apErrorCard('Property', got, 'enShowProperty(' + pid + ')'); return; }
   const d = got.data; const p = d.property; const r = rd.ok ? rd.data : null;
   const fact = (field) => { const x = (d.facts || []).find(f => f.field === field); return x ? (x.value_numeric != null ? Number(x.value_numeric) : x.value_text) : null; };
@@ -382,10 +394,12 @@ const EN_FIELD_LABEL = { opening_bid: 'Opening auction bid', judgment_amount: 'F
   assessed_value: 'Assessed value', estimated_market_value: 'Estimated market value', transaction_price: 'Actual transaction price',
   parcel_id: 'Parcel ID (verified)', parcel_id_candidate: 'Parcel ID (candidate — not verified)', situs_address: 'Situs address (county)', latitude: 'Latitude', longitude: 'Longitude' };
 window.enShowPropertyFull = async function enShowPropertyFull(id) {
-  const host = enContent();
+  const host = enView();
+  const tok = window._enActiveView;
   host.innerHTML = '<p style="color:#888;padding:20px">Loading property…</p>';
   host.scrollIntoView({ behavior: 'smooth' });
   const got = await apGet('/estatenex/properties/' + Number(id));
+  if (!enIsCurrent(tok)) return;
   if (!got.ok) { host.innerHTML = apErrorCard('Property', got, 'enShowProperty(' + Number(id) + ')'); return; }
   const d = got.data; const p = d.property;
   const idp = EN_IDENTITY[p.identity_status] || ['s-new', p.identity_status];
@@ -561,7 +575,7 @@ window.enLoadReadiness = enLoadReadiness;
 
 // ── EARLY ACQUISITION page: the daily briefing (Directive 004 §12) ──
 async function enEarlyPage() {
-  const c = enContent();
+  const c = enView();
   c.innerHTML = '<div class="sn"><p style="color:#888;padding:20px">Building the briefing…</p></div>';
   const got = await apGet('/estatenex/early-acquisition/briefing');
   if (!got.ok) { c.innerHTML = '<div class="sn">' + apErrorCard('Early acquisition briefing', got, "pages['estatenex-early']()") + '</div>'; return; }
@@ -643,12 +657,14 @@ window.enAddTask = async function enAddTask(pid) {
   if (!title) return;
   const r = await enSend('POST', '/estatenex/research-tasks', { property_id: pid, task_type: type, title });
   if (!r.ok) { alertBox(r.error); return; }
+  if (r.stale) return;
   enShowProperty(pid);
 };
-window.enTask = async function enTask(id, status, pid) { const r = await enSend('PUT', '/estatenex/research-tasks/' + id, { status }); if (!r.ok) { alertBox(r.error); return; } enShowProperty(pid); };
+window.enTask = async function enTask(id, status, pid) { const r = await enSend('PUT', '/estatenex/research-tasks/' + id, { status }); if (!r.ok) { alertBox(r.error); return; } if (r.stale) return; enShowProperty(pid); };
 window.enMatchOne = async function enMatchOne(pid) {
   const r = await enSend('POST', '/estatenex/parcel-matches', { property_ids: [pid], limit: 1 });
   if (!r.ok) { alertBox(r.error); return; }
+  if (r.stale) return;
   enShowProperty(pid);
 };
 function alertBox(msg) {
@@ -661,7 +677,7 @@ function alertBox(msg) {
 
 /* ── SOURCE REGISTRY ──────────────────────────────────────────────────── */
 async function enSourcesPage() {
-  const c = enContent();
+  const c = enView();
   c.innerHTML = '<p style="color:#888;padding:20px">Loading sources…</p>';
   const got = await apGet('/estatenex/sources');
   if (!got.ok) { c.innerHTML = apErrorCard('Source Registry', got, "pages['estatenex-sources']()"); return; }
@@ -748,7 +764,7 @@ window.enDecide = async function enDecide(id, decision) {
 
 /* ── COLLECTION HISTORY ───────────────────────────────────────────────── */
 async function enRunsPage() {
-  const c = enContent();
+  const c = enView();
   c.innerHTML = '<p style="color:#888;padding:20px">Loading collection history…</p>';
   const got = await apGet('/estatenex/runs');
   if (!got.ok) { c.innerHTML = apErrorCard('Collection History', got, "pages['estatenex-runs']()"); return; }
@@ -765,7 +781,7 @@ async function enRunsPage() {
 
 /* ── IMPORTS ──────────────────────────────────────────────────────────── */
 async function enImportPage() {
-  const c = enContent();
+  const c = enView();
   c.innerHTML = '<p style="color:#888;padding:20px">Loading imports…</p>';
   const [got, src] = await Promise.all([apGet('/estatenex/imports'), apGet('/estatenex/sources')]);
   if (!got.ok) { c.innerHTML = apErrorCard('Imports', got, "pages['estatenex-import']()"); return; }
@@ -843,6 +859,7 @@ window.enCollection = async function enCollection(key, enabled) {
   }
   const r = await enSend('POST', '/estatenex/sources/' + encodeURIComponent(key) + '/collection', { enabled });
   if (!r.ok) { enNotice(document.getElementById('en-srcmsg-' + key), r); return; }
+  if (r.stale) return;
   pages['estatenex-sources']();
 };
 window.enReviewForm = function enReviewForm(key) {
@@ -859,6 +876,7 @@ window.enSaveReview = async function enSaveReview(key) {
   const body = { decision: enVal('en-rv-dec-' + key), basis: enVal('en-rv-basis-' + key), evidence_url: enVal('en-rv-url-' + key) || undefined, permitted_usage: enVal('en-rv-use-' + key) || undefined };
   const r = await enSend('POST', '/estatenex/sources/' + encodeURIComponent(key) + '/access-review', body);
   if (!r.ok) { enNotice(document.getElementById('en-rv-msg-' + key), r); return; }
+  if (r.stale) return;
   pages['estatenex-sources']();
 };
 
@@ -977,6 +995,7 @@ window.enLoadDealPanel = enLoadDealPanel;
 window.enCreateDeal = async function enCreateDeal(pid) {
   const r = await enSend('POST', '/estatenex/deals', { property_id: pid, strategy: enVal('en-newdeal-' + pid) });
   if (!r.ok) { enNotice(document.getElementById('en-newdeal-msg-' + pid), r); return; }
+  if (r.stale) return;
   enShowDeal(r.data.id);
 };
 
@@ -993,12 +1012,15 @@ async function enLoadPipeline() {
 window.enLoadPipeline = enLoadPipeline;
 
 window.enShowDeal = async function enShowDeal(id) {
-  const c = enContent();
+  const c = enView();
+  const tok = window._enActiveView;
   c.innerHTML = '<p style="color:#888;padding:20px">Loading deal…</p>';
   const got = await apGet('/estatenex/deals/' + Number(id));
+  if (!enIsCurrent(tok)) return;
   if (!got.ok) { c.innerHTML = apErrorCard('Deal', got, 'enShowDeal(' + Number(id) + ')'); return; }
   const g = got.data; const d = g.deal; const pid = Number(d.property_id);
   const docs = await apGet('/estatenex/properties/' + pid + '/documents');
+  if (!enIsCurrent(tok)) return;
   const docList = docs.ok ? (docs.data.documents || docs.data || []) : [];
   const admin = enIsAdmin(); const founder = enIsFounder();
   const offer = d.terms && d.terms.offer;
@@ -1071,6 +1093,7 @@ window.enMoveDeal = async function enMoveDeal(id, to, needsReason) {
   if (needsReason && reason.trim().length < 5) { enNotice(document.getElementById('en-deal-msg'), { ok: false, error: 'state the reason first' }); return; }
   const r = await enSend('POST', '/estatenex/deals/' + id + '/transition', { to, reason: reason || undefined });
   if (!r.ok) { enNotice(document.getElementById('en-deal-msg'), r); return; }
+  if (r.stale) return;
   enShowDeal(id);
 };
 window.enSetOffer = async function enSetOffer(id) {
@@ -1081,48 +1104,57 @@ window.enSetOffer = async function enSetOffer(id) {
   if (cont.length) offer.contingencies = cont;
   const r = await enSend('PUT', '/estatenex/deals/' + id + '/terms', { offer });
   if (!r.ok) { enNotice(document.getElementById('en-offer-msg'), r); return; }
+  if (r.stale) return;
   enShowDeal(id);
 };
 window.enSetEntity = async function enSetEntity(id) {
   const v = enVal('en-entity'); if (!v) return;
   const r = await enSend('PUT', '/estatenex/deals/' + id + '/terms', { acquiring_entity_id: Number(v) });
   if (!r.ok) { enNotice(document.getElementById('en-offer-msg'), r); return; }
+  if (r.stale) return;
   enShowDeal(id);
 };
 window.enRequestApproval = async function enRequestApproval(id) {
   const r = await enSend('POST', '/estatenex/deals/' + id + '/approvals', { action: enVal('en-ap-act'), note: enVal('en-ap-note') || undefined });
   if (!r.ok) { enNotice(document.getElementById('en-ap-msg'), r); return; }
+  if (r.stale) return;
   enShowDeal(id);
 };
 window.enDecideApproval = async function enDecideApproval(aid, decision, id) {
   const r = await enSend('POST', '/estatenex/approvals/' + aid + '/decide', { decision });
   if (!r.ok) { enNotice(document.getElementById('en-ap-msg'), r); return; }
+  if (r.stale) return;
   enShowDeal(id);
 };
 window.enAddMilestone = async function enAddMilestone(id) {
   const r = await enSend('POST', '/estatenex/deals/' + id + '/milestones', { kind: enVal('en-ms-kind'), due_on: enVal('en-ms-due') || undefined });
   if (!r.ok) { enNotice(document.getElementById('en-ms-msg'), r); return; }
+  if (r.stale) return;
   enShowDeal(id);
 };
 window.enCompleteMilestone = async function enCompleteMilestone(id, tid) {
   const doc = enVal('en-ms-doc-' + tid);
   const r = await enSend('POST', '/estatenex/deals/' + id + '/milestones/' + tid + '/complete', { evidence_document_id: doc ? Number(doc) : undefined });
   if (!r.ok) { enNotice(document.getElementById('en-ms-msg'), r); return; }
+  if (r.stale) return;
   enShowDeal(id);
 };
 window.enWaiveMilestone = async function enWaiveMilestone(id, tid) {
   const r = await enSend('POST', '/estatenex/deals/' + id + '/milestones/' + tid + '/complete', { waive_reason: enVal('en-ms-waive') });
   if (!r.ok) { enNotice(document.getElementById('en-ms-msg'), r); return; }
+  if (r.stale) return;
   enShowDeal(id);
 };
 window.enComplianceReview = async function enComplianceReview(id) {
   const r = await enSend('POST', '/estatenex/deals/' + id + '/compliance-reviews', { counsel_ref: enVal('en-cr-ref') || undefined });
   if (!r.ok) { enNotice(document.getElementById('en-cr-msg'), r); return; }
+  if (r.stale) return;
   enShowDeal(id);
 };
 window.enSellerResponse = async function enSellerResponse(id) {
   const r = await enSend('POST', '/estatenex/deals/' + id + '/seller-responses', { amount_cents: enCents('en-sr-amt') ?? undefined, summary: enVal('en-sr-sum') });
   if (!r.ok) { enNotice(document.getElementById('en-sr-msg'), r); return; }
+  if (r.stale) return;
   enShowDeal(id);
 };
 
@@ -1159,8 +1191,8 @@ const enDocSelect = (id, docs, kinds) => '<select id="' + id + '" class="sn-sele
 const enToday = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago' }).format(new Date());
 async function enAct(method, path, body, msgId, then) {
   const r = await enSend(method, path, body);
-  if (!r.ok) { enNotice(document.getElementById(msgId), r); return null; }
-  if (then) then(r.data);
+  if (!r.ok) { if (!r.stale) enNotice(document.getElementById(msgId), r); return null; }
+  if (then && !r.stale) then(r.data);
   return r.data;
 }
 
@@ -1168,34 +1200,53 @@ async function enAct(method, path, body, msgId, then) {
 const enUsdU = (c) => (c == null ? 'unknown' : '$' + Math.round(c / 100).toLocaleString('en-US'));
 function enTopQuery() {
   const v = (id) => { const el = document.getElementById(id); return el && el.value ? el.value.trim() : ''; };
-  const qs = [['state', v('en-top-state')], ['county', v('en-top-county')], ['city', v('en-top-city')], ['channel', v('en-top-channel')], ['fresh_days', v('en-top-fresh')]]
+  const qs = [['state', v('en-top-state')], ['county', v('en-top-county')], ['city', v('en-top-city')], ['channel', v('en-top-channel')], ['source', v('en-top-source')], ['fresh_days', v('en-top-fresh')]]
     .filter(([, x]) => x).map(([k, x]) => k + '=' + encodeURIComponent(x)).join('&');
   return qs ? '?' + qs : '';
 }
+// Accessible detail: a native <details> opens with Enter/Space or a tap; nothing material is hidden in it.
+const enMore = (label, html) => '<details class="sn-fine"><summary>' + enEsc(label) + '</summary>' + html + '</details>';
 async function enLoadTop() {
   const host = document.getElementById('en-top'); if (!host) return;
-  const prev = { state: (document.getElementById('en-top-state') || {}).value || 'IL', county: (document.getElementById('en-top-county') || {}).value || '',
-    city: (document.getElementById('en-top-city') || {}).value || '', channel: (document.getElementById('en-top-channel') || {}).value || '', fresh: (document.getElementById('en-top-fresh') || {}).value || '7' };
+  const val = (id, dflt) => ((document.getElementById(id) || {}).value || dflt);
+  const prev = { state: val('en-top-state', 'IL'), county: val('en-top-county', ''), city: val('en-top-city', ''), channel: val('en-top-channel', ''), source: val('en-top-source', ''), fresh: val('en-top-fresh', '7') };
   const got = await apGet('/estatenex/inquiry-candidates' + enTopQuery());
   if (!got.ok) { host.innerHTML = apErrorCard('Today\'s top inquiry candidates', got, 'enLoadTop()'); return; }
   const d = got.data;
-  const rows = d.top.map(t => '<tr><td><a href="javascript:void(0)" onclick="enShowPropertyFull(' + Number(t.property_id) + ')">' + enEsc(t.address) + '</a>'
-    + '<span class="sn-sub2">' + enEsc(t.county) + ' · ' + enW(t.listing_type) + (t.listing_type === 'judicial_sale' ? ' · sale ' + enEsc(t.sale_date || 'unknown') + ' · opening bid ' : ' · asking ') + enUsdU(t.asking_price_cents) + (t.advertised_terms.length ? ' · advertises ' + enEsc(t.advertised_terms.join(', ').replace(/_/g, ' ')) : '') + '</span>'
-    + '<span class="sn-sub2">' + enEsc(t.reasons.join(' · ')) + ' · listed ' + enEsc(t.listed_on || 'unknown') + ' · source updated ' + enEsc(t.source_updated_on || 'unknown') + '</span></td>'
-    + '<td class="sn-fine">ceiling ' + enUsdU(t.price_ceiling_cents) + '<br>cash at asking ' + enUsdU(t.cash_required_at_asking_cents) + '<br>downside ' + enUsdU(t.downside_profit_at_asking_cents) + '<br>ARV ' + enUsdU(t.conservative_arv_cents) + ' (' + enEsc(t.arv_status) + ')</td>'
-    + '<td class="sn-fine">' + (t.exit_decision ? '<strong>exit: ' + enEsc(t.exit_decision.route.replace(/_/g, ' ')) + '</strong> — ' + enEsc(t.exit_decision.reason || '') + '<br>' : '') + (t.broker && t.broker.role ? enEsc(t.broker.role) + ': ' + enEsc(t.broker.name) + '<br>' : '') + enEsc(t.next_action) + '<br><em>' + enEsc(t.readiness) + '</em>' + (t.unknown.length ? '<br>unknown: ' + enEsc(t.unknown.join('; ')) : '') + '</td></tr>').join('');
-  const opt = (vals, cur) => vals.map(([v, l]) => '<option value="' + v + '"' + (v === cur ? ' selected' : '') + '>' + l + '</option>').join('');
-  const filters = '<div class="sn-fine" style="margin-bottom:6px">'
-    + '<select id="en-top-state">' + opt([['IL', 'Illinois']], prev.state) + '</select> '
-    + '<select id="en-top-county">' + opt([['', 'All counties'], ['Cook', 'Cook'], ['Lake', 'Lake'], ['DuPage', 'DuPage'], ['Will', 'Will']], prev.county) + '</select> '
-    + '<input id="en-top-city" placeholder="City" size="10" value="' + enEsc(prev.city) + '"> '
-    + '<select id="en-top-channel">' + opt([['', 'All channels'], ['listing', 'Listings / REO'], ['judicial_sale', 'Sheriff / judicial sales'], ['pre_foreclosure', 'Pre-foreclosure']], prev.channel) + '</select> '
-    + '<select id="en-top-fresh">' + opt([['7', 'Seen ≤ 7 days'], ['3', '≤ 3 days'], ['14', '≤ 14 days']], prev.fresh) + '</select> '
-    + '<button onclick="enLoadTop()">Apply</button></div>'
-    + '<p class="sn-fine">Coverage ' + enEsc(d.coverage.state) + ': ' + enEsc(d.coverage.verdict) + ' · sources ' + Number(d.coverage.sources.authorized) + ' authorized, ' + Number(d.coverage.sources.manual_only) + ' manual, '
-    + Number(d.coverage.sources.pending_review) + ' pending · capital: ' + enEsc(d.portfolio.computed ? Number(d.portfolio.funded) + ' of ' + d.portfolio.projects.length + ' fundable together' : d.portfolio.reason) + '</p>';
-  host.innerHTML = enPanel('Today\'s top inquiry candidates', filters + (rows ? '<table class="sn-table"><tbody>' + rows + '</tbody></table>'
-    : '<p class="sn-fine">No verified live inquiry candidates today. A candidate needs an active listing or scheduled sale observed in the last ' + Number(d.fresh_days) + ' days, a broker or sale officer to ask, no deferral and economics that pass. Watchlist: ' + Number(d.watchlist_total) + '.</p>'),
+  const rows = d.top.map(t => {
+    const ex = t.exit_decision || {};
+    const route = t.broker ? enEsc((t.broker.role || 'listing broker') + ': ' + t.broker.name) + (t.broker.phone ? ' · ' + enEsc(t.broker.phone) : '') : 'no contact route';
+    const facts = enEsc(t.county) + ' · ' + enW(t.listing_type) + (t.listing_type === 'judicial_sale' ? ' · sale ' + enEsc(t.sale_date || 'unknown') + ' · opening bid ' : ' · asking ') + enUsdU(t.asking_price_cents)
+      + (t.advertised_terms.length ? ' · advertises ' + enEsc(t.advertised_terms.join(', ').replace(/_/g, ' ')) : '');
+    const detail = enMore('Evidence and calculation', '<p>Source ' + enEsc(t.source_key || 'unknown') + ' · last checked ' + enEsc(t.last_observed_at || 'unknown') + ' · listed ' + enEsc(t.listed_on || 'unknown') + ' · source updated ' + enEsc(t.source_updated_on || 'unknown')
+      + (t.listing_url ? ' · <a href="' + enEsc(t.listing_url) + '" target="_blank" rel="noopener">source record</a>' : '') + '</p>'
+      + '<p>Conservative ARV ' + enUsdU(t.conservative_arv_cents) + ' (' + enEsc(t.arv_status) + ') · downside profit ' + enUsdU(t.downside_profit_at_asking_cents) + ' · ranked because: ' + enEsc((t.reasons || []).join('; ')) + '</p>'
+      + (ex.own_flip ? '<p>Own flip: ' + enEsc(ex.own_flip.status) + (ex.own_flip.blockers.length ? ' — ' + enEsc(ex.own_flip.blockers.join('; ')) : '') + '</p>' : '')
+      + (ex.disposition ? '<p>Investor disposition: ' + enEsc(ex.disposition.status) + (ex.disposition.blockers ? ' — ' + enEsc(ex.disposition.blockers.join('; ')) : '') + '</p>' : '')
+      + (ex.rental ? '<p>Rental hold: ' + enEsc(ex.rental.status) + (ex.rental.missing.length ? ' — missing ' + enEsc(ex.rental.missing.join(', ')) : '') + '</p>' : ''));
+    return '<tr><td><a href="javascript:void(0)" onclick="enShowPropertyFull(' + Number(t.property_id) + ')">' + enEsc(t.address) + '</a><span class="sn-sub2">' + facts + '</span>'
+      + '<span class="sn-sub2">checked ' + enEsc(t.last_observed_at || 'unknown') + ' · ' + route + '</span></td>'
+      + '<td class="sn-fine">ceiling ' + enUsdU(t.price_ceiling_cents) + '<br>cash needed ' + enUsdU(t.cash_required_at_asking_cents) + '<br>expected profit ' + enUsdU(t.profit_at_asking_cents) + '</td>'
+      + '<td class="sn-fine"><strong>' + enEsc(t.next_action) + '</strong><br><em>' + enEsc(t.readiness) + '</em>'
+      + (t.unknown.length ? '<br><span class="is-bad">Material risks / unknown: ' + enEsc(t.unknown.join('; ')) + '</span>' : '')
+      + (ex.route ? '<br>Exit: ' + enEsc(ex.route.replace(/_/g, ' ')) + ' — ' + enEsc(ex.reason || '') : '') + detail + '</td></tr>';
+  }).join('');
+  const opt = (vals, cur) => vals.map(([v, l]) => '<option value="' + enEsc(v) + '"' + (v === cur ? ' selected' : '') + '>' + enEsc(l) + '</option>').join('');
+  const srcOpts = [['', 'All sources']].concat((d.coverage.source_options || []).map(o => [o.key, o.key.replace(/^il_/, '').replace(/_/g, ' ') + ' (' + o.access_status.replace(/_/g, ' ') + (o.last_success_on ? ', ' + o.last_success_on : '') + ')']));
+  const filters = '<div class="sn-fine" style="margin-bottom:6px" role="group" aria-label="Filter opportunities">'
+    + '<select id="en-top-state" aria-label="State">' + opt([['IL', 'Illinois']], prev.state) + '</select> '
+    + '<select id="en-top-county" aria-label="County">' + opt([['', 'All counties'], ['Cook', 'Cook'], ['Lake', 'Lake'], ['DuPage', 'DuPage'], ['Will', 'Will']], prev.county) + '</select> '
+    + '<input id="en-top-city" aria-label="City" placeholder="City" size="10" value="' + enEsc(prev.city) + '"> '
+    + '<select id="en-top-channel" aria-label="Channel">' + opt([['', 'All channels'], ['listing', 'Listings / REO / land bank'], ['judicial_sale', 'Sheriff / judicial sales'], ['pre_foreclosure', 'Pre-foreclosure']], prev.channel) + '</select> '
+    + '<select id="en-top-source" aria-label="Source">' + opt(srcOpts, prev.source) + '</select> '
+    + '<select id="en-top-fresh" aria-label="Last checked">' + opt([['7', 'Checked ≤ 7 days'], ['3', '≤ 3 days'], ['14', '≤ 14 days']], prev.fresh) + '</select> '
+    + '<button onclick="enLoadTop()">Apply</button></div>';
+  const cap = d.portfolio.computed ? 'free ' + enUsdU(d.portfolio.free_cash_cents) + ' after reserve and ' + enUsdU(d.portfolio.committed.total_cents) + ' committed · ' + Number(d.portfolio.funded) + ' of ' + d.portfolio.projects.length + ' fundable together' : d.portfolio.reason;
+  const status = '<p class="sn-fine">' + enEsc(d.coverage.state) + ': ' + enEsc(d.coverage.verdict) + ' · capital: ' + enEsc(cap) + '</p>';
+  const archive = d.watchlist_total ? enMore('Research and archive — ' + Number(d.watchlist_total) + ' not actionable (stale, pending, sold, unknown, deferred or no contact route)',
+    '<table class="sn-table"><tbody>' + d.watchlist.map(w => '<tr><td><a href="javascript:void(0)" onclick="enShowPropertyFull(' + Number(w.property_id) + ')">' + enEsc(w.address) + '</a></td><td>' + enW(w.listing_type || '') + '</td><td>' + enEsc((w.excluded_because || []).join('; ')) + '</td></tr>').join('') + '</tbody></table>') : '';
+  host.innerHTML = enPanel('Today\'s top inquiry candidates', filters + status + (rows ? '<table class="sn-table"><tbody>' + rows + '</tbody></table>'
+    : '<p class="sn-fine">No verified live inquiry candidates today. A candidate needs an active listing or scheduled sale checked in the last ' + Number(d.fresh_days) + ' days, a broker or sale officer to ask, no deferral and economics that pass.</p>') + archive,
   d.top.length + ' of up to 5 · as of ' + enEsc(d.as_of));
 }
 window.enLoadTop = enLoadTop;
@@ -1320,9 +1371,11 @@ window.enPartnerStatus = function enPartnerStatus(id, status) {
 // ── the holding: renovation (B5), ledger (B6), resale and reconciliation (B7) ──
 window.enShowHolding = async function enShowHolding(id) {
   window._enHoldingId = id; window._enDealId = null;
-  const c = enContent();
+  const c = enView();
+  const tok = window._enActiveView;
   c.innerHTML = '<p style="color:#888;padding:20px">Loading holding…</p>';
   const got = await apGet('/estatenex/holdings/' + Number(id));
+  if (!enIsCurrent(tok)) return;
   if (!got.ok) { c.innerHTML = apErrorCard('Holding', got, 'enShowHolding(' + Number(id) + ')'); return; }
   const g = got.data; const h = g.holding; const pid = Number(h.property_id); const f = g.financials;
   const docs = await enDocsOf(pid); const admin = enIsAdmin(); const founder = enIsFounder();
