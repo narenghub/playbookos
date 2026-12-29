@@ -20,10 +20,13 @@ function withWrapper(run) {
       return { buildSupervisedInquiryRouter: (deps) => { calls.built = deps; return (q, s, n) => n(); } };
     }
     if (/agents\/inquiry-agent$/.test(request)) {
-      return { processInboundReply: async (...args) => { calls.agent.push(args); return { reply_body: 'x' }; } };
+      // If this is ever loaded again the test below fails: the supervised path
+      // must not reach the model agent.
+      calls.agent.push(['LOADED']);
+      return { processInboundReply: async () => ({ reply_body: 'x' }) };
     }
     if (/lib\/core$/.test(request)) return { authMiddleware: (q, s, n) => n(), adminOnly: (q, s, n) => n() };
-    if (/lib\/db$/.test(request)) return { query: async () => ({ rows: [] }), connect: async () => ({}) };
+    if (/lib\/db$/.test(request)) return { query: async () => ({ rows: [{ molecule_name: 'Metformin HCl' }] }), connect: async () => ({}) };
     return real.apply(this, arguments);
   };
   try {
@@ -55,16 +58,16 @@ test('the wrapper injects BOTH gates and a real pool connector', () => {
   });
 });
 
-test('the injected generator is the REAL agent in dryRun, not a stub', async () => {
+test('the injected generator is the fixed KYB template, and reaches NO model', async () => {
   await withWrapper(async (wrapper, calls) => {
     wrapper({}, {}, () => {});
     assert.equal(typeof calls.built.generateDraft, 'function', 'no generator injected — prepare_draft would spend a grant for nothing');
     const out = await calls.built.generateDraft({ inquiryId: 'inq-1', companyId: 'co-1', grantId: 'g-1' });
-    assert.equal(calls.agent.length, 1, 'the generator did not reach processInboundReply');
-    const [inquiryId, inbound, opts] = calls.agent[0];
-    assert.equal(inquiryId, 'inq-1', 'the generator did not pass the inquiry through');
-    assert.equal(inbound, '', 'the generator must not invent inbound text');
-    assert.equal(opts.dryRun, true, 'NOT dryRun — a live run logs, sends and moves status');
-    assert.equal(out.reply_body, 'x', 'the generator swallowed the body');
+    assert.equal(calls.agent.length, 0, 'the supervised path loaded the model agent — it must not');
+    assert.equal(out.intent, 'needs_kyb');
+    assert.ok(out.reply_body.includes('Registered company name'), 'the body is not the KYB template');
+    assert.ok(out.reply_body.includes('Metformin HCl'), 'the molecule was not read back from the record');
+    const low = out.reply_body.toLowerCase();
+    ['price', 'quote', 'gmp', '$'].forEach(b => assert.ok(!low.includes(b), `the draft contains "${b}"`));
   });
 });

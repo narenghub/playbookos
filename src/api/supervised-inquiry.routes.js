@@ -42,11 +42,26 @@ function router(req, res, next) {
     const pool = { connect };
     const { buildSupervisedInquiryRouter } = require('./supervised-inquiry-routes');
 
-    // dryRun: generates the reply and returns it WITHOUT logging, sending or
-    // changing a status. The supervised path persists it as outbound_pending.
+    // ⚠️ DELIBERATELY NOT THE MODEL PATH.
+    //
+    // This injected the real agent in dryRun mode. It cannot produce a
+    // KYB-request-only draft: the model picks its own intent, for 'needs_kyb'
+    // the prompt tells it NOT to write a body (inquiry-agent.js:1089) so the
+    // hardcoded fallback at :1092 persists a draft that requests nothing, and
+    // for 'ready_for_quote' the prompt carries pricing into context. Neither is
+    // "KYB request, no pricing, no commitment".
+    //
+    // So the first supervised action uses a FIXED TEMPLATE with no model call:
+    // deterministic, four named fields, no access to pricing, and a test that
+    // fails if the body ever contains commercial language. The molecule name is
+    // read back and echoed as the buyer's own words — the only variable part.
+    //
+    // The agent path returns here once a draft it produces can be constrained;
+    // that is a separate, reviewed change.
     const generateDraft = async ({ inquiryId }) => {
-      const { processInboundReply } = require('../lib/agents/inquiry-agent');
-      return processInboundReply(inquiryId, '', { dryRun: true });
+      const { generateKybRequestDraft } = require('../lib/office/kyb-request-draft');
+      const r = await query('SELECT molecule_name FROM inquiries WHERE id = $1', [inquiryId]);
+      return generateKybRequestDraft({ moleculeName: r.rows[0] && r.rows[0].molecule_name });
     };
 
     built = buildSupervisedInquiryRouter({ query, pool, authMiddleware, adminOnly, generateDraft });

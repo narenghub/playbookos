@@ -82,8 +82,8 @@ const REQUESTER_DISGUISED = '  Requester@Fixture.Invalid  ';
     }
     const mkInq = async (id) => query(
       `INSERT INTO inquiries (id, molecule_name, buyer_name, buyer_email, status, kyb_status)
-       VALUES ($1,'FIXTURE-ONLY Compound','Synthetic Buyer','buyer@fixture.invalid','in_conversation','passed')
-       ON CONFLICT (id) DO UPDATE SET status='in_conversation', kyb_status='passed'`, [id]);
+       VALUES ($1,'FIXTURE-ONLY Compound','Synthetic Buyer','buyer@fixture.invalid','in_conversation','kyb_pending')
+       ON CONFLICT (id) DO UPDATE SET status='in_conversation', kyb_status='kyb_pending'`, [id]);
 
     // ── the app: real router, fixture identity ───────────────────────────────
     // authMiddleware is a fixture, but it is the ONLY place identity enters —

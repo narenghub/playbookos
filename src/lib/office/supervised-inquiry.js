@@ -44,6 +44,11 @@
 const crypto = require('node:crypto');
 const { AUTONOMY_STOP_LOCK_KEY } = require('../autonomy');
 
+// The stages at which asking for KYB is the next step. Deliberately NOT every
+// 'open' status: quote_sent and negotiating are past the question, and
+// in_production, shipped, completed and closed are long past it.
+const KYB_DRAFTABLE_STATUSES = Object.freeze(['new', 'in_conversation', 'kyb_pending']);
+
 const ALLOWED_ACTIONS = Object.freeze(['read_inquiry', 'prepare_draft']);
 
 // CANONICAL SCOPES, DERIVED HERE — NEVER SUPPLIED BY A CALLER.
@@ -480,6 +485,42 @@ async function runSupervised(req, deps = {}) {
       return { refused: 'human_owned', detail: 'a colleague owns this thread; the grant was not consumed' };
     }
 
+    // ── BUSINESS ELIGIBILITY, which nothing checked ──────────────────────────
+    //
+    // The only stage fence here was human_requested, and the agent adds only
+    // 'spam'. So a grant on an inquiry at ANY lifecycle stage was accepted —
+    // including the one record in production whose order is already being made.
+    // That was found by the owner running the selection query, not by any test,
+    // and it would have drafted a "next step" reply to a live customer.
+    //
+    // A KYB request belongs to an inquiry that is still qualifying. Past that
+    // point the question has either been answered or overtaken.
+    //
+    // ORDER MATTERS: this sits AFTER the human_requested check, because a
+    // colleague owning the thread is the more specific and more important
+    // refusal. Placed before it, a claimed thread came back as
+    // 'stage_not_eligible' — true but misleading, and it broke the ownership
+    // assertions, which is how the ordering was caught.
+    if (claimed.action === 'prepare_draft') {
+      if (!KYB_DRAFTABLE_STATUSES.includes(row.status)) {
+        await client.query('ROLLBACK');
+        return {
+          refused: 'stage_not_eligible',
+          detail: `a KYB request belongs to an inquiry still qualifying; this one is '${row.status}'`,
+          permitted: KYB_DRAFTABLE_STATUSES, grant: claimed.id, auditable: true, retryable: false,
+        };
+      }
+      if (row.kyb_status === 'passed') {
+        await client.query('ROLLBACK');
+        return {
+          refused: 'kyb_already_collected',
+          detail: 'KYB is already on file for this inquiry; asking again is not the next step',
+          grant: claimed.id, auditable: true, retryable: false,
+        };
+      }
+    }
+
+
     // ── PREPARE_DRAFT: THE MODEL CALL MUST NOT HAPPEN IN HERE ────────────────
     //
     // This transaction holds pg_advisory_xact_lock_shared. A model call inside
@@ -630,6 +671,7 @@ async function runSupervised(req, deps = {}) {
 }
 
 module.exports = {
+  KYB_DRAFTABLE_STATUSES,
   ALLOWED_ACTIONS,
   ROLLBACK,
   approveSupervisedAccess,

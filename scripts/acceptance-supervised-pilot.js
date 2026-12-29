@@ -126,7 +126,7 @@ const HOLDS = [
     await query(
       `INSERT INTO inquiries (id, molecule_name, buyer_name, buyer_email, status, kyb_status)
        VALUES ($1,'FIXTURE-ONLY Compound (not a real product)','Synthetic Buyer','buyer@fixture.invalid',
-               'in_conversation','passed')`, [INQ]);
+               'in_conversation','kyb_pending')`, [INQ]);
     for (const [t, k, r] of HOLDS) {
       await query(`INSERT INTO autonomy_stops (scope_type, scope_key, reason, set_by) VALUES ($1,$2,$3,'fixture')`, [t, k, r]);
     }
@@ -285,7 +285,7 @@ const HOLDS = [
                  VALUES ('capability','llm.call','model spend hold','fixture')`);
     await query(
       `INSERT INTO inquiries (id, molecule_name, buyer_name, buyer_email, status, kyb_status)
-       VALUES ('PILOT-INQ-2','FIXTURE-ONLY Compound','Synthetic Buyer','buyer@fixture.invalid','in_conversation','passed')`);
+       VALUES ('PILOT-INQ-2','FIXTURE-ONLY Compound','Synthetic Buyer','buyer@fixture.invalid','in_conversation','kyb_pending')`);
     const modelBefore = spy.model;
     as(PROPOSER);
     const p2 = await call('POST', '/grants',
@@ -329,7 +329,7 @@ const HOLDS = [
     step(8, 'a generation failure after the grant is spent');
     await query(
       `INSERT INTO inquiries (id, molecule_name, buyer_name, buyer_email, status, kyb_status)
-       VALUES ('PILOT-INQ-3','FIXTURE-ONLY Compound','Synthetic Buyer','buyer@fixture.invalid','in_conversation','passed')`);
+       VALUES ('PILOT-INQ-3','FIXTURE-ONLY Compound','Synthetic Buyer','buyer@fixture.invalid','in_conversation','kyb_pending')`);
     as(PROPOSER);
     const p3 = await call('POST', '/grants',
       { action: 'prepare_draft', objectiveId: OBJ, inquiryId: 'PILOT-INQ-3', payload: { note: 'third' } });
@@ -357,7 +357,7 @@ const HOLDS = [
     step(9, 'human claims the thread mid-generation');
     await query(
       `INSERT INTO inquiries (id, molecule_name, buyer_name, buyer_email, status, kyb_status)
-       VALUES ('PILOT-INQ-4','FIXTURE-ONLY Compound','Synthetic Buyer','buyer@fixture.invalid','in_conversation','passed')`);
+       VALUES ('PILOT-INQ-4','FIXTURE-ONLY Compound','Synthetic Buyer','buyer@fixture.invalid','in_conversation','kyb_pending')`);
     as(PROPOSER);
     const p4 = await call('POST', '/grants',
       { action: 'prepare_draft', objectiveId: OBJ, inquiryId: 'PILOT-INQ-4', payload: { note: 'fourth' } });
