@@ -167,7 +167,19 @@ async function exercise(query) {
   const done = async (deal, tid, kind) => { const r = await post(`/deals/${deal}/milestones/${tid}/complete`, { evidence_document_id: await up(P1, kind) }); if (r.status !== 200) bad(`complete ${kind} → ${r.status} ${r.body.slice(0, 160)}`); };
   await done(d1, (await ms(d1, 'purchase_agreement')).id, 'purchase_agreement');
   await done(d1, (await ms(d1, 'earnest_money')).id, 'escrow_receipt');
-  await mv(d1, 'under_contract'); await mv(d1, 'title_payoff_verification');
+  await mv(d1, 'under_contract');
+  { // committed capital: an approved offer under contract is counted once, whatever the shortlist filter
+    const R = require('../src/lib/estatenex/readiness'); const qq = (sql, p) => require('../src/lib/db').query(sql, p);
+    const c0 = await R.committedCapital(qq);
+    if (c0.open_deals >= 1 && c0.open_offer_cents >= price1 && c0.total_cents === c0.deployed_cents + c0.renovation_remaining_cents + c0.open_offer_cents) ok('P0a the offer on a deal under contract is committed capital, and the total is the sum of its parts');
+    else bad(`P0a committed ${JSON.stringify(c0)}`);
+    const cap = { capital_cents: D(400000), reserve_cents: D(40000), confirmed_by: 'FX founder', confirmed_on: '2026-12-29' };
+    const fr = [];
+    for (const f of [{}, { county: 'Cook' }, { county: 'Lake' }, { channel: 'judicial_sale' }, { city: 'Nowhere' }]) fr.push((await R.inquiryCandidates(qq, { today: '2026-12-29', capital: cap, ...f })).portfolio.free_cash_cents);
+    if (fr.every((x) => x === D(400000) - D(40000) - c0.total_cents)) ok('P0b free capital = capital − reserve − all committed cash, identical under every filter');
+    else bad(`P0b free cash by filter ${JSON.stringify(fr)} vs ${D(400000) - D(40000) - c0.total_cents}`);
+  }
+  await mv(d1, 'title_payoff_verification');
   await done(d1, (await ms(d1, 'title_commitment')).id, 'title_commitment');
   await done(d1, (await ms(d1, 'payoff_verification')).id, 'payoff_statement');
   await mv(d1, 'financing_or_buyer');
@@ -232,7 +244,13 @@ async function exercise(query) {
   await post(`/change-orders/${co3.id}/decide`, { decision: 'approved' }, F);
   const elec = await lineId('electrical');
   expect('D20 a change order adds a new line, and spending on it works', await spend(elec, 1500, '2027-02-20'), 200);
+  const Rr = require('../src/lib/estatenex/readiness'); const qr = (sql, p) => require('../src/lib/db').query(sql, p);
+  const cb = await Rr.committedCapital(qr);
   expect('D21 flooring $8,000 exactly at budget', await spend(flooring, 8000, '2027-02-20'), 200);
+  { const ca = await Rr.committedCapital(qr);
+    if (ca.deployed_cents - cb.deployed_cents === D(8000) && cb.renovation_remaining_cents - ca.renovation_remaining_cents === D(8000) && ca.total_cents === cb.total_cents && cb.renovation_remaining_cents > 0)
+      ok('P0c spending $8,000 within an approved budget moves it from "renovation remaining" to "deployed"; total committed unchanged (no double count)');
+    else bad(`P0c before ${JSON.stringify(cb)} after ${JSON.stringify(ca)}`); }
   expect('D22 an inspection without its report is refused', await post(`/renovation/${pr.id}/events`, { kind: 'inspection', title: 'FX final', result: 'pass' }), 400);
   expect('D23 a before photo with the photo', await post(`/renovation/${pr.id}/events`, { kind: 'before_photo', title: 'FX kitchen before', evidence_document_id: await up(P1, 'photo') }), 200);
   expect('D24 start work', await post(`/renovation/${pr.id}/status`, { status: 'active' }), 200);

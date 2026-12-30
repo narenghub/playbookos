@@ -377,6 +377,14 @@ router.post('/estatenex/imports/auctions', ...gate, async (req, res) => {
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
+router.post('/estatenex/imports/case-events', ...gate, async (req, res) => {
+  try {
+    const { source_key: sourceKey, csv, filename } = req.body || {};
+    if (!sourceKey || !csv) return res.status(400).json({ error: 'source_key and csv are required' });
+    if (String(csv).length > 2000000) return res.status(413).json({ error: 'file too large (2 MB limit)' });
+    res.json(await asActor(req, (q) => imports.importCaseEventsCsv(q, { sourceKey, csvText: String(csv), filename, importedBy: String(req.user.id) })));
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
 router.post('/estatenex/imports/lis-pendens', ...gate, async (req, res) => {
   try {
     const { source_key: sourceKey, csv, filename } = req.body || {};
@@ -559,6 +567,15 @@ router.put('/estatenex/research-tasks/:id', ...opGate, async (req, res) => {
 // The clock is read HERE, once per request, in Chicago time; the engines below never read it.
 const chicagoToday = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
 
+// Directive 015 — today's top 1–5 live listed homes to ask a listing broker about. Read-only.
+router.get('/estatenex/inquiry-candidates', ...gate, async (req, res) => {
+  try {
+    const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago' }).format(new Date());
+    const f = req.query || {}; const one = (v) => (Array.isArray(v) ? v[0] : v);
+    res.json(await require('../lib/estatenex/readiness').inquiryCandidates((sql, p) => query(sql, p), { today,
+      state: one(f.state) || null, county: one(f.county) || null, city: one(f.city) || null, channel: one(f.channel) || null, source: one(f.source) || null, freshDays: one(f.fresh_days) || undefined }));
+  } catch (e) { res.status(/channel must be/.test(e.message) ? 400 : 500).json({ error: 'inquiry candidates failed', detail: e.message }); }
+});
 router.get('/estatenex/early-acquisition/briefing', ...gate, async (req, res) => {
   try { res.json(await early.briefing((sql, p) => query(sql, p), { today: chicagoToday() })); }
   catch (e) { fail(res, e, 'build the briefing'); }

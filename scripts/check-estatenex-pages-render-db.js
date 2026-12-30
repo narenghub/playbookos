@@ -101,9 +101,26 @@ async function browse(chromium, who, S) {
   const content = () => page.evaluate(() => (document.getElementById('content') || {}).innerText || '');
   const errorCard = () => page.evaluate(() => !!document.querySelector('#content .ap-error, #content .error-card') || /could not (load|build|read|list)/i.test((document.getElementById('content') || {}).innerText || ''));
 
+  // The shell opens the user's landing page right after sign-in; let it finish rendering before navigating, or its
+  // late render replaces the next page (a shared-shell race outside EstateNex: navigate() does not cancel it).
+  await page.waitForFunction(() => typeof currentPage !== 'undefined' && currentPage && !/Loading/.test((document.getElementById('content') || {}).innerText || ''), null, { timeout: 30000 }).catch(() => {});
+  const landing = await page.evaluate(() => currentPage);
   const pagesList = [['estatenex-command', /Deal pipeline[\s\S]*/], ['estatenex-find', /./], ['estatenex-early', /./], ['estatenex-sources', /record access review|administrators only/i], ['estatenex-runs', /./], ['estatenex-import', /./]];
   for (const [p, want] of pagesList) {
     await page.evaluate((x) => window.navigate(x), p); await settle();
+    if (p === 'estatenex-command') {   // wait on rendered state, not a timer: the panels load asynchronously
+      await page.waitForFunction(() => /Deal pipeline/.test((document.getElementById('content') || {}).innerText || '')
+        && /top inquiry candidates/i.test((document.getElementById('en-top') || {}).innerText || ''), null, { timeout: 30000 }).catch(() => {});
+      const top = await page.evaluate(() => (document.getElementById('en-top') || {}).innerText || '');
+      const ui = await page.evaluate(() => { const h = document.getElementById('en-top'); const sel = (id) => !!document.getElementById(id);
+        const arch = h ? [...h.querySelectorAll('details > summary')].find((x) => /Research and archive/.test(x.textContent)) : null;
+        return { filters: ['en-top-state', 'en-top-county', 'en-top-city', 'en-top-channel', 'en-top-source', 'en-top-fresh'].every(sel),
+          stateDefault: (document.getElementById('en-top-state') || {}).value, archiveClosed: arch ? !arch.parentElement.open : null, labelled: !!(h && h.querySelector('[aria-label="Source"]')) }; });
+      if (ui.filters && ui.stateDefault === 'IL' && ui.labelled && ui.archiveClosed !== false) ok(`${who}: Illinois by default with county, city, channel, source and freshness filters; the archive stays collapsed`);
+      else bad(`${who}: filters or archive wrong: ${JSON.stringify(ui)}`);
+      if (/top inquiry candidates/i.test(top) && (/No verified live inquiry candidates today/.test(top) || /not purchase-ready/.test(top))) ok(`${who}: Command Center shows today's top inquiry candidates (or the explicit empty state)`);
+      else bad(`${who}: top inquiry candidates panel missing or unlabelled: ${top.slice(0, 160)}`);
+    }
     const text = await content();
     if (!text.trim() || /Loading/.test(text)) bad(`${who}: ${p} did not render`);
     else if (await errorCard()) bad(`${who}: ${p} shows an error card: ${text.slice(0, 160)}`);
@@ -160,9 +177,23 @@ async function browse(chromium, who, S) {
   if (who === 'assoc' ? moveBtns.length === 0 : moveBtns.length > 0) ok(`${who}: stage controls ${who === 'assoc' ? 'hidden' : 'shown'}`); else bad(`${who}: stage controls visibility wrong`);
   await shot('deal');
   if (who === 'founder' && approve) {
-    await approve.click(); await settle();
-    const after = await content();
-    if (/approved/.test(after)) ok('founder: approving from the deal view records it'); else bad('founder: approval click did not record');
+    // Stale-render regression: the approval response arrives AFTER the founder has left the deal view. The late
+    // deal re-render must not overwrite the Command Center (it used to, which is what made this test intermittent).
+    let released; const gate = new Promise((r) => { released = r; });
+    await page.route('**/api/estatenex/approvals/*/decide', async (route) => { await gate; await route.continue(); });
+    await approve.click();
+    await page.evaluate(() => window.navigate('estatenex-command')); await settle();
+    await page.waitForFunction(() => /Deal pipeline/.test((document.getElementById('content') || {}).innerText || ''), null, { timeout: 15000 }).catch(() => {});
+    released();
+    const lateResp = await page.waitForResponse((r) => /\/approvals\/\d+\/decide/.test(r.url()), { timeout: 15000 }).catch(() => null);
+    await page.waitForTimeout(0); await settle();
+    const cc0 = await content();
+    if (lateResp && /Deal pipeline/.test(cc0) && !/Stage history/.test(cc0)) ok('founder: a late approval response does not overwrite the Command Center (stale render)');
+    else bad(`founder: stale deal render overwrote the Command Center: ${cc0.slice(0, 120)}`);
+    await page.unroute('**/api/estatenex/approvals/*/decide');
+    await page.evaluate((id) => window.enShowDeal(id), S.dealId);
+    const recorded = await page.waitForFunction(() => /approved/.test((document.getElementById('content') || {}).innerText || ''), null, { timeout: 15000 }).then(() => true).catch(() => false);
+    if (recorded) ok('founder: approving from the deal view records it'); else bad('founder: approval click did not record');
     // the administrator's next step now works from the UI
   }
   if (who === 'admin') {

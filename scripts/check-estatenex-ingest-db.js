@@ -222,6 +222,60 @@ async function main() {
     if (cx_badLp.imported === 0 && /must be on/.test(JSON.stringify(cx_badLp.errors)) && /recorded_on is after/.test(JSON.stringify(cx_badLp.errors))) ok('a row from the wrong host, with a bad document number or a future recording, is rejected');
     else bad(`bad cx_lp: ${JSON.stringify(cx_badLp.errors)}`);
 
+    // ── 6b. foreclosure case events (Directive 013) — lifecycle after the filing; synthetic case 2099CH00001 ──
+    const cePropsBefore = await n(`SELECT COUNT(*)::int n FROM estatenex_properties`);
+    const ceH = 'source_url,observed_on,case_number,event_type,event_date,document_number\n';
+    const ce1 = await imports.importCaseEventsCsv(q, { sourceKey: 'il_cook_clerk_recordings', filename: 'fx-ce1.csv', importedBy: user,
+      csvText: ceH + `${cx_CLERK},2026-12-20,2099CH00001,dismissed,2026-12-18,\n${cx_CLERK},2026-12-20,2099CH99999,sold,2026-12-18,\n` });
+    const ceCase = async () => (await q(`SELECT status FROM estatenex_foreclosure_cases WHERE case_number='2099CH00001'`)).rows[0].status;
+    const ceProps = await n(`SELECT COUNT(*)::int n FROM estatenex_properties`);
+    if (ce1.events_recorded === 1 && ce1.status_changes === 1 && ce1.unknown_cases === 1 && await ceCase() === 'dismissed' && ceProps === cePropsBefore)
+      ok('case event: a dismissal moves the case to dismissed; an unknown case creates nothing (no property, no case)'); else bad(`case events: ${JSON.stringify(ce1)} status ${await ceCase()} props ${ceProps}`);
+    const ceEv = (await q(`SELECT signal_date::text d, observed_at::date::text o FROM estatenex_distress_signals WHERE source_ref='CE|2099CH00001|dismissed|2026-12-18'`)).rows[0];
+    if (ceEv && ceEv.d === '2026-12-18' && ceEv.o === '2026-12-20') ok('event date (2026-12-18) and observed date (2026-12-20) are stored separately'); else bad(`event dates: ${JSON.stringify(ceEv)}`);
+    const ce2 = await imports.importCaseEventsCsv(q, { sourceKey: 'il_cook_clerk_recordings', filename: 'fx-ce2.csv', importedBy: user,
+      csvText: ceH + `${cx_CLERK},2026-12-21,2099CH00001,dismissed,2026-12-18,\n${cx_CLERK},2026-12-21,2099CH00001,sale_scheduled,2026-12-01,\n` });
+    if (ce2.duplicates_prevented === 1 && ce2.out_of_order === 1 && ce2.status_changes === 0 && await ceCase() === 'dismissed')
+      ok('a retried event is not recorded twice; an older event is kept as history but never moves a dismissed case back to active'); else bad(`retry/order: ${JSON.stringify(ce2)} status ${await ceCase()}`);
+    const ceBad = await imports.importCaseEventsCsv(q, { sourceKey: 'il_cook_clerk_recordings', filename: 'fx-ce3.csv', importedBy: user,
+      csvText: ceH + `https://aggregator.example/x,2026-12-21,2099CH00001,paid_off,2026-12-30,\n` });
+    if (ceBad.imported === 0 && /must be on/.test(JSON.stringify(ceBad.errors)) && /event_type must be/.test(JSON.stringify(ceBad.errors)) && /after observed_on/.test(JSON.stringify(ceBad.errors)))
+      ok('a case event from the wrong host, of an unknown type (no "paid_off" inference), or dated after it was observed is rejected'); else bad(`bad events: ${JSON.stringify(ceBad.errors)}`);
+    await q(`UPDATE estatenex_sources SET access_status='pending_review' WHERE key='il_cook_clerk_recordings'`);
+    let ceRefused = ''; try { await imports.importCaseEventsCsv(q, { sourceKey: 'il_cook_clerk_recordings', csvText: ceH, importedBy: user }); } catch (e) { ceRefused = e.message; }
+    await q(`UPDATE estatenex_sources SET access_status='manual_only' WHERE key='il_cook_clerk_recordings'`);
+    if (/pending_review/.test(ceRefused)) ok('case events are refused while the source permission is pending review'); else bad(`permission gate: ${ceRefused}`);
+
+    // ── 6c. case events: same-date conflict, reopen, re-filing, multi-case parcel, county isolation, concurrency ──
+    const ceRun = (name, rows) => imports.importCaseEventsCsv(q, { sourceKey: 'il_cook_clerk_recordings', filename: name, importedBy: user, csvText: ceH + rows });
+    const cf = await ceRun('fx-ce4.csv', `${cx_CLERK},2026-12-21,2099CH00001,sale_scheduled,2026-12-18,\n`);
+    const cfTask = await n(`SELECT COUNT(*)::int n FROM estatenex_research_tasks WHERE task_type='case_docket_review' AND status='open'`);
+    if (cf.conflicts === 1 && await ceCase() === 'unknown' && cfTask === 1) ok('same-date conflicting events (dismissed + sale_scheduled on 2026-12-18) → case status unknown and a docket-review task; no order is guessed');
+    else bad(`same-date conflict: ${JSON.stringify(cf)} status ${await ceCase()} tasks ${cfTask}`);
+    const ro = await ceRun('fx-ce5.csv', `${cx_CLERK},2026-12-22,2099CH00001,reopened,2026-12-22,\n`);
+    if (ro.status_changes === 1 && await ceCase() === 'filed') ok('a later "reopened" event returns the case to filed'); else bad(`reopen: ${JSON.stringify(ro)} ${await ceCase()}`);
+    const readiness = require('../src/lib/estatenex/readiness');
+    const refile = cx_lp.split('\n')[0] + `\n${cx_CLERK},2026-12-23,9933400009,2026-12-23,99-99-999-001-0000,1 Fixture Ave,Chicago,60601,2099CH00002,2026-12-22,Fixture Bank NA,,,,,,\n`;
+    const rf = await imports.importLisPendensCsv(q, { csvText: refile, filename: 'fx-refile.csv', importedBy: user });
+    const rfCases = await n(`SELECT COUNT(*)::int n FROM estatenex_foreclosure_cases WHERE property_id=$1`, [cx_lpProp.id]);
+    const rfD = await readiness.load(q, cx_lpProp.id);
+    if (rf.properties_created === 0 && rfCases === 2 && rfD.fcase && rfD.fcase.case_number === '2099CH00002' && rfD.fcase.status === 'filed')
+      ok('a re-filing on the same parcel adds a second case to the same property; the dossier reads the newest case'); else bad(`refile: ${JSON.stringify(rf)} cases ${rfCases} fcase ${JSON.stringify(rfD.fcase)}`);
+    const lakeSrc = (await q(`SELECT key, base_url, access_status FROM estatenex_sources WHERE key='il_lake_circuit_clerk_cases'`)).rows[0];
+    await q(`UPDATE estatenex_sources SET access_status='manual_only' WHERE key=$1`, [lakeSrc.key]);
+    const lakeUrl = lakeSrc.base_url ? new URL('/fx', lakeSrc.base_url).href : 'https://example.invalid/fx';
+    const iso = await imports.importCaseEventsCsv(q, { sourceKey: lakeSrc.key, filename: 'fx-ce-lake.csv', importedBy: user, csvText: ceH + `${lakeUrl},2026-12-23,2099CH00002,dismissed,2026-12-23,\n` });
+    await q(`UPDATE estatenex_sources SET access_status=$2 WHERE key=$1`, [lakeSrc.key, lakeSrc.access_status]);
+    const isoStatus = (await q(`SELECT status FROM estatenex_foreclosure_cases WHERE case_number='2099CH00002'`)).rows[0].status;
+    if (iso.unknown_cases === 1 && iso.events_recorded === 0 && isoStatus === 'filed') ok('a Lake source cannot change a Cook case with the same number (county isolation)'); else bad(`isolation: ${JSON.stringify(iso)} ${isoStatus}`);
+    const conc = async (obs) => { const c = await pool.connect(); try { await c.query('BEGIN'); const r = await imports.importCaseEventsCsv((sql, p) => c.query(sql, p),
+      { sourceKey: 'il_cook_clerk_recordings', filename: `fx-conc-${obs}.csv`, importedBy: user, csvText: ceH + `${cx_CLERK},${obs},2099CH00002,judgment_entered,2026-12-23,\n` });
+      await new Promise((res) => setTimeout(res, 150)); await c.query('COMMIT'); return r; } catch (e) { await c.query('ROLLBACK'); throw e; } finally { c.release(); } };
+    const [k1, k2] = await Promise.all([conc('2026-12-23'), conc('2026-12-24')]);
+    const concN = await n(`SELECT COUNT(*)::int n FROM estatenex_distress_signals WHERE source_ref='CE|2099CH00002|judgment_entered|2026-12-23'`);
+    if (concN === 1 && k1.events_recorded + k2.events_recorded === 1 && k1.duplicates_prevented + k2.duplicates_prevented === 1) ok('two concurrent imports of the same event record it exactly once');
+    else bad(`concurrency: ${concN} ${JSON.stringify([k1, k2])}`);
+
     // ── 7. manual comparable sales (fixture subject; authorised/manual-only source; batch is all-or-nothing) ──
     const compsLib = require('../src/lib/estatenex/comps');
     const cs0 = await n(`SELECT COUNT(*)::int n FROM estatenex_comparable_sales`);
@@ -281,6 +335,99 @@ async function main() {
     if (liU.imported === 1 && uRow && uRow.asking_price === null && uRow.listing_status === 'unknown' && uFacts === 0 && /asking_price must be a positive amount/.test(JSON.stringify(liU.errors)))
       ok('an unpriced listing with status unknown is stored with no asking price and no price fact; a blank price on an active listing is rejected');
     else bad(`unpriced listing: ${JSON.stringify(liU)} ${JSON.stringify(uRow)} facts ${uFacts}`);
+
+    // ── 8d. today's inquiry candidates (Directive 015): live, fresh, broker-routed listings only ──
+    const BH = 'source_url,observed_on,listing_type,address,city,county,zip,asking_price,status,listing_id,listed_on,broker_name,broker_phone,advertised_terms,source_updated_on\n';
+    const BU = 'https://broker.example/mls';
+    let bRef = ''; try { await imports.importListingCsv(q, { sourceKey: 'il_broker_mls_listings', csvText: BH, importedBy: user }); } catch (e) { bRef = e.message; }
+    if (/pending_review/.test(bRef)) ok('the broker MLS source is off by default (pending review)'); else bad(`broker gate: ${bRef}`);
+    await q(`UPDATE estatenex_sources SET access_status='manual_only' WHERE key='il_broker_mls_listings'`);
+    const b1 = await imports.importListingCsv(q, { sourceKey: 'il_broker_mls_listings', filename: 'fx-b1.csv', importedBy: user, csvText: BH
+      + `${BU}/A,2026-12-23,mls,21 Fixture Ln,Winthrop Harbor,Lake,60096,405000,active,FXM-A,2026-12-01,Fixture Agent,555-0100,assumable_va;price_reduced,2026-12-20\n`
+      + `${BU}/B,2026-12-23,mls,22 Fixture Ln,Antioch,Lake,60002,300000,pending,FXM-B,,Fixture Agent,,,\n`
+      + `${BU}/C,2026-12-01,mls,23 Fixture Ln,Antioch,Lake,60002,120000,active,FXM-C,,Fixture Agent,,as_is,\n`
+      + `${BU}/D,2026-12-23,mls,24 Fixture Ln,Zion,Lake,60099,110000,active,FXM-D,,,,fixer,\n`
+      + `${BU}/E,2026-12-23,mls,25 Fixture Ln,Zion,Lake,60099,,unknown,FXM-E,,Fixture Agent,,,\n`
+      + `${BU}/F,2026-12-23,mls,26 Fixture Ln,Zion,Lake,60099,99000,sold,FXM-F,,Fixture Agent,,,\n`
+      + `${BU}/G,2026-12-23,mls,27 Fixture Ln,Zion,Lake,60099,99000,active,FXM-G,,Fixture Agent,,subject_to,\n` });
+    if (b1.imported === 6 && /advertised_terms must be from/.test(JSON.stringify(b1.errors))) ok('an unknown advertised term ("subject_to") is rejected; six listings stored'); else bad(`broker import: ${JSON.stringify(b1)}`);
+    const termFact = (await q(`SELECT f.value_text, f.verification_status, f.note FROM estatenex_property_facts f JOIN estatenex_source_records r ON r.property_id=f.property_id
+        WHERE r.external_id='listing:FXM-A' AND f.field='advertised_terms'`)).rows[0];
+    if (termFact && termFact.value_text === 'assumable_va;price_reduced' && termFact.verification_status === 'unverified' && /not eligibility/.test(termFact.note))
+      ok('advertised terms are stored as an unverified claim, never as eligibility'); else bad(`terms fact: ${JSON.stringify(termFact)}`);
+    await imports.importListingCsv(q, { sourceKey: 'il_broker_mls_listings', filename: 'fx-b1h.csv', importedBy: user, csvText: BH
+      + `${BU}/H,2026-12-23,mls,28 Fixture Ln,Zion,Lake,60099,98000,active,FXM-H,,Fixture Agent,,as_is,\n` });
+    const hRec = (await q(`SELECT id, property_id, source_id FROM estatenex_source_records WHERE external_id='listing:FXM-H'`)).rows[0];
+    await ingest.recordFact(q, { propertyId: hRec.property_id, sourceId: hRec.source_id, recordId: hRec.id, factClass: 'status', field: 'occupancy', valueText: 'occupied', asOf: '2026-12-23', note: 'fixture' });
+    await q(`UPDATE estatenex_property_facts SET verification_status='verified', verified_by='fixture', verified_at=NOW() WHERE property_id=$1 AND field='occupancy'`, [hRec.property_id]);
+    const ic = await readiness.inquiryCandidates(q, { today: '2026-12-24' });
+    const icTop = ic.top.filter((t) => /fixture ln/i.test(t.address));
+    const icW = Object.fromEntries(ic.watchlist.filter((t) => /fixture ln/i.test(t.address)).map((t) => [t.address.split(',')[0], t.excluded_because.join('|')]));
+    if (icTop.length === 1 && /21 FIXTURE/i.test(icTop[0].address) && /servicer/.test(icTop[0].next_action) && /investor or LLC/.test(icTop[0].next_action)
+        && /not purchase-ready/.test(icTop[0].readiness) && icTop[0].unknown.some((u) => /after-repair value/.test(u)) && icTop[0].cash_required_at_asking_cents === null)
+      ok('only the active, fresh, broker-routed listing is a top candidate; its unknowns stay unknown and it is labelled not purchase-ready'); else bad(`top: ${JSON.stringify(icTop)}`);
+    const wv = Object.values(icW).join(' ; ');
+    if (/occupied/.test(wv) && /listing is pending/.test(wv) && /last observed 23 days ago/.test(wv) && /no listing broker/.test(wv) && /listing is unknown/.test(wv) && /listing is sold/.test(wv))
+      ok('pending, stale, broker-less, unknown, sold and classification-deferred (verified occupied) listings go to the watchlist with their reasons'); else bad(`watch: ${JSON.stringify(icW)}`);
+    const b2 = await imports.importListingCsv(q, { sourceKey: 'il_broker_mls_listings', filename: 'fx-b2.csv', importedBy: user, csvText: BH
+      + `${BU}/A,2026-12-24,mls,21 Fixture Ln,Winthrop Harbor,Lake,60096,399000,active,FXM-A,2026-12-01,Fixture Agent,555-0100,assumable_va;price_reduced,2026-12-24\n` });
+    const ic2 = (await readiness.inquiryCandidates(q, { today: '2026-12-24' })).top.filter((t) => /fixture ln/i.test(t.address));
+    if (b2.properties_created === 0 && b2.price_changes === 1 && ic2.length === 1 && ic2[0].asking_price_cents === 39900000) ok('a re-observed listing is deduplicated (same property, price change recorded, one candidate)');
+    else bad(`dedupe: ${JSON.stringify(b2)} ${JSON.stringify(ic2.map((t) => t.asking_price_cents))}`);
+    await imports.importListingCsv(q, { sourceKey: 'il_broker_mls_listings', filename: 'fx-b3.csv', importedBy: user, csvText: BH
+      + `${BU}/A,2026-12-24,mls,21 Fixture Ln,Winthrop Harbor,Lake,60096,399000,pending,FXM-A,,,,,\n` });
+    const ic3 = await readiness.inquiryCandidates(q, { today: '2026-12-24' });
+    if (!ic3.top.some((t) => /fixture ln/i.test(t.address)) && ic3.watchlist.some((t) => /21 FIXTURE/i.test(t.address) && /pending/.test(t.excluded_because.join()))) ok('a listing that goes contingent leaves the top list the same day');
+    else bad('contingent listing still ranked');
+    const icLate = (await readiness.inquiryCandidates(q, { today: '2027-01-10' })).top.filter((t) => /fixture ln/i.test(t.address));
+    if (icLate.length === 0) ok('candidates expire when not re-observed within the freshness window'); else bad(`expiry: ${icLate.length}`);
+
+    // ── 8e. foreclosure sales and pre-foreclosure filings in the shortlist ──
+    const SH = 'source_url,observed_on,address,city,zip,sale_date,status,case_number\n'; const SU = 'https://www.dupagesheriff.org/foreclosureListings';
+    await imports.importAuctionCsv(q, { sourceKey: 'il_dupage_sheriff_sales', filename: 'fx-sale.csv', importedBy: user, csvText: SH
+      + `${SU}/s1,2026-12-23,31 Fixture Ct,Wheaton,60187,2027-01-05,scheduled,2026CH00031\n`
+      + `${SU}/s2,2026-12-23,32 Fixture Ct,Wheaton,60187,2027-01-05,cancelled,2026CH00032\n`
+      + `${SU}/s3,2026-12-01,33 Fixture Ct,Wheaton,60187,2027-01-05,scheduled,2026CH00033\n`
+      + `${SU}/s4,2026-12-23,34 Fixture Ct,Wheaton,60187,2026-12-20,scheduled,2026CH00034\n` });
+    const sc = await readiness.inquiryCandidates(q, { today: '2026-12-24' });
+    const sTop = sc.top.filter((t) => /fixture ct/i.test(t.address));
+    const sW = sc.watchlist.filter((t) => /fixture ct/i.test(t.address)).map((t) => t.excluded_because.join('|')).join(' ; ');
+    if (sTop.length === 1 && /31 FIXTURE/i.test(sTop[0].address) && sTop[0].listing_type === 'judicial_sale' && /sale officer/.test(sTop[0].broker.role)
+        && /cash only/.test(sTop[0].readiness) && /No bid without founder approval/.test(sTop[0].next_action) && sTop[0].unknown.some((u) => /title/.test(u)))
+      ok('a fresh scheduled sale ranks as a cash-only auction prospect routed to the sale officer, with title and condition unknown'); else bad(`sale top: ${JSON.stringify(sTop)}`);
+    if (/sale is cancelled/.test(sW) && /sale status last observed 23 days ago/.test(sW) && /sale date has passed/.test(sW))
+      ok('cancelled, stale and past sales go to the watchlist with their reasons'); else bad(`sale watch: ${sW}`);
+    const pf = sc.watchlist.find((t) => t.listing_type === 'pre_foreclosure');
+    if (pf && /no permitted contact route/.test(pf.excluded_because[0]) && !sc.top.some((t) => t.listing_type === 'pre_foreclosure'))
+      ok('a pre-foreclosure filing is never a top candidate: no permitted contact route for a private homeowner'); else bad(`pre-foreclosure: ${JSON.stringify(pf)}`);
+
+    // ── 8f. multi-source search filters and coverage (Directive 017) ──
+    const fAll = await readiness.inquiryCandidates(q, { today: '2026-12-24' });
+    const fDu = await readiness.inquiryCandidates(q, { today: '2026-12-24', county: 'dupage' });
+    const fLakeSales = await readiness.inquiryCandidates(q, { today: '2026-12-24', county: 'Lake', channel: 'judicial_sale' });
+    const fCity = await readiness.inquiryCandidates(q, { today: '2026-12-24', city: 'Wheaton', channel: 'judicial_sale' });
+    if (fDu.top.every((x) => /dupage/i.test(x.county)) && fDu.top.some((x) => /31 FIXTURE/i.test(x.address)) && !fLakeSales.top.some((x) => /31 FIXTURE/i.test(x.address))
+        && fCity.top.some((x) => /31 FIXTURE/i.test(x.address)) && fCity.top.every((x) => x.listing_type === 'judicial_sale') && fCity.watchlist.every((x) => x.listing_type === 'judicial_sale'))
+      ok('county, city and channel filters select only matching candidates and watchlist entries'); else bad(`filters: ${JSON.stringify([fAll.top.length, fDu.top.map((x) => x.county), fLakeSales.top.length, fCity.top.length])}`);
+    const pfOnly = await readiness.inquiryCandidates(q, { today: '2026-12-24', channel: 'pre_foreclosure' });
+    if (pfOnly.top.length === 0 && pfOnly.watchlist.length >= 1 && pfOnly.watchlist.every((x) => x.listing_type === 'pre_foreclosure')) ok('the pre-foreclosure channel yields watchlist entries only, never a top candidate');
+    else bad(`pre-foreclosure channel: ${pfOnly.top.length}/${pfOnly.watchlist.length}`);
+    let chErr = ''; try { await readiness.inquiryCandidates(q, { today: '2026-12-24', channel: 'zillow_scrape' }); } catch (e) { chErr = e.message; }
+    const wide = await readiness.inquiryCandidates(q, { today: '2026-12-24', freshDays: 999 });
+    if (/channel must be one of/.test(chErr) && wide.fresh_days === 30) ok('an unknown channel is refused and the freshness window is capped at 30 days'); else bad(`channel/fresh: ${chErr} ${wide.fresh_days}`);
+    const tx = await readiness.inquiryCandidates(q, { today: '2026-12-24', state: 'TX' });
+    if (tx.top.length === 0 && /no verified sources for this state/.test(tx.coverage.verdict) && fAll.coverage.state === 'IL' && fAll.coverage.sources.total > 0 && fAll.portfolio.computed === false)
+      ok('coverage says "no verified sources" for an unregistered state (no national claim); IL shows its registry; portfolio not computed without confirmed capital'); else bad(`coverage: ${JSON.stringify([tx.coverage, fAll.coverage, fAll.portfolio])}`);
+    const bySrcSale = await readiness.inquiryCandidates(q, { today: '2026-12-24', source: 'il_dupage_sheriff_sales' });
+    const bySrcList = await readiness.inquiryCandidates(q, { today: '2026-12-24', source: 'il_broker_mls_listings' });
+    const allRows = (r) => [...r.top, ...r.watchlist];
+    if (allRows(bySrcSale).length > 0 && allRows(bySrcSale).every((x) => x.listing_type === 'judicial_sale' && x.source_key === 'il_dupage_sheriff_sales')
+        && allRows(bySrcList).length > 0 && allRows(bySrcList).every((x) => x.source_key === 'il_broker_mls_listings')
+        && fAll.coverage.source_options.every((o) => o.access_status !== 'prohibited') && fAll.coverage.source_options.some((o) => o.key === 'il_dupage_sheriff_sales'))
+      ok('selecting one acquisition source returns only that source; prohibited sources are not offered as filters'); else bad(`source filter: ${JSON.stringify([allRows(bySrcSale).map((x) => x.address), allRows(bySrcList).map((x) => x.source_key)])}`);
+    const sTopEx = fCity.top.find((x) => /31 FIXTURE/i.test(x.address));
+    if (sTopEx && sTopEx.exit_decision && sTopEx.exit_decision.route === 'insufficient_evidence' && sTopEx.exit_decision.rental.status === 'unknown')
+      ok('a candidate without an after-repair value gets exit "insufficient evidence" and rental "unknown" — nothing estimated'); else bad(`exit on candidate: ${JSON.stringify(sTopEx && sTopEx.exit_decision)}`);
 
     // ── 9. county-record facts for an existing property, matched by PIN only ──
     await imports.importListingCsv(q, { sourceKey: 'us_fannie_homepath', filename: 'fx-li9.csv', importedBy: user,
