@@ -8,6 +8,13 @@ const { tilesForProduct } = require('./tiles');
 const ON = { PROSPECTING_ENABLED: 'true', PROSPECTING_RATE_MS: '0' };
 const noopLog = async () => {};
 // fake DB with ON CONFLICT (product, place_id) DO NOTHING semantics
+// Autonomy is injected like every other external dependency here (searchText,
+// tilesForProduct, logAgentActivity). These tests cover tile/dedup/cap logic, not the
+// kill switch: fakeDB answers ANY sql with a row, which the real checkStopped correctly
+// reads as "stopped", so the stub keeps each test measuring what it claims to.
+// The real autonomy path is covered by scripts/check-prospecting-stop-aware-db.js.
+const noStop = { checkStopped: async () => null, recordRefusal: () => {} };
+
 function fakeDB() {
   const seen = new Set(); let id = 0;
   const q = async (_sql, params) => {
@@ -22,7 +29,7 @@ const oneTile = [{ state: 'illinois', region: 'Chicago, IL', subtype: 'course', 
 
 test('flag OFF → no-op (no Places calls, no tiles)', async () => {
   let searched = false, tiled = false;
-  const s = await runProspecting('golfnex', { deps: { env: {}, searchText: async () => { searched = true; return { places: [] }; }, tilesForProduct: () => { tiled = true; return oneTile; }, query: fakeDB(), logAgentActivity: noopLog } });
+  const s = await runProspecting('golfnex', { deps: { autonomy: noStop, env: {}, searchText: async () => { searched = true; return { places: [] }; }, tilesForProduct: () => { tiled = true; return oneTile; }, query: fakeDB(), logAgentActivity: noopLog } });
   assert.equal(s.enabled, false);
   assert.equal(searched, false);
   assert.equal(tiled, false);
@@ -34,7 +41,7 @@ test('NEVER THROWS on a Places API error; the error is recorded and the run cont
   let calls = 0;
   let s;
   await assert.doesNotReject(async () => {
-    s = await runProspecting('golfnex', { deps: {
+    s = await runProspecting('golfnex', { deps: { autonomy: noStop,
       env: ON, tilesForProduct: () => tiles, query: fakeDB(), logAgentActivity: noopLog,
       searchText: async (q) => { calls++; return q.includes('golf course') ? { places: [], error: 'HTTP 403: blocked' } : { places: [place('x1')], nextPageToken: null }; },
     } });
@@ -53,7 +60,7 @@ test('dedup — the same place_id across pages/tiles yields ONE row', async () =
     if (call === 1) return { places: [place('dup'), place('a')], nextPageToken: 'p2' };
     return { places: [place('dup')], nextPageToken: null }; // page 2 repeats 'dup'
   };
-  const s = await runProspecting('golfnex', { deps: { env: ON, tilesForProduct: () => oneTile, query: db, searchText: search, logAgentActivity: noopLog } });
+  const s = await runProspecting('golfnex', { deps: { autonomy: noStop, env: ON, tilesForProduct: () => oneTile, query: db, searchText: search, logAgentActivity: noopLog } });
   assert.equal(s.facilities_found, 3, 'dup seen 3 times across pages');
   assert.equal(s.new_facilities, 2, 'only dup + a are new');
   assert.equal(s.duplicates, 1, 'the repeat of dup is a dedup no-op');
@@ -65,7 +72,7 @@ test('call cap HALTS the run', async () => {
   const env = { ...ON, PROSPECTING_CALL_CAP: '2' };
   let calls = 0;
   const search = async () => { calls++; return { places: [place('x' + calls)], nextPageToken: 'more' }; }; // always a token → would page forever
-  const s = await runProspecting('golfnex', { deps: { env, tilesForProduct: () => manyTiles, query: fakeDB(), searchText: search, logAgentActivity: noopLog } });
+  const s = await runProspecting('golfnex', { deps: { autonomy: noStop, env, tilesForProduct: () => manyTiles, query: fakeDB(), searchText: search, logAgentActivity: noopLog } });
   assert.equal(s.calls_made, 2, 'stopped at the call cap');
   assert.ok(s.errors.some(e => e.stage === 'call_cap'), 'call_cap error recorded');
   assert.ok(s.tiles_run < 10, 'did not run all tiles');
@@ -74,7 +81,7 @@ test('call cap HALTS the run', async () => {
 test('a tile that still has a token after 3 pages is reported as capped (needs subdividing)', async () => {
   let call = 0;
   const search = async () => { call++; return { places: [place('c' + call + '_' + Math.random())], nextPageToken: 'always-more' }; };
-  const s = await runProspecting('golfnex', { deps: { env: { ...ON, PROSPECTING_CALL_CAP: '50' }, tilesForProduct: () => oneTile, query: fakeDB(), searchText: search, logAgentActivity: noopLog } });
+  const s = await runProspecting('golfnex', { deps: { autonomy: noStop, env: { ...ON, PROSPECTING_CALL_CAP: '50' }, tilesForProduct: () => oneTile, query: fakeDB(), searchText: search, logAgentActivity: noopLog } });
   assert.deepEqual(s.capped_tiles, ['golf course in Chicago, IL']);
   assert.equal(s.calls_made, 3, 'exactly the 3-page cap for the tile');
 });
@@ -82,7 +89,7 @@ test('a tile that still has a token after 3 pages is reported as capped (needs s
 test('a tile that exhausts before the cap is NOT reported as capped', async () => {
   let call = 0;
   const search = async () => { call++; return call === 1 ? { places: [place('a'), place('b')], nextPageToken: null } : { places: [] }; };
-  const s = await runProspecting('golfnex', { deps: { env: ON, tilesForProduct: () => oneTile, query: fakeDB(), searchText: search, logAgentActivity: noopLog } });
+  const s = await runProspecting('golfnex', { deps: { autonomy: noStop, env: ON, tilesForProduct: () => oneTile, query: fakeDB(), searchText: search, logAgentActivity: noopLog } });
   assert.deepEqual(s.capped_tiles, []);
   assert.equal(s.calls_made, 1);
   assert.equal(s.new_facilities, 2);
@@ -90,7 +97,7 @@ test('a tile that exhausts before the cap is NOT reported as capped', async () =
 
 test('unknown product → config error, no throw', async () => {
   let s;
-  await assert.doesNotReject(async () => { s = await runProspecting('nope', { deps: { env: ON, query: fakeDB(), searchText: async () => ({ places: [] }), logAgentActivity: noopLog } }); });
+  await assert.doesNotReject(async () => { s = await runProspecting('nope', { deps: { autonomy: noStop, env: ON, query: fakeDB(), searchText: async () => ({ places: [] }), logAgentActivity: noopLog } }); });
   assert.ok(s.errors.some(e => e.stage === 'config'));
 });
 
@@ -109,7 +116,7 @@ function qualDB(rows) { const updates = []; const q = async (sql, params) => { i
 
 test('runQualifyProspects flag OFF → no-op (no select)', async () => {
   let sel = false; const q = async () => { sel = true; return { rows: [] }; };
-  const s = await runQualifyProspects('golfnex', { deps: { env: {}, query: q, qualifyFacility: async () => ({ platform: null }), logAgentActivity: noopLog } });
+  const s = await runQualifyProspects('golfnex', { deps: { autonomy: noStop, env: {}, query: q, qualifyFacility: async () => ({ platform: null }), logAgentActivity: noopLog } });
   assert.equal(s.enabled, false); assert.equal(sel, false);
 });
 
@@ -118,7 +125,7 @@ test('runQualifyProspects writes platform + reachability, tallies by_platform + 
   const qualify = async (w) => w === 'a' ? { platform: 'foreup', confidence: 'high', reachable: true }
     : w === 'b' ? { platform: null, reachable: true, unreachableReason: null }       // reached, no platform → prime
     : { platform: 'golfnow', confidence: 'medium', reachable: true };
-  const s = await runQualifyProspects('golfnex', { deps: { env: ON, query: db.query, qualifyFacility: qualify, logAgentActivity: noopLog } });
+  const s = await runQualifyProspects('golfnex', { deps: { autonomy: noStop, env: ON, query: db.query, qualifyFacility: qualify, logAgentActivity: noopLog } });
   assert.equal(s.considered, 3); assert.equal(s.qualified, 3);
   assert.equal(s.with_platform, 2); assert.equal(s.no_platform, 1);
   assert.equal(s.reachable, 3); assert.equal(s.unreachable, 0);
@@ -139,7 +146,7 @@ test('runQualifyProspects SELECT excludes rejected rows', async () => {
     if (/SELECT id, website/i.test(text)) { sql = text; return { rows: [] }; }
     return { rows: [] };
   };
-  await runQualifyProspects('linkabl', { deps: { env: ON, query: q, qualifyFacility: async () => ({}), logAgentActivity: noopLog } });
+  await runQualifyProspects('linkabl', { deps: { autonomy: noStop, env: ON, query: q, qualifyFacility: async () => ({}), logAgentActivity: noopLog } });
   assert.match(sql, /status <> 'rejected'/, 'the selection must exclude rejected rows');
   // and the reachable-is-null self-healing clause must still be there
   assert.match(sql, /reachable IS NULL/);
@@ -152,7 +159,7 @@ test('runQualifyProspects UPDATE re-checks status, so a row rejected mid-run is 
     if (/UPDATE prospects/i.test(text)) { upd = text; return { rows: [] }; }
     return { rows: [] };
   };
-  await runQualifyProspects('linkabl', { deps: { env: ON, query: q, qualifyFacility: async () => ({ platform: 'bullhorn', reachable: true }), logAgentActivity: noopLog } });
+  await runQualifyProspects('linkabl', { deps: { autonomy: noStop, env: ON, query: q, qualifyFacility: async () => ({ platform: 'bullhorn', reachable: true }), logAgentActivity: noopLog } });
   assert.match(upd, /WHERE id=\$4 AND status <> 'rejected'/, 'the write must refuse a rejected row');
 });
 
@@ -161,7 +168,7 @@ test('runQualifyProspects persists unreachable rows with a reason + tallies by_r
   const qualify = async (w) => w === 'dead'
     ? { platform: null, reachable: false, unreachableReason: '403' }
     : { platform: null, reachable: false, unreachableReason: 'timeout' };
-  const s = await runQualifyProspects('golfnex', { deps: { env: ON, query: db.query, qualifyFacility: qualify, logAgentActivity: noopLog } });
+  const s = await runQualifyProspects('golfnex', { deps: { autonomy: noStop, env: ON, query: db.query, qualifyFacility: qualify, logAgentActivity: noopLog } });
   assert.equal(s.qualified, 2); assert.equal(s.no_platform, 2);
   assert.equal(s.reachable, 0); assert.equal(s.unreachable, 2);
   assert.deepEqual(s.by_reason, { '403': 1, timeout: 1 });
@@ -172,14 +179,14 @@ test('runQualifyProspects persists unreachable rows with a reason + tallies by_r
 test('runQualifyProspects backfill: SELECT also picks up qualified rows with reachable IS NULL', async () => {
   let selSql = '';
   const q = async (sql, params) => { if (/^SELECT/i.test(sql.trim())) { selSql = sql; return { rows: [] }; } return { rows: [] }; };
-  await runQualifyProspects('golfnex', { deps: { env: ON, query: q, qualifyFacility: async () => ({ platform: null, reachable: true }), logAgentActivity: noopLog } });
+  await runQualifyProspects('golfnex', { deps: { autonomy: noStop, env: ON, query: q, qualifyFacility: async () => ({ platform: null, reachable: true }), logAgentActivity: noopLog } });
   assert.match(selSql, /status='new'\s+OR\s+reachable IS NULL/i, 'select covers new + untagged-qualified rows');
 });
 
 test('runQualifyProspects never-throws when the qualifier throws (reachable stays null → retryable)', async () => {
   const db = qualDB([{ id: 1, website: 'a' }]);
   let s;
-  await assert.doesNotReject(async () => { s = await runQualifyProspects('golfnex', { deps: { env: ON, query: db.query, qualifyFacility: async () => { throw new Error('kaboom'); }, logAgentActivity: noopLog } }); });
+  await assert.doesNotReject(async () => { s = await runQualifyProspects('golfnex', { deps: { autonomy: noStop, env: ON, query: db.query, qualifyFacility: async () => { throw new Error('kaboom'); }, logAgentActivity: noopLog } }); });
   assert.equal(s.qualified, 1); assert.equal(s.no_platform, 1); // recorded as no-platform, still marked qualified
   assert.equal(s.reachable, 0); assert.equal(s.unreachable, 0); // undetermined → neither tally
   assert.deepEqual(db.updates[0], [null, null, null, 1]); // reachable persisted null so a later run retries it
@@ -202,7 +209,7 @@ test('runQualifyProspects on an unknown product → config error, no throw (does
   let selected = false;
   const q = async () => { selected = true; return { rows: [] }; };
   let s;
-  await assert.doesNotReject(async () => { s = await runQualifyProspects('nope', { deps: { env: ON, query: q, qualifyFacility: async () => ({ platform: null }), logAgentActivity: noopLog } }); });
+  await assert.doesNotReject(async () => { s = await runQualifyProspects('nope', { deps: { autonomy: noStop, env: ON, query: q, qualifyFacility: async () => ({ platform: null }), logAgentActivity: noopLog } }); });
   assert.ok(s.errors.some(e => e.stage === 'config'), 'clear config error for unknown product');
   assert.equal(selected, false, 'did not query prospects for an unconfigured product');
 });
@@ -252,11 +259,11 @@ test('cfg.callCap overrides the GLOBAL env cap; a product without one still uses
   const mkSearch = (counter) => async () => { counter.n++; return { places: [place('x' + counter.n)], nextPageToken: 'more' }; };
 
   const c1 = { n: 0 };
-  const s1 = await runProspecting('sitenex', { deps: { env, tilesForProduct: () => manyTiles, query: fakeDB(), searchText: mkSearch(c1), logAgentActivity: noopLog, getConfig: () => ({ callCap: 2 }) } });
+  const s1 = await runProspecting('sitenex', { deps: { autonomy: noStop, env, tilesForProduct: () => manyTiles, query: fakeDB(), searchText: mkSearch(c1), logAgentActivity: noopLog, getConfig: () => ({ callCap: 2 }) } });
   assert.equal(s1.calls_made, 2, 'cfg.callCap=2 beat env 999');
 
   const c2 = { n: 0 };
-  const s2 = await runProspecting('golfnex', { deps: { env: { ...ON, PROSPECTING_CALL_CAP: '3' }, tilesForProduct: () => manyTiles, query: fakeDB(), searchText: mkSearch(c2), logAgentActivity: noopLog, getConfig: () => ({}) } });
+  const s2 = await runProspecting('golfnex', { deps: { autonomy: noStop, env: { ...ON, PROSPECTING_CALL_CAP: '3' }, tilesForProduct: () => manyTiles, query: fakeDB(), searchText: mkSearch(c2), logAgentActivity: noopLog, getConfig: () => ({}) } });
   assert.equal(s2.calls_made, 3, 'no cfg.callCap → env cap still applies');
 });
 
@@ -264,7 +271,7 @@ test('a non-integer or zero cfg.callCap falls back to the env cap rather than ca
   const manyTiles = Array.from({ length: 5 }, (_, i) => ({ state: 'IL', region: 'R' + i, subtype: 'hvac', query: 'q' + i }));
   for (const bad of [0, -5, 1.5, 'sixty', null]) {
     let calls = 0;
-    const s = await runProspecting('sitenex', { deps: { env: { ...ON, PROSPECTING_CALL_CAP: '2' }, tilesForProduct: () => manyTiles, query: fakeDB(),
+    const s = await runProspecting('sitenex', { deps: { autonomy: noStop, env: { ...ON, PROSPECTING_CALL_CAP: '2' }, tilesForProduct: () => manyTiles, query: fakeDB(),
       searchText: async () => { calls++; return { places: [], nextPageToken: null }; }, logAgentActivity: noopLog, getConfig: () => ({ callCap: bad }) } });
     assert.equal(s.calls_made, 2, `callCap=${JSON.stringify(bad)} → env cap 2, not 0`);
   }

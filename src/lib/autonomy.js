@@ -67,7 +67,20 @@ const SCOPE_TYPES = ['global', 'company', 'agent', 'workflow', 'capability'];
 // a STOP on worker execution should always be available, while a standing policy granting an agent
 // unattended worker execution is a materially larger authorization than one granting an email, and
 // belongs to a separate decision rather than arriving as a side effect of making the stop work.
-const CAPABILITIES = ['email.send', 'whatsapp.send', 'llm.call', 'worker.execute'];
+// `prospecting.discover` is registered for the SAME REASON as worker.execute above, and the
+// reasoning transfers line for line. src/lib/agents/prospecting/index.js passes that string to
+// checkStopped before its first Google Places call, and matchStop() matches a capability stop
+// against it — but until the name was registered here, stop() refused to create the stop at all
+// ("matches nothing, so this stop would protect nothing"). So the one pipeline in this system that
+// spends money on every run could be halted by a company or global stop and by nothing narrower,
+// while a `capability:prospecting.discover` hold looked like the available control and was
+// unopenable. A guard whose field never existed.
+//
+// Also NOT added to AUTHORIZABLE_CAPABILITIES, for the same asymmetry: a stop on paid discovery
+// should always be available, while a standing policy granting an agent unattended spend on an
+// external provider is a materially larger authorization and belongs to its own decision.
+const CAPABILITIES = ['email.send', 'whatsapp.send', 'llm.call', 'worker.execute',
+  'prospecting.discover'];
 
 const TTL_CONSEQUENTIAL_MS = 1000;
 const TTL_READONLY_MS = 15000;

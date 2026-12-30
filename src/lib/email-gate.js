@@ -143,8 +143,61 @@ function recipientsOf(to) {
  * reported as a refusal, which is the fail-closed half of the contract.
  */
 async function assertSendAllowed({ capability = 'email.send', workflow = null, agent = null,
-  company = null, to = null, approvalId = null, digest = null } = {}, deps = {}) {
+  company = null, to = null, approvalId = null, digest = null,
+  product = null, from = null } = {}, deps = {}) {
   const env = deps.env || process.env;
+
+  // ── WHICH ENTITY IS SPEAKING? ────────────────────────────────────────────
+  //
+  // Everything else here decides whether a message may leave. This decides
+  // whether THIS PRODUCT may send it as THAT ADDRESS. Two legal entities —
+  // Abiozen LLC and Adifice Technologies — share one engine, and before this
+  // the engine could not tell them apart: nothing stopped a Linkabl workflow
+  // speaking as sales@abiozen.com, or an Abiozen agent signing for Adifice.
+  //
+  // OPT-IN BY PARAMETER, and enforced absolutely once opted in — the same
+  // pattern expectedDigest already uses in mailer.js, and for the same reason:
+  // 55 callers declare no product, and inventing one for them here is how the
+  // eight-week silent outage gets re-created. A caller that DOES declare a
+  // product is bound by it, with no mode in which a mismatch proceeds.
+  //
+  // ── ORDERING: AHEAD OF THE KILL SWITCH, WHICH DEPARTS FROM THE RULE BELOW ─
+  //
+  // The approval check further down sits AFTER the kill switch deliberately,
+  // because when both would refuse, "a CEO hold is in force" is the useful
+  // answer. This check does the opposite, and the difference is deliberate:
+  //
+  //   a hold is a TEMPORARY STATE an operator already knows about;
+  //   a wrong sender is a LATENT DEFECT in the caller.
+  //
+  // Report the hold first and the wrong-entity bug stays hidden behind it — and
+  // fires the moment the hold lifts, sending as the wrong company. That is the
+  // worse failure, so the defect is surfaced now. Both orderings refuse; only
+  // the stated reason differs. Reversing it is a one-line move of this block.
+  //
+  // It also needs no database, so an unreadable kill state cannot turn a
+  // wrong-entity send into a maybe.
+  if (product) {
+    const MB = deps.mailboxes || require('./products/mailboxes');
+    const verdict = MB.senderAllowed({ product, from });
+    if (!verdict.allowed) {
+      const why = `SENDER_NOT_PERMITTED: ${product} may not send as `
+        + `${verdict.address || from || '(no from address)'} — ${verdict.reason}`
+        + `${verdict.ownedBy ? ` (that address belongs to ${verdict.ownedBy})` : ''}`;
+      console.warn(`[sender-gate] refusing ${capability}: ${why}`);
+      try {
+        const { recordRefusal } = deps.autonomy || require('./autonomy');
+        recordRefusal({
+          stop: { scope_type: 'sender', scope_key: verdict.reason, reason: why },
+          what: capability,
+          detail: { product, from: verdict.address || null, ownedBy: verdict.ownedBy || null,
+            workflow, agent },
+        });
+      } catch (_) { /* the refusal record must not become the reason a refusal fails */ }
+      return { allowed: false, reason: why, stop: null, exempt: false,
+        scope: `sender:${verdict.reason}`, senderRefusal: verdict.reason };
+    }
+  }
 
   // The exemption is claimed, then CHECKED. A message claiming to be an alert while addressed
   // somewhere else is not an alert.

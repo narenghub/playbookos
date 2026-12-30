@@ -26,7 +26,7 @@ const PAGE_CAP = 3; // Places New: 20/page, max 3 pages = 60 results per query
 function envNum(env, name, def) { const n = Number(env[name]); return Number.isFinite(n) ? n : def; }
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
-async function runProspecting(product, { dryRun = false, deps = {} } = {}) {
+async function runProspecting(product, { dryRun = false, workflow = null, deps = {} } = {}) {
   const env = deps.env || process.env;
   const summary = {
     product, enabled: true,
@@ -37,6 +37,60 @@ async function runProspecting(product, { dryRun = false, deps = {} } = {}) {
 
   // Master flag — OFF by default. No-op means no Places calls, no DB.
   if (String(env.PROSPECTING_ENABLED) !== 'true') { summary.enabled = false; return summary; }
+
+  // ── THE KILL SWITCH, BEFORE THE FIRST PAID CALL ──────────────────────────
+  //
+  // This pipeline spends real money: Places calls, bounded by callCap (150 for
+  // sitenex ≈ $4, otherwise PROSPECTING_CALL_CAP, default 300). It was capped
+  // and metered — calls_made, reported through logAgentActivity — but NOT
+  // stop-aware: there was no checkStopped anywhere in it, so `adminOnly` was
+  // the only gate and a company, agent or workflow hold did not reach it. A
+  // hold that does not cover the one pipeline that spends money is the failure
+  // this whole control exists to prevent.
+  //
+  // CONSEQUENTIAL, because it spends. `company: product` is what lets a
+  // company-scope stop reach it at all — matchStop only matches a company stop
+  // when the context carries a company key, so omitting it would make a company
+  // hold silently cover nothing here.
+  //
+  // Placed after the master flag so a disabled pipeline needs no database, and
+  // before the tile loop so nothing is spent while deciding.
+  try {
+    const { checkStopped, recordRefusal } = deps.autonomy || require('../../autonomy');
+    const blocked = await checkStopped({
+      capability: 'prospecting.discover',
+      company: product,
+      // No `agent` key: this pipeline is not a registered agent, and registering
+      // one so that a scope resolves would be inventing a principal to satisfy a
+      // check. company + capability + global already cover it.
+      ...(workflow ? { workflow } : {}),
+      // NO deps.query. The kill switch reads the AUTHORITATIVE database, never
+      // the query this caller injected for its prospect inserts — otherwise a
+      // stub passed for one purpose silently becomes the thing the kill switch
+      // reads, and an injected `async () => ({ rows: [] })` would report "no
+      // stop in force" for every hold there is. Injecting the whole autonomy
+      // module (deps.autonomy) remains the way to stub this in a unit test,
+      // which is explicit about what is being replaced.
+    }, { consequential: true });
+    if (blocked) {
+      summary.enabled = false;
+      summary.stopped = true;
+      summary.stop_scope = `${blocked.scope_type}${blocked.scope_key ? `:${blocked.scope_key}` : ''}`;
+      summary.errors.push({ stage: 'autonomy', error: `STOPPED_BY_POLICY: ${summary.stop_scope} — ${blocked.reason}` });
+      try {
+        recordRefusal({ stop: blocked, what: 'prospecting.discover', detail: { product } });
+      } catch (_) { /* the refusal record must not become the reason a refusal fails */ }
+      return summary;
+    }
+  } catch (e) {
+    // FAIL CLOSED. An unreadable kill state must not authorise spending.
+    summary.enabled = false;
+    summary.stopped = true;
+    summary.stop_scope = 'authorization_undetermined';
+    summary.errors.push({ stage: 'autonomy',
+      error: `AUTHORIZATION_UNDETERMINED: ${e && e.message ? e.message : String(e)}` });
+    return summary;
+  }
 
   const tilesFn = deps.tilesForProduct || tilesForProduct;
   const tiles = tilesFn(product);

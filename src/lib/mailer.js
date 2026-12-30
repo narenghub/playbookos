@@ -237,7 +237,11 @@ async function deliverAuthorized({ to, subject, html, from, replyTo, cc, attachm
 
 async function sendEmailDetailed({ to, subject, html, from, replyTo, cc, attachments,
   capability = 'email.send', workflow = null, agent = null,
-  approvalId = null, expectedDigest = null }) {
+  approvalId = null, expectedDigest = null,
+  // Declaring a product binds this send to that product's registered sender
+  // identities (products/mailboxes.js). Optional, like expectedDigest, so the
+  // 55 callers that declare neither are unchanged; absolute once declared.
+  product = null }) {
   // ── THE KILL SWITCH, BEFORE THE PROVIDER CALL ────────────────────────────
   //
   // Placed here rather than at each of the ~37 routes and 37 crons that can cause an email, so
@@ -349,8 +353,13 @@ async function sendEmailDetailed({ to, subject, html, from, replyTo, cc, attachm
   }
 
   // UNCONDITIONAL. No parameter of this function can prevent this call from happening.
+  // `from` is resolved to its effective value BEFORE the gate, so the address
+  // checked is the address transmitted. Checking the caller's argument while
+  // defaultFrom() supplies something else is the same class of gap the digest
+  // check closes between approval and transport.
+  const effectiveFrom = from || defaultFrom();
   const gate = await assertSendAllowed({ capability: effectiveCapability, workflow, agent, to,
-    approvalId, digest: actualDigest });
+    approvalId, digest: actualDigest, product, from: effectiveFrom });
   if (!gate.allowed) {
     console.warn(`[STOPPED_BY_POLICY] email to ${to}: ${gate.reason}`);
     // BLOCKED, with the scope that blocked it — the database refuses the row without one. The
@@ -363,7 +372,11 @@ async function sendEmailDetailed({ to, subject, html, from, replyTo, cc, attachm
   }
 
   // The gate above has run. Nothing below decides authorization.
-  return deliverAuthorized({ to, subject, html, from, replyTo, cc, attachments }, att);
+  // effectiveFrom, not `from`: deliverAuthorized resolves `from || defaultFrom()`
+  // itself, which is the SAME expression evaluated a second time. Two identical
+  // expressions are a joint, and the address the gate approved must be the
+  // address that leaves — so the resolution happens once, above, and is passed.
+  return deliverAuthorized({ to, subject, html, from: effectiveFrom, replyTo, cc, attachments }, att);
 }
 
 // The original contract, unchanged: a boolean. Every existing caller keeps working.

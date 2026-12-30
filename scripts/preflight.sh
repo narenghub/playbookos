@@ -346,6 +346,16 @@ pf_step "the additive columns land on populated tables without touching a row" \
 # REPORT was not, and a reporting defect on a kill switch is the one that matters.
 pf_step "the readiness surface cannot read clear while a stop is active" \
   node scripts/check-readiness-hold-reporting-db.js
+# Abiozen LLC and Adifice Technologies share this engine. The send boundary decided capability,
+# workflow, agent, company, recipient and digest — and nothing about the FROM address, so a Linkabl
+# workflow could send as sales@abiozen.com. The founder's own mailbox is a permitted Abiozen sender
+# and is never an ingestion source, which no address can imply on its own.
+pf_step "a product sends only as its own identity, and no agent reads the private inbox" \
+  node scripts/check-product-sender-boundary-db.js
+# The one pipeline that spends money on every run. It was capped and metered but had no
+# checkStopped at all, so `adminOnly` was its only gate and a hold did not reach it.
+pf_step "paid discovery is stop-aware before it spends" \
+  node scripts/check-prospecting-stop-aware-db.js
 # The LEGACY weekly RFQ cron — the one that sends real supplier email with no approval boundary.
 # It resolved its sender with `... AND is_active=1` and a hardcoded fallback to a named human, so
 # DEACTIVATING a departed director SELECTED him. The mailer is a spy here, so "never called" is
