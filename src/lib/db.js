@@ -858,6 +858,38 @@ async function migrateSchemas() {
         status TEXT DEFAULT 'sent' CHECK (status IN ('sent','replied','no_response'))
       );
       CREATE INDEX IF NOT EXISTS idx_outreach_rfq ON supplier_outreach_log (rfq_id, status);
+      -- Supplier evidence provenance. A seeded row and a row built from real
+      -- correspondence are otherwise indistinguishable: both carry a plausible
+      -- name, country and address. Without this column nothing in the schema
+      -- can tell a recruiter which supplier contacts are real.
+      ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS provenance TEXT DEFAULT 'unverified';
+      ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS provenance_evidence TEXT;
+      ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS provenance_set_by TEXT;
+      ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS provenance_set_at TIMESTAMPTZ;
+      DO $$ BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'suppliers_provenance_check') THEN
+          ALTER TABLE suppliers ADD CONSTRAINT suppliers_provenance_check
+            CHECK (provenance IN ('unverified','seed','verified_correspondence','verified_contract'));
+        END IF;
+      END $$;
+      CREATE INDEX IF NOT EXISTS idx_suppliers_provenance ON suppliers (provenance);
+      -- Quote capture. price_per_kg is a float keyed to one unit, so it cannot
+      -- hold a 1 g offer, an incoterm or a validity date. Money goes in integer
+      -- minor units, matching invoices/payments. price_per_kg is left untouched:
+      -- legacy readers still select it.
+      ALTER TABLE rfq_responses ADD COLUMN IF NOT EXISTS price_amount_minor BIGINT;
+      ALTER TABLE rfq_responses ADD COLUMN IF NOT EXISTS price_currency TEXT;
+      ALTER TABLE rfq_responses ADD COLUMN IF NOT EXISTS price_basis TEXT;
+      ALTER TABLE rfq_responses ADD COLUMN IF NOT EXISTS price_pack_size TEXT;
+      ALTER TABLE rfq_responses ADD COLUMN IF NOT EXISTS incoterm TEXT;
+      ALTER TABLE rfq_responses ADD COLUMN IF NOT EXISTS quote_valid_until TEXT;
+      ALTER TABLE rfq_responses ADD COLUMN IF NOT EXISTS quote_evidence TEXT;
+      DO $$ BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'rfq_responses_price_basis_check') THEN
+          ALTER TABLE rfq_responses ADD CONSTRAINT rfq_responses_price_basis_check
+            CHECK (price_basis IS NULL OR price_basis IN ('per_g','per_kg','per_pack','per_unit'));
+        END IF;
+      END $$;
       -- Google Meet Agent — meeting transcripts, extracted tasks, insights.
       CREATE TABLE IF NOT EXISTS meeting_recordings (
         id TEXT PRIMARY KEY,

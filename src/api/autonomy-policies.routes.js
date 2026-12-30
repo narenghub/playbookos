@@ -117,16 +117,47 @@ async function readiness(ctx, p) {
   return blocking;
 }
 
-async function haltState() {
+// Report every active stop, not only the two scopes this route happens to set.
+//
+// THE DEFECT THIS FIXES. This function watched exactly `agent:autonomy-policy`
+// and `global`. Production holds neither: its 15 stops are 2 agent (neither of
+// them autonomy-policy), 2 capability, 1 company and 10 workflow, with no
+// global row at all. So the readiness surface reported nothing blocking while
+// a company stop was refusing work — 413 recorded refusals on company:abiozen
+// alone. ENFORCEMENT was never affected; matchStop reads the table directly.
+// This was a reporting defect, and a reporting defect on a kill switch is the
+// one thing this surface must not have.
+//
+// A stop keys a company by SLUG, while a read session carries the company ID,
+// so the slug is resolved before comparing.
+async function haltState(companyId) {
   try {
     const stops = await autonomy.listStops({ deps: { query } });
-    const hit = (stops || []).find((s) => s.scope_type === HALT_SCOPE.scope_type && s.scope_key === HALT_SCOPE.scope_key);
-    const global = (stops || []).find((s) => s.scope_type === 'global');
+    const all = stops || [];
+    const hit = all.find((s) => s.scope_type === HALT_SCOPE.scope_type && s.scope_key === HALT_SCOPE.scope_key);
+    const global = all.find((s) => s.scope_type === 'global');
+
+    let slug = null;
+    if (companyId) {
+      try {
+        slug = (await query('SELECT slug FROM companies WHERE id = $1', [companyId])).rows[0]?.slug || null;
+      } catch { slug = null; }
+    }
+    const companyStop = slug ? all.find((s) => s.scope_type === 'company' && s.scope_key === slug) : null;
+
     return {
       policy_decisions_halted: !!hit,
       halt_reason: hit ? hit.reason : null,
       global_stop: !!global,
       global_stop_reason: global ? global.reason : null,
+      company_slug: slug,
+      // null means NOT EVALUATED (no company in scope), which is not the same
+      // as false. Reporting "no stop" for a question nobody asked is the same
+      // bug class this function is fixing.
+      company_stop: companyId && slug ? !!companyStop : null,
+      company_stop_reason: companyStop ? companyStop.reason : null,
+      active_stop_count: all.length,
+      active_stop_scopes: all.map((s) => (s.scope_key ? `${s.scope_type}:${s.scope_key}` : s.scope_type)),
     };
   } catch (e) {
     // Unknown kill state is reported as unknown. Reporting "not halted" because the read failed
@@ -161,7 +192,7 @@ router.get('/autonomy/policies', authMiddleware, adminOnly, async (req, res) => 
         blocking: await readiness(ctx, p),
       });
     }
-    res.json({ company_id: ctx.companyId, autonomy: await haltState(), policies: out });
+    res.json({ company_id: ctx.companyId, autonomy: await haltState(ctx.companyId), policies: out });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
@@ -187,7 +218,7 @@ router.get('/autonomy/policies/:id', authMiddleware, adminOnly, async (req, res)
       policy: p,
       usage: await POLICY.usageFor(ctx, p.id, {}, { query }),
       blocking: await readiness(ctx, p),
-      autonomy: await haltState(),
+      autonomy: await haltState(ctx.companyId),
       recent_decisions: events,
     });
   } catch (e) {

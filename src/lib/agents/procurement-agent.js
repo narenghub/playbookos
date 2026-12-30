@@ -243,9 +243,15 @@ async function seedSupplierDatabase() {
   let seeded = 0;
   for (const s of SUPPLIER_SEED) {
     await query(
+      // provenance='seed' marks these rows as invented. The addresses are
+      // plausible in format and belong to nobody; without this a recruiter
+      // cannot tell them from a contact built out of a real email.
+      // The early return above means an already-populated table is never
+      // touched, so this can never relabel a real supplier row.
       `INSERT INTO suppliers (id, name, country, region, contact_email, website, specialties,
-         reliability_score, avg_response_days, gmp_certified, total_orders, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,0,NOW(),NOW())`,
+         reliability_score, avg_response_days, gmp_certified, total_orders, created_at, updated_at,
+         provenance)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,0,NOW(),NOW(),'seed')`,
       [crypto.randomUUID(), s.name, s.country, s.region, s.contact_email, s.website,
        JSON.stringify(s.specialties), s.reliability_score,
        s.region === 'india' || s.region === 'china' ? 4 : 2, s.gmp_certified]

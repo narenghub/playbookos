@@ -323,6 +323,29 @@ pf_step "two active companies resolve by membership, never by default" \
 # script refuses nine ways, plans by default, writes atomically, is idempotent, and revokes.
 pf_step "the workforce bootstrap refuses, plans, applies once and revokes" \
   node scripts/check-workforce-seed-db.js
+# ── THE COMMERCIAL LIFECYCLE ────────────────────────────────────────────────
+# A supplier saying it CAN make something is not a quotation. Two real replies
+# (15 Oct, 13 Oct) name a molecule and a pack size and carry no price, currency,
+# incoterm or validity, and before this there was nowhere in the schema to put
+# those fields and nothing that drew the line.
+pf_step "a capability statement is never priced as a quotation" \
+  node scripts/acceptance-commercial-lifecycle.js
+# The rules are reachable by an operator, and unreachable without a token. Real
+# express app, real login route, Bearer on every request, nothing minted.
+pf_step "provenance and quote capture are reachable only when authenticated" \
+  node scripts/acceptance-commercial-routes.js
+# A fresh-database test proves the DDL parses. Production has 50 supplier rows,
+# so this builds the OLD shape by hand, fills it, and runs the chain over it:
+# nothing is promoted, no legacy price moves, and the seed cannot relabel a row
+# it did not write.
+pf_step "the additive columns land on populated tables without touching a row" \
+  node scripts/check-commercial-upgrade-db.js
+# haltState watched agent:autonomy-policy and global. Production holds NEITHER,
+# so the readiness surface reported nothing blocking while company:abiozen was
+# refusing work — 413 recorded refusals. Enforcement was always right; the
+# REPORT was not, and a reporting defect on a kill switch is the one that matters.
+pf_step "the readiness surface cannot read clear while a stop is active" \
+  node scripts/check-readiness-hold-reporting-db.js
 # The LEGACY weekly RFQ cron — the one that sends real supplier email with no approval boundary.
 # It resolved its sender with `... AND is_active=1` and a hardcoded fallback to a named human, so
 # DEACTIVATING a departed director SELECTED him. The mailer is a spy here, so "never called" is

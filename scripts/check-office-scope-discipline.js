@@ -134,6 +134,28 @@ const EXEMPT = new Set([
   // expressible through the accessor: the accessor exists to make an invented basis unrepresentable,
   // so routing the attack through it would prove nothing. It never runs against production.
   path.join('scripts', 'check-research-ownership-db.js'),
+  // Same category, and the same circularity check-first20-import-db.js documents above. The
+  // commercial lifecycle acceptance must hand cashCollected a FROZEN company context, and
+  // resolveCompanyContext derives that only from an agent_runs row — which, because
+  // fk_agent_runs_objective_company is MATCH FULL, cannot name a company without also naming an
+  // objective. Activating an objective through scope.setObjectiveStatus itself requires a context,
+  // so the fixture cannot bootstrap out of the circle. The objective is therefore INSERTed directly
+  // into a DISPOSABLE cluster. Fixture, not subject: the file asserts nothing about objectives or
+  // company scoping — one of its assertions is in fact that a HAND-MADE context object is REFUSED,
+  // which is the accessor discipline holding. It never runs against production: it builds and
+  // destroys its own cluster and sets DATABASE_URL to that socket before anything is required.
+  path.join('scripts', 'acceptance-commercial-lifecycle.js'),
+  // Same category and the same circularity. The readiness hold-reporting check must call
+  // /api/autonomy/policies as a real logged-in operator, and that endpoint resolves its company
+  // from the CALLER'S MEMBERSHIP — resolveCompanyForReadSession cannot be told which company to
+  // answer for, which is the property that makes it safe. So the fixture needs a membership row,
+  // and it writes that through scope.upsertWorkforceMember — the accessor — which needs a frozen
+  // context, which needs a run on an ACTIVE objective. Only the objective itself is INSERTed
+  // directly, into a DISPOSABLE cluster. Fixture, not subject: the file asserts nothing about
+  // objectives, and one of its assertions is that ANOTHER company's stop is never reported as this
+  // company's — company scoping holding, reached by moving the membership rather than by writing a
+  // predicate. It never runs against production.
+  path.join('scripts', 'check-readiness-hold-reporting-db.js'),
   path.join('src', 'lib', 'office', 'scope.js'),
   path.join('src', 'lib', 'office', 'schema.js'),
   path.join('scripts', 'check-office-scope-discipline.js'),

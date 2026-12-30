@@ -3106,10 +3106,43 @@ router.post('/procurement/rfqs/:id/responses', authMiddleware, requireAnyTier('p
        b.lead_time_days != null ? parseInt(b.lead_time_days, 10) : null, b.available_quantity || null,
        b.purity_offered || null, b.gmp_status || null, b.coa_available ? 1 : 0, b.sample_available ? 1 : 0,
        b.min_order_qty || null, b.response_email || null, b.raw_response || null]);
+    // Quote fields, alongside the legacy price_per_kg write above. A supplier
+    // reply that names only a molecule and a pack size is a CAPABILITY
+    // statement; it becomes a quotation only with price + currency + basis +
+    // incoterm + validity. The caller is told which of those are missing
+    // rather than being left to infer it from a silent success.
+    const SE = require('../lib/commercial/supplier-evidence');
+    const priced = {
+      priceAmountMinor: b.price_amount_minor != null ? Number(b.price_amount_minor) : null,
+      priceCurrency: b.price_currency || null,
+      priceBasis: b.price_basis || null,
+      incoterm: b.incoterm || null,
+      quoteValidUntil: b.quote_valid_until || null,
+    };
+    const completeness = SE.quoteCompleteness(priced);
+    if (completeness.invalid.length) {
+      return res.status(400).json({ error: 'invalid quote fields', invalid: completeness.invalid });
+    }
+    if (Object.values(priced).some((v) => v !== null)) {
+      await query(
+        `UPDATE rfq_responses
+            SET price_amount_minor=$2, price_currency=$3, price_basis=$4,
+                price_pack_size=$5, incoterm=$6, quote_valid_until=$7, quote_evidence=$8
+          WHERE id=$1`,
+        [id, priced.priceAmountMinor, priced.priceCurrency, priced.priceBasis,
+         b.price_pack_size || null, priced.incoterm, priced.quoteValidUntil,
+         b.quote_evidence || null],
+      );
+    }
     await query(`UPDATE rfq_requests SET status='responded' WHERE id=$1 AND status='sent'`, [req.params.id]);
     let ranking = null;
     try { ranking = await scoreAndRankSuppliers(req.params.id, { notify: false }); } catch {}
-    res.json({ success: true, response_id: id, ranking });
+    res.json({
+      success: true, response_id: id, ranking,
+      classification: completeness.classification,
+      missing: completeness.missing,
+      validity: SE.quoteValidity(priced.quoteValidUntil, new Date().toISOString().slice(0, 10)),
+    });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -3183,7 +3216,20 @@ router.put('/procurement/suppliers/:id', authMiddleware, requireAnyTier('procure
     if (b.name !== undefined) push('name', b.name);
     if (b.country !== undefined) push('country', b.country);
     if (b.region !== undefined && ['apac','india','china','europe','us'].includes(b.region)) push('region', b.region);
-    if (b.contact_email !== undefined) push('contact_email', b.contact_email);
+    // Changing the address invalidates the vouch. The evidence was an email
+    // FROM a particular address; point the row somewhere else and the
+    // verification no longer covers it. Demote rather than carry it over.
+    if (b.contact_email !== undefined) {
+      push('contact_email', b.contact_email);
+      const SE = require('../lib/commercial/supplier-evidence');
+      const cur = (await query('SELECT contact_email, provenance FROM suppliers WHERE id=$1', [req.params.id])).rows[0];
+      if (cur && cur.contact_email !== b.contact_email && SE.VERIFIED.includes(cur.provenance)) {
+        push('provenance', 'unverified');
+        push('provenance_evidence', null);
+        push('provenance_set_by', null);
+        push('provenance_set_at', null);
+      }
+    }
     if (b.contact_name !== undefined) push('contact_name', b.contact_name);
     if (b.website !== undefined) push('website', b.website);
     if (b.specialties !== undefined) push('specialties', JSON.stringify(Array.isArray(b.specialties) ? b.specialties : String(b.specialties).split(',').map(x => x.trim()).filter(Boolean)));
@@ -3195,6 +3241,29 @@ router.put('/procurement/suppliers/:id', authMiddleware, requireAnyTier('procure
     params.push(req.params.id);
     await query(`UPDATE suppliers SET ${sets.join(', ')} WHERE id=$${params.length}`, params);
     res.json({ success: true });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// Record who vouched for a supplier record, and on what evidence.
+// The actor is the AUTHENTICATED caller. A set_by in the body is ignored:
+// a provenance record whose author can be chosen by the request is not a
+// record of anything.
+router.post('/procurement/suppliers/:id/provenance', authMiddleware, requireAnyTier('procurement'), async (req, res) => {
+  try {
+    const SE = require('../lib/commercial/supplier-evidence');
+    const b = req.body || {};
+    const out = await SE.recordSupplierProvenance(query, {
+      supplierId: req.params.id,
+      provenance: b.provenance,
+      evidence: b.evidence,
+      setBy: undefined,
+      actor: (req.user && (req.user.email || req.user.id)) || null,
+    });
+    if (!out.ok) {
+      const code = out.reason === 'no_such_supplier' ? 404 : 400;
+      return res.status(code).json({ error: out.reason, permitted: out.permitted });
+    }
+    res.json({ success: true, ...out });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
