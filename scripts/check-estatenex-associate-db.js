@@ -189,6 +189,8 @@ async function exercise(F, query, label) {
     ['POST', '/api/estatenex/offer-analyses'], ['POST', `/api/estatenex/properties/${F.p1}/valuation-reviews`],
     ['POST', `/api/estatenex/properties/${F.p1}/renovation-scopes`], ['POST', '/api/estatenex/early-acquisition/run'],
     ['POST', '/api/estatenex/pilot/research'], ['POST', `/api/estatenex/properties/${F.p1}/ownership`],
+    // Founder P0, 30 Dec 2026: discovery status and Revalidate stay administrator-only (no permission expansion).
+    ['GET', '/api/estatenex/discovery-status'], ['POST', `/api/estatenex/research-tasks/${F.t1}/revalidate`],
   ];
   const opened = [];
   for (const [m, p] of adminRoutes) { const r = await request(m, p, A, {}); if (!refused(r)) opened.push(`${m} ${p} → ${r.status}`); }
@@ -216,6 +218,13 @@ async function exercise(F, query, label) {
     const up = await request('POST', docQs(F.p1, 'FX-X'), u[who].token, undefined, { raw: pdf, contentType: 'application/octet-stream' });
     if (!refused(up)) leaks.push(`upload → ${up.status}`);
     if (!leaks.length) ok(`E2 ${who} reaches none of the six writes`); else bad(`E2 ${who}: ${leaks.join('; ')}`);
+  }
+  {
+    const leaks = [];
+    for (const who of ['sales', 'partner', 'nogrant']) for (const [m, p] of [['GET', '/api/estatenex/discovery-status'], ['POST', `/api/estatenex/research-tasks/${F.t1}/revalidate`], ['GET', '/api/estatenex/work-queue']]) {
+      const r = await request(m, p, u[who].token, {}); if (!refused(r)) leaks.push(`${who} ${m} ${p} → ${r.status}`);
+    }
+    if (!leaks.length) ok('E2b no other role or company reaches discovery status, Revalidate or the work queue'); else bad(`E2b ${leaks.join('; ')}`);
   }
   expect('E3 an administrator assigns an unassigned property to the associate', await request('POST', '/api/estatenex/research-tasks', u.admin.token,
     { property_id: F.p2, task_type: 'verify_owner', title: 'FX assigned by admin', assigned_to: u.assoc.id }), 200);

@@ -215,6 +215,47 @@ async function main() {
     const blockedOpen = D.partitionQueue([{ id: 1, property_id: pListing, status: 'open', due_on: addDays(TODAY, 8) }], new Map([[Number(pListing), { credible: true, reasons: [] }]]), { today: TODAY });
     check(blockedOpen.active.length === 1, 'D10d the same task open instead of blocked is active: the blocked rule is what parked it');
 
+    // ── X independent cross-checks (release acceptance, 30 Dec 2026) ─────
+    console.log('\n── X cross-checks: replay, every non-live status, deal and holding work');
+    const replay = await asActor(user, (q) => D.openObservationTasks(q, { runId: r4.run_id, today: TODAY, by: user, assignTo: user }));
+    check(replay.created.length === 0 && replay.duplicates_skipped.map(Number).includes(Number(pStale)),
+      'X1 replaying task creation for an already-processed import creates nothing', replay);
+    const statusCsv = head
+      + `${S(921)},${TODAY},921 Fixture Way,Zion,60099,FX000921,${SALE_DAY},,sold\n`
+      + `${S(922)},${TODAY},922 Fixture Way,Zion,60099,FX000922,${SALE_DAY},,sold_to_plaintiff\n`
+      + `${S(923)},${TODAY},923 Fixture Way,Zion,60099,FX000923,${SALE_DAY},,unknown\n`
+      + `${S(924)},${TODAY},924 Fixture Way,Zion,60099,FX000924,${SALE_DAY},,postponed\n`;
+    const rx = await asActor(user, async (q) => { const r = await imports.importAuctionCsv(q, { sourceKey: 'il_lake_sheriff_sales', csvText: statusCsv, filename: 'fixture-statuses.csv', importedBy: user });
+      r.tasks = await D.openObservationTasks(q, { runId: r.run_id, today: TODAY, by: user, assignTo: user }); return r; });
+    const xr = rx.tasks.not_credible.map((x) => x.reasons.join(' ')).join(' | ');
+    check(rx.tasks.created.length === 1 && rx.tasks.not_credible.length === 3 && /sale is sold\b/.test(xr) && /sold_to_plaintiff/.test(xr) && /sale is unknown/.test(xr),
+      'X2 sold, sold-to-plaintiff and unknown sales are never tasked; a postponed sale is', rx.tasks);
+    const lstat = lhead + ['pending', 'withdrawn', 'expired', 'unknown', 'sold'].map((st, i) => `${H(30 + i)},${TODAY},gse,${930 + i} Fixture Avenue,Waukegan,Lake,"90,000",${st},Fixture Broker,(000) 555-0101`).join('\n') + '\n';
+    const rl = await asActor(user, async (q) => { const r = await imports.importListingCsv(q, { sourceKey: 'us_fannie_homepath', csvText: lstat, filename: 'fixture-listing-statuses.csv', importedBy: user });
+      r.tasks = await D.openObservationTasks(q, { runId: r.run_id, today: TODAY, by: user, assignTo: user }); return r; });
+    check(rl.tasks.created.length === 0 && rl.tasks.not_credible.length === 5 && rl.tasks.not_credible.every((x) => /listing is (pending|withdrawn|expired|unknown|sold)/.test(x.reasons.join(' '))),
+      'X3 pending, withdrawn, expired, unknown and sold listings are never tasked', rl.tasks);
+    // Holdings: an active holding is past discovery; a disposed one is not.
+    const ent = (await raw(`INSERT INTO estatenex_legal_entities (legal_name, entity_type, formation_state, created_by) VALUES ('FIXTURE HOLDCO LLC','llc','IL',$1) RETURNING id`, [user])).rows[0].id;
+    const newProp = async (addr) => (await raw(`INSERT INTO estatenex_properties (state, county, municipality, normalized_address, identity_status) VALUES ('IL','Lake','ZION',$1,'provisional') RETURNING id`, [addr])).rows[0].id;
+    const pHeld = await newProp('997 FIXTURE HELD RD, ZION, IL'); const pSold = await newProp('996 FIXTURE SOLD RD, ZION, IL'); const pDealGone = await newProp('995 FIXTURE REJECTED RD, ZION, IL');
+    await raw(`INSERT INTO estatenex_property_holdings (property_id, entity_id, acquired_on) VALUES ($1,$2,$3::date - 30)`, [pHeld, ent, TODAY]);
+    await raw(`INSERT INTO estatenex_property_holdings (property_id, entity_id, acquired_on, disposed_on) VALUES ($1,$2,$3::date - 60,$3::date - 5)`, [pSold, ent, TODAY]);
+    await asActor(user, async (q) => { const d = (await q(`INSERT INTO estatenex_deals (property_id, strategy, jurisdiction, created_by) VALUES ($1,'fix_and_flip','IL',$2) RETURNING id`, [pDealGone, user])).rows[0].id;
+      await q(`UPDATE estatenex_deals SET stage='rejected', transition_reason='fixture: rejected' WHERE id=$1`, [d]); });
+    const hv = await D.liveStatus(raw, [pHeld, pSold, pDealGone], { today: TODAY });
+    check(hv.get(Number(pHeld)).credible && hv.get(Number(pHeld)).channel === 'holding' && !hv.get(Number(pSold)).credible && !hv.get(Number(pDealGone)).credible,
+      'X4 an active holding is exempt; a disposed holding and a rejected deal are not', Object.fromEntries([...hv].map(([k, v]) => [k, [v.credible, v.channel]])));
+    const dealRow = (await raw(`SELECT id FROM estatenex_deals WHERE property_id=$1`, [pInDeal])).rows[0].id;
+    const tMilestone = await asActor(user, async (q) => (await q(`INSERT INTO estatenex_research_tasks (property_id, deal_id, task_type, title, due_on, created_by, assigned_to)
+                                                    VALUES ($1,$2,'milestone_inspection','FIXTURE overdue milestone',$3::date - 9,$4,$4) RETURNING id`, [pStale, dealRow, TODAY, user])).rows[0].id);
+    const wqX = await ops.workQueue(raw, { userId: user, admin: true, today: TODAY });
+    check(ids(wqX.mine).includes(Number(tMilestone)), 'X5 an overdue deal milestone stays in the active queue (the deal workflow owns it)', (wqX.parked.find((t) => Number(t.id) === Number(tMilestone)) || {}).parked_because);
+    const other = (await raw(`INSERT INTO users (id, name, email, role, password_hash) VALUES ('fx-other-user','Fixture Other','fx-other@example.invalid','estatenex_team','x') RETURNING id`)).rows[0].id;
+    const wqOther = await ops.workQueue(raw, { userId: other, admin: false, today: TODAY });
+    check(wqOther.open_total === 0 && wqOther.mine.length === 0 && wqOther.parked.length === 0 && wqOther.review.length === 0,
+      'X6 another user sees none of these tasks, active or parked, and no review queue', { open_total: wqOther.open_total });
+
     // The scheduled discovery switch: nothing in this check enabled a source or started a collection run.
     check(await n(`SELECT COUNT(*)::int n FROM estatenex_collection_runs WHERE trigger <> 'import'`) === 0, 'D10e no scheduled or manual collection run was started; only imports');
   } finally {
