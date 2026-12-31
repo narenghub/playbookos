@@ -1026,6 +1026,8 @@ pf_step "EstateNex screens render and their controls work, by role" node scripts
 pf_step "EstateNex operations: renovation, ledger, resale, judicial sale and profit reconciliation" node scripts/check-estatenex-operations-db.js
 # Founder P0 (30 Dec 2026): discovery is not enrichment; only fresh, credible work is active; nothing parked is deleted.
 pf_step "EstateNex discovery: per-source status, fresh-import tasks, honest active queue, revalidation" node scripts/check-estatenex-discovery-db.js
+# Founder directive 31 Dec 2026: a verified inquiry reaches the PlayNexa One approval queue as a draft; approval sends nothing.
+pf_step "EstateNex handoff: verified inquiry to an approval-gated draft, idempotent, nothing sent" node scripts/check-estatenex-handoff-db.js
 
 # ── FOUR GATES THAT PASSED BY HAND AND RAN IN NOTHING ────────────────────────
 #
