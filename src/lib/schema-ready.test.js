@@ -39,11 +39,26 @@ function fakeQuery({ missingTable = null, missingColumn = null, constraintDef = 
     // pre-existing column test caught immediately.
     if (/SELECT EXISTS/.test(sql)) return { rows: [{ present: rowPresent }] };
     if (/pg_get_constraintdef/.test(sql)) {
-      if (constraintDef === undefined) {
-        // The migrated shape.
-        return { rows: [{ def: "CHECK (direction = ANY (ARRAY['inbound'::text, 'outbound'::text, 'outbound_pending'::text]))" }] };
+      // ANSWERED PER CONSTRAINT. This fake returned ONE definition for every probe, which was
+      // right when REQUIRED_CHECK_VALUES held a single entry and wrong the moment it held more:
+      // the commercial constraints were being answered with the `direction` clause, which of
+      // course does not admit their values. `constraintDef` still overrides the DIRECTION
+      // constraint only, so the tests that drive an unwidened or absent one are unchanged.
+      const name = params[1];
+      if (name === 'inquiry_messages_direction_check') {
+        if (constraintDef === undefined) {
+          // The migrated shape.
+          return { rows: [{ def: "CHECK (direction = ANY (ARRAY['inbound'::text, 'outbound'::text, 'outbound_pending'::text]))" }] };
+        }
+        return { rows: constraintDef === null ? [] : [{ def: constraintDef }] };
       }
-      return { rows: constraintDef === null ? [] : [{ def: constraintDef }] };
+      if (name === 'suppliers_provenance_check') {
+        return { rows: [{ def: "CHECK (provenance = ANY (ARRAY['unverified'::text, 'seed'::text, 'verified_correspondence'::text, 'verified_contract'::text]))" }] };
+      }
+      if (name === 'rfq_responses_price_basis_check') {
+        return { rows: [{ def: "CHECK (price_basis IS NULL OR (price_basis = ANY (ARRAY['per_g'::text, 'per_kg'::text, 'per_pack'::text, 'per_unit'::text])))" }] };
+      }
+      return { rows: [] };
     }
     throw new Error(`unexpected probe: ${sql.slice(0, 60)}`);
   };

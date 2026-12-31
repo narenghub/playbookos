@@ -201,6 +201,28 @@ const REQUIRED_COLUMNS = Object.freeze([
   // storefront enquiry would 500. The storefront retries a 500, so nothing is lost, but nothing
   // arrives either.
   ['inquiries', 'external_ref'],
+  // suppliers.provenance* and rfq_responses quote columns — registered here for the reason this
+  // file states two notes above: "a column the application cannot run without belongs here whatever
+  // its age". POST /procurement/suppliers/:id/provenance sets all four provenance columns in ONE
+  // UPDATE, and POST /procurement/rfqs/:id/responses sets the seven quote columns in another, so a
+  // single missing column 500s the whole route. Deploy that code against an unmigrated schema and
+  // the server starts, answers /health 200 with db: connected, and every supplier vouch and every
+  // quote capture fails — the 2026-09-30 shape exactly.
+  //
+  // It also makes release-migrate.js --compatibility-only FAIL for a build that carries these
+  // columns against a database that does not, which is what that flag is for: without the entries
+  // it would record a compatibility clearance for a schema that cannot serve the build.
+  ['suppliers', 'provenance'],
+  ['suppliers', 'provenance_evidence'],
+  ['suppliers', 'provenance_set_by'],
+  ['suppliers', 'provenance_set_at'],
+  ['rfq_responses', 'price_amount_minor'],
+  ['rfq_responses', 'price_currency'],
+  ['rfq_responses', 'price_basis'],
+  ['rfq_responses', 'price_pack_size'],
+  ['rfq_responses', 'incoterm'],
+  ['rfq_responses', 'quote_valid_until'],
+  ['rfq_responses', 'quote_evidence'],
 ]);
 
 // ── A CHECK CONSTRAINT IS THE THIRD WAY A MIGRATION APPLIES ONLY PARTLY ─────
@@ -217,6 +239,13 @@ const REQUIRED_COLUMNS = Object.freeze([
 // exactly as broken as a missing one.
 const REQUIRED_CHECK_VALUES = Object.freeze([
   ['inquiry_messages', 'inquiry_messages_direction_check', 'outbound_pending'],
+  // The same argument as the note above, for the two constraints the commercial routes depend on.
+  // A constraint of the right NAME that forbids the value is exactly as broken as a missing one:
+  // recordSupplierProvenance writes 'verified_correspondence' and the quote capture writes 'per_g',
+  // and against an unwidened constraint both are refused by the database while the route reports a
+  // 500 that reads like a bug in the caller. Asserted by DEFINITION, not existence.
+  ['suppliers', 'suppliers_provenance_check', 'verified_correspondence'],
+  ['rfq_responses', 'rfq_responses_price_basis_check', 'per_g'],
 ]);
 
 // ── AND A TRIGGER IS THE FOURTH ─────────────────────────────────────────────
