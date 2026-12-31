@@ -356,6 +356,22 @@ pf_step "a product sends only as its own identity, and no agent reads the privat
 # checkStopped at all, so `adminOnly` was its only gate and a hold did not reach it.
 pf_step "paid discovery is stop-aware before it spends" \
   node scripts/check-prospecting-stop-aware-db.js
+# The commissioned external senders declare their product, so the registry binds them. The gate
+# check is OPT-IN by parameter and this does NOT claim global enforcement — it asserts that the two
+# paths which speak to buyers and suppliers are bound, and --self-test proves the scan can see a
+# violation rather than having stopped matching.
+pf_step "the commissioned senders are bound to their product" \
+  node scripts/check-commissioned-sender-binding.js
+pf_step "  and that scan can see a violation" \
+  node scripts/check-commissioned-sender-binding.js --self-test
+# authorization_withdrawn: the four branches that fire when authorization changes BETWEEN the claim
+# and the report. synthetic_only appears in seven existing worker checks; these branches in none.
+pf_step "authorization withdrawn mid-lease refuses the report" \
+  node scripts/check-worker-synthetic-withdrawal-db.js
+# Working the existing prime pool needs no Places call. Linkabl's polarity is inverted, and getting
+# it backwards would produce a worklist of precisely the wrong firms.
+pf_step "the prime pool selects read-only, with no discovery" \
+  node scripts/check-prime-prospect-selection-db.js
 # The LEGACY weekly RFQ cron — the one that sends real supplier email with no approval boundary.
 # It resolved its sender with `... AND is_active=1` and a hardcoded fallback to a named human, so
 # DEACTIVATING a departed director SELECTED him. The mailer is a spy here, so "never called" is

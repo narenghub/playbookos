@@ -156,6 +156,16 @@ const EXEMPT = new Set([
   // company's — company scoping holding, reached by moving the membership rather than by writing a
   // predicate. It never runs against production.
   path.join('scripts', 'check-readiness-hold-reporting-db.js'),
+  // Third of the same category, and the narrowest. fk_worker_tasks_objective_company is MATCH FULL
+  // with a COMPOSITE target, so a worker task naming a company must name an objective belonging to
+  // that company — and a restricted worker cannot claim a company-less task at all, because
+  // `NULL IN (SELECT ...)` is never true. So the synthetic-only diagnostic REQUIRES a synthetic
+  // company with an objective on it, and activating one through the accessor needs a context that
+  // needs a run on an active objective: the same circle. Only the objective rows are INSERTed, into
+  // a DISPOSABLE cluster; the tasks themselves go through the real LEASES.enqueueTask. Fixture, not
+  // subject: this file asserts the four authorization_withdrawn branches, which no existing worker
+  // check covers.
+  path.join('scripts', 'check-worker-synthetic-withdrawal-db.js'),
   path.join('src', 'lib', 'office', 'scope.js'),
   path.join('src', 'lib', 'office', 'schema.js'),
   path.join('scripts', 'check-office-scope-discipline.js'),

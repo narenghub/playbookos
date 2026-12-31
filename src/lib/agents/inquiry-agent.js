@@ -591,6 +591,12 @@ async function sendApprovedBuyerEmail({ approvalId, releasedBy, currentCommercia
     ...(m.cc ? { cc: m.cc } : {}),
     workflow: 'legacy-inquiry-buyer-email', agent: AGENT,
     approvalId, expectedDigest: rel.expectedDigest,
+    // Binds this send to Abiozen's registered sender identities. `m.from` is
+    // SALES_FROM, which must resolve to sales@abiozen.com; declaring the product
+    // means the gate refuses it if it ever resolves to anything else — including
+    // an Adifice address, which would sign a buyer quotation for the wrong legal
+    // entity. See src/lib/products/mailboxes.js.
+    product: 'abiozen',
   });
 
   if (!r.ok) {

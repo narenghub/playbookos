@@ -185,3 +185,59 @@ test('the registry cannot be widened at runtime', () => {
   assert.strictEqual(MB.senderAllowed({ product: 'linkabl', from: 'sales@abiozen.com' }).allowed, false);
   assert.ok(Object.isFrozen(MB.REGISTRY.linkabl.senders), 'nested senders must be frozen, not just the top level');
 });
+
+// ──────────────────────────── the domain rule, and the live path it protects
+
+test('a colleague on the product\'s own domain is permitted, and reported as a domain match', () => {
+  // THE LIVE PATH THIS PROTECTS: the supplier-RFQ signatory comes from whoever
+  // holds procurement_director in Team Management (procurement-agent getSignatory),
+  // so it is dynamic staff data this registry cannot enumerate. Refusing an
+  // unlisted colleague would stop legitimate RFQs the moment somebody changed
+  // that role — a regression dressed as a safety control.
+  const r = MB.senderAllowed({ product: 'abiozen', from: 'Vinitha <vinitha@abiozen.com>' });
+  assert.strictEqual(r.allowed, true);
+  assert.strictEqual(r.match, 'domain');
+  assert.strictEqual(r.role, null);
+});
+
+test('a named role address is reported as a ROLE match, distinguishable from any colleague', () => {
+  const r = MB.senderAllowed({ product: 'abiozen', from: 'palash@abiozen.com' });
+  assert.strictEqual(r.match, 'role');
+  assert.strictEqual(r.role, 'procurement');
+});
+
+test('the domain rule does NOT cross the entity boundary', () => {
+  // The whole point. A colleague address is fine; another entity's domain is not,
+  // whoever is on it.
+  const r = MB.senderAllowed({ product: 'abiozen', from: 'someone@adificetechnologies.com' });
+  assert.strictEqual(r.allowed, false);
+  assert.strictEqual(r.ownedBy, 'linkabl');
+
+  const r2 = MB.senderAllowed({ product: 'linkabl', from: 'someone@abiozen.com' });
+  assert.strictEqual(r2.allowed, false);
+  assert.strictEqual(r2.ownedBy, 'abiozen');
+});
+
+test('a subdomain is not the domain', () => {
+  assert.strictEqual(
+    MB.senderAllowed({ product: 'abiozen', from: 'x@mail.abiozen.com' }).allowed, false);
+  assert.strictEqual(
+    MB.senderAllowed({ product: 'abiozen', from: 'x@abiozen.com.evil.test' }).allowed, false);
+});
+
+test('productForDomain maps a domain to its legal entity', () => {
+  assert.strictEqual(MB.productForDomain('abiozen.com'), 'abiozen');
+  assert.strictEqual(MB.productForDomain('ADIFICETECHNOLOGIES.COM'), 'linkabl');
+  assert.strictEqual(MB.productForDomain('gmail.com'), null);
+});
+
+test('the two real entrypoint from-lines both resolve', () => {
+  // inquiry-agent SALES_FROM and the shape procurement-agent builds.
+  const buyer = MB.senderAllowed({ product: 'abiozen', from: 'Abiozen Sales <sales@abiozen.com>' });
+  assert.strictEqual(buyer.allowed, true);
+  assert.strictEqual(buyer.role, 'buyer');
+
+  const rfq = MB.senderAllowed({ product: 'abiozen', from: 'Palash Das <palash@abiozen.com>' });
+  assert.strictEqual(rfq.allowed, true);
+  assert.strictEqual(rfq.role, 'procurement');
+});

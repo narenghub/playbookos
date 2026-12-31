@@ -521,8 +521,13 @@ async function sendRFQEmails(rfqIds, dryRun = false) {
       // is an external send on a pre-kernel path, and `workflow:legacy-supplier-rfq-email` can now
       // stop it alone. The fail-closed signatory guard above is the primary control; this is the
       // operator's handle on the workflow itself.
+      // `product` binds the sender: fromLine must resolve to a registered Abiozen
+      // identity (palash@abiozen.com for procurement), and the gate refuses the
+      // send if it does not. A supplier receiving an Abiozen RFQ from another
+      // company's domain is the failure mailer.js already describes in prose;
+      // this is the part that enforces it.
       const ok = await sendEmail({ to: s.contact_email, subject, html, from: fromLine,
-        replyTo: sig.email,
+        replyTo: sig.email, product: 'abiozen',
         workflow: 'legacy-supplier-rfq-email', agent: 'procurement-agent' });
       if (!ok) {
         await rfqClaim.markFailed(query, claimId, 'send refused by the mail provider');

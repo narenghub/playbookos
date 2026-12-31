@@ -29,6 +29,21 @@ const REGISTRY = Object.freeze({
   abiozen: Object.freeze({
     legalEntity: 'Abiozen LLC',
     platform: 'Abiozen Scientific',
+    // THE HARD BOUNDARY IS THE DOMAIN, because the domain is the legal entity.
+    //
+    // The role addresses below are the KNOWN identities. They are not the whole
+    // set, and enforcing only them would break a live path: the supplier-RFQ
+    // signatory is resolved from whoever holds procurement_director in Team
+    // Management (procurement-agent.js getSignatory), so it is dynamic staff
+    // data this registry cannot enumerate. Refusing an unlisted colleague would
+    // stop legitimate RFQs the moment somebody changed that role.
+    //
+    // So: an address on the product's own domain is PERMITTED and reported as a
+    // domain match; a listed role address is permitted and reported as a role
+    // match; anything else — above all another product's domain — is REFUSED.
+    // That closes the cross-entity hole, which is the one that matters, without
+    // pretending to enumerate the company's staff.
+    domains: Object.freeze(['abiozen.com']),
     // Role → the single address that role speaks as.
     senders: Object.freeze({
       buyer: 'sales@abiozen.com',          // inquiry replies, quotations
@@ -43,6 +58,7 @@ const REGISTRY = Object.freeze({
   linkabl: Object.freeze({
     legalEntity: 'Adifice Technologies',
     platform: 'Linkabl.ai',
+    domains: Object.freeze(['adificetechnologies.com']),
     senders: Object.freeze({
       commercial: 'naren@adificetechnologies.com',
     }),
@@ -71,6 +87,16 @@ function senderOwners() {
     for (const addr of Object.values(cfg.senders)) out.set(addr, product);
   }
   return out;
+}
+
+/** Which product owns this domain, or null. The domain IS the legal entity. */
+function productForDomain(domain) {
+  if (!domain) return null;
+  const d = String(domain).trim().toLowerCase();
+  for (const [product, cfg] of Object.entries(REGISTRY)) {
+    if ((cfg.domains || []).includes(d)) return product;
+  }
+  return null;
 }
 
 /** Which product owns this sender address, or null. */
@@ -106,12 +132,23 @@ function senderAllowed({ product, from } = {}) {
   const permitted = Object.values(cfg.senders);
   if (permitted.includes(addr)) {
     const role = Object.keys(cfg.senders).find((r) => cfg.senders[r] === addr);
-    return { allowed: true, product, address: addr, role, legalEntity: cfg.legalEntity };
+    return { allowed: true, match: 'role', product, address: addr, role,
+      legalEntity: cfg.legalEntity };
   }
 
-  // Name the product that DOES own it. "Not permitted" sends an operator
-  // hunting; "that address belongs to abiozen" ends the question.
-  const owner = productForSender(addr);
+  // A colleague on the product's own domain. Permitted, and REPORTED AS SUCH —
+  // the verdict distinguishes this from a named role so a caller or an audit can
+  // tell "the procurement director signed" from "somebody at the company did".
+  const domain = addr.slice(addr.lastIndexOf('@') + 1);
+  if ((cfg.domains || []).includes(domain)) {
+    return { allowed: true, match: 'domain', product, address: addr, role: null,
+      legalEntity: cfg.legalEntity, domain };
+  }
+
+  // Name the product that DOES own it — by role address or by domain. "Not
+  // permitted" sends an operator hunting; "that address belongs to abiozen"
+  // ends the question.
+  const owner = productForSender(addr) || productForDomain(domain);
   return {
     allowed: false,
     reason: owner ? 'sender_belongs_to_another_product' : 'sender_not_registered',
@@ -119,6 +156,7 @@ function senderAllowed({ product, from } = {}) {
     address: addr,
     ownedBy: owner,
     permitted,
+    permittedDomains: cfg.domains || [],
   };
 }
 
@@ -159,6 +197,6 @@ function senderFor(product, role) {
 
 module.exports = {
   REGISTRY, PRODUCTS, LEGAL_ENTITY,
-  addressOf, productForSender, isPrivateInbox,
+  addressOf, productForSender, productForDomain, isPrivateInbox,
   senderAllowed, ingestionAllowed, senderFor,
 };
