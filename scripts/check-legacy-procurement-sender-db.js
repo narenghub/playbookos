@@ -100,7 +100,13 @@ process.env.MAIL_FROM = process.env.MAIL_FROM || 'Fixture <fixture@example.inval
 // scripts/buyer-email-boundary.test.js and scripts/check-legacy-email-containment-db.js, and
 // nothing here asserts anything about approvals. The domains are .invalid, so this setting can
 // never mean anything in production.
-process.env.COMPANY_EMAIL_DOMAINS = 'supplier.invalid,abiozen.invalid,example.invalid';
+// abiozen.com is admitted because the AUTHORIZED principal below now signs from it. The
+// product/sender binding added to procurement-agent.js (products/mailboxes.js) requires the From to
+// be a registered Abiozen identity, and `abiozen.invalid` is not one — correctly, since a reserved
+// TLD is not this company. The DEPARTED and INACTIVE directors deliberately stay on
+// abiozen.invalid: they are refused before any send, so they never reach the sender check, and
+// leaving them there proves those refusals still fire on an unregistered address.
+process.env.COMPANY_EMAIL_DOMAINS = 'supplier.invalid,abiozen.invalid,abiozen.com,example.invalid';
 
 // ── THE PROVIDER AND MAILER ARE BOTH STUBBED ───────────────────────────────
 // The AI returns a body; the mailer records calls and sends nothing. A real send from this check
@@ -262,15 +268,15 @@ globalThis.fetch = async (u, opts) => {
     note('with an AUTHORIZED company principal the cron sends, and the identity is resolved live');
     {
       await q(`INSERT INTO users (id,email,name,role,is_active)
-               VALUES ('u-principal','principal@abiozen.invalid','A Principal','super_admin',1)
+               VALUES ('u-principal','principal@abiozen.com','A Principal','super_admin',1)
                ON CONFLICT (id) DO UPDATE SET is_active=1`);
       await q(`INSERT INTO company_signatories
                  (id, company_id, user_id, signature_name, signature_title, signature_email,
                   authorized_email_domain, authorized_by)
                VALUES ('csig-legacy',
                        (SELECT id FROM companies WHERE slug='abiozen'),
-                       'u-principal','A Principal','Director','principal@abiozen.invalid',
-                       'abiozen.invalid','legacy-sender-check')
+                       'u-principal','A Principal','Director','principal@abiozen.com',
+                       'abiozen.com','legacy-sender-check')
                ON CONFLICT (id) DO NOTHING`);
       await q(`DELETE FROM supplier_outreach_log`);
       sent.length = 0;
@@ -280,10 +286,10 @@ globalThis.fetch = async (u, opts) => {
       if (sent.length >= 1) {
         ok(`it sends with an authorized principal (${sent.length} message(s))`);
         const m = sent[0];
-        if (/A Principal <principal@abiozen\.invalid>/.test(m.from || '')) {
+        if (/A Principal <principal@abiozen\.com>/.test(m.from || '')) {
           ok('and the From is the AUTHORIZED signature, not a constant and not a role holder');
         } else bad('the From is not the authorized signatory', String(m.from));
-        if (m.reply_to === 'principal@abiozen.invalid') ok('and the Reply-To reaches them');
+        if (m.reply_to === 'principal@abiozen.com') ok('and the Reply-To reaches them');
         else bad('the Reply-To is not the authorized signatory', String(m.reply_to));
         if (!/palash/i.test(JSON.stringify(m))) ok('and nothing in the message names the departed director');
         else bad('the departed director appears in the sent message');
