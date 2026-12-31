@@ -29,6 +29,7 @@ const comps = require('../lib/estatenex/comps');
 const { politeClient } = require('../lib/estatenex/http');
 const lakeSheriff = require('../lib/estatenex/connectors/lake-sheriff');
 const discovery = require('../lib/estatenex/discovery');
+const handoff = require('../lib/estatenex/handoff');
 const lakeParcels = require('../lib/estatenex/connectors/lake-parcels');
 const schema = require('../lib/estatenex/schema');
 const early = require('../lib/estatenex/early-acquisition');
@@ -383,7 +384,11 @@ router.post('/estatenex/imports/auctions', ...gate, async (req, res) => {
     // Reconcile the observation, then open one actionable task per newly CREDIBLE property (deduplicated).
     res.json(await asActor(req, async (q) => {
       const r = await imports.importAuctionCsv(q, { sourceKey, csvText: String(csv), filename, importedBy: String(req.user.id) });
-      if (!r.duplicate && r.run_id) r.tasks = await discovery.openObservationTasks(q, { runId: r.run_id, today: chicagoToday(), by: String(req.user.id), assignTo: String(req.user.id) });
+      if (!r.duplicate && r.run_id) {
+        r.tasks = await discovery.openObservationTasks(q, { runId: r.run_id, today: chicagoToday(), by: String(req.user.id), assignTo: String(req.user.id) });
+        // Hand each new task to the PlayNexa One approval queue as a draft-only inquiry (nothing is sent).
+        r.handoff = await handoff.queueInquiryHandoffs(q, { today: chicagoToday(), tasks: r.tasks.created.map((t) => ({ ...t, assigned_to: String(req.user.id) })) });
+      }
       return r;
     }));
   } catch (e) { res.status(400).json({ error: e.message }); }
@@ -422,7 +427,11 @@ router.post('/estatenex/imports/listings', ...gate, async (req, res) => {
     if (String(csv).length > 2000000) return res.status(413).json({ error: 'file too large (2 MB limit)' });
     res.json(await asActor(req, async (q) => {
       const r = await imports.importListingCsv(q, { sourceKey, csvText: String(csv), filename, importedBy: String(req.user.id) });
-      if (!r.duplicate && r.run_id) r.tasks = await discovery.openObservationTasks(q, { runId: r.run_id, today: chicagoToday(), by: String(req.user.id), assignTo: String(req.user.id) });
+      if (!r.duplicate && r.run_id) {
+        r.tasks = await discovery.openObservationTasks(q, { runId: r.run_id, today: chicagoToday(), by: String(req.user.id), assignTo: String(req.user.id) });
+        // Hand each new task to the PlayNexa One approval queue as a draft-only inquiry (nothing is sent).
+        r.handoff = await handoff.queueInquiryHandoffs(q, { today: chicagoToday(), tasks: r.tasks.created.map((t) => ({ ...t, assigned_to: String(req.user.id) })) });
+      }
       return r;
     }));
   } catch (e) { res.status(400).json({ error: e.message }); }
