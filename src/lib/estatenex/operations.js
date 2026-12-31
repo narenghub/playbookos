@@ -160,15 +160,22 @@ async function reviewTask(q, taskId, { decision, note, by }) {
       outcome_note = CASE WHEN $5 THEN $6 ELSE outcome_note END WHERE id = $1 RETURNING *`,
   [taskId, done ? 'approved' : 'returned', by, note ? String(note).slice(0, 1000) : null, done, outcome ? outcome.slice(0, 2000) : null])).rows[0]);
 }
-async function workQueue(q, { userId, admin }) {
-  const mine = (await q(`SELECT t.id, t.property_id, t.deal_id, t.task_type, t.title, t.status, t.due_on, t.review_status, t.review_note, p.normalized_address
+// `mine` is the ACTIVE queue: open tasks whose property is still a credible live opportunity, not overdue
+// and not blocked (discovery.partitionQueue). Everything else is in `parked`, grouped with its reasons.
+// Nothing is deleted or marked done; a parked task returns only through discovery.revalidateTask.
+async function workQueue(q, { userId, admin, today = null }) {
+  const discovery = require('./discovery');
+  const day = today || new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+  const open = (await q(`SELECT t.id, t.property_id, t.deal_id, t.task_type, t.title, t.status, t.due_on, t.review_status, t.review_note, p.normalized_address
                            FROM estatenex_research_tasks t JOIN estatenex_properties p ON p.id = t.property_id
                           WHERE t.assigned_to = $1 AND t.status IN ('open','in_progress','blocked') ORDER BY t.due_on NULLS LAST, t.id`, [userId])).rows;
+  const live = await discovery.liveStatus(q, open.map((t) => t.property_id), { today: day });
+  const { active: mine, parked } = discovery.partitionQueue(open, live, { today: day });
   const review = admin ? (await q(`SELECT t.id, t.property_id, t.deal_id, t.task_type, t.title, t.submitted_by, t.submitted_at, t.submission_note, t.evidence_document_id,
                                           u.name AS submitted_name, p.normalized_address
                                      FROM estatenex_research_tasks t JOIN estatenex_properties p ON p.id = t.property_id LEFT JOIN users u ON u.id = t.submitted_by
                                     WHERE t.review_status = 'submitted' ORDER BY t.submitted_at`)).rows : [];
-  return { mine, review };
+  return { as_of: day, mine, parked, open_total: open.length, review };
 }
 async function researchMetrics(q) {
   const people = (await q(`SELECT t.assigned_to AS user_id, u.name,

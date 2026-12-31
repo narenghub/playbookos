@@ -108,7 +108,7 @@ async function enCommandPage() {
     : '<p class="sn-empty">Nobody holds EstateNex yet. A super admin grants it from Team Management.</p>';
 
   c.innerHTML = '<div class="sn">' + header
-    + '<div id="en-top"></div><div id="en-queue"></div><div id="en-portfolio"></div><div id="en-pipeline"></div>'
+    + '<div id="en-discovery"></div><div id="en-top"></div><div id="en-queue"></div><div id="en-portfolio"></div><div id="en-pipeline"></div>'
     + enPanel('Property intelligence — measured', measured, 'counts of stored records')
     + enPanel('Operating workflow', workflow)
     // Collapsed by default: hover (or click, on touch screens) shows the full lifecycle.
@@ -123,7 +123,7 @@ async function enCommandPage() {
     + enPanel('Team', teamBody, team.length + ' with access')
     + '</div>';
   // The top-candidates read is the heaviest; start it only after the other panels have rendered.
-  Promise.allSettled([enLoadPipeline(), enLoadQueue(), enLoadPortfolio()]).then(() => enLoadTop());
+  Promise.allSettled([enLoadPipeline(), enLoadQueue(), enLoadPortfolio(), enLoadDiscoveryLine()]).then(() => enLoadTop());
 }
 
 /* ── FIND PROPERTIES: search, filters and a sortable table ─────────────── */
@@ -762,11 +762,66 @@ window.enDecide = async function enDecide(id, decision) {
   enLoadFounderQueue();
 };
 
+/* ── DISCOVERY STATUS (30 Dec 2026): discovery is not enrichment ──────── */
+// A run that enriches known parcels is not discovery. This panel says, per source, whether it can find
+// NEW opportunities, how it runs, why it does not run on the schedule, and how stale its last live
+// observation is. Read-only: nothing here starts a run or enables a source.
+const EN_MODE = { scheduled: ['s-signed', 'scheduled'], manual_import: ['s-proposal_sent', 'manual import'], blocked: ['s-lost', 'blocked'], not_running: ['s-new', 'not running'] };
+function enDiscoveryPanel(d) {
+  const roleRank = { discovery: 0, enrichment: 1, context: 2 };
+  const rows = (d.sources || []).slice().sort((a, b) => (roleRank[a.role] - roleRank[b.role]) || a.key.localeCompare(b.key)).map(s => {
+    const m = EN_MODE[s.mode] || ['s-new', s.mode];
+    const lr = s.last_run;
+    return '<tr><td>' + enEsc(s.name || s.key) + '<span class="sn-sub2">' + enEsc(s.key) + '</span></td>'
+      + '<td>' + enEsc(s.role) + '</td><td>' + pill(m[0], m[1]) + (s.next_run ? '<span class="sn-sub2">next ' + enWhen(s.next_run) + '</span>' : '') + '</td>'
+      + '<td class="nowrap">' + (s.role === 'discovery' ? (s.last_successful_discovery_on ? enEsc(s.last_successful_discovery_on) + '<span class="sn-sub2">' + s.stale_days + ' day(s) ago</span>' : 'never') : enDash) + '</td>'
+      + '<td class="num">' + (s.role === 'discovery' ? s.fresh_live_records + ' / ' + s.live_records : enDash) + '</td>'
+      + '<td class="sn-fine">' + (lr ? enWhen(lr.started_at) + ' · ' + enEsc(lr.trigger) + ' · ' + enEsc(lr.status) + ' · seen ' + lr.seen + ', new ' + lr.new + ', changed ' + lr.changed + (lr.errors ? ', errors ' + lr.errors : '') : 'no run yet') + '</td>'
+      + '<td class="sn-fine" style="max-width:340px">' + enEsc((s.not_scheduled_because || []).join('; ')) + (s.manual_route ? '<br>manual route: ' + enEsc(s.manual_route.import) : '') + '</td></tr>';
+  }).join('');
+  return enPanel('Discovery status', '<p class="' + (d.discovery_operational ? 'sn-fine' : 'sn-fine is-bad') + '"><strong>' + enEsc(d.headline) + '</strong></p>'
+    + '<p class="sn-fine">Schedule: ' + enEsc(d.schedule ? d.schedule.label : '') + (d.next_scheduled_run ? ' · next ' + enWhen(d.next_scheduled_run) : '')
+    + ' · discovery sources: ' + d.counts.discovery_scheduled + ' scheduled, ' + d.counts.discovery_manual + ' manual import, ' + d.counts.discovery_blocked + ' blocked · enrichment scheduled: ' + d.counts.enrichment_scheduled + '</p>'
+    + enMore('Per-source detail (' + (d.sources || []).length + ')', '<div class="sn-table-wrap"><table class="sn-table"><thead><tr><th>Source</th><th>Role</th><th>How it runs</th><th>Last live observation</th><th>Live: fresh / all</th><th>Last run</th><th>Why not scheduled</th></tr></thead><tbody>' + rows + '</tbody></table></div>'),
+    'discovery finds new opportunities; enrichment describes known parcels');
+}
+
+// Version check: the page is served no-store, but a tab opened before a deploy keeps running the code it
+// loaded. The first Command Center visit in this tab records the deployed commit; a later visit that finds
+// another one says so. Nothing is fetched at script load (other products load this file too).
+window._enBootCommit = window._enBootCommit || null;
+async function enVersionNotice() {
+  try {
+    const h = await (await fetch('/health', { cache: 'no-store' })).json();
+    if (!h || !h.commit) return '';
+    if (!window._enBootCommit) { window._enBootCommit = h.commit; return ''; }
+    if (h.commit === window._enBootCommit) return '';
+    return '<p class="sn-fine is-bad" style="margin:0 0 10px"><strong>A newer version is deployed</strong> (' + enEsc(h.commit.slice(0, 7)) + '; this tab is running '
+      + enEsc(window._enBootCommit.slice(0, 7)) + '). <a href="javascript:location.reload()">Reload</a> to use it.</p>';
+  } catch (_) { return ''; }
+}
+
+// One line on the Command Center: is discovery actually running? Administrators only (the endpoint is
+// full-scope); anyone else simply does not see the line.
+async function enLoadDiscoveryLine() {
+  const host = document.getElementById('en-discovery'); if (!host) return;
+  const tok = window._enActiveView;
+  const [got, ver] = await Promise.all([apGet('/estatenex/discovery-status'), enVersionNotice()]);
+  if (!enIsCurrent(tok)) return;
+  if (!got.ok) { host.innerHTML = ver; return; }
+  const d = got.data;
+  host.innerHTML = ver + '<p class="sn-fine' + (d.discovery_operational ? '' : ' is-bad') + '" style="margin:0 0 10px"><strong>Discovery:</strong> ' + enEsc(d.headline)
+    + ' · <a href="javascript:void(0)" onclick="navigate(\'estatenex-runs\')">per-source status →</a></p>';
+}
+window.enLoadDiscoveryLine = enLoadDiscoveryLine;
+
 /* ── COLLECTION HISTORY ───────────────────────────────────────────────── */
 async function enRunsPage() {
   const c = enView();
   c.innerHTML = '<p style="color:#888;padding:20px">Loading collection history…</p>';
-  const got = await apGet('/estatenex/runs');
+  const tok = c._enToken;
+  const [got, ds] = await Promise.all([apGet('/estatenex/runs'), apGet('/estatenex/discovery-status')]);
+  if (!enIsCurrent(tok)) return;
   if (!got.ok) { c.innerHTML = apErrorCard('Collection History', got, "pages['estatenex-runs']()"); return; }
   const RUN = { succeeded: 's-signed', partial: 's-proposal_sent', failed: 's-lost', running: 's-intake', skipped: 's-new' };
   const rows = (got.data.runs || []).map(r => '<tr><td class="nowrap">' + enWhen(r.started_at) + '<span class="sn-sub2">' + enEsc(r.trigger) + (r.started_by_name ? ' · ' + enEsc(r.started_by_name) : '') + '</span></td>'
@@ -775,6 +830,7 @@ async function enRunsPage() {
     + '<td class="num">' + r.http_requests + '</td><td class="num">' + (r.error_count ? '<span class="sn-fine is-bad">' + r.error_count + '</span>' : '0') + '</td>'
     + '<td class="sn-fine" style="max-width:360px">' + enEsc(r.error_summary || '') + (Object.keys(r.missing_fields || {}).length ? '<br>missing: ' + enEsc(JSON.stringify(r.missing_fields)) : '') + '</td></tr>').join('');
   c.innerHTML = '<div class="sn"><div class="sn-head"><div><h2>Collection History</h2><p class="sn-sub">Every collection run and import, with what it found, what changed, what is missing and what failed.</p></div></div>'
+    + (ds.ok ? enDiscoveryPanel(ds.data) : '')
     + (rows ? '<div class="sn-table-wrap"><table class="sn-table"><thead><tr><th>Started</th><th>Source</th><th>Status</th><th>Seen</th><th>New</th><th>Changed</th><th>Removed</th><th>Requests</th><th>Errors</th><th>Notes</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
       : '<p class="sn-empty">No runs yet.</p>') + '</div>';
 }
@@ -1256,7 +1312,7 @@ async function enLoadQueue() {
   const host = document.getElementById('en-queue'); if (!host) return;
   const got = await apGet('/estatenex/work-queue');
   if (!got.ok) { host.innerHTML = apErrorCard('Work queue', got, 'enLoadQueue()'); return; }
-  const { mine, review } = got.data;
+  const { mine, review } = got.data; const parked = got.data.parked || [];
   const mineRows = mine.map(t => '<tr><td>' + enEsc(t.title) + '<span class="sn-sub2">' + enW(t.task_type) + ' · ' + enEsc(t.normalized_address) + '</span>'
     + (t.review_status === 'returned' ? '<span class="sn-sub2 is-bad">returned: ' + enEsc(t.review_note || '') + '</span>' : '') + '</td>'
     + '<td>' + pill(t.review_status === 'submitted' ? 's-proposal_sent' : t.review_status === 'returned' ? 's-lost' : 's-new', t.review_status || t.status) + (t.due_on ? '<span class="sn-sub2">due ' + enEsc(String(t.due_on).slice(0, 10)) + '</span>' : '') + '</td>'
@@ -1265,7 +1321,19 @@ async function enLoadQueue() {
   const reviewRows = review.map(t => '<tr><td>' + enEsc(t.title) + '<span class="sn-sub2">' + enW(t.task_type) + ' · ' + enEsc(t.normalized_address) + '</span></td>'
     + '<td class="sn-fine">by ' + enEsc(t.submitted_name || t.submitted_by) + ' · ' + enWhen(t.submitted_at) + '<br>' + (t.evidence_document_id ? 'document #' + Number(t.evidence_document_id) + ' ' : '') + enEsc(t.submission_note || '') + '</td>'
     + '<td><input id="en-r-note-' + t.id + '" class="sn-input" placeholder="Review note (required to return)"><button class="btn-primary sn-btn-xs" onclick="enReviewTask(' + t.id + ',\'approve\')">Approve</button> <button class="btn-secondary sn-btn-xs" onclick="enReviewTask(' + t.id + ',\'return\')">Return</button><div id="en-r-msg-' + t.id + '"></div></td></tr>').join('');
-  host.innerHTML = enPanel('My work queue', mineRows ? '<table class="sn-table"><tbody>' + mineRows + '</tbody></table>' : '<p class="sn-fine">Nothing assigned to you.</p>', mine.length + ' open')
+  // Parked work: overdue, blocked, or the property is no longer a credible live opportunity. Kept, not deleted,
+  // not marked done; it returns to the queue only after its property is revalidated against a fresh observation.
+  const PARK_GROUP = (w) => /blocked/.test(w) ? 'Blocked' : /overdue/.test(w) ? 'Overdue' : 'Property not currently live or not recently observed';
+  const groups = {}; parked.forEach(t => { const g = PARK_GROUP((t.parked_because || []).join(' ')); (groups[g] = groups[g] || []).push(t); });
+  const parkedHtml = parked.length ? enMore('Needs revalidation (' + parked.length + ') — not shown in the active queue, nothing deleted',
+    Object.keys(groups).map(g => '<p class="sn-strong" style="margin:8px 0 4px">' + enEsc(g) + ' (' + groups[g].length + ')</p><table class="sn-table"><tbody>'
+      + groups[g].map(t => '<tr><td>' + enEsc(t.title) + '<span class="sn-sub2">' + enW(t.task_type) + ' · ' + enEsc(t.normalized_address) + (t.due_on ? ' · due ' + enEsc(String(t.due_on).slice(0, 10)) : '') + '</span>'
+        + '<span class="sn-sub2">' + enEsc((t.parked_because || []).join('; ')) + '</span></td>'
+        + '<td>' + (enIsAdmin() ? '<button class="btn-secondary sn-btn-xs" onclick="enRevalidateTask(' + Number(t.id) + ')">Revalidate</button> ' : '') + '<a href="javascript:void(0)" onclick="enShowPropertyFull(' + Number(t.property_id) + ')">property →</a><div id="en-v-msg-' + Number(t.id) + '"></div></td></tr>').join('')
+      + '</tbody></table>').join('')
+    + '<p class="sn-fine">Revalidate checks the property against its latest source observation. It returns the task only if there is an active listing or a scheduled sale observed within 7 days, with a contact route.</p>') : '';
+  host.innerHTML = enPanel('My work queue', (mineRows ? '<table class="sn-table"><tbody>' + mineRows + '</tbody></table>' : '<p class="sn-fine">No currently actionable work assigned to you.</p>') + parkedHtml,
+    mine.length + ' active' + (parked.length ? ' · ' + parked.length + ' need revalidation' : ''))
     + (enIsAdmin() ? enPanel('Waiting for review', reviewRows ? '<table class="sn-table"><tbody>' + reviewRows + '</tbody></table>' : '<p class="sn-fine">No submissions waiting.</p>', 'nobody reviews their own submission') : '');
   for (const t of mine.filter(x => x.review_status !== 'submitted')) {
     const docs = await enDocsOf(t.property_id); const el = document.getElementById('en-q-docs-' + t.id);
@@ -1274,6 +1342,14 @@ async function enLoadQueue() {
 }
 window.enLoadQueue = enLoadQueue;
 window.enSubmitTask = (id) => enAct('POST', '/estatenex/research-tasks/' + id + '/submit', { evidence_document_id: enVal('en-q-doc-' + id) ? Number(enVal('en-q-doc-' + id)) : undefined, note: enVal('en-q-note-' + id) || undefined }, 'en-q-msg-' + id, () => enLoadQueue());
+window.enRevalidateTask = async (id) => {
+  const r = await enSend('POST', '/estatenex/research-tasks/' + id + '/revalidate', {});
+  if (r.stale) return;
+  const el = document.getElementById('en-v-msg-' + id);
+  if (r.ok && r.data && r.data.restored) { enLoadQueue(); return; }
+  const reasons = (r.data && r.data.reasons) || (r.error ? [r.error] : ['not restored']);
+  if (el) el.innerHTML = '<span class="sn-fine is-bad">Still parked: ' + enEsc(reasons.join('; ')) + '</span>';
+};
 window.enReviewTask = (id, decision) => enAct('POST', '/estatenex/research-tasks/' + id + '/review', { decision, note: enVal('en-r-note-' + id) || undefined }, 'en-r-msg-' + id, () => enLoadQueue());
 
 // ── B6 portfolio (Command Center, administrators) ──
