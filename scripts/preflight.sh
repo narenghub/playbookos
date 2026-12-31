@@ -1024,6 +1024,8 @@ pf_step "EstateNex screens render and their controls work, by role" node scripts
 # Final End-to-End Development Authorization (14 Dec 2026): acquisition → renovation → resale → actual profit, the judicial-sale
 # route, research review, partners, the ledger and every refusal on the way.
 pf_step "EstateNex operations: renovation, ledger, resale, judicial sale and profit reconciliation" node scripts/check-estatenex-operations-db.js
+# Founder P0 (30 Dec 2026): discovery is not enrichment; only fresh, credible work is active; nothing parked is deleted.
+pf_step "EstateNex discovery: per-source status, fresh-import tasks, honest active queue, revalidation" node scripts/check-estatenex-discovery-db.js
 
 # ── FOUR GATES THAT PASSED BY HAND AND RAN IN NOTHING ────────────────────────
 #
