@@ -28,6 +28,7 @@ const imports = require('../lib/estatenex/imports');
 const comps = require('../lib/estatenex/comps');
 const { politeClient } = require('../lib/estatenex/http');
 const lakeSheriff = require('../lib/estatenex/connectors/lake-sheriff');
+const discovery = require('../lib/estatenex/discovery');
 const lakeParcels = require('../lib/estatenex/connectors/lake-parcels');
 const schema = require('../lib/estatenex/schema');
 const early = require('../lib/estatenex/early-acquisition');
@@ -347,6 +348,12 @@ router.get('/estatenex/runs', ...gate, async (req, res) => {
   } catch (e) { fail(res, e, 'list collection runs'); }
 });
 
+// Discovery vs enrichment, per source: how it runs, why it does not, last live observation, stale age. Read-only.
+router.get('/estatenex/discovery-status', ...gate, async (req, res) => {
+  try { res.json(await discovery.sourceStatus((sql, p) => query(sql, p), { today: chicagoToday() })); }
+  catch (e) { fail(res, e, 'discovery status'); }
+});
+
 router.get('/estatenex/imports', ...gate, async (req, res) => {
   try {
     res.json({ imports: (await query(`SELECT e.id, e.original_filename, e.report_date, e.imported_at, e.status, e.row_count, e.rejection_reason,
@@ -373,7 +380,12 @@ router.post('/estatenex/imports/auctions', ...gate, async (req, res) => {
     const { source_key: sourceKey, csv, filename } = req.body || {};
     if (!sourceKey || !csv) return res.status(400).json({ error: 'source_key and csv are required' });
     if (String(csv).length > 2000000) return res.status(413).json({ error: 'file too large (2 MB limit)' });
-    res.json(await asActor(req, (q) => imports.importAuctionCsv(q, { sourceKey, csvText: String(csv), filename, importedBy: String(req.user.id) })));
+    // Reconcile the observation, then open one actionable task per newly CREDIBLE property (deduplicated).
+    res.json(await asActor(req, async (q) => {
+      const r = await imports.importAuctionCsv(q, { sourceKey, csvText: String(csv), filename, importedBy: String(req.user.id) });
+      if (!r.duplicate && r.run_id) r.tasks = await discovery.openObservationTasks(q, { runId: r.run_id, today: chicagoToday(), by: String(req.user.id), assignTo: String(req.user.id) });
+      return r;
+    }));
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
@@ -408,7 +420,11 @@ router.post('/estatenex/imports/listings', ...gate, async (req, res) => {
     const { source_key: sourceKey, csv, filename } = req.body || {};
     if (!sourceKey || !csv) return res.status(400).json({ error: 'source_key and csv are required' });
     if (String(csv).length > 2000000) return res.status(413).json({ error: 'file too large (2 MB limit)' });
-    res.json(await asActor(req, (q) => imports.importListingCsv(q, { sourceKey, csvText: String(csv), filename, importedBy: String(req.user.id) })));
+    res.json(await asActor(req, async (q) => {
+      const r = await imports.importListingCsv(q, { sourceKey, csvText: String(csv), filename, importedBy: String(req.user.id) });
+      if (!r.duplicate && r.run_id) r.tasks = await discovery.openObservationTasks(q, { runId: r.run_id, today: chicagoToday(), by: String(req.user.id), assignTo: String(req.user.id) });
+      return r;
+    }));
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
@@ -560,6 +576,16 @@ router.put('/estatenex/research-tasks/:id', ...opGate, async (req, res) => {
     });
     if (!t) return res.status(404).json({ error: 'not found' });
     res.json(t);
+  } catch (e) { res.status(e.status || 400).json({ error: e.message }); }
+});
+
+// Return a parked task to the active queue — only if its property is a credible live opportunity TODAY.
+// Never changes status and never marks done; the audit trigger records the due-date change and note.
+router.post('/estatenex/research-tasks/:id/revalidate', ...opGate, async (req, res) => {
+  try {
+    const r = await asActor(req, (q) => discovery.revalidateTask(q, { taskId: Number(req.params.id), today: chicagoToday(), by: String(req.user.id),
+      userId: req.estatenexScope === 'full' ? null : String(req.user.id) }));
+    res.status(r.status).json(r.restored ? r : { ...r, error: `not restored: ${r.reasons.join('; ')}` });
   } catch (e) { res.status(e.status || 400).json({ error: e.message }); }
 });
 
@@ -1342,7 +1368,7 @@ opsRoute('post', '/estatenex/research-tasks/:id/submit', opGate, 'submit the tas
 opsRoute('post', '/estatenex/research-tasks/:id/review', gate, 'review the submission', (q, b, req) =>
   ops.reviewTask(q, intId(req.params.id), { decision: b.decision, note: b.note, by: me(req) }));
 router.get('/estatenex/work-queue', ...readGate, async (req, res) => {
-  try { res.json(await ops.workQueue((sql, p) => query(sql, p), { userId: me(req), admin: getRoleTier(req.user.role, 'estatenex') === 'rw' })); }
+  try { res.json(await ops.workQueue((sql, p) => query(sql, p), { userId: me(req), admin: getRoleTier(req.user.role, 'estatenex') === 'rw', today: chicagoToday() })); }
   catch (e) { opsFail(res, e, 'load the work queue'); }
 });
 router.get('/estatenex/research-ops/metrics', ...gate, fullScopeRead, async (req, res) => {

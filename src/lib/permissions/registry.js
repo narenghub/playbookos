@@ -3047,6 +3047,18 @@ module.exports = {
     defaultDeny: false,
   },
   {
+    key: 'estatenex.discovery.status',
+    label: "EstateNex discovery status per source (discovery vs enrichment) — GET /api/estatenex/discovery-status",
+    domain: 'estatenex',
+    surface: 'api_route',
+    ref: "GET /api/estatenex/discovery-status",
+    cost: 'free',
+    spend: [],
+    dangerous: false,
+    implies: [],
+    defaultDeny: false,
+  },
+  {
     key: 'estatenex.imports.list',
     label: "EstateNex imports — GET /api/estatenex/imports",
     domain: 'estatenex',
@@ -3237,6 +3249,18 @@ module.exports = {
     dangerous: false,
     implies: [],
     defaultDeny: false, // the associate's seventh operational write (founder approval, 14 Dec 2026): own assigned task, evidence, reviewed by someone else
+  },
+  {
+    key: 'estatenex.research_tasks.revalidate',
+    label: "Return a parked research task to the active queue after its property is revalidated — POST /api/estatenex/research-tasks/:id/revalidate",
+    domain: 'estatenex',
+    surface: 'api_route',
+    ref: "POST /api/estatenex/research-tasks/:id/revalidate",
+    cost: 'free',
+    spend: [],
+    dangerous: false,
+    implies: [],
+    defaultDeny: false, // moves an overdue due date only when the property is a credible live opportunity; never changes status
   },
   {
     key: 'estatenex.page_estatenex_early.view',

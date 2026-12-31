@@ -79,6 +79,8 @@ const REVIEWED_WRITES = [
   'post /estatenex/auction-acquisitions/:id/outcome', 'post /estatenex/auction-acquisitions/:id/deposit', 'post /estatenex/auction-acquisitions/:id/confirmation',
   'post /estatenex/auction-acquisitions/:id/deed', 'post /estatenex/partner-assignments', 'post /estatenex/partner-assignments/:id/decide',
   'post /estatenex/partner-assignments/:id/status', 'post /estatenex/research-tasks/:id/submit', 'post /estatenex/research-tasks/:id/review',
+  // Founder P0, 30 Dec 2026 — restores a parked task only after its property is revalidated; never changes status.
+  'post /estatenex/research-tasks/:id/revalidate',
   'post /estatenex/holdings/:id/renovation', 'post /estatenex/renovation/:id/lines', 'post /estatenex/renovation/:id/approve-budget',
   'post /estatenex/renovation/:id/status', 'post /estatenex/renovation/:id/events', 'post /estatenex/renovation/:id/change-orders',
   'post /estatenex/change-orders/:id/decide', 'post /estatenex/ledger', 'post /estatenex/ledger/:id/reverse', 'post /estatenex/holdings/:id/disposition',

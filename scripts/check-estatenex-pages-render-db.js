@@ -129,6 +129,15 @@ async function browse(chromium, who, S) {
     await shot(p);
   }
 
+  // Collection History: discovery is reported separately from enrichment (founder P0, 30 Dec 2026).
+  if (who !== 'assoc') {
+    await page.evaluate(() => window.navigate('estatenex-runs')); await settle();
+    await page.waitForFunction(() => /Discovery status/.test((document.getElementById('content') || {}).innerText || ''), null, { timeout: 15000 }).catch(() => {});
+    const runs = await content();
+    if (/Discovery status/.test(runs) && /discovery (is NOT operational|source is scheduled)|live record\(s\) observed/.test(runs)) ok(`${who}: Collection History states whether discovery is operational`);
+    else bad(`${who}: Collection History has no discovery status: ${runs.slice(0, 200)}`);
+  }
+
   // Sources: controls by role
   await page.evaluate(() => window.navigate('estatenex-sources')); await settle();
   const reviewBtn = await page.$('button:has-text("Record access review")');
